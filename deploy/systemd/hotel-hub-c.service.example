@@ -1,0 +1,18 @@
+# /etc/systemd/system/hotel-hub-c.service
+# 说明：将 /opt/hotel-competition 与 User=hotel 替换为服务器实际路径和运行用户
+[Unit]
+Description=Hotel Competition Unified Hub & Module C Dashboard Service
+After=network-online.target hotel-pms-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hotel
+WorkingDirectory=/opt/hotel-competition
+EnvironmentFile=/opt/hotel-competition/.env
+ExecStart=/opt/hotel-competition/.venv/bin/uvicorn modules.module_c_dashboard.backend.main:app --host ${HUB_HOST} --port ${HUB_PORT}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

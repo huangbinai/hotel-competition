@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 510 144" fill="none">
+  <defs>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".56" stop-color="white"/>
+    </linearGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#ffe3a3"/>
+      <stop offset="1" stop-color="#f2c478" stop-opacity=".45"/>
+    </linearGradient>
+    <mask id="mask"><path fill="url(#fade)" d="M0 0h510v144H0z"/></mask>
+    <g id="tier" fill="#164442" stroke="#e8d6a3" stroke-width=".95" stroke-linejoin="round">
+      <path d="M-16-3h32v-10h-32zM-28-17q13 2 28-11 15 13 28 11l-7 4H-21zM-19-3h38v3h-38z"/>
+      <path d="M-10-12v8m6-8v8m8-8v8m6-8v8m-30-2h40m-40-2v5m40-5v5"/>
+    </g>
+  </defs>
+  <g mask="url(#mask)">
+    <circle cx="381" cy="57" r="34" fill="url(#sun)"/>
+    <path d="M0 85q34-10 61-2c48 14 89-56 142-27s81 4 107 17 59-25 92-12S458 31 510 36v74H0" fill="#47827a" opacity=".6"/>
+    <path d="M0 80c37-7 67 13 102 0 61-24 106 11 151-12s72 15 112 12 100-34 145-25v48H0" fill="#29635f"/>
+    <path d="M0 93c43-18 125-34 183-7 45 21 80-19 130 1 26 10 70 7 96-5s78-22 101-8v31H0" fill="#194b48"/>
+    <g stroke="#f6dc97" opacity=".75" stroke-linecap="round">
+      <path d="M225 33q5-2 8 3 2-6 9-7m-48 10q4-1 7 3 2-4 6-4m43-18q3 0 5 3 2-4 7-4"/>
+      <path d="M286 104q82-26 166-3m-156 3q52-11 105-6"/>
+    </g>
+    <g transform="translate(447 95)" opacity=".95">
+      <path d="M0-75V0" stroke="#ebcd91"/>
+      <use href="#tier" transform="translate(0 -47) scale(.57 .75)"/>
+      <use href="#tier" transform="translate(0 -35) scale(.7 .77)"/>
+      <use href="#tier" transform="translate(0 -19) scale(.86 .86)"/>
+      <use href="#tier"/>
+    </g>
+    <path d="M0 103q187-1 268 0t139-5q39-12 103-7v16H0" fill="#0d3b39"/>
+    <path d="M55 104h274m24 0h47m29 1h81M118 109h139m21 0h45m49 0h69m-246 4h107m-215 5h82m31 1h91m27-3h103m28-5h61M278 124h48m-164 2h63m117 1h84m-150 9h82m39 3h65m-50-20h74" stroke="#84b3a5" opacity=".59"/>
+    <path d="M345 107h61m-44 4h35m-43 4h29m-16 3h32m-28 4h20m-30 4h24m-9 5h17" stroke="#f8d492" opacity=".86"/>
+    <g transform="translate(281 113)" stroke="#f5dfaf" stroke-width="1.15">
+      <path d="M-30-6q27 4 58 1l-7 5h-42zM-14-4c0-14 23-14 23 0m-17-1c0-9 9-9 9 0M17-6l-4-10 20 18" fill="#133f3e"/>
+      <circle cx="13" cy="-19" r="1.5" fill="#ebd8b2"/>
+    </g>
+  </g>
+</svg>

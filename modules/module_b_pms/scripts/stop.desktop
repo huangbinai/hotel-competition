@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Stop Hotel B
+Icon=media-playback-stop
+Terminal=true
+Exec=/bin/sh -c "cd \\"\\$(dirname \\"\\$1\\")\\" && exec ./manage.sh stop demo desktop" sh %k

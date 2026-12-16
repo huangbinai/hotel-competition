@@ -1,0 +1,94 @@
+#desk {
+  --gutter:24px;
+  margin:0 0 0 auto; width:min(550px,100%); height:100%; height:100dvh;
+  max-height:none; max-width:none; padding:0; border-radius:0;
+  background:var(--paper); box-shadow:-8px 0 36px #102b2b24;
+}
+#desk form { display:grid; grid-template-rows:auto minmax(0,1fr) auto; height:100% }
+#desk .desk-head, #desk .desk-actions, #desk .desk-info {
+  display:flex; align-items:center; gap:10px;
+}
+#desk .desk-head { padding:14px var(--gutter); border-bottom:1px solid var(--stroke) }
+#desk h2 { font-size:19px }
+#desk .desk-exit {
+  color:var(--muted); background:var(--body); border-radius:9px;
+  width:35px; height:35px; margin-left:auto; font:24px/1 Arial,sans-serif;
+}
+#desk .desk-exit:hover { color:var(--sea); background:var(--tint) }
+#desk .desk-body { overflow:auto; overscroll-behavior:contain; padding:18px var(--gutter) 24px }
+#desk .desk-info {
+  flex-wrap:wrap; gap:6px 10px; border-radius:10px; padding:12px 14px;
+  color:#45645e; background:#eff7f4; font-size:13px;
+}
+#desk .desk-info strong { color:var(--ink); font-size:15px }
+#desk .desk-info strong ~ span:last-child { margin-left:auto }
+#desk .desk-hint { margin-top:12px; font-size:13px; color:var(--muted) }
+#desk section {
+  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px 18px; padding-top:18px;
+}
+#desk section + section { margin-top:18px; border-top:1px solid var(--stroke) }
+#desk h3 { grid-column:1/-1; margin:0; font-size:15px; color:var(--sea) }
+#desk section :is(label, div) {
+  display:flex; flex-direction:column; justify-content:space-between; gap:5px; min-width:0;
+  color:var(--muted); font-size:13px;
+}
+#desk section strong { font-size:14px; color:var(--ink); font-weight:500; overflow-wrap:anywhere; white-space:pre-wrap }
+#desk :is(input:not([type=checkbox]),select,textarea) {
+  display:block; color:var(--ink); min-width:0; width:100%; min-height:38px;
+  padding:7px 9px; border:1px solid #dce5e3; border-radius:8px; font:inherit; font-size:14px;
+}
+#desk textarea { resize:vertical }
+#desk input[type=checkbox] { margin-block:9px 10px }
+#desk :is(input,select):disabled { color:var(--muted); background:var(--body); opacity:1; cursor:default }
+#desk input[type=checkbox]:disabled { background:#c4cfcd }
+#desk input[type=checkbox]:checked:disabled { background:#52968c }
+#desk .desk-bottom {
+  border-top:1px solid var(--stroke);
+  padding:13px var(--gutter) calc(13px + env(safe-area-inset-bottom));
+}
+#desk .desk-error { color:#b84638; font-size:13px; margin-bottom:10px }
+#desk .desk-error:empty { display:none }
+#desk .desk-total { display:grid; margin-right:auto; color:var(--muted); font-size:12px }
+#desk .desk-total strong { font-size:21px; color:var(--sea); overflow-wrap:anywhere }
+#desk section .desk-hint { align-self:center; margin:0; font-size:12px }
+#desk .desk-availability {
+  display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px;
+}
+#desk .desk-availability span {
+  display:grid; gap:2px; text-align:center; background:var(--body); border-radius:8px; padding:8px 3px;
+}
+#desk .desk-availability b { font-size:14px }
+#desk .desk-availability .chosen { background:var(--tint); color:var(--sea); box-shadow:inset 0 0 0 1px #98c6b8 }
+#desk .desk-availability .desk-error { margin:0 }
+#desk .desk-period { font-weight:600; margin-top:20px; font-variant-numeric:tabular-nums }
+#desk .desk-choices {
+  display:grid; grid-template-columns:repeat(auto-fill,minmax(86px,1fr)); gap:10px;
+  margin:22px 0 0; min-width:0; padding:0; border:0;
+}
+#desk .desk-choices legend { color:var(--sea); font-weight:600; margin-bottom:10px }
+#desk .desk-choices label { position:relative; cursor:pointer }
+#desk .desk-choices input[type=radio] {
+  position:absolute; inset:0; margin:0; height:100%; opacity:0; cursor:pointer;
+}
+#desk .desk-choices span {
+  display:block; padding:13px 0; border-radius:9px; text-align:center;
+  font-size:17px; font-weight:600; border:1px solid #dbe6e2;
+}
+#desk .desk-choices label:hover span { background:var(--tint) }
+#desk .desk-choices input:checked + span { color:white; background:var(--sea); border-color:var(--sea) }
+#desk .desk-choices input:focus-visible + span { outline:3px solid #68bda8; outline-offset:2px }
+#desk .desk-actions .link { margin-right:auto }
+@media (max-width:510px) {
+  #desk { --gutter:16px }
+  #desk section { gap:10px 12px }
+  #desk .desk-info strong ~ span:last-child { margin:0; width:100% }
+  #desk :is(input:not([type=checkbox]),select,textarea) { padding-inline:5px; font-size:16px }
+  #desk .desk-actions { flex-wrap:wrap; gap:8px }
+  #desk .desk-actions button { padding-inline:12px }
+  #desk .desk-total strong { font-size:18px }
+}
+@media (max-width:390px) {
+  #desk section { grid-template-columns:minmax(0,1fr) }
+  #desk .desk-actions { justify-content:flex-end }
+  #desk .desk-total { display:flex; align-items:center; justify-content:space-between; width:100% }
+}

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Start Hotel B
+Icon=media-playback-start
+Terminal=true
+Exec=/bin/sh -c "cd \\"\\$(dirname \\"\\$1\\")\\" && exec ./manage.sh start demo desktop" sh %k

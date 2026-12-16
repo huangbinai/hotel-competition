@@ -1,0 +1,16 @@
+# /etc/systemd/system/hotel-pms-server.service
+# 关键安全红线：仅启动 hotel_b HTTP Server，严禁启动内置 receiver（避免与 Hub 抢单）
+[Unit]
+Description=Hotel Competition Module B (Hotel-PMS Server Only)
+After=network-online.target
+
+[Service]
+Type=simple
+User=hotel
+WorkingDirectory=/opt/hotel-competition/modules/module_b_pms/src
+ExecStart=/opt/hotel-competition/modules/module_b_pms/.venv/bin/python -m hotel_b
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

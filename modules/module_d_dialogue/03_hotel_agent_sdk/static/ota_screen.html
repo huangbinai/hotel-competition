@@ -1,0 +1,957 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>嘉兴南湖雷迪森酒店 · 智能迎宾与 OTA 礼遇大屏</title>
+  <style>
+    :root {
+      --bg-ivory: #F6F3EC;
+      --bg-linen: #EDE8DC;
+      --surface: #FCFBF8;
+      --ink: #19221F;
+      --ink-secondary: #485450;
+      --ink-muted: #6C7873;
+      --brass: #96733D;
+      --brass-soft: #E8DEC8;
+      --jade: #1F5B4C;
+      --jade-tint: #E6F0EC;
+      --rule: rgba(25, 34, 31, 0.12);
+      --shadow-soft: 0 20px 50px rgba(25, 34, 31, 0.08), 0 2px 8px rgba(25, 34, 31, 0.04);
+      --font-serif: "Noto Serif SC", "Songti SC", "STSong", "Georgia", serif;
+      --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, sans-serif;
+      --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    ::selection {
+      background: var(--brass-soft);
+      color: var(--ink);
+    }
+
+    html, body {
+      height: 100%;
+      background-color: var(--bg-ivory);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+    }
+
+    .frame {
+      height: 100vh;
+      width: 100vw;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      padding: clamp(20px, 3vh, 36px) clamp(28px, 4.5vw, 64px);
+      background:
+        radial-gradient(circle at 88% 12%, rgba(150, 115, 61, 0.09), transparent 42%),
+        radial-gradient(circle at 10% 90%, rgba(31, 91, 76, 0.06), transparent 45%),
+        var(--bg-ivory);
+    }
+
+    /* Header */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--rule);
+      gap: 20px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .brand-mark {
+      width: 42px;
+      height: 42px;
+      border: 1px solid var(--brass);
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      color: var(--brass);
+      flex-shrink: 0;
+    }
+
+    .brand-names {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .brand-cn {
+      font-family: var(--font-serif);
+      font-size: clamp(18px, 1.8vw, 24px);
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      color: var(--ink);
+    }
+
+    .brand-en {
+      font-size: 12px;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .conn-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      border: 1px solid var(--rule);
+      background: var(--surface);
+      font-size: 13px;
+      color: var(--ink-secondary);
+    }
+
+    .conn-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--jade);
+    }
+
+    .conn-dot.offline {
+      background: #B84A39;
+    }
+
+    .clock {
+      font-size: 20px;
+      font-weight: 500;
+      color: var(--ink);
+      letter-spacing: 0.03em;
+    }
+
+    /* Main stage */
+    .stage {
+      position: relative;
+      display: grid;
+      place-items: center;
+      min-height: 0;
+      padding: 20px 0;
+    }
+
+    .view {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      opacity: 0;
+      transform: translateY(18px);
+      pointer-events: none;
+      transition: opacity 0.45s var(--ease-out-expo), transform 0.55s var(--ease-out-expo);
+    }
+
+    .view.active {
+      opacity: 1;
+      transform: translateY(0);
+      pointer-events: auto;
+    }
+
+    /* Standby Lobby View */
+    .standby-grid {
+      display: grid;
+      grid-template-columns: 1.25fr 0.95fr;
+      gap: clamp(32px, 5vw, 72px);
+      align-items: center;
+      max-width: 1280px;
+      width: 100%;
+      margin: 0 auto;
+    }
+
+    .standby-hero h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(36px, 4.4vw, 62px);
+      line-height: 1.18;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+      margin-bottom: 20px;
+    }
+
+    .standby-lead {
+      font-size: clamp(16px, 1.35vw, 20px);
+      line-height: 1.7;
+      color: var(--ink-secondary);
+      max-width: 54ch;
+      margin-bottom: 28px;
+    }
+
+    .lang-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .lang-tag {
+      padding: 7px 14px;
+      border: 1px solid var(--rule);
+      border-radius: 999px;
+      background: var(--surface);
+      font-size: 13px;
+      color: var(--ink-secondary);
+    }
+
+    .floor-panel {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 16px;
+      padding: 28px 32px;
+      box-shadow: var(--shadow-soft);
+    }
+
+    .floor-panel-title {
+      font-family: var(--font-serif);
+      font-size: 18px;
+      font-weight: 600;
+      color: var(--ink);
+      padding-bottom: 14px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid var(--rule);
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+    }
+
+    .floor-panel-title span {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      color: var(--brass);
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+    }
+
+    .floor-list {
+      list-style: none;
+      display: grid;
+      gap: 14px;
+    }
+
+    .floor-item {
+      display: grid;
+      grid-template-columns: 64px 1fr;
+      gap: 14px;
+      align-items: baseline;
+      padding-bottom: 12px;
+      border-bottom: 1px dashed rgba(25, 34, 31, 0.08);
+    }
+
+    .floor-item:last-child {
+      padding-bottom: 0;
+      border-bottom: none;
+    }
+
+    .floor-num {
+      font-family: var(--font-serif);
+      font-size: 18px;
+      font-weight: 600;
+      color: var(--brass);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .floor-desc {
+      font-size: 14px;
+      line-height: 1.55;
+      color: var(--ink-secondary);
+    }
+
+    .floor-desc strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    /* Active OTA Incentive View */
+    .ota-shell {
+      max-width: 1320px;
+      width: 100%;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1px solid rgba(150, 115, 61, 0.35);
+      border-radius: 20px;
+      box-shadow: var(--shadow-soft);
+      padding: clamp(24px, 3.2vh, 40px) clamp(28px, 3.5vw, 48px);
+      display: grid;
+      gap: clamp(18px, 2.4vh, 28px);
+    }
+
+    .ota-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 24px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .ota-title {
+      font-family: var(--font-serif);
+      font-size: clamp(28px, 3vw, 42px);
+      line-height: 1.2;
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 10px;
+    }
+
+    .ota-subtitle {
+      font-size: clamp(15px, 1.25vw, 18px);
+      line-height: 1.6;
+      color: var(--ink-secondary);
+      max-width: 68ch;
+    }
+
+    .ota-meta {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .source-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: var(--jade-tint);
+      color: var(--jade);
+      font-size: 13px;
+      font-weight: 500;
+    }
+
+    .timer-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 13px;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .dismiss-btn {
+      border: 1px solid var(--rule);
+      background: transparent;
+      color: var(--ink-secondary);
+      padding: 5px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      transition: background 0.2s, color 0.2s;
+    }
+
+    .dismiss-btn:hover, .dismiss-btn:focus-visible {
+      background: var(--bg-linen);
+      color: var(--ink);
+      outline: 2px solid var(--brass);
+      outline-offset: 2px;
+    }
+
+    /* Incentive + QR Split */
+    .ota-body {
+      display: grid;
+      grid-template-columns: 0.95fr 1.45fr;
+      gap: clamp(24px, 3vw, 44px);
+      align-items: stretch;
+    }
+
+    .incentive-box {
+      background: var(--bg-ivory);
+      border: 1px solid var(--rule);
+      border-radius: 14px;
+      padding: 24px 26px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 18px;
+    }
+
+    .gift-heading {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-family: var(--font-serif);
+      font-size: 20px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .gift-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: var(--brass-soft);
+      color: var(--brass);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .gift-copy {
+      font-size: 15px;
+      line-height: 1.65;
+      color: var(--ink-secondary);
+    }
+
+    .steps-list {
+      list-style: none;
+      display: grid;
+      gap: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--rule);
+    }
+
+    .steps-list li {
+      display: grid;
+      grid-template-columns: 26px 1fr;
+      gap: 10px;
+      align-items: baseline;
+      font-size: 14px;
+      line-height: 1.5;
+      color: var(--ink);
+    }
+
+    .step-idx {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: var(--ink);
+      color: var(--surface);
+      font-size: 12px;
+      display: grid;
+      place-items: center;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .qr-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+    }
+
+    .qr-card {
+      background: #FFFFFF;
+      border: 1px solid var(--rule);
+      border-radius: 14px;
+      padding: 18px 16px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      text-align: center;
+    }
+
+    .qr-platform {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .qr-frame {
+      width: clamp(132px, 12vw, 172px);
+      height: clamp(132px, 12vw, 172px);
+      padding: 10px;
+      border: 1px solid rgba(150, 115, 61, 0.28);
+      border-radius: 12px;
+      background: #FFFFFF;
+      display: grid;
+      place-items: center;
+    }
+
+    .qr-frame img, .qr-frame svg {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+
+    .qr-hint {
+      font-size: 12px;
+      color: var(--ink-muted);
+      line-height: 1.45;
+    }
+
+    /* Countdown bar */
+    .progress-track {
+      height: 4px;
+      width: 100%;
+      background: var(--bg-linen);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 100%;
+      background: var(--brass);
+      transform-origin: left center;
+      transition: transform 0.95s linear;
+    }
+
+    /* Footer with unobtrusive demo controls */
+    .footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-top: 14px;
+      border-top: 1px solid var(--rule);
+      gap: 16px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .demo-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .demo-btn {
+      border: 1px solid var(--rule);
+      background: var(--surface);
+      color: var(--ink-secondary);
+      padding: 5px 11px;
+      border-radius: 8px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: border-color 0.2s, background 0.2s, color 0.2s;
+    }
+
+    .demo-btn:hover, .demo-btn:focus-visible {
+      border-color: var(--brass);
+      color: var(--ink);
+      background: var(--bg-linen);
+      outline: none;
+    }
+
+    @media (max-width: 980px) {
+      html, body { overflow: auto; }
+      .frame { height: auto; min-height: 100vh; }
+      .standby-grid, .ota-body { grid-template-columns: 1fr; }
+      .qr-grid { grid-template-columns: 1fr; }
+      .view { position: static; display: none; }
+      .view.active { display: flex; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3L4 9v12h16V9l-8-6z"/>
+            <path d="M9 21v-7h6v7"/>
+          </svg>
+        </div>
+        <div class="brand-names">
+          <div class="brand-cn">嘉兴南湖雷迪森酒店</div>
+          <div class="brand-en">Landison Hotel Jiaxing Nanhu</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div class="conn-pill">
+          <span class="conn-dot" id="connDot"></span>
+          <span id="connText">智能迎宾联动中</span>
+        </div>
+        <div class="clock" id="clock">--:--</div>
+      </div>
+    </header>
+
+    <main class="stage">
+      <!-- Standby Lobby Screen -->
+      <section class="view active" id="standbyView" aria-label="大堂迎宾待机屏">
+        <div class="standby-grid">
+          <div class="standby-hero">
+            <h1>科技赋能旅居<br />人文铸就服务</h1>
+            <p class="standby-lead">
+              欢迎莅临嘉兴南湖雷迪森酒店一楼大堂。我是智能迎宾助手远征 A3 Ultra（Luka），随时为您提供馆内设施指引、嘉兴周边景点路线推荐、大堂带路与自助入住引导。
+            </p>
+            <div class="lang-strip">
+              <span class="lang-tag">中文普通话</span>
+              <span class="lang-tag">English</span>
+              <span class="lang-tag">日本語</span>
+              <span class="lang-tag">한국어</span>
+            </div>
+          </div>
+
+          <aside class="floor-panel">
+            <div class="floor-panel-title">
+              馆内核心点位索引
+              <span>Directory</span>
+            </div>
+            <ul class="floor-list">
+              <li class="floor-item">
+                <span class="floor-num">1F</span>
+                <span class="floor-desc"><strong>前台大堂 · 自助入住机 · 曜大堂吧</strong>（10:00–20:00）· 四季国际宴会厅 · 户外草坪</span>
+              </li>
+              <li class="floor-item">
+                <span class="floor-num">2F</span>
+                <span class="floor-desc"><strong>会议中心</strong> · 菱舟 / 中兴 / 科创 / 集贤 / 科圣 / 智慧厅</span>
+              </li>
+              <li class="floor-item">
+                <span class="floor-num">12F</span>
+                <span class="floor-desc"><strong>云禾中餐厅</strong>（11:00–14:00 / 17:00–21:00）· 禾小馆 · 1–3 及 5–11 号包厢</span>
+              </li>
+              <li class="floor-item">
+                <span class="floor-num">13F</span>
+                <span class="floor-desc"><strong>嘉咖啡西餐厅</strong>（早餐 07:00–10:00/10:30）· 健身房 · 儿童乐园 · 12/13 号云顶包厢</span>
+              </li>
+              <li class="floor-item">
+                <span class="floor-num">14–22F</span>
+                <span class="floor-desc"><strong>高层全景客房</strong>（18F 配备自助洗衣房 08:00–22:00）</span>
+              </li>
+            </ul>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Active OTA Review & Incentive Screen -->
+      <section class="view" id="otaView" aria-label="OTA 好评激励展示屏">
+        <div class="ota-shell">
+          <div class="ota-head">
+            <div>
+              <h2 class="ota-title" id="otaTitle">期待您的五星好评</h2>
+              <p class="ota-subtitle" id="otaSubtitle">
+                感谢您体验嘉兴南湖雷迪森酒店智能迎宾服务，欢迎扫描下方任意预订平台二维码分享入住体验。
+              </p>
+            </div>
+            <div class="ota-meta">
+              <div class="source-badge" id="sourceBadge">服务完成自动联动</div>
+              <div class="timer-row">
+                <span id="timerLabel">30s 后自动返回</span>
+                <button class="dismiss-btn" id="dismissBtn" type="button">返回迎宾</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ota-body">
+            <div class="incentive-box">
+              <div>
+                <div class="gift-heading">
+                  <span class="gift-icon" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
+                    </svg>
+                  </span>
+                  <span id="giftTitle">酒店专属好评礼遇</span>
+                </div>
+                <p class="gift-copy" id="giftCopy" style="margin-top: 12px;">
+                  点亮五星图文好评后，凭评价截图即可在 1 楼前台免费领取酒店为您准备的专属好评小礼遇（以当日大堂公告为准）。
+                </p>
+              </div>
+
+              <ol class="steps-list" id="stepsList">
+                <li><span class="step-idx">1</span><span>微信或对应 App 扫描右侧酒店平台二维码</span></li>
+                <li><span class="step-idx">2</span><span>点亮五星好评并分享您的旅居与机器人互动体验</span></li>
+                <li><span class="step-idx">3</span><span>向 1 楼前台出示截图，立领专属礼遇</span></li>
+              </ol>
+            </div>
+
+            <div class="qr-grid" id="qrGrid">
+              <!-- Populated dynamically with either real /static/qr/*.png or crisp vector QR -->
+            </div>
+          </div>
+
+          <div class="progress-track">
+            <div class="progress-fill" id="progressFill"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div id="statsLine">嘉兴市南湖区亚太路 906 号 · 累计触发 OTA 评价引导：0 次</div>
+      <div class="demo-controls" aria-label="现场联调与演示控制">
+        <span>演示触发：</span>
+        <button class="demo-btn" type="button" onclick="demoTrigger('zh', 'dialogue_end')">中文好评</button>
+        <button class="demo-btn" type="button" onclick="demoTrigger('en', 'dialogue_end')">English</button>
+        <button class="demo-btn" type="button" onclick="demoTrigger('ja', 'dialogue_end')">日本語</button>
+        <button class="demo-btn" type="button" onclick="demoTrigger('ko', 'dialogue_end')">한국어</button>
+        <button class="demo-btn" type="button" onclick="demoTrigger('zh', 'checkin_done')">自助取卡完成</button>
+        <button class="demo-btn" type="button" onclick="demoTrigger('zh', 'nav_arrived')">带路到达</button>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    const I18N = {
+      zh: {
+        title: "期待您的五星好评",
+        subtitle: "感谢体验嘉兴南湖雷迪森酒店智能迎宾服务，欢迎扫码分享您的入住与互动体验。",
+        giftTitle: "酒店专属好评礼遇",
+        giftCopy: "在您的预订平台点亮五星图文好评，现场向 1 楼前台出示截图即可免费领取酒店专属小礼遇（具体礼品以当日大堂公告为准）。",
+        steps: [
+          "打开对应预订平台或微信扫描右侧二维码",
+          "点亮五星好评并分享旅居或机器人互动瞬间",
+          "向 1 楼 24 小时前台出示截图领取专属礼遇"
+        ],
+        platforms: [
+          { key: "ctrip", name: "携程旅行", hint: "携程订单 · 点亮五星好评" },
+          { key: "meituan", name: "美团酒店", hint: "美团订单 · 分享入住图文" },
+          { key: "dianping", name: "大众点评", hint: "打卡雷迪森 · 好评领礼遇" }
+        ],
+        sources: {
+          dialogue_end: "对话结束自动触发",
+          explicit_inquiry: "好评活动咨询联动",
+          llm_invited: "语音好评引导联动",
+          checkin_done: "自助入住取卡完成",
+          nav_arrived: "大堂带路到达终点",
+          manual_demo: "大屏联调演示"
+        },
+        timerSuffix: " 秒后返回迎宾屏",
+        dismiss: "返回迎宾",
+        demoQrHint: "可替换 static/qr/ 正式二维码"
+      },
+      en: {
+        title: "Share Your 5-Star Stay",
+        subtitle: "Thank you for experiencing smart concierge service at Landison Hotel Jiaxing Nanhu.",
+        giftTitle: "Complimentary Review Thank-You Gift",
+        giftCopy: "Leave a 5-star review on your booking platform and show the screenshot at our 1st-floor front desk to receive a complimentary hotel gift.",
+        steps: [
+          "Scan your booking platform QR code on the right",
+          "Share a 5-star rating and your stay or robot moment",
+          "Show your screenshot at the 1F Front Desk for a gift"
+        ],
+        platforms: [
+          { key: "ctrip", name: "Trip.com / Ctrip", hint: "Rate your stay on Trip.com" },
+          { key: "meituan", name: "Meituan Hotel", hint: "Share photos & 5-star review" },
+          { key: "dianping", name: "Dianping", hint: "Check in & share your moment" }
+        ],
+        sources: {
+          dialogue_end: "Triggered at Service End",
+          explicit_inquiry: "Review Inquiry Linked",
+          llm_invited: "Voice Invitation Synced",
+          checkin_done: "Self Check-in Completed",
+          nav_arrived: "Lobby Guidance Arrived",
+          manual_demo: "Live Demo Preview"
+        },
+        timerSuffix: "s to lobby standby",
+        dismiss: "Return",
+        demoQrHint: "Replace via static/qr/"
+      },
+      ja: {
+        title: "五つ星レビューのお願い",
+        subtitle: "嘉興南湖レディソンホテルのスマート案内をご利用いただきありがとうございます。",
+        giftTitle: "ホテル限定レビュー特典",
+        giftCopy: "ご予約サイトにて高評価レビューをご投稿いただき、1階フロントで画面をご提示いただくと、ささやかなお礼の品をご用意しております。",
+        steps: [
+          "右側のご予約サイトQRコードを読み取ります",
+          "ご滞在やロボット案内のご感想を投稿します",
+          "1階フロントで画面をご提示の上、特典をお受け取りください"
+        ],
+        platforms: [
+          { key: "ctrip", name: "Trip.com / 携程", hint: "ご予約サイトで高評価投稿" },
+          { key: "meituan", name: "美団ホテル", hint: "写真付きレビューで特典進呈" },
+          { key: "dianping", name: "大衆点評", hint: "ホテル体験をシェア" }
+        ],
+        sources: {
+          dialogue_end: "ご案内完了時に自動表示",
+          explicit_inquiry: "特典のお問い合わせ連動",
+          llm_invited: "音声ご案内と自動連動",
+          checkin_done: "セルフチェックイン完了",
+          nav_arrived: "ロビー道案内完了",
+          manual_demo: "デモプレビュー"
+        },
+        timerSuffix: "秒後に待機画面へ戻ります",
+        dismiss: "待機画面へ",
+        demoQrHint: "static/qr/ で公式QRに差替可"
+      },
+      ko: {
+        title: "별점 5점 리뷰 이벤트",
+        subtitle: "자싱 난후 랜디슨 호텔 스마트 안내 서비스를 이용해 주셔서 감사합니다.",
+        giftTitle: "호텔 전용 감사 선물 혜택",
+        giftCopy: "예약 플랫폼에 별점 5점 리뷰를 작성하시고 1층 프런트에 화면을 보여 주시면 호텔에서 준비한 소정의 감사 선물을 드립니다.",
+        steps: [
+          "오른쪽 예약 플랫폼 QR 코드를 스캔해 주세요",
+          "별점 5점과 투숙·로봇 체험 후기를 남겨 주세요",
+          "1층 프런트에 인증 화면을 보여 주시고 선물을 받으세요"
+        ],
+        platforms: [
+          { key: "ctrip", name: "트립닷컴 / 씨트립", hint: "예약 플랫폼 별점 5점 리뷰" },
+          { key: "meituan", name: "메이퇀 호텔", hint: "사진 리뷰 작성 후 선물 증정" },
+          { key: "dianping", name: "따중디엔핑", hint: "체크인 후기 공유하기" }
+        ],
+        sources: {
+          dialogue_end: "안내 종료 자동 연동",
+          explicit_inquiry: "리뷰 혜택 문의 연동",
+          llm_invited: "음성 안내 자동 연동",
+          checkin_done: "셀프 체크인 완료",
+          nav_arrived: "로비 길 안내 도착",
+          manual_demo: "데모 미리보기"
+        },
+        timerSuffix: "초 후 대기 화면으로 전환",
+        dismiss: "돌아가기",
+        demoQrHint: "static/qr/ 공식 QR 교체 가능"
+      }
+    };
+
+    // Deterministic decorative QR SVG generator (distinct pattern per platform key)
+    function makeVectorQr(seedStr) {
+      let seed = 0;
+      for (let i = 0; i < seedStr.length; i++) seed = (seed * 31 + seedStr.charCodeAt(i)) >>> 0;
+      const n = 21;
+      const cells = [];
+      const isFinder = (r, c) =>
+        (r < 7 && c < 7) || (r < 7 && c >= n - 7) || (r >= n - 7 && c < 7);
+
+      for (let r = 0; r < n; r++) {
+        for (let c = 0; c < n; c++) {
+          if (isFinder(r, c)) continue;
+          seed = (seed * 1664525 + 1013904223) >>> 0;
+          if ((seed >>> 28) % 2 === 0) {
+            cells.push(`<rect x="${c}" y="${r}" width="1" height="1" fill="#19221F"/>`);
+          }
+        }
+      }
+      const finder = (x, y) => `
+        <rect x="${x}" y="${y}" width="7" height="7" rx="0.6" fill="#19221F"/>
+        <rect x="${x + 1}" y="${y + 1}" width="5" height="5" fill="#FFFFFF"/>
+        <rect x="${x + 2}" y="${y + 2}" width="3" height="3" fill="#96733D"/>
+      `;
+      return `<svg viewBox="0 0 ${n} ${n}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${seedStr} QR">
+        <rect width="${n}" height="${n}" fill="#FFFFFF"/>
+        ${finder(0, 0)}${finder(n - 7, 0)}${finder(0, n - 7)}
+        ${cells.join("")}
+      </svg>`;
+    }
+
+    let currentState = null;
+    let countdownTimer = null;
+
+    function updateClock() {
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, "0");
+      const mm = String(now.getMinutes()).padStart(2, "0");
+      document.getElementById("clock").textContent = `${hh}:${mm}`;
+    }
+    updateClock();
+    setInterval(updateClock, 1000);
+
+    function renderState(state) {
+      currentState = state;
+      const standby = document.getElementById("standbyView");
+      const ota = document.getElementById("otaView");
+      const stats = document.getElementById("statsLine");
+      const byLang = state.triggers_by_lang || {};
+      stats.textContent = `嘉兴市南湖区亚太路 906 号 · 累计触发 OTA 评价引导：${state.total_triggers || 0} 次（中 ${byLang.zh || 0} / EN ${byLang.en || 0} / 日 ${byLang.ja || 0} / 韩 ${byLang.ko || 0}）`;
+
+      if (countdownTimer) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
+
+      if (!state.active || state.action !== "SHOW_OTA_QR") {
+        ota.classList.remove("active");
+        standby.classList.add("active");
+        return;
+      }
+
+      const t = I18N[state.lang] || I18N.zh;
+      document.getElementById("otaTitle").textContent = t.title;
+      document.getElementById("otaSubtitle").textContent = t.subtitle;
+      document.getElementById("giftTitle").textContent = t.giftTitle;
+      document.getElementById("giftCopy").textContent = t.giftCopy;
+      document.getElementById("dismissBtn").textContent = t.dismiss;
+      document.getElementById("sourceBadge").textContent = t.sources[state.trigger_source] || t.sources.dialogue_end;
+
+      const stepsList = document.getElementById("stepsList");
+      stepsList.innerHTML = t.steps
+        .map((s, idx) => `<li><span class="step-idx">${idx + 1}</span><span>${s}</span></li>`)
+        .join("");
+
+      const customQrs = state.custom_qr_files || {};
+      const qrGrid = document.getElementById("qrGrid");
+      qrGrid.innerHTML = t.platforms
+        .map((p) => {
+          const customUrl = customQrs[p.key];
+          const qrInner = customUrl
+            ? `<img src="${customUrl}" alt="${p.name} QR" />`
+            : makeVectorQr(`landison-jiaxing-${p.key}`);
+          const subHint = customUrl ? p.hint : `${p.hint} · ${t.demoQrHint}`;
+          return `
+            <div class="qr-card">
+              <div class="qr-platform">${p.name}</div>
+              <div class="qr-frame">${qrInner}</div>
+              <div class="qr-hint">${subHint}</div>
+            </div>
+          `;
+        })
+        .join("");
+
+      standby.classList.remove("active");
+      ota.classList.add("active");
+
+      const totalDur = Math.max(1, state.duration_sec || 30);
+      let rem = Math.max(0, state.remaining_sec ?? totalDur);
+      const fill = document.getElementById("progressFill");
+      const label = document.getElementById("timerLabel");
+
+      const tick = () => {
+        label.textContent = `${rem}${t.timerSuffix}`;
+        fill.style.transform = `scaleX(${Math.max(0, rem / totalDur)})`;
+      };
+      tick();
+      countdownTimer = setInterval(() => {
+        rem = Math.max(0, rem - 1);
+        tick();
+        if (rem <= 0) {
+          clearInterval(countdownTimer);
+          countdownTimer = null;
+        }
+      }, 1000);
+    }
+
+    async function demoTrigger(lang, source) {
+      await fetch("/api/ota/trigger", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lang, event: source, duration_sec: 30 })
+      });
+    }
+
+    document.getElementById("dismissBtn").addEventListener("click", async () => {
+      await fetch("/api/ota/dismiss", { method: "POST" });
+    });
+
+    function connectStream() {
+      const dot = document.getElementById("connDot");
+      const text = document.getElementById("connText");
+      const es = new EventSource("/api/ota/stream");
+      es.onopen = () => {
+        dot.classList.remove("offline");
+        text.textContent = "智能迎宾实时联动中";
+      };
+      es.onmessage = (ev) => {
+        try {
+          renderState(JSON.parse(ev.data));
+        } catch (err) {
+          console.error("SSE parse error", err);
+        }
+      };
+      es.onerror = () => {
+        dot.classList.add("offline");
+        text.textContent = "等待重连...";
+      };
+    }
+
+    connectStream();
+  </script>
+</body>
+</html>

@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>&#22025;&#20852;&#21335;&#28246;&#38647;&#36842;&#26862;&#37202;&#24215;</title>
+  <link rel="icon" href="data:,">
+  <style>
+    #guide { max-width:32em; margin:10vh auto; padding:1.5em; font:16px/1.7 system-ui,sans-serif; color:#1a3335 }
+    #guide strong { font-size:1.2em }
+    #guide p { margin:.7em 0 }
+    #guide a { color:#08685c; text-decoration:underline }
+    #loadError { color:#b84638 }
+  </style>
+  <link id="theme" rel="stylesheet" href="/static/css/style.css">
+  <link rel="stylesheet" href="/static/css/desk.css">
+  <link rel="stylesheet" href="/static/css/activities.css">
+  <link rel="stylesheet" href="/static/css/rooms.css">
+  <script defer src="/static/js/event-id.js"></script>
+  <script defer src="/static/js/desk.js"></script>
+  <script defer src="/static/js/activities.js"></script>
+  <script defer src="/static/js/rooms.js"></script>
+  <script defer src="/static/js/app.js"></script>
+</head>
+<body>
+  <aside id="guide">
+    <strong>&#22025;&#20852;&#21335;&#28246;&#38647;&#36842;&#26862;&#37202;&#24215;</strong>
+    <p id="loadError" role="alert" hidden>&#39029;&#38754;&#36164;&#28304;&#25110;&#19994;&#21153;&#25968;&#25454;&#21152;&#36733;&#22833;&#36133;&#65292;&#35831;&#26816;&#26597;&#26381;&#21153;&#21518;&#21047;&#26032;&#12290;</p>
+    <p>&#35831;&#20808;&#21551;&#21160;&#37202;&#24215;&#19994;&#21153;&#26381;&#21153;&#65292;&#20877;&#36890;&#36807;&#27983;&#35272;&#22120;&#25171;&#24320;&#19979;&#38754;&#30340;&#22320;&#22336;&#12290;</p>
+    <a href="http://127.0.0.1:8082/">http://127.0.0.1:8082/</a>
+    <p>&#22914;&#26524;&#33258;&#23450;&#20041;&#20102;&#22320;&#22336;&#25110;&#20174;&#20854;&#20182;&#35774;&#22791;&#35775;&#38382;&#65292;&#35831;&#20351;&#29992;&#26381;&#21153;&#30005;&#33041;&#30340;&#23454;&#38469; IP &#22320;&#22336;&#21644;&#31471;&#21475;&#12290;</p>
+  </aside>
+  <header id="top" hidden>
+    <div class="wrap bar">
+      <div class="brand">
+        <svg width="40" height="40" viewBox="0 0 42 42" fill="none" aria-hidden="true">
+          <rect width="42" height="42" rx="12" fill="#104a46"/>
+          <g stroke="#f8db9b" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 25V19a11 11 0 0 1 22 0v6M15 23v-4a6 6 0 0 1 12 0v4"/>
+            <path d="M9 27q6-4 12 0t12 0m-22 5q5-3 10 0t10 0"/>
+          </g>
+        </svg>
+        <strong data-t="brand"></strong>
+      </div>
+      <nav>
+        <a href="#lobby" data-t="lobby" class="active"></a>
+        <a href="#rooms" data-t="roomManagement"></a>
+        <a href="#tasks" data-t="taskMenu"></a>
+        <a href="#supplies" data-t="supplyMenu"></a>
+        <button id="nearby" data-t="nearby"></button>
+      </nav>
+      <span class="status" id="system"></span>
+      <button id="settings" data-t="settings" data-icon="sliders"></button>
+      <button id="account" class="light" data-t="login"></button>
+    </div>
+  </header>
+  <main class="wrap" id="lobby" hidden>
+    <div class="heading">
+      <h1 data-t="heading"></h1>
+      <span id="date" data-icon="date"></span>
+    </div>
+    <section class="summary" id="summary"></section>
+    <div class="grid">
+      <section class="panel actions">
+        <div class="title">
+          <h2 data-icon="bolt" data-t="lobby"></h2>
+          <button class="link" data-icon="plus" id="reserve" data-t="reserve"></button>
+        </div>
+        <div id="selection"></div>
+        <div id="actions"></div>
+        <div id="feedback" role="status"></div>
+      </section>
+      <section class="panel bookings">
+        <div class="title">
+          <h2 data-icon="book"><span data-t="orders"></span><small id="orderCount"></small></h2>
+          <div class="filters">
+            <input type="search" id="search" autocomplete="off">
+            <select id="filter"></select>
+          </div>
+        </div>
+        <div class="scroll" id="orders" tabindex="0"></div>
+        <p class="orderHelp" data-t="orderHelp"></p>
+      </section>
+    </div>
+    <section class="panel" id="tasks">
+      <div class="title">
+        <h2 data-icon="send" data-t="dispatch"></h2>
+        <span class="muted" data-t="receiptNote"></span>
+      </div>
+      <div class="dispatch-guide">
+        <p data-t="taskFlow"></p>
+        <ul>
+          <li><span data-t="vip"></span> → <span data-t="vip_welcome"></span> → <span data-t="reception"></span></li>
+          <li><span data-t="registration"></span> → <span data-t="guide_check_in"></span> → <span data-t="reception"></span></li>
+          <li><span data-t="checkoutEvent"></span> → <span data-t="prepare_room"></span> → <span data-t="housekeeping"></span></li>
+        </ul>
+      </div>
+      <div id="records" class="scroll"></div>
+    </section>
+    <section class="panel" id="supplies">
+      <div class="title">
+        <h2><span data-t="supplies" data-icon="box"></span><small id="supplyCount"></small></h2>
+        <button class="link" id="calendar" data-icon="date" data-t="calendar"></button>
+      </div>
+      <div id="workload"></div>
+      <div class="scroll" id="forecast"></div>
+      <div id="shopping"></div>
+      <details>
+        <summary data-t="explain"></summary>
+        <div id="math"></div>
+      </details>
+    </section>
+    <section class="panel" id="maintenance">
+      <div>
+        <h2 data-t="maintenance"></h2>
+        <p data-t="footer"></p>
+      </div>
+      <button class="light" id="reset" data-icon="reset" data-t="reset"></button>
+    </section>
+    <footer>
+      <address data-t="address"></address>
+      <span id="lan" hidden><span data-t="lan"></span> <a id="lanUrl" target="_blank" rel="noopener"></a></span>
+      <a href="/docs" target="_blank" rel="noopener" data-t="docs"></a>
+    </footer>
+  </main>
+  <main id="rooms" class="wrap" hidden></main>
+  <dialog id="roomDetail"></dialog>
+  <dialog id="login" aria-labelledby="loginTitle">
+    <form id="loginForm">
+      <h2 id="loginTitle" data-t="login"></h2>
+      <p data-t="loginInfo"></p>
+      <label><span data-t="password"></span>
+        <input type="password" id="password" name="password" required autocomplete="current-password" maxlength="256" autofocus>
+      </label>
+      <p class="keyHint" data-t="passwordHint"></p>
+      <p id="loginError" role="alert"></p>
+      <div class="buttons">
+        <button type="button" class="light" id="dismissLogin" data-t="back"></button>
+        <button class="primary" id="signIn" data-t="signIn"></button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="desk"></dialog>
+  <dialog id="activities"></dialog>
+  <dialog id="dialog">
+    <form id="form">
+      <h2 id="dialogTitle"></h2>
+      <div id="fields"></div>
+      <p id="error" role="alert"></p>
+      <div class="buttons">
+        <button type="button" class="light" id="close" data-t="back"></button>
+        <button class="primary" id="save"></button>
+      </div>
+    </form>
+  </dialog>
+  <div id="notice" role="status" hidden></div>
+</body>
+</html>

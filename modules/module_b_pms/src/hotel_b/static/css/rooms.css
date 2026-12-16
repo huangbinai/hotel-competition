@@ -1,0 +1,117 @@
+#rooms { padding-bottom:32px }
+#rooms [data-state],#roomDetail [data-state] { --fg:#53706d; --bg:#e9efee; --edge:#cddbd9 }
+#rooms [data-state=available],#roomDetail [data-state=available] { --fg:#097153; --bg:#e8f7ef; --edge:#c2e7d6 }
+#rooms [data-state=occupied],#roomDetail [data-state=occupied] { --fg:#255e9c; --bg:#edf5ff; --edge:#cddff3 }
+#rooms [data-state=reserved],#roomDetail [data-state=reserved] { --fg:#915a09; --bg:#fff5de; --edge:#f1d99f }
+#rooms .rv-tabs,.rv-toolbar,.rv-key,.rv-pager,.rv-key span,.rv-counts {
+  display:flex; align-items:center; flex-wrap:wrap; gap:8px 16px;
+}
+#rooms .rv-tabs { background:#e4ece9; border-radius:11px; padding:4px; gap:4px }
+.rv-tabs button { padding:8px 17px; border-radius:8px; color:#526e68 }
+.rv-tabs [aria-pressed=true] { color:var(--sea); font-weight:650; background:white; box-shadow:0 2px 6px #284b4114 }
+#rv-message { color:#995509; margin-bottom:16px }
+#rv-board:empty,#rv-pending:empty { display:none }
+.rv-toolbar { justify-content:space-between; padding:15px 22px; border-bottom:1px solid var(--stroke) }
+.rv-toolbar h2 { font-size:15px }
+.rv-key { font-size:13px; color:var(--muted); column-gap:21px }
+.rv-key span { gap:6px }
+.rv-key b { color:var(--fg); font-size:16px }
+.rv-key span::before,.rv-cards b::before {
+  content:""; display:inline-block; border-radius:50%; height:7px; width:7px; background:var(--fg);
+}
+.rv-floor { display:flex; align-items:center; padding:16px 22px; gap:20px }
+.rv-floor + .rv-floor { border-top:1px solid #eef2f0 }
+.rv-floor h2 { min-width:46px; font-size:16px; color:#365350 }
+.rv-cards { display:grid; grid-template-columns:repeat(10,minmax(0,1fr)); gap:10px; flex:1 }
+.rv-cards button {
+  display:grid; justify-items:center; gap:1px; font-size:12px; padding:8px 2px;
+  border:1px solid var(--edge); border-radius:10px; background:var(--bg); color:var(--fg);
+}
+.rv-cards button:hover { border-color:var(--fg); box-shadow:0 2px 5px #20353d14 }
+.rv-cards strong { font:650 19px/1.25 Arial,sans-serif; letter-spacing:.4px }
+.rv-cards span { color:#516b6d }
+.rv-cards b { display:flex; align-items:center; gap:5px; font-weight:600 }
+.rv-cards b::before { height:6px; width:6px }
+.rv-hint { border-top:1px solid var(--stroke); padding:11px 22px; color:var(--muted); font-size:12px }
+#rv-pending { margin:16px 0 0 }
+#rv-pending summary { padding:17px 22px; color:var(--sea) }
+#rv-pending summary strong { color:var(--ink); font-size:15px; margin:0 6px }
+#rv-pending summary small { margin-left:8px }
+.rv-counts { float:right; color:var(--muted); line-height:24px }
+.rv-counts b { margin-left:5px; color:var(--ink); font-size:15px }
+#rv-pending p { padding:0 22px 14px }
+#rv-pending .scroll { max-height:270px }
+.rv-pager { gap:7px }
+.rv-pager button { border:1px solid #dce5e3; border-radius:8px; height:34px; padding:0 10px; color:var(--sea) }
+.rv-pager button[title] { width:34px; font:22px Arial,sans-serif }
+.rv-pager button:hover { background:var(--tint) }
+#rv-week { max-height:65vh; min-height:180px; --name:130px }
+.rv-track {
+  min-width:850px; width:100%; display:grid; grid-template-columns:var(--name) 1fr;
+  height:40px; gap:0; color:var(--muted); font-size:12px; border-bottom:1px solid #edf1f0;
+}
+.rv-track:hover { background:#f5faf8 }
+.rv-track .rv-name {
+  display:flex; align-items:center; gap:10px; height:100%; padding-left:19px; position:sticky; left:0;
+  background:white; border-right:1px solid var(--stroke); z-index:1;
+}
+.rv-track:hover .rv-name { background:#f5faf8 }
+.rv-name strong { color:var(--ink); font-size:14px }
+.rv-days { position:sticky; z-index:2; top:0; font-weight:550 }
+.rv-days div { display:grid; grid-template-columns:repeat(7,1fr) }
+.rv-days span { display:grid; place-items:center; border-right:1px solid var(--stroke) }
+.rv-days,.rv-days .rv-name,.rv-days:hover { background:#f5f8f7 }
+.rv-days .rv-today { color:var(--sea); background:#e0f2eb; font-weight:650 }
+.rv-rail {
+  height:100%; position:relative;
+  background:linear-gradient(to right, transparent calc(50% - .5px), #f0f3f2 calc(50% - .5px) calc(50% + .5px),
+    transparent calc(50% + .5px) calc(100% - 1px),var(--stroke) calc(100% - 1px)) 0 0 / calc(100% / 7) 100%;
+}
+.rv-rail i { position:absolute; inset-block:0; width:1px; background:#05987c99; pointer-events:none }
+.rv-block {
+  position:absolute; inset-block:6px; border-radius:5px; overflow:hidden; white-space:nowrap;
+  line-height:27px; background:var(--bg); color:var(--fg); font-weight:600; box-shadow:inset 0 0 0 1px var(--edge);
+}
+#roomDetail { width:min(460px,92%); padding:22px; max-height:86dvh }
+#roomDetail > div:first-child { display:flex; align-items:center; justify-content:space-between }
+#roomDetail button { font-size:23px; color:var(--muted); width:32px; height:32px; border-radius:9px; background:var(--body) }
+#rv-details h3 { margin:20px 0 10px; font-size:14px }
+#rv-details b { padding:3px 8px; background:var(--bg); color:var(--fg); border-radius:5px; font-size:12px; margin-left:6px }
+#rv-details p { margin-top:8px; color:var(--muted); font-size:13px }
+#rv-details section { padding:13px 0; border-top:1px solid var(--stroke) }
+#rv-details .rv-alert { color:#aa481d }
+@media (max-width:1000px) {
+  .rv-floor { padding:14px 16px; gap:12px }
+  .rv-cards { gap:6px }
+  .rv-cards strong { font-size:17px }
+}
+@media (max-width:830px) {
+  .rv-cards { grid-template-columns:repeat(5,minmax(0,1fr)) }
+  .rv-counts { float:none; margin-top:8px }
+  #rv-pending summary,.rv-toolbar { padding:14px 16px }
+  .rv-hint,#rv-pending p { padding-inline:16px }
+  #rv-week { --name:103px }
+  .rv-track .rv-name { padding-left:9px; gap:6px }
+  .rv-key { font-size:12px; column-gap:12px }
+}
+@media (max-width:550px) {
+  #rooms .heading { row-gap:14px }
+  #rooms .rv-tabs { width:100% }
+  .rv-tabs button { flex:1; padding-inline:4px }
+  .rv-floor { display:block; padding:12px }
+  .rv-floor h2 { margin-bottom:8px; font-size:14px }
+  .rv-cards button { padding:6px 0; font-size:11px; border-radius:7px }
+  .rv-cards strong { font-size:15px }
+  .rv-key { justify-content:space-between; width:100% }
+  .rv-counts { font-size:12px; gap:6px 10px }
+  .rv-counts b { margin-left:1px }
+  .rv-pager { gap:5px }
+  #rv-pending summary small { display:block; margin:5px 0 }
+  #rv-pending summary,.rv-toolbar { padding:12px }
+}
+@media (max-width:370px) {
+  .rv-cards { gap:3px }
+  .rv-cards b { gap:2px }
+  .rv-pager button { padding-inline:5px; font-size:12px }
+  .rv-pager button[title] { width:27px }
+}

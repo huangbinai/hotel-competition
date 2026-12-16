@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Restart Hotel B
+Icon=view-refresh
+Terminal=true
+Exec=/bin/sh -c "cd \\"\\$(dirname \\"\\$1\\")\\" && exec ./manage.sh restart demo desktop" sh %k

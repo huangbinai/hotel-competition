@@ -1,0 +1,59 @@
+# Environment secrets (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+*.secret
+*secrets*
+
+# Runtime databases, passwords, and logs
+runtime/
+*.sqlite3
+*.sqlite3-*
+*.db
+frontdesk-password.txt
+frontdesk-lan-password.txt
+logs/
+*.log
+*.jsonl
+
+# Python artifacts & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / Frontend artifacts
+node_modules/
+modules/module_c_dashboard/frontend/dist/
+modules/module_c_dashboard/frontend/.vite/
+
+# Local AI model weights & large archives
+models/
+*.onnx
+*.bin
+*.pt
+*.safetensors
+*.gguf
+*.tar.gz
+*.tgz
+*.zip
+
+# Keep official SDK wheel in D delivery package
+!modules/module_d_dialogue/03_hotel_agent_sdk/wheels/*.whl
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

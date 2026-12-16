@@ -1,0 +1,248 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hotel-competition.local/contracts/events.schema.json",
+  "title": "A3-Ultra 酒店多模块统一事件契约",
+  "version": "1.0.0",
+  "type": "object",
+  "required": ["event_id", "event_type", "source_module", "timestamp", "payload"],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "全局唯一事件 ID（建议 UUID hex 或带前缀 ID，用于幂等去重）"
+    },
+    "event_type": {
+      "type": "string",
+      "enum": [
+        "dialogue_turn_metrics",
+        "nav_task_event",
+        "pms_task_event",
+        "checkin_fsm_event",
+        "elevator_task_event",
+        "program_execution_event",
+        "robot_health_alert",
+        "front_desk_assist",
+        "ui_screen_action"
+      ]
+    },
+    "source_module": {
+      "type": "string",
+      "enum": ["module_a", "module_b", "module_c", "module_d", "hub"]
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601 带 +08:00 时区时间戳"
+    },
+    "session_id": {
+      "type": ["string", "null"]
+    },
+    "task_id": {
+      "type": ["string", "null"]
+    },
+    "status": {
+      "type": ["string", "null"],
+      "description": "通用状态标签：started | in_progress | succeeded | failed | cancelled | escalated"
+    },
+    "elapsed_ms": {
+      "type": ["number", "null"],
+      "minimum": 0
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "dialogue_turn_metrics": {
+      "type": "object",
+      "required": ["lang", "route", "demand_category", "resolved"],
+      "properties": {
+        "trigger_type": {
+          "type": "string",
+          "enum": ["proactive_vision", "wake_word", "multi_turn", "audio2llm", "asr2llm"]
+        },
+        "lang": {
+          "type": "string",
+          "enum": ["zh", "en", "ja", "ko"]
+        },
+        "wakeup_to_first_audio_ms": {
+          "type": "number",
+          "minimum": 0,
+          "description": "端到端响应耗时（兼容 D 旧字段 total_elapsed_ms）"
+        },
+        "total_elapsed_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "route": {
+          "type": "string"
+        },
+        "demand_category": {
+          "type": "string",
+          "enum": ["餐饮时间", "楼层包厢", "周边游玩", "入住政策", "大堂带路", "设施借用", "会议婚宴", "其他"]
+        },
+        "nav_poi_hint": {
+          "type": ["string", "null"]
+        },
+        "ota_triggered": {
+          "type": "boolean"
+        },
+        "resolved": {
+          "type": "boolean"
+        },
+        "escalated_to_human": {
+          "type": "boolean"
+        }
+      }
+    },
+    "nav_task_event": {
+      "type": "object",
+      "required": ["poi_id", "nav_status"],
+      "properties": {
+        "poi_id": { "type": "string" },
+        "poi_name": { "type": "string" },
+        "nav_status": {
+          "type": "string",
+          "enum": ["STARTED", "AVOIDING_OBSTACLE", "CANCELLED", "ARRIVED", "RETURNING_ORIGIN", "FAILED"]
+        },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "pms_task_event": {
+      "type": "object",
+      "required": ["pms_task_id", "kind", "pms_status"],
+      "properties": {
+        "pms_task_id": { "type": "string" },
+        "kind": {
+          "type": "string",
+          "enum": ["vip_welcome", "guide_check_in", "prepare_room"]
+        },
+        "guest_salutation": {
+          "type": ["string", "null"],
+          "description": "脱敏称呼（如：陈先生），严禁完整姓名/房号/证件号"
+        },
+        "pms_status": {
+          "type": "string",
+          "enum": ["claimed", "acknowledged", "completed", "failed", "cancelled"]
+        }
+      }
+    },
+    "checkin_fsm_event": {
+      "type": "object",
+      "required": ["state", "retry_count", "lang"],
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "ARRIVED",
+            "WAIT_ID",
+            "WAIT_FACE",
+            "PAY_NOTICE",
+            "ISSUE_CARD",
+            "DONE",
+            "ERR_RETRY",
+            "ERR_CARD_EMPTY",
+            "ERR_POLICY_BLOCK",
+            "ERR_ESCALATE_HUMAN"
+          ]
+        },
+        "retry_count": { "type": "integer", "minimum": 0 },
+        "lang": { "type": "string", "enum": ["zh", "en", "ja", "ko"] },
+        "detail": { "type": ["string", "null"] }
+      }
+    },
+    "elevator_task_event": {
+      "type": "object",
+      "required": ["target_floor", "phase"],
+      "properties": {
+        "target_floor": { "type": "integer" },
+        "role": { "type": "string", "enum": ["guest", "staff"] },
+        "phase": {
+          "type": "string",
+          "enum": [
+            "WHITELIST_BLOCKED",
+            "CALLING_ELEVATOR",
+            "ENTERING_CAR",
+            "PRESSING_FLOOR",
+            "ASKING_BYSTANDER",
+            "ARRIVED_FLOOR",
+            "EXITING_RETURNING",
+            "FAILED"
+          ]
+        },
+        "detail": { "type": ["string", "null"] }
+      }
+    },
+    "program_execution_event": {
+      "type": "object",
+      "required": ["program_id", "program_name", "phase"],
+      "properties": {
+        "program_id": { "type": "string" },
+        "program_name": { "type": "string" },
+        "phase": {
+          "type": "string",
+          "enum": ["STARTED", "ITEM_STARTED", "CLEARANCE_CHECKED", "CLEARANCE_BLOCKED", "COMPLETED", "STOPPED", "FAILED"]
+        },
+        "item_index": { "type": ["integer", "null"] },
+        "item_type": { "type": ["string", "null"] },
+        "clearance_ok": { "type": ["boolean", "null"] },
+        "min_obstacle_m": { "type": ["number", "null"] }
+      }
+    },
+    "robot_health_alert": {
+      "type": "object",
+      "required": ["device_id", "online", "battery_pct", "estop"],
+      "properties": {
+        "device_id": { "type": "string" },
+        "online": { "type": "boolean" },
+        "battery_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "charging": { "type": "boolean" },
+        "estop": { "type": "boolean" },
+        "localization_ok": { "type": "boolean" },
+        "active_mode": { "type": "string" },
+        "alerts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["code", "severity", "message"],
+            "properties": {
+              "code": { "type": "string" },
+              "severity": { "type": "string", "enum": ["info", "warn", "error", "critical"] },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "front_desk_assist": {
+      "type": "object",
+      "required": ["alert_id", "reason", "severity"],
+      "properties": {
+        "alert_id": { "type": "string" },
+        "reason": {
+          "type": "string",
+          "enum": ["checkin_retry_exceeded", "card_empty", "foreign_passport_assist", "elevator_failed", "robot_fault", "policy_block"]
+        },
+        "severity": { "type": "string", "enum": ["warn", "urgent"] },
+        "location_poi": { "type": ["string", "null"] },
+        "message": { "type": "string" },
+        "acknowledged": { "type": "boolean" }
+      }
+    },
+    "ui_screen_action": {
+      "type": "object",
+      "required": ["action"],
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["SHOW_OTA_QR", "SHOW_EVENT_BANNER", "SHOW_COUNTDOWN", "IDLE"]
+        },
+        "lang": { "type": "string", "enum": ["zh", "en", "ja", "ko"] },
+        "duration_sec": { "type": "integer", "minimum": 1 },
+        "title": { "type": ["string", "null"] },
+        "subtitle": { "type": ["string", "null"] },
+        "countdown_sec": { "type": ["integer", "null"] }
+      }
+    }
+  }
+}

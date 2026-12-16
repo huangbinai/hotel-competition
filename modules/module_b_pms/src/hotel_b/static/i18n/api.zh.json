@@ -1,0 +1,1197 @@
+{
+  "fields": {
+    "order": [
+      ["order_id","字符串","订单号，ORD- 后接 3 至 8 位数字。恢复演示数据后可重用。"],
+      ["guest_name","字符串","姓氏加 **，如张**、欧阳**、Smith**、García López**。无法识别时返回 ***。"],
+      ["room_no","字符串或 null","四位房号，保留前导零。待分房或已取消时为 null。"],
+      ["room_type","字符串","king 大床房，twin 双床房，family 家庭房，suite 套房。"],
+      ["room_type_label","字符串","中文房型，如大床房。"],
+      ["status","字符串","R 已预订，I 已入住，O 已退房，C 已取消。"],
+      ["status_label","字符串","中文订单状态，如已预订。"],
+      ["is_vip","布尔值","true 为贵宾，false 为普通住客。办理入住时按此字段派发接待任务。"],
+      ["booked_on","日期","下单日期，格式为 YYYY-MM-DD。"],
+      ["check_in_date","日期","入住日期（YYYY-MM-DD）。入住后改为实际日期。"],
+      ["check_in_time","时间","入住时间（北京时间 HH:MM）。入住后改为实际时间。"],
+      ["check_out_date","日期","离店日期（YYYY-MM-DD）。续住顺延一天，退房后改为实际日期。"],
+      ["check_out_time","时间","离店时间（北京时间 HH:MM）。退房后改为实际时间。"]
+    ],
+    "room": [
+      ["room_no","字符串","四位房号，保留开头的零。客房分为 0801–0810、0901–0910、1001–1010 三组。"],
+      ["room_type","字符串","king 大床房，twin 双床房，family 家庭房，suite 套房。"],
+      ["room_type_label","字符串","中文房型，如大床房。"],
+      ["state","字符串","occupied 在住，reserved 已进入预留时段，available 当前空闲。未分房预订只占房型名额。"],
+      ["state_label","字符串","房态的中文名称。依次为在住、已预留、空闲。"]
+    ],
+    "calendarStay": [
+      ["order_id","字符串","对应的订单编号。只展示已分配具体房间的记录，已取消订单不计入占用。"],
+      ["status","字符串","订单状态。R 已预订，I 已入住，O 已退房。"],
+      ["status_label","字符串","订单状态的中文名称。依次为已预订、已入住、已退房。"],
+      ["start","日期时间","入住时间（北京时间 YYYY-MM-DDTHH:MM）。入住后改为实际时间。"],
+      ["end","日期时间","离店时间（北京时间 YYYY-MM-DDTHH:MM）。退房后改为实际时间，逾期未退仍算在住。"]
+    ],
+    "calendarUnassigned": [
+      ["order_id","字符串","尚未分配房号的预订编号，按订单区分同一房型的多笔预订。"],
+      ["room_type","字符串","预订房型。king 大床房，twin 双床房，family 家庭房，suite 套房。"],
+      ["room_type_label","字符串","预订房型的中文名称，如大床房。"],
+      ["status","字符串","尚未分房的有效预订，订单状态为 R。"],
+      ["status_label","字符串","订单状态的中文名称，为已预订。"],
+      ["start","日期时间","预计入住时间，格式为 YYYY-MM-DDTHH:MM，采用北京时间。"],
+      ["end","日期时间","预计离店时间，格式为 YYYY-MM-DDTHH:MM，采用北京时间。"]
+    ],
+    "occupancy": [
+      ["date","日期","营业日（YYYY-MM-DD）。北京时间零点换日，不自动退房。"],
+      ["total","整数","客房总数，单位为间。初始数据共 30 间。"],
+      ["occupied","整数","当前在住房间数，按 I 状态统计，单位为间。"],
+      ["occupancy_rate","数字","在住数 ÷ 总房数 × 100，保留一位小数。范围 0 至 100，66.7 表示 66.7%。"],
+      ["stayovers","整数","今日续住房间数，单位为间。只计营业日前已入住且营业日后离店的在住订单。"],
+      ["checked_out","整数","营业日内已完成退房的订单数，单位为单。"],
+      ["bookings","对象","未来三天每天计划入住的有效预订数。键是 YYYY-MM-DD 日期，值是状态为 R 的订单数，单位为单。"]
+    ],
+    "task": [
+      ["task_id","字符串","任务编号，由 32 位小写十六进制字符组成。重新领取同一任务时编号不变。"],
+      ["event_id","字符串","触发该任务的业务事件 UUID，可与发送事件时的编号核对。"],
+      ["kind","字符串","vip_welcome 贵宾迎宾，guide_check_in 普通住客引导，prepare_room 退房整备。"],
+      ["kind_label","字符串","与 kind 对应的任务名称，依次为贵宾迎宾准备、入住引导准备、客房整备提醒。"],
+      ["target","字符串","reception 机器人接待，housekeeping 客房部。"],
+      ["target_label","字符串","接收方中文名称。"],
+      ["room_no","字符串或 null","整备任务返回四位房号，接待任务返回 null。"],
+      ["status","字符串","接单状态编码。pending 待接单，claimed 已领取，acknowledged 已接单，failed 接单失败，cancelled 已撤销。"],
+      ["status_label","字符串","接单状态中文名称。已接单只确认收到任务。"],
+      ["created_at","日期时间","生成时间。各任务时间均按嘉兴当地时间记录，使用带 +08:00 时区的 ISO 8601 格式。"],
+      ["claimed_at","日期时间或 null","最近一次领取时间，未领取时为 null。重新领取会刷新时间。"],
+      ["expires_at","日期时间或 null","本次领取有效期截止时间。未领取、已回执或已撤销时为 null。超时待重领时可能保留上次截止时间。"],
+      ["received_at","日期时间或 null","收到成功或失败回执的时间，无回执时为 null。收到回执后再撤销仍保留此时间。"]
+    ],
+    "forecast": [
+      ["days","对象数组","从营业日次日起连续三天，按日期升序返回每天的日历信息、实际采用的系数及整备和续住统计。"],
+      ["items","对象数组","13 种耗材的逐日用量、当前库存、次日补货量和三天缺货预警。"]
+    ],
+    "day": [
+      ["date","日期","预测日，格式为 YYYY-MM-DD。"],
+      ["weekday","字符串","预测日对应的星期，取值为周一至周日。"],
+      ["day_type","字符串","日期类型。holiday 放假日，weekend 普通周末，workday 普通工作日，makeup 调休上班日。放假和调休安排优先于星期。"],
+      ["day_label","字符串","中文日期说明，如元旦、国庆节、周末、工作日或调休上班。"],
+      ["calendar_known","布尔值","true 表示已收录该年放假和调休安排，目前覆盖 2026 年、2027 年。false 表示仅按星期判断工作日和周末。"],
+      ["holiday_factor","数字","放假日和周末默认 1.15，重叠只算一次。工作日、调休上班日或关闭加成时取 1。"],
+      ["arrivals","整数","该日计划入住的房间数，单位为间。尚未分房的有效预订按房型和订单分别计入。"],
+      ["departures","整数","该日计划离店的房间数，单位为间。"],
+      ["turnovers","整数","整备间数。同房当天退房再入住只计一次。待分房订单按同房型、先退后入配对，每对计一次。"],
+      ["stayovers","整数","入住日早于预测日且离店日晚于预测日的房间数，单位为间。按续住配额补充。"]
+    ],
+    "item": [
+      ["item","字符串","water 矿泉水（瓶），dental 牙具（套），slippers 拖鞋（双），shampoo 洗发水（份），wash 沐浴露（份），paper 卷纸（卷），comb 梳子（把），shower_cap 浴帽（顶），shaving_kit 剃须套装（套），child_dental 儿童牙具（套），child_slippers 儿童拖鞋（双），coffee 咖啡（包），tea 茶包（包）。"],
+      ["item_label","字符串","耗材中文名称，如矿泉水。"],
+      ["unit","字符串","库存、需求和补货量的统一计量单位。"],
+      ["stock","整数","当前可用库存，范围为 0 至 999999。"],
+      ["safety","整数","安全库存下限，按耗材设定，最小为 0。"],
+      ["factor","数字","营业日前 7 天实际总量 ÷ 理论总量。仅首次添加耗材或恢复数据时生成样本，跨日不自动补录。记录不足 7 天或理论总量为 0 时取 1。"],
+      ["base","整数数组","逐日合计整备和续住配额，顺序同 days。儿童用品只计家庭房整备，咖啡和茶包计入整备和续住。"],
+      ["demand","整数数组","逐日计算 base × factor × 当天的 holiday_factor，向上取整。"],
+      ["suggested","整数","次日需求 + 安全库存 − 当前库存，最低为 0。"],
+      ["level","字符串","urgent 明日不足，watch 明日够用但三天后低于安全库存，normal 三天后仍满足安全库存。"],
+      ["level_label","字符串","预警等级名称。urgent 紧急，watch 关注，normal 正常。"],
+      ["shortage_date","日期或 null","不补货时库存首次为负的日期（YYYY-MM-DD）。三天内够用为 null。"]
+    ],
+    "replenishment": [
+      ["item","字符串","water 矿泉水（瓶），dental 牙具（套），slippers 拖鞋（双），shampoo 洗发水（份），wash 沐浴露（份），paper 卷纸（卷），comb 梳子（把），shower_cap 浴帽（顶），shaving_kit 剃须套装（套），child_dental 儿童牙具（套），child_slippers 儿童拖鞋（双），coffee 咖啡（包），tea 茶包（包）。"],
+      ["item_label","字符串","耗材中文名称，如矿泉水。"],
+      ["unit","字符串","库存、需求和补货量的统一计量单位。"],
+      ["stock","整数","当前可用库存，范围为 0 至 999999。"],
+      ["safety","整数","安全库存下限，按耗材设定，最小为 0。"],
+      ["needed","整数","次日预测需求量，对应三天预测的 demand 首项。"],
+      ["suggested","整数","次日需求 + 安全库存 − 当前库存，最低为 0。"],
+      ["level","字符串","urgent 明日不足，watch 明日够用但三天后低于安全库存，normal 三天后仍满足安全库存。"],
+      ["level_label","字符串","预警等级名称。urgent 紧急，watch 关注，normal 正常。"],
+      ["shortage_date","日期或 null","不补货时库存首次为负的日期（YYYY-MM-DD）。三天内够用为 null。"]
+    ],
+    "staffSession": [
+      ["authenticated","布尔值","会话有效为 true，未登录、退出、过期或服务重启后为 false。"],
+      ["expires_at","日期时间或 null","会话截止时间，采用带 +08:00 时区的 ISO 8601 格式。未登录时为 null。"]
+    ],
+    "staffOrder": [
+      ["order_id","字符串","订单号，ORD- 后接 3 至 8 位数字。恢复演示数据后可重用。"],
+      ["booked_at","日期时间","首次保存时间，精确到秒，格式为 ISO 8601（+08:00）。修改订单时不变。"],
+      ["status","字符串","R 已预订，I 已入住，O 已退房，C 已取消。"],
+      ["status_label","字符串","中文订单状态，如已预订。"],
+      ["room_type","字符串","king 大床房，twin 双床房，family 家庭房，suite 套房。"],
+      ["room_type_label","字符串","中文房型，如大床房。"],
+      ["full_name","字符串","仅前台可查看的住客完整姓名。"],
+      ["phone","字符串","1 开头的 11 位号码，或 + 后接 7 至 15 位数字（首位非零）。"],
+      ["document_type","字符串","id_card 居民身份证，passport 护照，other 其他证件。"],
+      ["document_type_label","字符串","证件类型的中文名称。"],
+      ["document_no","字符串","身份证前 17 位为数字，末位为数字或 X（x 转大写）。其他证件用 4 至 32 位英文字母、数字或短横线，首位为字母或数字。"],
+      ["is_vip","布尔值","true 为贵宾，false 为普通住客。入住后锁定。"],
+      ["room_no","字符串或 null","四位房号，保留前导零。待分房或已取消时为 null。"],
+      ["guest_count","整数","入住人数，1 至 10 人。"],
+      ["check_in_date","日期","入住日期（YYYY-MM-DD）。入住后改为实际日期。"],
+      ["check_in_time","时间","入住时间（北京时间 HH:MM）。入住后改为实际时间。"],
+      ["check_out_date","日期","离店日期（YYYY-MM-DD）。续住顺延一天，退房后改为实际日期。"],
+      ["check_out_time","时间","离店时间（北京时间 HH:MM）。退房后改为实际时间。"],
+      ["channel","字符串","frontdesk 前台，phone 电话，ctrip 携程，meituan 美团，other 其他。入住后锁定。"],
+      ["channel_label","字符串","预订渠道的中文名称。"],
+      ["nightly_rate_cents","整数","每晚房价，0 至 99999999 分。39800 表示 398 元。入住后锁定。"],
+      ["payment_method","字符串","unset 未指定，cash 现金，wechat 微信支付，alipay 支付宝，card 银行卡，online 线上支付。"],
+      ["payment_method_label","字符串","支付方式的中文名称。"],
+      ["payment_status","字符串","unpaid 未支付，paid 已支付，refunded 已退款。仅登记状态，不会发起收款或退款。"],
+      ["payment_status_label","字符串","支付状态的中文名称。"],
+      ["notes","字符串","备注，未填写时为空字符串。"],
+      ["nights","整数","入住晚数，按离店日期与入住日期的差值计，至少计一晚。"],
+      ["total_cents","整数","房费合计，单位为分，等于每晚房价乘以入住晚数。"]
+    ],
+    "activityReport": [
+      ["settings","对象","当前系统设置，包含活动查询、弹窗提醒和节假日耗材预测参数。"],
+      ["today","日期","北京时间的当前日期（YYYY-MM-DD）。"],
+      ["last_query","日期时间或 null","最近一次查询外部来源的时间，带 +08:00 时区。尚未查询时为 null。各来源是否成功请看 sources。"],
+      ["sources","对象数组","各公开来源的地址、最近一次查询状态及最近成功时间。"],
+      ["reminder_due","布尔值","为 true 时向 /api/staff/activities/reminder 提交 show，仅在返回 show=true 时弹窗。"],
+      ["upcoming","对象数组","符合天数、距离和活动类型条件的进行中或即将开始的活动，排除已取消的场次。"],
+      ["others","对象数组","未结束但不参与提醒的活动，含已取消、距离未知或不符合筛选条件的场次。"],
+      ["history","对象数组","结束日期早于今天的历史活动。"]
+    ],
+    "activitySettings": [
+      ["auto_query","布尔值","是否每天自动查询公开活动来源。默认 true，关闭后仍可手动刷新。"],
+      ["query_time","时间","每日自动查询时间，按北京时间采用 24 小时制 HH:MM，默认 07:30。"],
+      ["popup_enabled","布尔值","是否向已登录前台显示每日活动提醒，默认 true。"],
+      ["popup_time","时间","每日开始提醒的北京时间，格式为 HH:MM，默认 08:00。当天稍晚打开页面也可收到提醒。"],
+      ["days","整数","含今天共 1 至 30 天，默认 7 天。"],
+      ["radius_km","整数","酒店周边 1 至 100 公里，默认 20 公里。"],
+      ["categories","字符串数组","参与提醒的活动类型，至少一项且不重复。concert 演唱会与演出，sports 体育赛事，expo 博览会展，culture 文旅活动，other 其他活动。默认全选。"],
+      ["holiday_enabled","布尔值","是否在耗材预测中使用节假日系数，默认 true。关闭后每天按 1 计算。"],
+      ["holiday_factor","数字","放假日和普通周末的耗材系数，取值 1 至 3，最多两位小数，默认 1.15。预测结果中的同名字段表示当日实际使用的系数。"]
+    ],
+    "activitySource": [
+      ["name","字符串","公开活动来源的中文名称。"],
+      ["url","字符串","查询该来源时使用的公开网页地址。"],
+      ["last_success","日期时间或 null","该来源上次成功查询的时间，带 +08:00 时区。尚未成功时为 null。"],
+      ["status","字符串","最近一次查询状态。waiting 尚未查询，ok 查询成功，failed 查询失败。查询失败时保留上次结果，请核对最近成功时间。"]
+    ],
+    "activity": [
+      ["id","整数","本地活动编号。修改、延期或取消时将此编号填入请求路径。"],
+      ["title","字符串","活动名称，1 至 120 个字符。"],
+      ["venue","字符串","举办场馆或地点，1 至 100 个字符。"],
+      ["category","字符串","活动类型编码。concert 演唱会与演出，sports 体育赛事，expo 博览会展，culture 文旅活动，other 其他活动。"],
+      ["category_label","字符串","活动类型的中文名称，与 category 对应。"],
+      ["date","日期","开始日期，格式为 YYYY-MM-DD。"],
+      ["end_date","日期","最后一天的日期，格式为 YYYY-MM-DD。单日活动与开始日期相同。"],
+      ["time","时间或 null","首场开始的北京时间，格式为 HH:MM。时间待定时为 null。"],
+      ["distance_km","数字或 null","场馆距酒店约多少公里，取值 0 至 999，最多一位小数。距离未知时为 null，不进入提醒列表。"],
+      ["source","字符串","活动来源的中文名称，人工补录的活动标明人工来源。"],
+      ["source_url","字符串或 null","原始活动信息的 HTTPS 网页地址。无公开链接时为 null。"],
+      ["cancelled","布尔值","true 表示活动已取消，false 表示未取消。取消后保留记录，停止提醒。"]
+    ]
+  },
+  "endpoints": [
+    {
+      "path": "/health",
+      "method": "GET",
+      "group": "系统与房态",
+      "title": "检查服务状态",
+      "description": "检查服务能否响应并读取酒店设置。不检查接收端或外部活动来源。",
+      "params": [],
+      "body": null,
+      "returns": [["status","字符串","读取成功时为 ok。"],["status_label","字符串","服务状态名称。ok 对应正常。"]],
+      "refs": [],
+      "example": {"status":"ok","status_label":"正常"},
+      "errors": []
+    },
+    {
+      "path": "/api/orders/{order_id}",
+      "method": "GET",
+      "group": "系统与房态",
+      "title": "查询公开订单",
+      "description": "按订单号查询。仅显示姓氏，同姓按订单号区分。分房、改房或取消分房后仍为 R，确认入住后才变为 I。",
+      "params": [["order_id","路径","字符串","必填","完整订单编号，示例格式为 ORD- 后接 3 至 8 位数字。","ORD-001"]],
+      "body": null,
+      "returns": [],
+      "refs": ["order"],
+      "example": {
+        "order_id": "ORD-001",
+        "guest_name": "张**",
+        "room_no": null,
+        "room_type": "king",
+        "room_type_label": "大床房",
+        "status": "R",
+        "status_label": "已预订",
+        "is_vip": true,
+        "booked_on": "2026-12-08",
+        "check_in_date": "2026-12-14",
+        "check_in_time": "14:00",
+        "check_out_date": "2026-12-16",
+        "check_out_time": "12:00"
+      },
+      "errors": [[404,"order_not_found","订单不存在，请核对订单号。"]]
+    },
+    {
+      "path": "/api/rooms",
+      "method": "GET",
+      "group": "系统与房态",
+      "title": "查看实时房态",
+      "description": "按房号升序返回实时房态。在住优先，已分房且进入预订时段才显示已预留。当前空闲不保证全程可用，分房前先查可选房间。",
+      "params": [],
+      "body": null,
+      "returns": [["[]","对象数组","每间客房一条记录，共 30 间。"]],
+      "refs": ["room"],
+      "example": [{"room_no":"0801","room_type":"king","room_type_label":"大床房","state":"available","state_label":"空闲"}],
+      "errors": []
+    },
+    {
+      "path": "/api/rooms/calendar",
+      "method": "GET",
+      "group": "系统与房态",
+      "title": "查询七天房态日历",
+      "description": "按北京时间查询连续七天的客房安排和待分房预订。时段含开始、不含结束，首尾相接不冲突。可按计划退房时间预分房，入住前须等上一单退房。",
+      "params": [["start","查询","日期","选填","日历首日，格式为 YYYY-MM-DD。省略时从当前营业日开始。","2026-12-14"]],
+      "body": null,
+      "returns": [
+        ["today","日期","当前营业日，格式为 YYYY-MM-DD。切换查看日期不会改变此值。"],
+        ["now","日期时间","酒店当前时间，格式为 YYYY-MM-DDTHH:MM，精确到分钟。"],
+        ["start","日期","查询窗口的第一天，从当日 00:00 起计。"],
+        ["end","日期","查询窗口结束日期，为 start 加七天。该日 00:00 起的时段不在本窗口内。"],
+        ["rooms","对象数组","全部客房。每项含客房字段和 stays 数组。state 为实时状态，即使查询历史或未来日期也不变。"],
+        ["rooms[].stays","对象数组","该房间与查询窗口相交的占用记录，另含当前在住及未来已分房的有效安排。返回完整起止时间，绘制日历时只截取与窗口重叠的部分。"],
+        ["unassigned","对象数组","与查询窗口相交的未分房有效预订。可按 room_type 分组统计，不能计入任何具体房号。"]
+      ],
+      "refs": ["room","calendarStay","calendarUnassigned"],
+      "example": {
+        "today": "2026-12-14",
+        "now": "2026-12-14T15:30",
+        "start": "2026-12-14",
+        "end": "2026-12-21",
+        "rooms": [
+          {"room_no":"0801","room_type":"king","room_type_label":"大床房","state":"available","state_label":"空闲","stays":[]},
+          {"room_no":"0805","room_type":"king","room_type_label":"大床房","state":"occupied","state_label":"在住","stays":[
+            {"order_id":"ORD-005","status":"I","status_label":"已入住","start":"2026-12-12T14:00","end":"2026-12-15T12:00"},
+            {"order_id":"ORD-030","status":"R","status_label":"已预订","start":"2026-12-15T14:00","end":"2026-12-17T12:00"}
+          ]}
+        ],
+        "unassigned": [
+          {"order_id":"ORD-001","room_type":"king","room_type_label":"大床房","status":"R","status_label":"已预订","start":"2026-12-14T14:00","end":"2026-12-16T12:00"}
+        ]
+      },
+      "errors": [
+        [422,"invalid_dates","请使用有效的 YYYY-MM-DD 日期，并确保可以计算七天后的结束日期。"]
+      ]
+    },
+    {
+      "path": "/api/occupancy",
+      "method": "GET",
+      "group": "系统与房态",
+      "title": "查看入住率与预订量",
+      "description": "查看今天的入住率、续住数、退房量和未来三天的预订量。",
+      "params": [],
+      "body": null,
+      "returns": [],
+      "refs": ["occupancy"],
+      "example": {
+        "date": "2026-12-14",
+        "total": 30,
+        "occupied": 20,
+        "occupancy_rate": 66.7,
+        "stayovers": 18,
+        "checked_out": 3,
+        "bookings": {"2026-12-15":4,"2026-12-16":3,"2026-12-17":2}
+      },
+      "errors": []
+    },
+    {
+      "path": "/api/tasks",
+      "method": "GET",
+      "group": "任务派发",
+      "title": "查询自动派单记录",
+      "description": "按创建时间从新到旧列出任务。查询不领取任务，也不返回令牌。领取超时后恢复为待接单。",
+      "params": [],
+      "body": null,
+      "returns": [["[]","对象数组","每项为一条任务记录，尚未派单时返回空数组。"]],
+      "refs": ["task"],
+      "example": [
+        {
+          "task_id": "f80fc4809dc04f11a4f3b0ed404267f2",
+          "event_id": "91f0bc51-8d6e-4095-8651-d2ada0a3263e",
+          "kind": "vip_welcome",
+          "kind_label": "贵宾迎宾准备",
+          "target": "reception",
+          "target_label": "机器人接待",
+          "room_no": null,
+          "status": "acknowledged",
+          "status_label": "已接单",
+          "created_at": "2026-12-14T09:20:00+08:00",
+          "claimed_at": "2026-12-14T09:20:01+08:00",
+          "expires_at": null,
+          "received_at": "2026-12-14T09:20:02+08:00"
+        }
+      ],
+      "errors": []
+    },
+    {
+      "path": "/api/tasks/claim",
+      "method": "POST",
+      "group": "任务派发",
+      "title": "领取服务任务",
+      "description": "领取最早的匹配任务。每次只分配给一个接收端，15 秒未回执可重新领取。手动试调前请暂停自动接收端，避免抢单。",
+      "params": [
+        ["target","请求体","字符串或 null","可选","reception 只领取迎宾和入住引导任务，housekeeping 只领取客房整备提醒。传 null 或提交空对象 {} 可领取任一类。","reception"]
+      ],
+      "body": {"target":"reception"},
+      "returns": [
+        ["task","对象或 null","成功时返回状态为 claimed 的任务。没有符合条件的任务时仍返回 200，task 为 null，可稍后重试。"],
+        ["task.claim_token","字符串","仅领取成功时返回的 32 位小写十六进制令牌。回执时与 task_id 一起使用，重新领取后旧令牌失效。"]
+      ],
+      "refs": ["task"],
+      "example": {
+        "task": {
+          "task_id": "f80fc4809dc04f11a4f3b0ed404267f2",
+          "event_id": "91f0bc51-8d6e-4095-8651-d2ada0a3263e",
+          "kind": "vip_welcome",
+          "kind_label": "贵宾迎宾准备",
+          "target": "reception",
+          "target_label": "机器人接待",
+          "room_no": null,
+          "status": "claimed",
+          "status_label": "已领取",
+          "created_at": "2026-12-14T09:20:00+08:00",
+          "claimed_at": "2026-12-14T09:20:01+08:00",
+          "expires_at": "2026-12-14T09:20:16+08:00",
+          "received_at": null,
+          "claim_token": "b7ad665aa35d408d8f9df09d33e7f433"
+        }
+      },
+      "errors": [[422,"invalid_request","请求体缺失、含额外字段或 target 无效。请提交空对象或选择一种接收端。"]]
+    },
+    {
+      "path": "/api/tasks/{task_id}/ack",
+      "method": "POST",
+      "group": "任务派发",
+      "title": "提交接单回执",
+      "description": "领取后 15 秒内用同次领取的任务编号和令牌回执。同一令牌可重试相同结果。回执只确认接单，服务进度另行核实。",
+      "params": [
+        ["task_id","路径","字符串","必填","领取响应中 task.task_id 的原值，32 位小写十六进制字符。","f80fc4809dc04f11a4f3b0ed404267f2"],
+        ["claim_token","请求体","字符串","必填","领取响应中 task.claim_token 的原值，须为 32 位小写十六进制字符。","b7ad665aa35d408d8f9df09d33e7f433"],
+        ["success","请求体","布尔值","必填","true 确认接单，false 记录接单失败。请使用布尔值，不能用 0、1 或字符串代替。",true]
+      ],
+      "body": {"claim_token":"b7ad665aa35d408d8f9df09d33e7f433","success":true},
+      "returns": [
+        ["task_id","字符串","本次提交回执的任务编号。"],
+        ["status","字符串","acknowledged 表示已接单，failed 表示接单失败。失败任务不会自动重新派发。"],
+        ["status_label","字符串","回执对应的状态名称，取值为已接单或接单失败。"]
+      ],
+      "refs": [],
+      "example": {"task_id":"f80fc4809dc04f11a4f3b0ed404267f2","status":"acknowledged","status_label":"已接单"},
+      "errors": [
+        [404,"task_not_found","任务不存在或已恢复演示数据。请刷新派单记录。"],
+        [409,"invalid_claim","领取已过期、被撤销、令牌不匹配或回执结果冲突。请核实最新状态，仅对待接任务重新领取。"],
+        [422,"invalid_request","请检查令牌格式、布尔值和请求体字段，去掉多余字段。"]
+      ]
+    },
+    {
+      "path": "/api/forecast",
+      "method": "GET",
+      "group": "预测与补货",
+      "title": "预测未来三天耗材用量",
+      "description": "按整备、续住、历史消耗和节假日估算三天用量。配额与初始库存为演示值，库存不自动扣减。周边活动仅作提醒。矿泉水示例为 37 × 1.1 × 1，向上取整为 41 瓶。",
+      "params": [],
+      "body": null,
+      "returns": [],
+      "refs": ["forecast","day","item"],
+      "example": {
+        "days": [
+          {"date":"2026-12-15","weekday":"周二","day_type":"workday","day_label":"工作日","calendar_known":true,"holiday_factor":1,"arrivals":4,"departures":5,"turnovers":5,"stayovers":19},
+          {"date":"2026-12-16","weekday":"周三","day_type":"workday","day_label":"工作日","calendar_known":true,"holiday_factor":1,"arrivals":3,"departures":7,"turnovers":7,"stayovers":16},
+          {"date":"2026-12-17","weekday":"周四","day_type":"workday","day_label":"工作日","calendar_known":true,"holiday_factor":1,"arrivals":2,"departures":11,"turnovers":11,"stayovers":8}
+        ],
+        "items": [
+          {
+            "item": "water",
+            "item_label": "矿泉水",
+            "unit": "瓶",
+            "stock": 20,
+            "safety": 20,
+            "factor": 1.1,
+            "base": [37,38,37],
+            "demand": [41,42,41],
+            "suggested": 41,
+            "level": "urgent",
+            "level_label": "紧急",
+            "shortage_date": "2026-12-15"
+          }
+        ]
+      },
+      "errors": []
+    },
+    {
+      "path": "/api/replenishment",
+      "method": "GET",
+      "group": "预测与补货",
+      "title": "获取次日补货建议",
+      "description": "按次日需求和安全库存建议补货，按三天消耗预警。查询不扣减库存，也不下单。",
+      "params": [],
+      "body": null,
+      "returns": [
+        ["date","日期","建议补货对应的日期，格式为 YYYY-MM-DD，取营业日的下一天。"],
+        ["items","对象数组","13 种耗材的次日需求、库存、建议补货量和预警。包含建议补货量为零的项目。"]
+      ],
+      "refs": ["replenishment"],
+      "example": {
+        "date": "2026-12-15",
+        "items": [
+          {
+            "item": "water",
+            "item_label": "矿泉水",
+            "unit": "瓶",
+            "stock": 20,
+            "safety": 20,
+            "suggested": 41,
+            "level": "urgent",
+            "level_label": "紧急",
+            "shortage_date": "2026-12-15",
+            "needed": 41
+          }
+        ]
+      },
+      "errors": []
+    },
+    {
+      "path": "/api/sandbox",
+      "method": "GET",
+      "group": "酒店业务管理",
+      "title": "查询酒店业务概览",
+      "description": "一次读取入住统计、公开订单、实时房态、任务和耗材预测。",
+      "params": [],
+      "body": null,
+      "returns": [
+        ["occupancy","对象","营业日、今日入住统计及未来三天预订数。"],
+        ["orders","对象数组","全部公开订单，含已退房和已取消订单。只显示姓氏。接口不保证顺序，取最新订单请按 booked_at 降序排列。"],
+        ["orders[].booked_at","日期时间","预订时间，精确到秒，格式为 ISO 8601（+08:00）。仅网页默认按此字段倒序显示。"],
+        ["rooms","对象数组","营业日内的全部客房及房态。"],
+        ["tasks","对象数组","派单记录，按创建时间倒序排列，无任务时为空数组。"],
+        ["forecast","对象","三天客房工作量、耗材需求和补货预警。"]
+      ],
+      "refs": ["occupancy","order","room","task","forecast","day","item"],
+      "example": {
+        "occupancy": {
+          "date": "2026-12-14",
+          "total": 30,
+          "occupied": 20,
+          "occupancy_rate": 66.7,
+          "stayovers": 18,
+          "checked_out": 3,
+          "bookings": {"2026-12-15":4,"2026-12-16":3,"2026-12-17":2}
+        },
+        "orders": [
+          {
+            "order_id": "ORD-001",
+            "guest_name": "张**",
+            "room_no": null,
+            "room_type": "king",
+            "room_type_label": "大床房",
+            "status": "R",
+            "status_label": "已预订",
+            "is_vip": true,
+            "booked_on": "2026-12-08",
+            "check_in_date": "2026-12-14",
+            "check_in_time": "14:00",
+            "check_out_date": "2026-12-16",
+            "check_out_time": "12:00",
+            "booked_at": "2026-12-08T09:01:01+08:00"
+          }
+        ],
+        "rooms": [{"room_no":"0801","room_type":"king","room_type_label":"大床房","state":"available","state_label":"空闲"}],
+        "tasks": [],
+        "forecast": {
+          "days": [
+            {"date":"2026-12-15","weekday":"周二","day_type":"workday","day_label":"工作日","calendar_known":true,"holiday_factor":1,"arrivals":4,"departures":5,"turnovers":5,"stayovers":19},
+            {"date":"2026-12-16","weekday":"周三","day_type":"workday","day_label":"工作日","calendar_known":true,"holiday_factor":1,"arrivals":3,"departures":7,"turnovers":7,"stayovers":16},
+            {"date":"2026-12-17","weekday":"周四","day_type":"workday","day_label":"工作日","calendar_known":true,"holiday_factor":1,"arrivals":2,"departures":11,"turnovers":11,"stayovers":8}
+          ],
+          "items": [
+            {
+              "item": "water",
+              "item_label": "矿泉水",
+              "unit": "瓶",
+              "stock": 20,
+              "safety": 20,
+              "factor": 1.1,
+              "base": [37,38,37],
+              "demand": [41,42,41],
+              "suggested": 41,
+              "level": "urgent",
+              "level_label": "紧急",
+              "shortage_date": "2026-12-15"
+            }
+          ]
+        }
+      },
+      "errors": []
+    },
+    {
+      "path": "/api/sandbox/events",
+      "method": "POST",
+      "group": "酒店业务管理",
+      "title": "提交酒店业务事件",
+      "description": "须登录前台，仅更新本地数据。新操作用新 event_id，重试保留原编号和内容。start_check_in 和 check_in 都要求订单为 R，办理时间从入住日当天起至预计离店时刻前。",
+      "params": [
+        ["type","请求体","字符串","必填","start_check_in 开始办理入住，check_in 确认入住，extend 续住，check_out 退房，cancel 取消预订，reserve 新增一晚预订。","start_check_in"],
+        ["event_id","请求体","字符串","必填","每次新操作生成一个 UUID。服务重启后仍能识别已成功的事件。","91f0bc51-8d6e-4095-8651-d2ada0a3263e"],
+        ["order_id","请求体","字符串","条件必填","ORD- 后接 3 至 8 位数字。仅 reserve 不传，其他事件必填。","ORD-001"],
+        ["room_no","请求体","字符串","条件必填","未分房的 check_in 必填，其他情况不传。用 mode=check_in 查询四位房号，保留前导零。","0801"],
+        ["previous_room_no","请求体","字符串","选填","仅已分房的 check_in 可传。传入四位原房号才核对变更，省略则使用最新房号。","0801"],
+        ["room_type","请求体","字符串","条件必填","仅 reserve 必填。king 大床房，twin 双床房，family 家庭房，suite 套房。其余事件不传。","king"],
+        ["day_offset","请求体","整数","条件必填","仅 reserve 必填。入住日为营业日后第 1、2 或 3 天。",1]
+      ],
+      "body": {"type":"start_check_in","order_id":"ORD-001","event_id":"91f0bc51-8d6e-4095-8651-d2ada0a3263e"},
+      "variants": [
+        {
+          "title": "开始办理入住",
+          "description": "未分房时点击「办理入住」会自动提交。贵宾（ORD-001）派迎宾任务，普通住客（ORD-002）派引导任务。订单状态和房号不变，重开选房窗口不重复派单。",
+          "body": {"type":"start_check_in","order_id":"ORD-001","event_id":"91f0bc51-8d6e-4095-8651-d2ada0a3263e"}
+        },
+        {
+          "title": "选房并确认入住",
+          "description": "未分房时，先用 mode=check_in 查可选房号。确认后同时分房并记录实际入住时间，失败时两项均不生效。尚未派单时补发接待任务。",
+          "body": {"type":"check_in","order_id":"ORD-001","room_no":"0801","event_id":"76f98166-9471-45f8-bf6b-ee1c1ae7c590"}
+        },
+        {
+          "title": "按已分配房号入住",
+          "description": "示例中 ORD-001 已分配 0801。不要传 room_no。传入 previous_room_no 才核对原房号，省略则按最新房号入住。尚未派单时补发接待任务。",
+          "body": {"type":"check_in","order_id":"ORD-001","previous_room_no":"0801","event_id":"22a21063-24d3-40ce-af3d-bc0ffe87769e"}
+        },
+        {
+          "title": "续住一天",
+          "description": "在住订单离店日期顺延一天，离店时刻不变。核对房间时段和房型余量后更新耗材预测。",
+          "body": {"type":"extend","order_id":"ORD-005","event_id":"a72fd69c-2b64-4b46-8028-86906174bfd9"}
+        },
+        {
+          "title": "办理退房",
+          "description": "记录实际退房时间，释放房间，撤销未确认接单的接待任务，并派发客房整备提醒。",
+          "body": {"type":"check_out","order_id":"ORD-007","event_id":"06a21c14-4c8b-47c8-9090-eb739edf811c"}
+        },
+        {
+          "title": "取消预订",
+          "description": "订单变为 C，释放房号和房型名额，撤销关联接待任务。只想释放房号时用「取消分房」。",
+          "body": {"type":"cancel","order_id":"ORD-003","event_id":"1617530a-65a2-48e3-92b1-6d6e99201dbc"}
+        },
+        {
+          "title": "新增一晚预订",
+          "description": "示例预订明晚一间大床房，14:00 入住、次日 12:00 离店。计入房型余量和耗材预测，暂不分房。预订和提前分房均不派单。",
+          "body": {"type":"reserve","room_type":"king","day_offset":1,"event_id":"cf2caafb-f92b-4e72-89b4-35cd68e166ff"}
+        }
+      ],
+      "returns": [
+        ["order_id","字符串","操作涉及的订单编号，新增预订时由服务生成。"],
+        ["duplicate","布尔值","成功后按原编号、原内容重试返回 true。新编号会重新校验。若 start_check_in 仍符合条件且已有接待任务，也返回 true，不重复派单。其余成功请求返回 false。"]
+      ],
+      "refs": [],
+      "example": {"order_id":"ORD-001","duplicate":false},
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [404,"order_not_found","订单不存在，请核对订单号。"],
+        [404,"room_not_found","房号不存在，请重新查询该订单的可选房间。"],
+        [409,"event_conflict","同一编号已用于其他内容。重试用原内容，新操作换新编号。"],
+        [409,"invalid_status","当前订单状态不支持此操作。开始办理入住、确认入住和取消预订需要 R，续住和退房需要 I。"],
+        [409,"not_due_today","尚未到预订入住日，或已达到预计离店时刻。请核对营业日和住宿时段。"],
+        [409,"assignment_required","订单未分房，确认入住须传入可用的 room_no。"],
+        [409,"assignment_changed","订单已分房却提交了 room_no，或 previous_room_no 与当前安排不一致。请重新查询，按实际房号提交。"],
+        [409,"room_type_mismatch","所选房间与预订房型不符，请按原房型重新选择。"],
+        [409,"room_type_full","预订、入住或续住时段内该房型余量不足。请核实当前房态及住宿时段。"],
+        [409,"room_unavailable","该房间尚有住客未退房，或入住、续住时段与其他安排冲突。请核实房态。"],
+        [422,"invalid_dates","日期无效或已超出可续住的日期范围。"],
+        [422,"invalid_request","请按所选事件检查必填项、UUID、房型和日期偏移量。仅 check_in 可传四位房号，room_no 与 previous_room_no 不可同时提交，也不能传 null。"]
+      ]
+    },
+    {
+      "path": "/api/sandbox/stock",
+      "method": "POST",
+      "group": "酒店业务管理",
+      "title": "调整耗材库存",
+      "description": "须登录前台。用提交值覆盖该项总库存，只重算补货建议和预警，预测用量不变。",
+      "params": [
+        ["item","请求体","字符串","必填","water 矿泉水（瓶），dental 牙具（套），slippers 拖鞋（双），shampoo 洗发水（份），wash 沐浴露（份），paper 卷纸（卷），comb 梳子（把），shower_cap 浴帽（顶），shaving_kit 剃须套装（套），child_dental 儿童牙具（套），child_slippers 儿童拖鞋（双），coffee 咖啡（包），tea 茶包（包）。","water"],
+        ["stock","请求体","整数","必填","更新后的总库存，范围为 0 至 999999，按耗材单位填写。",10]
+      ],
+      "body": {"item":"water","stock":10},
+      "returns": [
+        ["item","字符串","已更新的耗材编码，与请求一致。"],
+        ["item_label","字符串","耗材名称，与 item 对应，如矿泉水。"],
+        ["unit","字符串","库存数量的计量单位，与请求参数 item 所列的单位一致。"],
+        ["stock","整数","更新后的总库存，单位由 item 决定。"]
+      ],
+      "refs": [],
+      "example": {"item":"water","item_label":"矿泉水","unit":"瓶","stock":10},
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [422,"invalid_request","请核对耗材编码和库存范围，使用整数并去掉多余字段。"]
+      ]
+    },
+    {
+      "path": "/api/sandbox/reset",
+      "method": "POST",
+      "group": "酒店业务管理",
+      "title": "恢复演示数据",
+      "description": "须登录前台。示例默认传 false，返回 400 并保留数据。传 true 将清空本地订单、事件、任务、回执和库存变更，按今天重建样本。保留周边活动和设置。操作不可撤销。",
+      "params": [["confirm","请求体","布尔值","必填","传 true 确认恢复演示数据，传 false 保留当前数据。",false]],
+      "body": {"confirm":false},
+      "returns": [["reset","布尔值","仅恢复成功时返回此字段，值为 true。"]],
+      "refs": [],
+      "example": {"reset":true},
+      "errors": [
+        [400,"confirmation_required","当前本地数据保持不变。仅在确认清空本轮记录后传 true。"],
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [422,"invalid_request","请仅提交 confirm 字段，值必须为布尔类型。"]
+      ]
+    }
+  ],
+  "staffLabels": {
+    "putMethod": "修改",
+    "referenceOnly": "仅供查阅",
+    "staffInfo": "请在业务页面操作。此处仅展示虚构示例，请勿输入密码或住客资料。",
+    "requestExample": "查看请求示例",
+    "staffSession": "前台会话字段",
+    "staffOrder": "完整订单字段",
+    "calendarStay": "每间客房的占用时段字段",
+    "calendarUnassigned": "未分房预订字段",
+    "activityReport": "周边活动概览字段",
+    "activitySettings": "系统设置字段",
+    "activitySource": "每个查询来源的字段",
+    "activity": "每场活动的字段"
+  },
+  "staffOrderParams": [
+    ["full_name","请求体","字符串","必填","完整姓名，去除首尾空白后为 1 至 80 个字符。仅填虚构信息。"],
+    ["phone","请求体","字符串","必填","1 开头的 11 位号码，或 + 后接 7 至 15 位数字（首位非零）。"],
+    ["document_type","请求体","字符串","必填","id_card 居民身份证，passport 护照，other 其他证件。"],
+    ["document_no","请求体","字符串","必填","身份证前 17 位为数字，末位为数字或 X（x 转大写）。其他证件用 4 至 32 位英文字母、数字或短横线，首位为字母或数字。"],
+    ["is_vip","请求体","布尔值","必填","true 为贵宾，false 为普通住客。入住后锁定。"],
+    ["room_type","请求体","字符串","必填","king 大床房，twin 双床房，family 家庭房，suite 套房。整个时段内须有余量。已有房号时应先取消分房再改房型，入住后锁定。"],
+    ["guest_count","请求体","整数","必填","入住人数，1 至 10 人。"],
+    ["check_in_date","请求体","日期","必填","格式为 YYYY-MM-DD。新增及修改预订时不得早于营业日，入住后锁定。"],
+    ["check_in_time","请求体","时间","必填","预计入住时间，北京时间 HH:MM，取值 00:00 至 23:59。页面默认 14:00，入住后锁定。"],
+    ["check_out_date","请求体","日期","必填","格式为 YYYY-MM-DD。至少预订一晚，离店日期须晚于入住日期。入住后仅可通过续住延后离店日期。"],
+    ["check_out_time","请求体","时间","必填","预计离店时间，北京时间 HH:MM，取值 00:00 至 23:59。页面默认 12:00，入住后锁定。"],
+    ["channel","请求体","字符串","必填","frontdesk 前台，phone 电话，ctrip 携程，meituan 美团，other 其他。入住后锁定。"],
+    ["nightly_rate_cents","请求体","整数","必填","每晚房价，0 至 99999999 分。39800 表示 398 元。入住后锁定。"],
+    ["payment_method","请求体","字符串","必填","unset 未指定，cash 现金，wechat 微信支付，alipay 支付宝，card 银行卡，online 线上支付。"],
+    ["payment_status","请求体","字符串","必填","unpaid 未支付，paid 已支付，refunded 已退款。仅登记状态，不会发起收款或退款。"],
+    ["notes","请求体","字符串","必填","备注，最多 500 个字符。没有备注时提交空字符串。"]
+  ],
+  "staff": [
+    {
+      "path": "/api/staff/login",
+      "method": "POST",
+      "group": "前台专用 · 仅供查阅",
+      "title": "前台登录",
+      "description": "本机回环地址和局域网地址分别设置密码。请求头设为 Content-Type: application/json。浏览器自动管理会话。脚本需保存 Set-Cookie 中的 hotel_b_staff，通过 Cookie 回传。会话绑定客户端 IP，30 分钟后到期，退出或重启服务后失效。",
+      "params": [["password","请求体","字符串","必填","使用系统负责人提供的前台密码。请求字段长度为 1 至 256 个字符，示例为占位符。","<password>"]],
+      "body": {"password":"<password>"},
+      "returns": [],
+      "refs": ["staffSession"],
+      "example": {"authenticated":true,"expires_at":"2026-12-14T10:00:00+08:00"},
+      "errors": [
+        [401,"invalid_password","密码错误，请核对前台密码。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [422,"invalid_request","请提供非空密码字符串，不要增加其他字段。"],
+        [429,"too_many_attempts","同一来源连续输错 5 次，请等 60 秒再试。"]
+      ]
+    },
+    {
+      "path": "/api/staff/session",
+      "method": "GET",
+      "group": "前台专用 · 仅供查阅",
+      "title": "查询登录状态",
+      "description": "查询不会续期。未登录也返回 200，此时 authenticated 为 false。",
+      "params": [],
+      "body": null,
+      "returns": [["lan_url","字符串","自动识别局域网地址时返回的服务地址，可供同网段设备访问。其他模式省略。"]],
+      "refs": ["staffSession"],
+      "example": {"authenticated":true,"expires_at":"2026-12-14T10:00:00+08:00"},
+      "errors": [[403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"]]
+    },
+    {
+      "path": "/api/staff/logout",
+      "method": "POST",
+      "group": "前台专用 · 仅供查阅",
+      "title": "退出前台",
+      "description": "结束当前会话并清除登录凭据。可重复退出。",
+      "params": [],
+      "body": {},
+      "returns": [],
+      "refs": ["staffSession"],
+      "example": {"authenticated":false,"expires_at":null},
+      "errors": [[403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"]]
+    },
+    {
+      "path": "/api/staff/orders/{order_id}",
+      "method": "GET",
+      "group": "前台专用 · 仅供查阅",
+      "title": "查看完整订单",
+      "description": "登录后按订单号查看完整住客资料、入住安排、预订时间、房费和支付记录。",
+      "params": [["order_id","路径","字符串","必填","当前订单编号，ORD- 后接 3 至 8 位数字。请从订单列表选取。","ORD-038"]],
+      "body": null,
+      "returns": [],
+      "refs": ["staffOrder"],
+      "example": {
+        "order_id": "ORD-038",
+        "booked_at": "2026-12-14T09:38:00+08:00",
+        "full_name": "林示例",
+        "phone": "10000000999",
+        "document_type": "other",
+        "document_no": "DEMO-9999",
+        "is_vip": false,
+        "room_no": null,
+        "guest_count": 2,
+        "check_in_date": "2026-12-15",
+        "check_in_time": "14:00",
+        "check_out_date": "2026-12-17",
+        "check_out_time": "12:00",
+        "channel": "frontdesk",
+        "nightly_rate_cents": 39800,
+        "payment_method": "unset",
+        "payment_status": "unpaid",
+        "notes": "",
+        "document_type_label": "其他证件",
+        "channel_label": "前台",
+        "payment_method_label": "未指定",
+        "payment_status_label": "未支付",
+        "status": "R",
+        "status_label": "已预订",
+        "room_type": "king",
+        "room_type_label": "大床房",
+        "nights": 2,
+        "total_cents": 79600
+      },
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [404,"order_not_found","订单不存在，请核对订单号。"]
+      ]
+    },
+    {
+      "path": "/api/staff/orders",
+      "method": "POST",
+      "group": "前台专用 · 仅供查阅",
+      "title": "新增人工预订",
+      "description": "登录后按房型预订，至少一晚，不传 room_no。保存时核对全程余量、生成订单号、记录预订时间并计算房费。新订单待分房。",
+      "params": [],
+      "orderForm": true,
+      "body": {
+        "full_name": "林示例",
+        "phone": "10000000999",
+        "document_type": "other",
+        "document_no": "DEMO-9999",
+        "is_vip": false,
+        "room_type": "king",
+        "guest_count": 2,
+        "check_in_date": "2026-12-15",
+        "check_in_time": "14:00",
+        "check_out_date": "2026-12-17",
+        "check_out_time": "12:00",
+        "channel": "frontdesk",
+        "nightly_rate_cents": 39800,
+        "payment_method": "unset",
+        "payment_status": "unpaid",
+        "notes": ""
+      },
+      "returns": [],
+      "refs": ["staffOrder"],
+      "example": {
+        "order_id": "ORD-038",
+        "booked_at": "2026-12-14T09:38:00+08:00",
+        "full_name": "林示例",
+        "phone": "10000000999",
+        "document_type": "other",
+        "document_no": "DEMO-9999",
+        "is_vip": false,
+        "room_no": null,
+        "guest_count": 2,
+        "check_in_date": "2026-12-15",
+        "check_in_time": "14:00",
+        "check_out_date": "2026-12-17",
+        "check_out_time": "12:00",
+        "channel": "frontdesk",
+        "nightly_rate_cents": 39800,
+        "payment_method": "unset",
+        "payment_status": "unpaid",
+        "notes": "",
+        "document_type_label": "其他证件",
+        "channel_label": "前台",
+        "payment_method_label": "未指定",
+        "payment_status_label": "未支付",
+        "status": "R",
+        "status_label": "已预订",
+        "room_type": "king",
+        "room_type_label": "大床房",
+        "nights": 2,
+        "total_cents": 79600
+      },
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [409,"room_type_full","所选时段内该房型余量不足，请重新查询余量并调整房型或时段。"],
+        [422,"invalid_dates","日期格式或入住时段无效。请核对营业日及入住、离店顺序。"],
+        [422,"invalid_phone","请核对电话前缀和位数。"],
+        [422,"invalid_document","请核对证件类型和号码格式。"],
+        [422,"invalid_request","请按要求提交全部表单字段，核对类型、范围和枚举值，去掉额外字段。"]
+      ]
+    },
+    {
+      "path": "/api/staff/orders/{order_id}",
+      "method": "PUT",
+      "group": "前台专用 · 仅供查阅",
+      "title": "修改前台订单",
+      "description": "登录后提交完整表单，不传 room_no。已分房的预订改期时复核原房号，改房型须先取消分房。入住后保留锁定字段原值。已退房或已取消订单只读。",
+      "params": [["order_id","路径","字符串","必填","当前订单编号，ORD- 后接 3 至 8 位数字。请从订单列表选取。","ORD-038"]],
+      "orderForm": true,
+      "body": {
+        "full_name": "林示例",
+        "phone": "10000000999",
+        "document_type": "other",
+        "document_no": "DEMO-9999",
+        "is_vip": false,
+        "room_type": "king",
+        "guest_count": 3,
+        "check_in_date": "2026-12-15",
+        "check_in_time": "14:00",
+        "check_out_date": "2026-12-17",
+        "check_out_time": "12:00",
+        "channel": "frontdesk",
+        "nightly_rate_cents": 39800,
+        "payment_method": "unset",
+        "payment_status": "unpaid",
+        "notes": ""
+      },
+      "returns": [],
+      "refs": ["staffOrder"],
+      "example": {
+        "order_id": "ORD-038",
+        "booked_at": "2026-12-14T09:38:00+08:00",
+        "full_name": "林示例",
+        "phone": "10000000999",
+        "document_type": "other",
+        "document_no": "DEMO-9999",
+        "is_vip": false,
+        "room_no": null,
+        "guest_count": 3,
+        "check_in_date": "2026-12-15",
+        "check_in_time": "14:00",
+        "check_out_date": "2026-12-17",
+        "check_out_time": "12:00",
+        "channel": "frontdesk",
+        "nightly_rate_cents": 39800,
+        "payment_method": "unset",
+        "payment_status": "unpaid",
+        "notes": "",
+        "document_type_label": "其他证件",
+        "channel_label": "前台",
+        "payment_method_label": "未指定",
+        "payment_status_label": "未支付",
+        "status": "R",
+        "status_label": "已预订",
+        "room_type": "king",
+        "room_type_label": "大床房",
+        "nights": 2,
+        "total_cents": 79600
+      },
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [404,"order_not_found","订单不存在，请核对订单号。"],
+        [409,"booking_locked","已修改锁定字段。请读取最新订单并保留锁定字段的原值。"],
+        [409,"order_read_only","已退房或已取消的订单不可修改。"],
+        [409,"room_type_full","变更后的时段内该房型余量不足，请重新查询余量并调整房型或时段。"],
+        [409,"room_type_mismatch","已有房号时不可直接修改房型。请先取消分房，再提交新房型。"],
+        [409,"room_unavailable","原房间与新时段冲突，请调整住宿时段或先取消分房。"],
+        [422,"invalid_dates","日期格式或入住时段无效。请核对营业日及入住、离店顺序。"],
+        [422,"invalid_phone","请核对电话前缀和位数。"],
+        [422,"invalid_document","请核对证件类型和号码格式。"],
+        [422,"invalid_request","请按要求提交全部表单字段，核对类型、范围和枚举值，去掉额外字段。"]
+      ]
+    },
+    {
+      "path": "/api/staff/availability",
+      "method": "GET",
+      "group": "房型余量与分房 · 前台专用",
+      "title": "查询房型余量",
+      "description": "登录后按房型查询全程余量。计算时考虑在住和预订高峰、已分配房号及待分房订单。时段含入住、不含离店，可同一分钟先退后住。查询不锁房，保存时会复核。",
+      "params": [
+        ["check_in_date","查询","日期","必填","预计入住日期，格式为 YYYY-MM-DD，不得早于营业日。","2026-12-15"],
+        ["check_in_time","查询","时间","必填","预计入住时间，北京时间 HH:MM，取值 00:00 至 23:59。","14:00"],
+        ["check_out_date","查询","日期","必填","预计离店日期，格式为 YYYY-MM-DD，须晚于入住日期，至少预订一晚。","2026-12-17"],
+        ["check_out_time","查询","时间","必填","预计离店时间，北京时间 HH:MM，取值 00:00 至 23:59。","12:00"],
+        ["exclude_id","查询","字符串","选填","修改状态为 R 的订单时可传该订单编号，计算余量时排除本单，避免重复占用。新增预订时请省略。","ORD-038"]
+      ],
+      "body": null,
+      "returns": [
+        ["[]","对象数组","每个房型一条记录，包括余量为零的房型。"],
+        ["room_type","字符串","房型编码。king 大床房，twin 双床房，family 家庭房，suite 套房。"],
+        ["room_type_label","字符串","房型的中文名称，如大床房。"],
+        ["available","整数","该房型在整个时段内可连续预订的客房数量，单位为间。0 表示全程无余量，可能已有时段订满，或找不到一间全程可用的客房。"]
+      ],
+      "refs": [],
+      "example": [
+        {"room_type":"family","room_type_label":"家庭房","available":2},
+        {"room_type":"king","room_type_label":"大床房","available":3},
+        {"room_type":"suite","room_type_label":"套房","available":0},
+        {"room_type":"twin","room_type_label":"双床房","available":2}
+      ],
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [404,"order_not_found","exclude_id 对应的订单不存在。新增预订时请省略此参数。"],
+        [409,"booking_locked","仅状态为 R 的预订可以排除自身占用。请核对订单状态。"],
+        [422,"invalid_dates","请检查日期和时间格式、营业日及入住和离店日期的先后顺序。"],
+        [422,"invalid_request","请核对查询参数，确保入住日期、入住时间、离店日期和离店时间四项齐全。"]
+      ]
+    },
+    {
+      "path": "/api/staff/orders/{order_id}/rooms",
+      "method": "GET",
+      "group": "房型余量与分房 · 前台专用",
+      "title": "查询可选房间",
+      "description": "登录后筛选同房型、全程可用的客房。提前分房可衔接上单计划退房时间，逾期未退房不可选。立即入住须当前空闲。查询不分房、不派单。",
+      "params": [
+        ["order_id","路径","字符串","必填","状态为 R 的预订编号，格式为 ORD- 后接 3 至 8 位数字。","ORD-001"],
+        ["mode","查询","字符串","选填","默认 assign，按预订时段查询，可提前分房。check_in 按当前时刻至预计离店时间查询，仅可在入住日当天起至预计离店时刻前调用。","assign"]
+      ],
+      "body": null,
+      "returns": [
+        ["order_id","字符串","本次查询对应的预订编号。"],
+        ["room_no","字符串或 null","当前房号，未分房时为 null。提交分房时将此值原样传给 previous_room_no。"],
+        ["room_type","字符串","订单预订的房型。king 大床房，twin 双床房，family 家庭房，suite 套房。"],
+        ["room_type_label","字符串","预订房型的中文名称，如大床房。"],
+        ["check_in_date","日期","预计入住日期，格式为 YYYY-MM-DD。"],
+        ["check_in_time","时间","预计入住时间，北京时间 HH:MM。"],
+        ["check_out_date","日期","预计离店日期，格式为 YYYY-MM-DD。"],
+        ["check_out_time","时间","预计离店时间，北京时间 HH:MM。"],
+        ["rooms","字符串数组","符合条件的四位房号，保留开头的零，按房号升序排列。已分房的订单排除原房号。空数组表示没有其他可选房间。"]
+      ],
+      "refs": [],
+      "example": {
+        "order_id": "ORD-001",
+        "room_no": null,
+        "room_type": "king",
+        "room_type_label": "大床房",
+        "check_in_date": "2026-12-14",
+        "check_in_time": "14:00",
+        "check_out_date": "2026-12-16",
+        "check_out_time": "12:00",
+        "rooms": ["0801","1005","1007","1010"]
+      },
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [404,"order_not_found","订单不存在，请核对订单号。"],
+        [409,"invalid_status","只有状态为 R 的预订可以分房。已入住、已退房或已取消的订单不可操作。"],
+        [409,"not_due_today","已达到预计离店时刻，或选择 check_in 时尚未到预订入住日。请核实订单时段。"],
+        [422,"invalid_request","mode 仅接受 assign 或 check_in。"]
+      ]
+    },
+    {
+      "path": "/api/staff/orders/{order_id}/room",
+      "method": "PUT",
+      "group": "房型余量与分房 · 前台专用",
+      "title": "提前分房、改房或取消分房",
+      "description": "登录后可提前分房、改房或释放房号。保存时核对原房号和新安排。三种操作都保留预订状态 R 和房型名额，不派单。",
+      "params": [
+        ["order_id","路径","字符串","必填","状态为 R 的预订编号，格式为 ORD- 后接 3 至 8 位数字。","ORD-001"],
+        ["room_no","请求体","字符串或 null","必填","分房和改房时填写 mode=assign 查询得到的四位房号，保留开头的零。取消分房时传 null，仅释放原房间。","0801"],
+        ["previous_room_no","请求体","字符串或 null","必填","查询可选房间时返回的 room_no。首次分房传 null，改房和取消分房须传原四位房号，不能省略。",null]
+      ],
+      "body": {"room_no":"0801","previous_room_no":null},
+      "returns": [],
+      "refs": ["order"],
+      "example": {
+        "order_id": "ORD-001",
+        "guest_name": "张**",
+        "room_no": "0801",
+        "room_type": "king",
+        "room_type_label": "大床房",
+        "status": "R",
+        "status_label": "已预订",
+        "is_vip": true,
+        "booked_on": "2026-12-08",
+        "check_in_date": "2026-12-14",
+        "check_in_time": "14:00",
+        "check_out_date": "2026-12-16",
+        "check_out_time": "12:00"
+      },
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [404,"order_not_found","订单不存在，请核对订单号。"],
+        [404,"room_not_found","新房号不存在，请从该订单的可选房间中选择。"],
+        [409,"invalid_status","只有状态为 R 的预订可以分房。已入住、已退房或已取消的订单不可操作。"],
+        [409,"not_due_today","分房或改房时已经达到预计离店时刻，请核实预订时段。"],
+        [409,"assignment_changed","提交的原房号与当前记录不符，或新旧房号相同。请重新查询，确认最新安排后再操作。"],
+        [409,"room_type_mismatch","房间与预订房型不符，请按原房型重新选择。"],
+        [409,"room_type_full","该时段的房型余量不足。请核对其他预订和在住房间。"],
+        [409,"room_unavailable","所选房间在预订时段内与其他订单冲突，请从最新可选房间中重新选择。"],
+        [422,"invalid_request","请同时提交 room_no 和 previous_room_no。房号为四位数字字符串，首次分房的原房号传 null，取消分房的新房号传 null。"]
+      ]
+    },
+    {
+      "path": "/api/staff/activities",
+      "method": "GET",
+      "group": "周边活动与设置 · 前台专用",
+      "title": "查询周边活动和系统设置",
+      "description": "登录后读取本地活动、设置、来源和提醒状态。近期活动先列今天及以后开场的场次，再列已开始的跨日活动，各组按开始时间升序。历史活动按开始时间倒序。",
+      "params": [],
+      "body": null,
+      "returns": [],
+      "refs": ["activityReport","activitySettings","activitySource","activity"],
+      "example": {
+        "settings": {"auto_query":true,"query_time":"07:30","popup_enabled":true,"popup_time":"08:00","days":7,"radius_km":20,"categories":["concert","sports","expo","culture","other"],"holiday_enabled":true,"holiday_factor":1.15},
+        "today": "2026-12-14",
+        "last_query": "2026-12-14T07:30:12+08:00",
+        "sources": [
+          {"name":"豆瓣同城","url":"https://www.douban.com/location/jiaxing/events/future-all","status":"ok","last_success":"2026-12-14T07:30:12+08:00"},
+          {"name":"黑练赛事","url":"https://heilianapp.com/tags/475732","status":"failed","last_success":"2026-12-13T07:30:10+08:00"},
+          {"name":"秀动","url":"https://www.showstart.com/venue/16480757","status":"ok","last_success":"2026-12-14T07:30:12+08:00"}
+        ],
+        "reminder_due": true,
+        "upcoming": [
+          {"id":1,"title":"冬季音乐会（示例）","venue":"嘉兴市体育中心","category":"concert","date":"2026-12-19","end_date":"2026-12-19","time":"19:30","distance_km":6.6,"cancelled":false,"category_label":"演唱会与演出","source":"前台补录","source_url":null}
+        ],
+        "others": [],
+        "history": []
+      },
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"]
+      ]
+    },
+    {
+      "path": "/api/staff/activities/refresh",
+      "method": "POST",
+      "group": "周边活动与设置 · 前台专用",
+      "title": "立即查询公开活动来源",
+      "description": "联网更新活动并返回概览，约需 20 秒。部分来源失败也返回 200，请查看 sources 中的 status 和 last_success。失败时保留旧记录，遗漏场次可手动补录。",
+      "params": [],
+      "body": null,
+      "returns": [],
+      "refs": ["activityReport","activitySettings","activitySource","activity"],
+      "example": {
+        "settings": {"auto_query":true,"query_time":"07:30","popup_enabled":true,"popup_time":"08:00","days":7,"radius_km":20,"categories":["concert","sports","expo","culture","other"],"holiday_enabled":true,"holiday_factor":1.15},
+        "today": "2026-12-14",
+        "last_query": "2026-12-14T07:30:12+08:00",
+        "sources": [
+          {"name":"豆瓣同城","url":"https://www.douban.com/location/jiaxing/events/future-all","status":"ok","last_success":"2026-12-14T07:30:12+08:00"},
+          {"name":"黑练赛事","url":"https://heilianapp.com/tags/475732","status":"failed","last_success":"2026-12-13T07:30:10+08:00"},
+          {"name":"秀动","url":"https://www.showstart.com/venue/16480757","status":"ok","last_success":"2026-12-14T07:30:12+08:00"}
+        ],
+        "reminder_due": true,
+        "upcoming": [
+          {"id":1,"title":"冬季音乐会（示例）","venue":"嘉兴市体育中心","category":"concert","date":"2026-12-19","end_date":"2026-12-19","time":"19:30","distance_km":6.6,"cancelled":false,"category_label":"演唱会与演出","source":"前台补录","source_url":null}
+        ],
+        "others": [],
+        "history": []
+      },
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [409,"query_busy","已有活动查询正在进行，请等待本次查询结束后再读取活动列表。"]
+      ]
+    },
+    {
+      "path": "/api/staff/activities/manual",
+      "method": "POST",
+      "group": "周边活动与设置 · 前台专用",
+      "title": "人工补录周边活动",
+      "description": "补录活动后自动生成编号，来源为前台补录。距离未知的未结束活动归入其他场次，补齐距离后可参与提醒。",
+      "params": [
+        ["title","请求体","字符串","必填","活动名称，去除首尾空白后为 1 至 120 个字符。","冬季音乐会（示例）"],
+        ["venue","请求体","字符串","必填","场馆名称或活动地点，去除首尾空白后为 1 至 100 个字符。","嘉兴市体育中心"],
+        ["category","请求体","字符串","必填","任选一种类型。concert 演唱会与演出，sports 体育赛事，expo 博览会展，culture 文旅活动，other 其他活动。","concert"],
+        ["date","请求体","日期","必填","开始日期，格式为 YYYY-MM-DD。","2026-12-19"],
+        ["end_date","请求体","日期或 null","选填","最后一天的日期，格式为 YYYY-MM-DD，不得早于开始日期。省略或传 null 时与开始日期相同。","2026-12-19"],
+        ["time","请求体","时间或 null","选填","首场开始的北京时间，24 小时制 HH:MM。省略或传 null 表示时间待定。","19:30"],
+        ["distance_km","请求体","数字或 null","选填","活动地点距酒店的公里数，取值 0 至 999，最多一位小数。省略或传 null 表示距离未知，不参与提醒。",6.6],
+        ["cancelled","请求体","布尔值","必填","true 表示活动已取消，false 表示未取消。",false]
+      ],
+      "body": {"title":"冬季音乐会（示例）","venue":"嘉兴市体育中心","category":"concert","date":"2026-12-19","end_date":"2026-12-19","time":"19:30","distance_km":6.6,"cancelled":false},
+      "returns": [],
+      "refs": ["activity"],
+      "example": {"id":1,"title":"冬季音乐会（示例）","venue":"嘉兴市体育中心","category":"concert","date":"2026-12-19","end_date":"2026-12-19","time":"19:30","distance_km":6.6,"cancelled":false,"category_label":"演唱会与演出","source":"前台补录","source_url":null},
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [409,"activity_conflict","相同名称、场馆、日期和时间的场次已存在，请修改原记录。"],
+        [422,"invalid_request","请核对请求字段、日期顺序、时间格式、活动类型及距离范围，去掉额外字段。"]
+      ]
+    },
+    {
+      "path": "/api/staff/activities/{id}",
+      "method": "PUT",
+      "group": "周边活动与设置 · 前台专用",
+      "title": "修改、延期或取消活动",
+      "description": "提交完整活动信息。延期时修改起止日期，取消时传 cancelled=true。人工校正后保留原始链接，自动查询不再覆盖。",
+      "params": [
+        ["id","路径","整数","必填","待修改的活动编号，取自周边活动列表中该场活动的 id。",1],
+        ["title","请求体","字符串","必填","活动名称，去除首尾空白后为 1 至 120 个字符。","冬季音乐会（示例）"],
+        ["venue","请求体","字符串","必填","场馆名称或活动地点，去除首尾空白后为 1 至 100 个字符。","嘉兴市体育中心"],
+        ["category","请求体","字符串","必填","任选一种类型。concert 演唱会与演出，sports 体育赛事，expo 博览会展，culture 文旅活动，other 其他活动。","concert"],
+        ["date","请求体","日期","必填","开始日期，格式为 YYYY-MM-DD。","2026-12-19"],
+        ["end_date","请求体","日期或 null","选填","最后一天的日期，格式为 YYYY-MM-DD，不得早于开始日期。省略或传 null 时与开始日期相同。","2026-12-19"],
+        ["time","请求体","时间或 null","选填","首场开始的北京时间，24 小时制 HH:MM。省略或传 null 表示时间待定。","20:00"],
+        ["distance_km","请求体","数字或 null","选填","活动地点距酒店的公里数，取值 0 至 999，最多一位小数。省略或传 null 表示距离未知，不参与提醒。",6.6],
+        ["cancelled","请求体","布尔值","必填","true 表示活动已取消，false 表示未取消。",false]
+      ],
+      "body": {"title":"冬季音乐会（示例）","venue":"嘉兴市体育中心","category":"concert","date":"2026-12-19","end_date":"2026-12-19","time":"20:00","distance_km":6.6,"cancelled":false},
+      "returns": [],
+      "refs": ["activity"],
+      "example": {"id":1,"title":"冬季音乐会（示例）","venue":"嘉兴市体育中心","category":"concert","date":"2026-12-19","end_date":"2026-12-19","time":"20:00","distance_km":6.6,"cancelled":false,"category_label":"演唱会与演出","source":"前台补录","source_url":null},
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [404,"activity_not_found","活动编号不存在，请刷新列表并核对编号。"],
+        [409,"activity_conflict","相同名称、场馆、日期和时间的场次已存在，请修改原记录。"],
+        [422,"invalid_request","请核对路径中的编号和请求字段、日期顺序、时间格式、活动类型及距离范围，去掉额外字段。"]
+      ]
+    },
+    {
+      "path": "/api/staff/activities/reminder",
+      "method": "POST",
+      "group": "周边活动与设置 · 前台专用",
+      "title": "处理今日提醒",
+      "description": "当 reminder_due 为 true 时提交 show。仅收到 show=true 的页面弹窗，多个前台共用每日提醒记录。默认每天一次。",
+      "params": [
+        ["action","请求体","字符串","必填","show 申请展示，later 推迟 15 分钟再提醒，dismiss 今日不再提醒。","show"]
+      ],
+      "body": {"action":"show"},
+      "returns": [["show","布尔值","仅成功领取提醒时为 true。未到时间、已领取、没有符合条件的活动、弹窗已关闭或提交的是 later、dismiss 时均为 false。"]],
+      "refs": [],
+      "example": {"show":true},
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [422,"invalid_request","请仅提交 action 字段，取值为 show、later 或 dismiss。"]
+      ]
+    },
+    {
+      "path": "/api/staff/settings",
+      "method": "PUT",
+      "group": "周边活动与设置 · 前台专用",
+      "title": "保存系统设置",
+      "description": "读取活动概览的 settings，修改后提交完整对象。关闭功能也须保留对应时间或系数。重启后设置仍有效。",
+      "params": [
+        ["auto_query","请求体","布尔值","必填","true 每天自动查询活动，false 仅允许手动查询。",true],
+        ["query_time","请求体","时间","必填","每天自动查询的北京时间，24 小时制 HH:MM，范围 00:00 至 23:59。","07:30"],
+        ["popup_enabled","请求体","布尔值","必填","true 开启每日提醒，false 停止弹窗。",true],
+        ["popup_time","请求体","时间","必填","每日开始提醒的北京时间，24 小时制 HH:MM，范围 00:00 至 23:59。","08:00"],
+        ["days","请求体","整数","必填","提醒范围内的天数，含今天，取值 1 至 30。",7],
+        ["radius_km","请求体","整数","必填","以酒店为中心的提醒半径，单位为公里，取值 1 至 100。",20],
+        ["categories","请求体","字符串数组","必填","选 1 至 5 种活动，不得重复。concert 演唱会与演出，sports 体育赛事，expo 博览会展，culture 文旅活动，other 其他活动。","[\"concert\",\"sports\",\"expo\",\"culture\",\"other\"]"],
+        ["holiday_enabled","请求体","布尔值","必填","true 对放假日和普通周末应用节假日系数，false 将每日系数设为 1。",true],
+        ["holiday_factor","请求体","数字","必填","放假日和普通周末的耗材系数，取值 1 至 3，最多两位小数。",1.15]
+      ],
+      "body": {"auto_query":true,"query_time":"07:30","popup_enabled":true,"popup_time":"08:00","days":7,"radius_km":20,"categories":["concert","sports","expo","culture","other"],"holiday_enabled":true,"holiday_factor":1.15},
+      "returns": [],
+      "refs": ["activitySettings"],
+      "example": {"auto_query":true,"query_time":"07:30","popup_enabled":true,"popup_time":"08:00","days":7,"radius_km":20,"categories":["concert","sports","expo","culture","other"],"holiday_enabled":true,"holiday_factor":1.15},
+      "errors": [
+        [401,"staff_required","未登录或会话失效。请重新登录前台并携带会话 Cookie。"],
+        [403,"invalid_origin","来源不符。请使用同一协议、主机和端口。"],
+        [422,"invalid_request","请提交全部九项设置，核对时间格式、数值范围、活动类型和重复项，去掉额外字段。"]
+      ]
+    }
+  ]
+}
