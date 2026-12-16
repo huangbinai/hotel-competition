@@ -28,6 +28,7 @@ from app_config import load_agent_config, load_reply_route_configs
 from base_handler import HandlerContext
 from conversation_manager import ConversationManager
 from hotel_extensions import AsrCorrector, UnifiedResponseAdapter
+from hub_bridge import DialogueControlState, HubBridge
 from metrics_logger import MetricsLogger
 from multilingual_asr import SenseVoiceAsr, extract_sample_rate
 from ota_manager import OtaReviewManager, OtaScreenServer
@@ -142,6 +143,10 @@ class HotelDialogueEngine:
         self,
         config_path: str = "config.json",
         ota_manager: OtaReviewManager | None = None,
+        *,
+        hub_bridge: HubBridge | None = None,
+        control_state: DialogueControlState | None = None,
+        metrics: MetricsLogger | None = None,
     ) -> None:
         self.scope_router = ScopeRouter.from_config_file(config_path=config_path)
         self.route_dispatcher = build_route_dispatcher(config_path=config_path)
@@ -150,8 +155,13 @@ class HotelDialogueEngine:
         self.llm_timeout_replies = load_llm_timeout_replies(config_path)
         self.conversation = ConversationManager.from_config_file(config_path)
         self.asr_corrector = AsrCorrector.from_file()
-        self.metrics = MetricsLogger()
-        self.ota_manager = ota_manager or OtaReviewManager.from_env()
+        self.hub_bridge = hub_bridge
+        self.control_state = control_state or DialogueControlState()
+        self.metrics = metrics or MetricsLogger(
+            hub_bridge=hub_bridge,
+            auto_hub_bridge=(hub_bridge is None),
+        )
+        self.ota_manager = ota_manager or OtaReviewManager.from_env(hub_bridge=hub_bridge)
         self.tts_state: str | None = None
 
     def close(self) -> None:
@@ -185,9 +195,14 @@ class HotelDialogueEngine:
         raw_text: str,
         param: Any,
         response: UnifiedResponseAdapter,
+        trigger_type: str = "asr2llm",
     ) -> None:
         if not raw_text or not raw_text.strip():
             logger.info("asr_text_empty agent_id=%s event_id=%s", agent_id, event_id)
+            return
+
+        if trigger_type == "proactive_vision" and self.control_state.proactive_muted:
+            logger.info("proactive_dialogue_muted agent_id=%s event_id=%s", agent_id, event_id)
             return
 
         started_at = time.perf_counter()
@@ -234,6 +249,8 @@ class HotelDialogueEngine:
                 route=current_route,
                 assistant_text=timeout_reply,
                 elapsed_ms=elapsed_ms,
+                wakeup_to_first_audio_ms=elapsed_ms,
+                trigger_type=trigger_type,
             )
             return
 
@@ -285,6 +302,8 @@ class HotelDialogueEngine:
                 route=current_route,
                 assistant_text=skill_result.assistant_text,
                 elapsed_ms=elapsed_ms,
+                wakeup_to_first_audio_ms=elapsed_ms,
+                trigger_type=trigger_type,
             )
             return
 
@@ -349,6 +368,8 @@ class HotelDialogueEngine:
             route=current_route,
             assistant_text=spoken_text,
             elapsed_ms=elapsed_ms,
+            wakeup_to_first_audio_ms=elapsed_ms,
+            trigger_type=trigger_type,
         )
 
 
@@ -443,6 +464,7 @@ class HotelAudio2LlmCallback(Audio2LlmCallback):
                 raw_text=normalized,
                 param=param,
                 response=UnifiedResponseAdapter(response, mode="llm"),
+                trigger_type="audio2llm",
             )
 
     def on_face_info(self, agent_id: str, event_id: str, param: AgentParam) -> None:
@@ -533,14 +555,27 @@ def main() -> None:
     logging.getLogger("linksoul_agentsdk.client").addFilter(_SdkStreamingDeltaLogFilter())
 
     agent_config = load_agent_config("config.json")
-    ota_manager = OtaReviewManager.from_env()
+    hub_bridge = HubBridge.from_env()
+    control_state = DialogueControlState()
+    ota_manager = OtaReviewManager.from_env(hub_bridge=hub_bridge)
     ota_server: OtaScreenServer | None = None
     if os.getenv("OTA_SCREEN_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
+        ota_host = os.getenv("OTA_SCREEN_HOST", "127.0.0.1").strip() or "127.0.0.1"
         ota_port = int(os.getenv("OTA_SCREEN_PORT", "8765"))
-        ota_server = OtaScreenServer(ota_manager, port=ota_port)
+        ota_server = OtaScreenServer(
+            ota_manager,
+            host=ota_host,
+            port=ota_port,
+            control_state=control_state,
+        )
         ota_server.start()
 
-    engine = HotelDialogueEngine("config.json", ota_manager=ota_manager)
+    engine = HotelDialogueEngine(
+        "config.json",
+        ota_manager=ota_manager,
+        hub_bridge=hub_bridge,
+        control_state=control_state,
+    )
     asr = SenseVoiceAsr(num_threads=4)
 
     sdk = AgentSdk.create(
@@ -569,7 +604,9 @@ def main() -> None:
         try:
             if ota_server is not None:
                 ota_server.stop()
+            ota_manager.close()
             engine.close()
+            hub_bridge.stop()
         finally:
             sdk.release()
 

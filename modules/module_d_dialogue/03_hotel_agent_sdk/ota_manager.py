@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from hub_bridge import DialogueControlState, HubBridge, build_ota_screen_event
 from metrics_logger import detect_language
 
 logger = logging.getLogger(__name__)
@@ -207,10 +208,12 @@ class OtaReviewManager:
         webhook_url: str = "",
         default_duration_sec: int = 30,
         session_reset_sec: float = 90.0,
+        hub_bridge: HubBridge | None = None,
     ) -> None:
         self.webhook_url = webhook_url.strip()
         self.default_duration_sec = max(5, default_duration_sec)
         self.session_reset_sec = session_reset_sec
+        self._hub_bridge = hub_bridge
         self._lock = threading.Lock()
         self._sessions: dict[str, _SessionState] = {}
         self._state = OtaScreenPayload()
@@ -218,13 +221,24 @@ class OtaReviewManager:
         self._auto_idle_timer: threading.Timer | None = None
 
     @classmethod
-    def from_env(cls) -> "OtaReviewManager":
+    def from_env(cls, *, hub_bridge: HubBridge | None = None) -> "OtaReviewManager":
         webhook = os.getenv("OTA_SCREEN_WEBHOOK_URL", "").strip()
         try:
             duration = int(os.getenv("OTA_DISPLAY_DURATION_SEC", "30"))
         except ValueError:
             duration = 30
-        return cls(webhook_url=webhook, default_duration_sec=duration)
+        return cls(
+            webhook_url=webhook,
+            default_duration_sec=duration,
+            hub_bridge=hub_bridge,
+        )
+
+    def close(self) -> None:
+        """Cancel any pending auto-idle timer."""
+        with self._lock:
+            if self._auto_idle_timer is not None:
+                self._auto_idle_timer.cancel()
+                self._auto_idle_timer = None
 
     def note_user_turn(self, session_id: str) -> int:
         now = time.monotonic()
@@ -355,12 +369,15 @@ class OtaReviewManager:
         )
         self._broadcast(snapshot)
         if self.webhook_url:
-            threading.Thread(
-                target=self._post_webhook,
-                args=(snapshot,),
-                name="ota-webhook-push",
-                daemon=True,
-            ).start()
+            if self._hub_bridge is not None and self._hub_bridge.ota_webhook_url == self.webhook_url:
+                self._hub_bridge.push_ota_screen(self._build_webhook_event(snapshot))
+            else:
+                threading.Thread(
+                    target=self._post_webhook,
+                    args=(snapshot,),
+                    name="ota-webhook-push",
+                    daemon=True,
+                ).start()
         return snapshot
 
     def dismiss_screen(self) -> dict[str, Any]:
@@ -414,16 +431,21 @@ class OtaReviewManager:
                 except queue.Empty:
                     pass
 
+    @staticmethod
+    def _build_webhook_event(snapshot: dict[str, Any]) -> dict[str, Any]:
+        # Strictly aligned with contracts/events.schema.json (ui_screen_action) for Hub + Module C
+        return build_ota_screen_event(
+            action=str(snapshot.get("action") or "SHOW_OTA_QR"),
+            lang=str(snapshot.get("lang") or "zh"),
+            duration_sec=int(snapshot.get("duration_sec") or 30),
+            trigger_source=str(snapshot.get("trigger_source") or "manual_demo"),
+            session_id=snapshot.get("session_id") or None,
+            spoken_text=str(snapshot.get("spoken_text") or ""),
+            timestamp=str(snapshot.get("triggered_at") or "") or None,
+        )
+
     def _post_webhook(self, snapshot: dict[str, Any]) -> None:
-        # 严格对齐 intent_and_api_contract.md 4.2 协议发给 C 模块大屏
-        body = {
-            "event": "ui_screen_action",
-            "action": snapshot["action"],
-            "lang": snapshot["lang"],
-            "duration_sec": snapshot["duration_sec"],
-            "trigger_source": snapshot["trigger_source"],
-            "timestamp": snapshot["triggered_at"],
-        }
+        body = self._build_webhook_event(snapshot)
         req = urllib.request.Request(
             self.webhook_url,
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -444,15 +466,24 @@ class OtaReviewManager:
 class OtaScreenServer:
     """Zero-dependency HTTP + SSE server for the lobby OTA incentive display & C/A hooks."""
 
-    def __init__(self, manager: OtaReviewManager, *, host: str = "0.0.0.0", port: int = 8765) -> None:
+    def __init__(
+        self,
+        manager: OtaReviewManager,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        control_state: DialogueControlState | None = None,
+    ) -> None:
         self.manager = manager
         self.host = host
         self.port = port
+        self.control_state = control_state or DialogueControlState()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
         manager = self.manager
+        control_state = self.control_state
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -490,6 +521,23 @@ class OtaScreenServer:
                     self.send_header("Content-Length", str(len(raw)))
                     self.end_headers()
                     self.wfile.write(raw)
+                    return
+
+                if path == "/api/health":
+                    snap = manager.get_snapshot()
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ok",
+                            "proactive_muted": control_state.proactive_muted,
+                            "ota_total_triggers": snap["total_triggers"],
+                            "last_checkin_event": control_state.get_last_checkin_event(),
+                        },
+                    )
+                    return
+
+                if path == "/api/control/proactive-mute":
+                    self._send_json(200, control_state.get_proactive_mute())
                     return
 
                 if path == "/api/ota/state":
@@ -579,9 +627,48 @@ class OtaScreenServer:
                     self._send_json(200, {"ok": True, "state": snap})
                     return
 
+                if path == "/api/control/proactive-mute":
+                    raw_muted = body.get("muted", body.get("paused", False))
+                    muted = (
+                        raw_muted
+                        if isinstance(raw_muted, bool)
+                        else str(raw_muted).strip().lower() in ("1", "true", "yes", "on")
+                    )
+                    state = control_state.set_proactive_mute(
+                        muted,
+                        reason=str(body.get("reason") or ""),
+                        program_id=body.get("program_id"),
+                    )
+                    self._send_json(200, {"ok": True, **state})
+                    return
+
+                if path == "/api/event/checkin_fsm":
+                    fsm_state = str(body.get("state") or "").strip()
+                    try:
+                        record = control_state.handle_checkin_fsm(
+                            fsm_state,
+                            session_id=str(body.get("session_id") or "external"),
+                            lang=str(body.get("lang") or "zh"),
+                            retry_count=int(body.get("retry_count") or 0),
+                            detail=body.get("detail"),
+                        )
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                    if record["ota_triggered"]:
+                        manager.trigger_screen(
+                            lang=record["lang"],
+                            trigger_source="checkin_done",
+                            session_id=record["session_id"],
+                            spoken_text=record["speech_text"],
+                        )
+                    self._send_json(200, {"ok": True, **record})
+                    return
+
                 self._send_json(404, {"error": "not found"})
 
         self._httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
+        self.port = self._httpd.server_port
         self._httpd.daemon_threads = True
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,

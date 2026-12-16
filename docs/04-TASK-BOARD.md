@@ -16,7 +16,7 @@
 ---
 
 ## M1：Hub 核心底座 + Mock A 仿真器
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **目标**：搭建统一 FastAPI + SQLite 骨架，实现事件总线、任务互斥锁、B PMS 零入侵轮询桥接器、A 出站 WSS 网关及可交互 Mock A 客户端。
 - **允许范围**：`hub/`、`modules/module_a_nav/mock_robot.py`、`modules/module_c_dashboard/backend/main.py`（最小装配入口）、`tests/`。
 - **交付物**：
@@ -27,7 +27,7 @@
 ---
 
 ## M2：D 模块轻量契约对齐
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **目标**：在不破坏原有 LinkSoul 回调与知识库的前提下，完成 D 与 Hub 的 4 项契约对齐。
 - **允许范围**：`modules/module_d_dialogue/03_hotel_agent_sdk/`（`metrics_logger.py`, `ota_manager.py`, `main.py`, `.env.example`, 新增轻量 `hub_bridge.py` 与离线单测）。
 - **验收标准**：
@@ -37,7 +37,7 @@
 ---
 
 ## M3：C 模块后端 + 挑战 2/3 中枢编排 + P2 节目引擎
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **目标**：补全店长看板聚合 API（含 B 房态/缺货预警 + D 多语/OTA）、人工接手告警、楼层白名单管理与同步、挑战 2 自助入住状态机、P2 节目单 CRUD/定时调度与时间轴执行引擎。
 - **允许范围**：`hub/checkin_fsm.py`, `hub/whitelist_sync.py`, `modules/module_c_dashboard/backend/`、`tests/`。
 - **验收标准**：

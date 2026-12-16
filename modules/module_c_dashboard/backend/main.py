@@ -1,0 +1,165 @@
+"""Unified FastAPI application entrypoint mounting Hub + Module C."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, WebSocket
+from fastapi.middleware.cors import CORSMiddleware
+
+from hub.a_ws_gateway import RobotWSGateway
+from hub.b_pms_bridge import BPmsBridge
+from hub.checkin_fsm import CheckinFsmManager
+from hub.config import HubConfig, now_iso
+from hub.d_dialogue_client import DDialogueClient
+from hub.db import HubDatabase
+from hub.event_bus import EventBus
+from hub.mutex_lock import RobotMutexLock
+from hub.program_runner import ProgramRunner
+from hub.whitelist_sync import WhitelistSyncManager
+from modules.module_a_nav.mock_robot import MockRobotClient
+
+from .routes import router as module_c_router
+
+
+def create_app(
+    config: HubConfig | None = None,
+    *,
+    start_background_tasks: bool = True,
+    pms_http_client: httpx.AsyncClient | None = None,
+    dialogue_http_client: httpx.AsyncClient | None = None,
+    scheduler_poll_sec: float = 1.0,
+) -> FastAPI:
+    """Assemble the single-process FastAPI app combining Hub and Module C."""
+    cfg = config or HubConfig.from_env()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        db = HubDatabase(cfg.hub_db_path)
+        db.initialize(default_guest_floors=cfg.default_floor_whitelist)
+
+        event_bus = EventBus(db=db)
+        mutex_lock = RobotMutexLock()
+        robot_gateway = RobotWSGateway(cfg, event_bus, mutex_lock, db=db)
+        pms_bridge = BPmsBridge(cfg, event_bus, mutex_lock, http_client=pms_http_client)
+        dialogue_client = DDialogueClient(cfg, http_client=dialogue_http_client)
+        checkin_fsm = CheckinFsmManager(
+            cfg,
+            db,
+            event_bus,
+            mutex_lock,
+            robot_gateway,
+            dialogue_client,
+        )
+        whitelist_sync = WhitelistSyncManager(db, event_bus, robot_gateway)
+        program_runner = ProgramRunner(
+            cfg,
+            db,
+            event_bus,
+            mutex_lock,
+            robot_gateway,
+            dialogue_client,
+            scheduler_poll_sec=scheduler_poll_sec,
+        )
+
+        app.state.config = cfg
+        app.state.db = db
+        app.state.event_bus = event_bus
+        app.state.mutex_lock = mutex_lock
+        app.state.robot_gateway = robot_gateway
+        app.state.pms_bridge = pms_bridge
+        app.state.dialogue_client = dialogue_client
+        app.state.checkin_fsm = checkin_fsm
+        app.state.whitelist_sync = whitelist_sync
+        app.state.program_runner = program_runner
+        app.state.mock_robot = None
+        app.state.screen_state = {
+            "action": "IDLE",
+            "lang": "zh",
+            "duration_sec": 1,
+            "title": "嘉兴南湖雷迪森酒店",
+            "subtitle": "智能迎宾助手为您服务",
+            "countdown_sec": None,
+            "timestamp": now_iso(),
+        }
+
+        def _on_dialogue_metric(evt: dict[str, Any]) -> None:
+            db.insert_dialogue_metric(evt)
+
+        def _on_screen_action(evt: dict[str, Any]) -> None:
+            payload = dict(evt.get("payload") or {})
+            payload["timestamp"] = evt.get("timestamp") or now_iso()
+            payload["event_id"] = evt.get("event_id")
+            app.state.screen_state = payload
+
+        event_bus.register_handler("dialogue_turn_metrics", _on_dialogue_metric)
+        event_bus.register_handler("ui_screen_action", _on_screen_action)
+
+        mock_robot: MockRobotClient | None = None
+
+        if start_background_tasks:
+            await robot_gateway.start()
+            await pms_bridge.start()
+            await program_runner.start_scheduler()
+            if cfg.mock_robot_enabled:
+                connect_host = "127.0.0.1" if cfg.hub_host == "0.0.0.0" else cfg.hub_host
+                mock_robot = MockRobotClient(
+                    ws_url=f"ws://{connect_host}:{cfg.hub_port}/ws/robot",
+                    device_id=cfg.robot_device_id,
+                    token=cfg.robot_device_token,
+                    heartbeat_interval_sec=cfg.robot_heartbeat_interval_sec,
+                    heartbeat_timeout_sec=cfg.robot_heartbeat_timeout_sec,
+                )
+                app.state.mock_robot = mock_robot
+                await mock_robot.start()
+
+        try:
+            yield
+        finally:
+            if mock_robot is not None:
+                await mock_robot.stop()
+            await program_runner.stop_scheduler()
+            await pms_bridge.stop()
+            await robot_gateway.stop()
+            await dialogue_client.close()
+            db.close()
+
+    app = FastAPI(
+        title="Hotel Competition Hub + Module C",
+        version="0.3.0",
+        lifespan=lifespan,
+    )
+
+    allow_origins = ["*"] if cfg.deploy_mode == "lan_fallback" else list(cfg.hub_cors_origins)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=allow_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        db_ok = app.state.db.check_health()
+        return {
+            "status": "ok" if db_ok else "degraded",
+            "deploy_mode": cfg.deploy_mode,
+            "timestamp": now_iso(),
+            "db_ok": db_ok,
+            "robot": app.state.robot_gateway.snapshot(),
+            "mutex": app.state.mutex_lock.snapshot(),
+            "pms": app.state.pms_bridge.snapshot(),
+        }
+
+    @app.websocket("/ws/robot")
+    async def robot_ws(websocket: WebSocket) -> None:
+        await app.state.robot_gateway.handle_websocket(websocket)
+
+    app.include_router(module_c_router)
+    return app
+
+
+app = create_app()
