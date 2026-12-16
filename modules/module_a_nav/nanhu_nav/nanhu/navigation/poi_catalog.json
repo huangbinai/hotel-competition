@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "嘉兴南湖雷迪森酒店统一 POI 点位注册表",
+  "version": "1.0.0",
+  "description": "A(SLAM标定与goto)、C(看板统计)、D(语义意图识别)三端唯一事实来源。共11个标准点位。",
+  "pois": [
+    {
+      "poi_id": "welcome_origin",
+      "name_zh": "迎宾原点",
+      "name_en": "Welcome Origin",
+      "floor": "1F",
+      "category": "origin",
+      "is_origin": true,
+      "next_workflow": null,
+      "voice_triggers": ["迎宾原点", "回原点", "归位", "原点", "welcome origin", "home"]
+    },
+    {
+      "poi_id": "front_desk",
+      "name_zh": "前台",
+      "name_en": "Front Desk",
+      "floor": "1F",
+      "category": "service",
+      "is_origin": false,
+      "next_workflow": null,
+      "voice_triggers": ["前台", "总台", "办入住", "开发票", "退房", "人工办理", "front desk", "フロント", "프런트"]
+    },
+    {
+      "poi_id": "self_checkin",
+      "name_zh": "自助入住机",
+      "name_en": "Self Check-in Kiosk",
+      "floor": "1F",
+      "category": "service",
+      "is_origin": false,
+      "next_workflow": "checkin_fsm",
+      "voice_triggers": ["自助入住机", "自助入住", "自助机", "刷身份证机", "房卡机", "self-check-in", "kiosk", "セルフチェックイン", "셀프 체크인"]
+    },
+    {
+      "poi_id": "elevator",
+      "name_zh": "电梯口",
+      "name_en": "Elevator Lobby",
+      "floor": "1F",
+      "category": "transit",
+      "is_origin": false,
+      "next_workflow": "elevator_escort",
+      "voice_triggers": ["电梯口", "电梯", "上楼", "去客房", "乘梯", "elevator", "エレベーター", "엘리베이터"]
+    },
+    {
+      "poi_id": "restroom",
+      "name_zh": "洗手间",
+      "name_en": "Restroom",
+      "floor": "1F",
+      "category": "facility",
+      "is_origin": false,
+      "next_workflow": null,
+      "voice_triggers": ["洗手间", "卫生间", "厕所", "WC", "restroom", "toilet", "お手洗い", "トイレ", "화장실"]
+    },
+    {
+      "poi_id": "luggage",
+      "name_zh": "行李寄存处",
+      "name_en": "Luggage Storage",
+      "floor": "1F",
+      "category": "service",
+      "is_origin": false,
+      "next_workflow": null,
+      "voice_triggers": ["行李寄存", "存包", "放行李", "寄行李", "luggage", "荷物預かり", "수하물"]
+    },
+    {
+      "poi_id": "lobby_bar",
+      "name_zh": "曜大堂吧",
+      "name_en": "Yao Lobby Lounge",
+      "floor": "1F",
+      "category": "dining",
+      "is_origin": false,
+      "next_workflow": null,
+      "voice_triggers": ["曜大堂吧", "大堂吧", "喝咖啡", "下午茶", "lobby lounge", "lobby bar", "ロビーラウンジ", "로비 라운지"]
+    },
+    {
+      "poi_id": "restaurant",
+      "name_zh": "全日餐厅",
+      "name_en": "All-Day Dining Restaurant",
+      "floor": "1F",
+      "category": "dining",
+      "is_origin": false,
+      "next_workflow": null,
+      "voice_triggers": ["餐厅", "全日餐厅", "吃早餐", "自助餐", "早餐厅", "晚餐厅", "restaurant", "breakfast", "レストラン", "레스토랑"]
+    },
+    {
+      "poi_id": "ballroom",
+      "name_zh": "四季国际宴会厅",
+      "name_en": "Four Seasons Ballroom",
+      "floor": "1F",
+      "category": "event",
+      "is_origin": false,
+      "next_workflow": null,
+      "voice_triggers": ["四季国际宴会厅", "四季厅", "宴会厅", "年代厅", "婚宴", "草坪", "ballroom", "banquet"]
+    },
+    {
+      "poi_id": "meeting_stairs",
+      "name_zh": "二楼会议区指引口",
+      "name_en": "2F Meeting Area Entrance",
+      "floor": "1F",
+      "category": "event",
+      "is_origin": false,
+      "next_workflow": null,
+      "voice_triggers": ["二楼会议区", "2楼会议室", "会议室", "中兴厅", "科创厅", "集贤厅", "科圣厅", "智慧厅", "菱舟厅", "meeting room"]
+    },
+    {
+      "poi_id": "charging_station",
+      "name_zh": "机器人充电桩",
+      "name_en": "Robot Charging Dock",
+      "floor": "1F",
+      "category": "ops",
+      "is_origin": false,
+      "next_workflow": "auto_recharge",
+      "voice_triggers": ["充电桩", "回充点", "充电位", "charging dock", "charging station"]
+    }
+  ]
+}

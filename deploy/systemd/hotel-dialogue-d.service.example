@@ -3,13 +3,15 @@
 [Unit]
 Description=Hotel Competition Module D (LinkSoul AgentSDK & Multilingual ASR)
 After=network-online.target hotel-hub-c.service
-Wants=network-online.target
+Wants=network-online.target hotel-hub-c.service
 
 [Service]
 Type=simple
 User=hotel
 WorkingDirectory=/opt/hotel-competition/modules/module_d_dialogue/03_hotel_agent_sdk
-ExecStart=/opt/hotel-competition/modules/module_d_dialogue/03_hotel_agent_sdk/.venv/bin/python main.py
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/opt/hotel-competition/modules/module_d_dialogue/03_hotel_agent_sdk/.env
+ExecStart=/opt/hotel-competition/modules/module_d_dialogue/03_hotel_agent_sdk/.venv/bin/python -u main.py
 Restart=always
 RestartSec=5
 

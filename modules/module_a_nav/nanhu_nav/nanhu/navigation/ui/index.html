@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>导航控制台 · 南湖礼宾</title>
+  <link rel="icon" href="/studio/mark.svg">
+  <link rel="stylesheet" href="/studio/style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><img src="/studio/mark.svg" alt=""><b>南湖礼宾</b><span>导航控制台</span></div>
+  <nav><button class="active" data-action="editor" data-icon="route">路线编排</button>
+    <button data-action="poi" data-icon="pin">标准点位</button>
+    <button data-action="energy" data-icon="bolt">能源管理</button>
+    <button data-action="log" data-icon="history">运行记录</button></nav>
+  <div class="health"><button class="mode" data-action="simulation"><i></i>模拟模式</button>
+    <button data-action="energy" id="battery" data-icon="battery">待读取</button>
+    <button data-action="simulation" id="safety" data-icon="shield">状态未知</button></div>
+</header>
+<div class="bar">
+  <button class="map-name" data-action="maps" data-icon="map"><b id="mapName">读取地图中</b><span data-icon="down"></span></button>
+  <span class="divider"></span>
+  <button class="route-name" data-action="routes"><span id="routeName"></span><span data-icon="down"></span></button>
+  <span id="saved"></span>
+  <div class="tools">
+    <button class="btn" data-action="more" aria-label="导入导出" data-icon="more"></button>
+    <button class="btn" data-action="preview" data-icon="route">预览路线</button>
+    <button class="btn" data-action="save" data-icon="save">保存草稿</button>
+    <button class="btn solid" data-action="publish" data-icon="send">发布至模拟端</button>
+  </div>
+</div>
+<main>
+  <aside class="left">
+    <div class="tabs"><button data-action="steps" class="active">行走路线</button><button data-action="library">点位库</button></div>
+    <div id="listTitle"></div><div id="list"></div>
+    <div id="leftBase"></div>
+  </aside>
+  <section id="stage">
+    <div class="mapTools float">
+      <button data-action="browse" class="active" data-icon="pan">浏览</button>
+      <button data-action="pin" data-icon="pin">地图标点</button>
+      <button data-action="record" data-icon="locate">录制当前位置</button>
+    </div>
+    <button class="float expand" data-action="expand" data-icon="expand" aria-label="展开地图" title="展开地图"></button>
+    <div id="viewport" aria-label="导航地图">
+      <div id="world">
+        <img alt="南湖酒店大堂示例底图" src="/studio/lobby.svg" id="lobby" draggable="false">
+        <canvas id="raster" hidden></canvas>
+        <svg id="lines" xmlns="http://www.w3.org/2000/svg"></svg>
+        <div id="marks"></div>
+        <div id="robot" title="机器人模拟位置"><div></div><svg width="26" height="26" viewBox="0 0 28 28"><path fill="currentColor" d="M14 2 25 25 14 20 3 25Z"/></svg></div>
+      </div>
+    </div>
+    <div id="hint" hidden></div>
+    <div class="zoom float">
+      <button data-action="plus" aria-label="放大" data-icon="plus"></button>
+      <button data-action="fit" aria-label="适应地图" data-icon="fit"></button>
+      <button data-action="minus" aria-label="缩小" data-icon="minus"></button>
+    </div>
+    <div class="legend"><span><i></i>路线点</span><span><i></i>其他点位</span><span><i></i>机器人</span></div>
+    <div class="mapInfo"><span id="scale"></span><span id="mapSource"></span></div>
+    <div id="message" hidden></div>
+  </section>
+  <aside class="right"><div id="inspector"></div></aside>
+</main>
+<footer>
+  <div class="state"><span id="signal" data-icon="robot"></span><div><strong id="phase">正在连接</strong><small id="statusText"></small></div></div>
+  <div class="commands">
+    <button class="btn" data-action="once" data-icon="flag">单点试跑</button>
+    <button class="btn solid" data-action="play" id="play"></button>
+    <button class="btn" data-action="cancel" data-icon="stop" disabled>取消</button>
+    <button class="btn" data-action="home" data-icon="home">返回原点</button>
+  </div>
+  <button class="test" data-action="simulation" data-icon="sliders">模拟调试</button>
+</footer>
+<dialog id="modal"><div class="dialogHead"><h2></h2><button data-action="close" data-icon="x" aria-label="关闭"></button></div><div id="contents"></div></dialog>
+<div id="toast" hidden role="status"></div>
+<input type="file" hidden accept=".json,application/json" id="file">
+<script type="module" src="/studio/main.js"></script>
+</body>
+</html>

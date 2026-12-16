@@ -1,0 +1,1257 @@
+<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>南湖导航控制台 | A3 Ultra 新机部署手册</title><style>
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{background:#edf2f5;color:#1b3047;font-family:"Microsoft YaHei",sans-serif;margin:0;line-height:1.76;font-size:15px}
+p{margin:10px 0} ul,ol{margin:9px 0;padding-left:1.48em}li{margin:5px 0}
+nav{position:fixed;left:0;top:0;width:265px;padding:32px 16px;height:100vh;overflow:auto;background:#102c40;color:white}
+nav a{display:block;padding:5px 10px;text-decoration:none;color:#d2ebee;font-size:13px}
+nav a:hover,nav a:focus{color:white;background:#194458}
+nav b{display:block;padding-left:8px;font-size:17px;margin-bottom:8px;letter-spacing:1px}
+nav small{display:block;margin:22px 10px 8px;color:#86d4ca;letter-spacing:2px;font-size:11px}
+main{max-width:998px;margin:32px auto;padding:0 28px}
+@media screen and (min-width:1051px){body{padding-left:265px}}
+@media screen and (max-width:1050px){nav{position:relative;width:auto;height:auto;padding:22px}nav a{display:inline-block}main{padding:0 12px}}
+section,article{background:white;border-radius:10px;margin:20px auto;padding:40px;box-shadow:0 4px 22px #1f344412;overflow-wrap:anywhere}
+a{color:#046e75} h1,h2,h3{color:#102d40;line-height:1.34;margin:22px 0 12px}h1{font-size:27px}h2{font-size:24px}h3{font-size:18px;color:#006e70}
+header{display:flex;align-items:center;justify-content:space-between;padding:0 0 12px;border-bottom:1px solid #b1c8cd;color:#416178;letter-spacing:1px;font-size:12px}
+header b{color:#006d70;letter-spacing:1.4px}header b:before{content:"";display:inline-block;width:.7em;height:.7em;background:#098a82;margin-right:8px}
+h2 span{color:#05857d;margin-right:14px;font-size:.87em;font-family:Consolas,monospace}
+strong{color:#0a5356}p:has(>strong:first-child){border-left:3px solid #158b82;background:#edf8f5;padding:8px 12px}
+table{border-spacing:0;border-collapse:collapse;width:100%;font-size:14px;margin:14px 0}
+th,td{padding:9px 12px;text-align:left;border-bottom:1px solid #dce8eb;vertical-align:top}
+th{background:#163a50;color:white;font-weight:600}
+tbody tr:nth-child(even){background:#f2f7f9}td:first-child{color:#16465a;font-weight:600;min-width:9em}
+code,pre{font-family:Consolas,"Microsoft YaHei",monospace;font-variant-ligatures:none}
+code{font-size:.94em;color:#0a5865}
+pre{background:#f1f5f9;border-left:3px solid #799bb1;padding:11px 14px;line-height:1.47;white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0}
+pre code{font-size:13px;color:#18344c}
+footer{display:none}
+@media screen and (max-width:640px){section,article{padding:18px}header{letter-spacing:0;font-size:10px}th,td{padding:5px;font-size:12px}td:first-child{min-width:5em}pre{padding:8px}pre code{font-size:12px}}
+@page{size:A4;margin:0}
+@media print{
+body{background:white;font-size:10.6pt;line-height:1.6;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+nav,article,aside{display:none}main{padding:0;margin:0;max-width:none}
+section{position:relative;break-after:page;box-shadow:none;padding:12mm 15mm 0;margin:0;width:210mm;height:296.6mm;border-radius:0}
+section:last-of-type{break-after:auto}header{font-size:8.5pt;padding-bottom:8px}
+footer{display:flex;justify-content:space-between;border-top:1px solid #bfd4d9;padding-top:7px;position:absolute;bottom:9mm;left:15mm;right:15mm;color:#4b697b;font-size:8pt;letter-spacing:1px}
+h2{font-size:19pt;margin:16px 0 12px} h3{font-size:12.3pt;margin:15px 0 6px}
+p{margin:8px 0}ul,ol{margin:7px 0}li{margin:5px 0}
+pre{font-size:9.6pt;margin:8px 0;padding:8px 11px;line-height:1.36}
+pre code{font-size:9.35pt}
+table{font-size:9.65pt;margin:11px 0}th,td{padding:6px 8px}
+section.tight{font-size:10.05pt;line-height:1.51}
+.tight pre{line-height:1.28;margin:6px 0;padding:7px 10px}.tight p{margin:6px 0}.tight h3{margin:12px 0 5px}
+.tight th,.tight td{padding:5px 8px}.tight pre code{font-size:9.05pt}
+}
+</style><body><nav><b>南湖导航 · A3 Ultra</b><small>新机部署手册 / da2df29</small><a href="#ref0">01　先选部署范围</a><a href="#page02">02　准备 Windows 控制电脑</a><a href="#page03">03　核实机型与传递文件</a><a href="#page04">04　启动 HDU 只读采集</a><a href="#page05">05　连接地图服务与电脑页面</a><a href="#page06">06　验收地图、定位和点位</a><a href="#page07">07　完整遥测与现场候选单</a><a href="#page08">08　独立监督与有人试行</a><a href="#page09">09　关停、迁移与故障恢复</a><a href="#page10">10　文件核对与交接记录</a><small>附录 / 专题文档</small><a href="#ref1">导航控制台</a><a href="#ref2">真机导航部署</a><a href="#ref3">导航地图与重定位</a><a href="#ref4">导航现场操作卡</a><a href="#ref5">导航试行</a><a href="#ref6">导航Hub接入</a><a href="#ref7">真机首检</a><a href="#ref8">本体遥测</a><a href="#ref9">只读核验</a><a href="#ref10">建图与重定位</a><a href="#ref11">导航控制接口</a></nav><main><section class="normal" id="ref0"><header><b>南湖导航控制台　/　新机部署手册</b><span>A3 ULTRA　·　V3.3.x</span></header><div><h2><span>01</span>先选部署范围</h2><p>适用智元远征 A3 Ultra 开发版、整机软件 3.3.x、Linux ARM64 HDU 和 Windows 控制电脑。本文对应导航程序 <code>da2df29</code>。新机需逐项重新验收，旧机地图、坐标系、密钥、存档和试行许可都不沿用。</p>
+<p><strong>第一次交付建议停在第 06 节。</strong> 现场只读核对地图、定位和三种点位，保存后重开。切图及重定位会改变机端状态，需另外批准。电脑页面不能启动真实行走。</p>
+<table>
+<thead>
+<tr>
+<th>现场目标</th>
+<th>阅读顺序</th>
+<th>所需程序</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>只换电脑或先离线演示</td>
+<td>02，已有服务再看 03、05</td>
+<td>Windows 导航程序</td>
+</tr>
+<tr>
+<td>新机只读图、手动标点</td>
+<td>02 → 03 → 04 的 B → 05</td>
+<td>只读包，电脑 8734</td>
+</tr>
+<tr>
+<td>实时定位、地图列表和核对</td>
+<td>02 → 03 → 04 的 A → 05 → 06</td>
+<td>只读包和地图包，电脑 8737</td>
+</tr>
+<tr>
+<td>获准切图或重新定位</td>
+<td>完成上一行后读 06 的写入步骤</td>
+<td>另开地图写入权限</td>
+</tr>
+<tr>
+<td>现场候选单及有人试行</td>
+<td>07 → 08 → 09</td>
+<td>完整遥测、独立监督源、试行包</td>
+</tr>
+<tr>
+<td>交接、重开、恢复故障</td>
+<td>09 → 10</td>
+<td>保留本机草稿与原始记录</td>
+</tr>
+</tbody>
+</table>
+<h3>收件后先看目录</h3>
+<ul>
+<li><strong>文档包</strong>含本手册、可离线搜索及复制命令的网页、专题原文和空白验收单。只有文档时，请取得同版部署包再安装。</li>
+<li><strong>部署包</strong>另含根目录的 <code>requirements.txt</code>、<code>nanhu/</code>、Windows 入口和 <code>hdu/</code>。只向 HDU 传对应子目录，保留其中的 <code>SHA256SUMS</code>。无需 Git、Node 或整套酒店项目。</li>
+<li>未提供厂商 SDK、Python 安装程序、Windows 依赖离线轮子、监督驱动或设备凭据。需由现场提供匹配环境。图纸、订单和密钥仅在授权范围内传递。</li>
+</ul>
+<h3>分工与停线规则</h3>
+<p>电脑操作员管理页面与本地草稿，机端操作员维护已核实的 HDU 终端，现场监护人持有厂商接管手段。按窗口逐段执行，任何命令报错、身份不符、原任务未结或读数未知，停在当前步骤核实。不得部署到 MDU，不改系统服务、系统 Python、开机启动项或网络策略。</p>
+</div><footer><span>WINDOWS　+　HDU　 /　程序　da2df29</span><b>01　/　10</b></footer></section><section class="normal" id="page02"><header><b>南湖导航控制台　/　新机部署手册</b><span>A3 ULTRA　·　V3.3.x</span></header><div><h2><span>02</span>准备 Windows 控制电脑</h2><p>在可写、受控的新目录完整解压部署包。不要直接从压缩软件运行。用 PowerShell 打开<strong>含 requirements.txt 的目录</strong>，后面每个 Windows 窗口都从这里开始。路径尽量短。正文命令使用原生命令，项目附录里的 <code>rtk proxy</code> 是开发机前缀，新电脑无需安装 RTK。</p>
+<h3>核对交付内容</h3>
+<p>通过可信渠道确认压缩包来源和摘要。解压后逐项检查清单，任一文件缺失或哈希不符时停止。若只有文档包，不执行安装命令。</p>
+<pre><code class="language-powershell">$sha = [Security.Cryptography.SHA256]::Create()
+Get-Content .\SHA256SUMS -Encoding UTF8 -ErrorAction Stop | ForEach-Object {
+    $hash, $file = $_ -split '  ', 2
+    $path = (Resolve-Path -LiteralPath $file -ErrorAction Stop).Path
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+    if ($actual -ne $hash) { throw &quot;Mismatch: $file&quot; }
+}
+$sha.Dispose()
+</code></pre>
+<h3>创建独立环境</h3>
+<p>建议使用 64 位 Python 3.12，最低 3.10。以下以已安装 Python 启动器为例。没有 <code>py</code> 时用经核实的解释器路径替代 <code>py -3.12</code>。只在 Windows 安装依赖。</p>
+<pre><code class="language-powershell">py -3.12 --version
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -X utf8 -B -m nanhu.navigation --open
+</code></pre>
+<p>浏览器打开 <code>http://127.0.0.1:8732/</code>，选择示例点、保存草稿、刷新并核对。看到模拟页面只证明本机启动。完成后在启动窗口按 Ctrl+C。程序依赖为 FastAPI 0.121.3、Uvicorn 0.38.0、websockets 15.0.1，其他依赖由 pip 解析。</p>
+<h3>电脑不能联网时</h3>
+<p>在获准联网且 Windows 架构与 Python 小版本相同的准备机运行第一行，将生成的 wheels 目录安全转交。离线电脑完成上面的 venv 步骤后，用第二行替代联网安装，再执行 pip check 和启动命令。</p>
+<pre><code class="language-powershell">py -3.12 -m pip download --only-binary=:all: -d wheels -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install --no-index --find-links wheels -r requirements.txt
+</code></pre>
+</div><footer><span>WINDOWS　+　HDU　 /　程序　da2df29</span><b>02　/　10</b></footer></section><section class="normal" id="page03"><header><b>南湖导航控制台　/　新机部署手册</b><span>A3 ULTRA　·　V3.3.x</span></header><div><h2><span>03</span>核实机型与传递文件</h2><p>由现场人员核对开发版身份、整机软件数字版本、HDU 账户与授权主目录。用遥控器完成建图、保存、选择工作图与首次重定位。确认本体静止、无其他控制任务。首次操作无需解除急停或切运控模式。</p>
+<h3>连接前确认</h3>
+<ul>
+<li>Windows 安装 OpenSSH 客户端。由现场方独立提供 HDU 地址、账户和主机密钥指纹。首次连接逐字核对指纹，异常或变化时停止。密码只在受控认证提示中输入。</li>
+<li>下文使用已核实并记入 known_hosts 的主机。只映射回环地址。不得把端口开放给局域网。核实机内接口与此版本一致，禁止照搬旧机的外部地址。</li>
+<li>仅换电脑时，如果同版机端服务已核实在线，不上传、不重复启动。直接按第 05 节建立转发并检查当前模式。没有相应服务时再走下面的流程。</li>
+</ul>
+<h3>Windows 文件传递窗口</h3>
+<p>下例使用现场已允许的 HDU 主目录。每台机器每次安装用新的目录名。记录 <code>$slot</code> 的值，供之后各 Bash 窗口使用。目录创建失败就停，不覆盖旧版。仅标点时省略最后一行。</p>
+<pre><code class="language-powershell">$Hdu = Read-Host 'HDU user@host'
+$slot = 'nanhu-nav-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+$slot
+ssh -o StrictHostKeyChecking=yes $Hdu &quot;mkdir -m 700 -- $slot&quot;
+scp -o StrictHostKeyChecking=yes -r .\hdu\readonly &quot;${Hdu}:$slot/&quot;
+scp -o StrictHostKeyChecking=yes -r .\hdu\mapdesk &quot;${Hdu}:$slot/&quot;
+</code></pre>
+<p>在同一 PowerShell 窗口用下行登录，作为 <strong>HDU 窗口 A</strong>。新开的 PowerShell 需重新设置 <code>$Hdu</code>。若将来需试行，使用第 08 节的独立传递流程。</p>
+<pre><code class="language-powershell">ssh -o StrictHostKeyChecking=yes $Hdu
+</code></pre>
+<h3>HDU 窗口 A · Bash</h3>
+<p>输入上面打印的目录名，不带路径。确认目录和摘要全部正确。主清单中的文件摘要还可与第 10 节逐项对照。</p>
+<pre><code class="language-bash">read -r -p 'Release directory name &gt; ' SLOT
+cd &quot;$HOME/$SLOT/readonly&quot;
+sha256sum --check --strict SHA256SUMS
+</code></pre>
+</div><footer><span>WINDOWS　+　HDU　 /　程序　da2df29</span><b>03　/　10</b></footer></section><section class="normal" id="page04"><header><b>南湖导航控制台　/　新机部署手册</b><span>A3 ULTRA　·　V3.3.x</span></header><div><h2><span>04</span>启动 HDU 只读采集</h2><p>在窗口 A 选择 <strong>A 或 B</strong>。正式的完整遥测请改走第 07 节。各模式互斥，先确认 18734 未被其他采集、样例或试行进程占用。自检脚本在子进程加载环境，退出后当前终端仍需执行下列环境命令。</p>
+<h3>A　地图和定位，供地图管理使用</h3>
+<p>HDU 需要 ROS 2 Jazzy、rclpy、tf2_ros。核对脚本最后两份报告均为 <code>passed=true</code>、<code>motion_authorized=false</code>。确认新机 TF 变换与现场、同图里程计一致。以下默认 <code>map → base_link</code>。</p>
+<pre><code class="language-bash">bash check.sh --map-tf
+unset PYTHONHOME PYTHONPATH
+source /opt/ros/jazzy/setup.bash
+source /agibot/software/v0/entry/env/env.sh
+export ROS_SUPER_CLIENT=1
+RUN=(/usr/bin/python3 -s -B nanhu-hdu-readonly.pyz)
+MODE=(--map-tf)
+</code></pre>
+<p>若厂家和现场已独立比对并确认新机使用 <code>map → pelvis_link</code>，将最后一行<strong>替换</strong>成 <code>MODE=(--map-tf --tf-frame pelvis_link)</code>。不要根据旧机结果推断。坐标系不明时改用 B。</p>
+<h3>B　只读图，适合缺少 ROS 或只需手动标点</h3>
+<p>只需 HDU 系统 Python 3.10+。此模式没有当前位置，不能切图、核对定位或发起重定位。</p>
+<pre><code class="language-bash">bash check.sh --map-only
+RUN=(/usr/bin/python3 -I -S -B nanhu-hdu-readonly.pyz)
+MODE=(--map-only)
+</code></pre>
+<h3>两种模式共用的采样与观察步骤</h3>
+<p>取得只读许可后填实际整机版本，例如格式为 3.3.数字，不加 v。先探测，等待约 22 秒。</p>
+<pre><code class="language-bash">read -r -p 'Verified software version &gt; ' VER
+ARGS=(&quot;${MODE[@]}&quot; --verified-hdu-devkit --software &quot;$VER&quot;)
+&quot;${RUN[@]}&quot; probe &quot;${ARGS[@]}&quot;
+</code></pre>
+<p>确认<strong>最后一行</strong>模式匹配、<code>samples=20</code>、<code>valid=20</code>、<code>passed=true</code>、<code>blockers=[]</code>。A 还要核实 <code>tf_frame</code>。probe 已退出才可运行下一行。看到 <code>HDU READ ONLY 127.0.0.1 18734</code> 后保持窗口打开。</p>
+<pre><code class="language-bash">&quot;${RUN[@]}&quot; observe &quot;${ARGS[@]}&quot;
+</code></pre>
+</div><footer><span>WINDOWS　+　HDU　 /　程序　da2df29</span><b>04　/　10</b></footer></section><section class="normal" id="page05"><header><b>南湖导航控制台　/　新机部署手册</b><span>A3 ULTRA　·　V3.3.x</span></header><div><h2><span>05</span>连接地图服务与电脑页面</h2><h3>HDU 窗口 B · 只在需要地图管理时开启</h3>
+<p>按第 03 节另开 SSH 登录同一台 HDU。窗口 A 必须保持 <code>observe --map-tf</code>，不能用样例、完整遥测或 map-only 替代。B 还需要 nav_msgs 和坐标系为 map 的 <code>/slam/localization/odometry</code>。先只开读取权限。</p>
+<pre><code class="language-bash">read -r -p 'Release directory name &gt; ' SLOT
+cd &quot;$HOME/$SLOT/mapdesk&quot;
+sha256sum --check --strict SHA256SUMS
+unset PYTHONHOME PYTHONPATH
+source /opt/ros/jazzy/setup.bash
+source /agibot/software/v0/entry/env/env.sh
+export ROS_SUPER_CLIENT=1
+read -r -p 'Verified software version &gt; ' VER
+MAP=(/usr/bin/python3 -s -B nanhu-mapdesk.pyz)
+FLAGS=(--verified-hdu-devkit --software &quot;$VER&quot;)
+&quot;${MAP[@]}&quot; &quot;${FLAGS[@]}&quot;
+</code></pre>
+<p>确认显示 <code>HDU MAP 127.0.0.1 18738 READ ONLY</code>。如需切图，先通过只读核对，再按第 06 节在同一窗口重开 B。</p>
+<h3>Windows 窗口 C · 受控转发</h3>
+<p>以下每个窗口独立。C 窗口保持打开，无输出可能是正常等待。只读编辑 8734 时删除 18738 所在整行。若仅换电脑且两端已存在完全一致的转发，直接复用。</p>
+<pre><code class="language-powershell">$Hdu = Read-Host 'HDU user@host'
+ssh -N -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes `
+  -L 127.0.0.1:18734:127.0.0.1:18734 `
+  -L 127.0.0.1:18738:127.0.0.1:18738 `
+  $Hdu
+</code></pre>
+<h3>Windows 窗口 D · 从部署包根目录启动一个页面</h3>
+<p><strong>地图管理</strong>使用下行，访问 <code>http://127.0.0.1:8737/</code>。保持 A、B、C、D 打开。</p>
+<pre><code class="language-powershell">.\.venv\Scripts\python.exe -X utf8 -B -m nanhu.navigation --mode manage --open
+</code></pre>
+<p><strong>只读编辑</strong>改用下行，访问 <code>http://127.0.0.1:8734/</code>，只需 A、C、D。两套页面的默认草稿独立。不要在不同页面混改同一任务。</p>
+<pre><code class="language-powershell">.\.venv\Scripts\python.exe -X utf8 -B -m nanhu.navigation --mode field --open
+</code></pre>
+</div><footer><span>WINDOWS　+　HDU　 /　程序　da2df29</span><b>05　/　10</b></footer></section><section class="normal" id="page06"><header><b>南湖导航控制台　/　新机部署手册</b><span>A3 ULTRA　·　V3.3.x</span></header><div><h2><span>06</span>验收地图、定位和点位</h2><h3>首次验证以读取为主</h3>
+<ol>
+<li>点击「读取机端地图」。对照遥控器核实地图名称、ID、比例、方向和两处实物。未读取前的示例或上次草稿不作为证据。8737 的「机器人地图」应标明当前工作图。左上角地图名只管理电脑存档。</li>
+<li>8737 选择「重定位 → 核对当前定位」。等待「定位数据一致，待现场复核」。这一步仅读取。请现场比对实际位置、箭头方向和两处参照物。两路数据一致仍可能共同偏移。</li>
+<li>验证遥控器原图点、地图标点、定位标点。原图点逐一核对朝向，显示 0° 也要确认。地图标点时按下并拖出朝向。定位标点仅在同图、稳定且本体停稳时保存。空图先设迎宾原点。map-only 只验前两种。</li>
+<li>点「保存草稿」，刷新后重新读取同图，检查名称、坐标、朝向和路线。新增点留在电脑。若需标准点位，按「标准点位 → 地图设置」确认原点与充电等待点，逐项选择后点「保存绑定与草稿」，重开核对绑定数量。</li>
+<li>在 8737 选已保存点，打开「单点验证」。合成回执应显示 1/1。该单是 <code>demo</code>，不能证明真实可达或用于现场试行。只需部署编辑器时，到此完成，按第 09 节关停。</li>
+</ol>
+<h3>另行批准后才开放切图或重定位</h3>
+<p>先保存草稿，核实已落地停稳、无导航或建图任务、遥控器及其他控制端无人操作。禁止在吊装、运动或坡道上操作。确认没有待核实请求，再在 B 按 Ctrl+C，在<strong>同一 Bash</strong> 执行下行。确认输出末尾为 <code>CONFIRM</code>。完成后按原只读命令恢复。</p>
+<pre><code class="language-bash">&quot;${MAP[@]}&quot; &quot;${FLAGS[@]}&quot; --allow-map-changes
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>入口</th>
+<th>操作与通过条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>机器人地图 → 切换</td>
+<td>核实目标名称、编号及现场，勾选后 30 秒内确认。等待新图回读，点击「读取新工作图」，再单独重定位。</td>
+</tr>
+<tr>
+<td>重定位 → 全局重定位</td>
+<td>核实当前工作图，确认后等回读，对照实物方向。已经用遥控器完成时优先只核对。</td>
+</tr>
+<tr>
+<td>重定位 → 在图上指定姿态</td>
+<td>需同图稳定定位和里程计高度。在机器人真实位置按下，向真实正前方拖动至少 12 像素，核对坐标和方向再确认。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>回执未知、超时或图变更时不要重发。</strong> 最长等待 60 秒。关闭页面不会撤销。用遥控器核实工作图、定位结束和停稳，必要时按厂商流程恢复，确认后才可人工结案。重启服务会丢失内存中的操作状态。</p>
+</div><footer><span>WINDOWS　+　HDU　 /　程序　da2df29</span><b>06　/　10</b></footer></section><section class="tight" id="page07"><header><b>南湖导航控制台　/　新机部署手册</b><span>A3 ULTRA　·　V3.3.x</span></header><div><h2><span>07</span>完整遥测与现场候选单</h2><p><strong>本节是额外验收。</strong> 先完成地图只读核对。没有匹配的官方 Python、ROS 消息类型、AimDK 电池和急停协议绑定时，保留地图功能，停止试行准备。不得把未知状态填成正常。</p>
+<h3>换到完整采集模式</h3>
+<p>按第 09 节退出原窗口 D、B、A 和转发，保留草稿。在 HDU 新 Bash 中进入同一发布目录的 readonly。核实官方环境能加载 ROS 2 Jazzy、ros2_plugin_proto、protobuf 正式版 6.31 至 7 之前，以及两套 AimDK 绑定。脚本检查失败时看 <code>issues</code>，联系设备提供方。</p>
+<pre><code class="language-bash">read -r -p 'Release directory name &gt; ' SLOT
+cd &quot;$HOME/$SLOT/readonly&quot;
+read -r -p 'Official Python absolute path &gt; ' PY
+bash check.sh &quot;$PY&quot;
+unset PYTHONHOME PYTHONPATH
+source /opt/ros/jazzy/setup.bash
+source /agibot/software/v0/entry/env/env.sh
+PROTO=/agibot/software/v0/share/ros2_package/aimrt_protocol_ros2_package
+source &quot;$PROTO/share/ros2_plugin_proto/local_setup.bash&quot;
+export ROS_SUPER_CLIENT=1
+read -r -p 'Verified software version &gt; ' VER
+FRAME=()
+</code></pre>
+<p>默认 base_link。<strong>只有本机已独立核实使用 pelvis_link</strong> 时，将最后一行替换为 <code>FRAME=(--verified-trial-pelvis)</code>。保留相同的 FRAME 到后续预检和执行。完整模式不传 <code>--map-tf</code>、<code>--map-only</code> 或 <code>--tf-frame</code>。</p>
+<pre><code class="language-bash">FULL=(--verified-hdu-devkit --software &quot;$VER&quot; &quot;${FRAME[@]}&quot;)
+&quot;$PY&quot; -s -B nanhu-hdu-readonly.pyz probe &quot;${FULL[@]}&quot;
+</code></pre>
+<p>最后一行应为 20/20、<code>passed=true</code>、<code>blockers=[]</code>、<code>missing=[]</code>。满足后运行下面一行，保持此终端。</p>
+<pre><code class="language-bash">&quot;$PY&quot; -s -B nanhu-hdu-readonly.pyz observe &quot;${FULL[@]}&quot;
+</code></pre>
+<h3>Windows 生成现场单</h3>
+<p>按第 05 节只转发 18734。若沿用 8737 草稿，确认其进程已退出，在部署根目录执行下行。若原用 8734，按第 05 节只读命令启动，省略数据库参数。</p>
+<pre><code class="language-powershell">.\.venv\Scripts\python.exe -X utf8 -B -m nanhu.navigation --mode field --open `
+  --db .local/navigation/manage.sqlite
+</code></pre>
+<p>重新读取机端同图。核对双槽电池、充电状态、急停、运控、定位和朝向。可录制且无阻断时保存草稿，选择「预览路线 → 准备试行单 → 单站 → 导出试行单」。将 JSON 拖到「校验导航试行单.cmd」，核对 <code>source=field</code>、地图摘要、站序、方向与合成演练结果。</p>
+</div><footer><span>WINDOWS　+　HDU　 /　程序　da2df29</span><b>07　/　10</b></footer></section><section class="tight" id="page08"><header><b>南湖导航控制台　/　新机部署手册</b><span>A3 ULTRA　·　V3.3.x</span></header><div><h2><span>08</span>独立监督与有人试行</h2><p><strong>没有可信独立监督源就停在离线演练。</strong> 包内只有写入接口，未提供监督驱动。监督程序须用同一 HDU 用户，私有目录中的 observation.json 权限为 0600，以同机单调时钟实测，最大年龄 500 毫秒，绑定地图、本单摘要、许可、重定位、净空、停稳及运动互斥。字段见《导航试行》。禁止手写或刷新旧值。预检与运动分别授权。</p>
+<h3>文件传递和订单核对</h3>
+<p>先关闭电脑页面进程和转发，在第 07 节的 HDU 终端按 Ctrl+C 结束 observe，<strong>保留该 Bash 环境</strong>。Windows 进入部署根目录，输入原发布目录名和刚核准的现场单路径。仅向不存在的 trial 子目录传递一次，后续新单在独立目录保存，勿覆盖旧单。</p>
+<pre><code class="language-powershell">$Hdu = Read-Host 'HDU user@host'
+$slot = Read-Host 'Existing release directory name'
+if ($slot -notmatch '^nanhu-nav-[0-9]{8}-[0-9]{6}$') { throw 'Invalid name' }
+$order = Read-Host 'Approved field order JSON path'
+ssh -o StrictHostKeyChecking=yes $Hdu &quot;mkdir -m 700 -- $slot/trial&quot;
+if ($LASTEXITCODE -ne 0) { throw 'Use a new trial directory' }
+scp -o StrictHostKeyChecking=yes .\hdu\trial\SHA256SUMS `
+  .\hdu\trial\nanhu-navigation-trial.pyz &quot;${Hdu}:$slot/trial/&quot;
+scp -o StrictHostKeyChecking=yes &quot;$order&quot; &quot;${Hdu}:$slot/trial/order.json&quot;
+</code></pre>
+<p>回到保留的 HDU Bash。若终端已断，先按第 07 节恢复授权环境及参数，再核实未结任务。以下各段须逐段确认。</p>
+<pre><code class="language-bash">cd &quot;$HOME/$SLOT/trial&quot;
+sha256sum --check --strict SHA256SUMS
+TRY=(&quot;$PY&quot; -s -B nanhu-navigation-trial.pyz)
+&quot;${TRY[@]}&quot; inspect order.json
+&quot;${TRY[@]}&quot; rehearse order.json
+</code></pre>
+<p>两端核对 <code>source=field</code>、<code>map_key</code>、站序和完整订单 <code>digest</code>。使用已批准的订单摘要，不能填程序哈希。核实同图重定位、MOTION、两槽充电器断开、电量高于预警、急停有效、落地停稳、运动通道独占、至少 2 米净空和现场监护。</p>
+<pre><code class="language-bash">read -r -p 'Approved order digest &gt; ' DIGEST
+read -r -p 'Trusted observation.json absolute path &gt; ' SAFETY
+TICKET=(order.json &quot;${FULL[@]}&quot; --approved-digest &quot;$DIGEST&quot; --safety &quot;$SAFETY&quot;)
+&quot;${TRY[@]}&quot; precheck &quot;${TICKET[@]}&quot;
+</code></pre>
+<h3>现场许可与接管</h3>
+<p>预检最后一行须为 <code>passed=true</code>、<code>samples=20</code>、<code>motion_authorized=false</code>。预检不派单。<strong>另获运动许可后</strong>，仅在空场平地、短距离单站、无乘客、有受训人员接管时单独运行 <code>&quot;${TRY[@]}&quot; live &quot;${TICKET[@]}&quot;</code>。复检通过后按提示核对目标，30 秒内输入 start 和本单短码。禁止批量粘贴。</p>
+<p>暂停用 <code>pause</code>，核实暂停和实物停稳后按提示 <code>resume</code> 加短码。取消用 <code>cancel</code>。失联、意外移动、低电或人员进入时按厂商流程接管。软件退出、取消或断线都不能证明本体已停稳。</p>
+</div><footer><span>WINDOWS　+　HDU　 /　程序　da2df29</span><b>08　/　10</b></footer></section><section class="normal" id="page09"><header><b>南湖导航控制台　/　新机部署手册</b><span>A3 ULTRA　·　V3.3.x</span></header><div><h2><span>09</span>关停、迁移与故障恢复</h2><h3>正常关停和下次重开</h3>
+<ol>
+<li>先确认没有在途、未知或未结任务。出现意外移动或失联时先现场接管。不得用关闭浏览器、停进程或断网代替急停。</li>
+<li>保存草稿，必要时在「导入导出」导出当前地图与路线 JSON 到受控存储。若有标准点位，先点「保存绑定与草稿」。记录使用的页面与存档。</li>
+<li>在自己启动的窗口按 Ctrl+C，顺序为电脑 D、地图服务 B、采集 A、转发 C，未开启的跳过。结束对应 SSH 会话。这里没有设置开机自启。</li>
+<li>下次复用已核实的同版包，跳过上传和建目录，重新核对文件摘要、实际版本、环境、当前地图和读数。重新打开终端后需重新设置变量。写入许可按次开启。</li>
+</ol>
+<h3>电脑迁移和版本回退</h3>
+<p>电脑默认存档在 <code>.local/navigation/</code>。模拟器用 <code>station.sqlite</code>，只读端用 <code>field.sqlite</code>，管理端用 <code>manage.sqlite</code>。临时 8736 编辑器可能另用 <code>hub-editor.sqlite</code>。档案之间不会自动同步。换电脑且仍使用同一机器人时，只经批准导入先前导出的 JSON，再读取机端地图并重新核对。换机器人要重新读取、标定和绑定。</p>
+<p>若新版本无法工作，先处理未结操作，再停止新服务。保留新旧目录、对应数据库与订单，返回上一套获准程序及相匹配的原存档，从只读核对开始。回退电脑程序不会撤销机端切图或重定位。没有旧版时保持停用，由现场人员复核。</p>
+<h3>快速排查</h3>
+<table>
+<thead>
+<tr>
+<th>现象</th>
+<th>处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>电脑找不到模块、rtk 或启动器</td>
+<td>回到部署根目录，使用第 02、05 节的 .venv 直接命令。按 pip check 排查。</td>
+</tr>
+<tr>
+<td>端口占用、source.unavailable</td>
+<td>检查 A 与 C 是否同机同端口，样例与真机是否混用。只结束本人确认的进程。</td>
+</tr>
+<tr>
+<td>能读图但没有地图列表</td>
+<td>确认是 8737，检查 B 的 18738 和 C 的双转发。列表刷新间隔至少 5.1 秒。</td>
+</tr>
+<tr>
+<td>不能录点、朝向不符</td>
+<td>核对当前图、TF、里程计和时间。手动重定位需要稳定同图定位。不可用目标值代填。</td>
+</tr>
+<tr>
+<td>缺少 aimdk_bindings 或协议</td>
+<td>只保留地图能力。请设备方提供匹配环境，不在 HDU 临时装包。</td>
+</tr>
+<tr>
+<td>未结试行或回执未知</td>
+<td>先核实任务终止、停稳、安全归位。保留原单、监督与数据库。不得重发。</td>
+</tr>
+</tbody>
+</table>
+<p>试行数据库为 <code>/agibot/data/home/nanhu-navigation/trials.sqlite</code>。保留原摘要、同图原点和有效监督，在第 08 节原终端按授权执行 <code>&quot;${TRY[@]}&quot; review &quot;${TICKET[@]}&quot;</code> 并按提示复核。仅结案，不计成功。新试行需重新导出新单。</p>
+</div><footer><span>WINDOWS　+　HDU　 /　程序　da2df29</span><b>09　/　10</b></footer></section><section class="normal" id="page10"><header><b>南湖导航控制台　/　新机部署手册</b><span>A3 ULTRA　·　V3.3.x</span></header><div><h2><span>10</span>文件核对与交接记录</h2><h3>导航程序 da2df29 · 分包摘要</h3>
+<p>以下 SHA-256 对应本次交付的文件字节。核对文件名及完整 64 位值，不能用包摘要替代订单摘要。历史构建或重新打包后的文件需另核对可信清单。</p>
+<pre><code class="language-text">readonly/nanhu-hdu-readonly.pyz
+9286cbb2d3dc5245a69192b960bc7e8581a5933ec04eb6d9ff6f58547db18df7
+readonly/check.sh
+5f386cfff773575722d61c27b8339614cf44cf2d820e8ccc1482bba06cb51445
+mapdesk/nanhu-mapdesk.pyz
+d6220efc932f956b6be6324ef141d3369ddd59047761c894bd2c815891909c24
+trial/nanhu-navigation-trial.pyz
+22781cfeaa460effb6095b026319e4028b50e21b4f2df35232eb313c8daa5c66
+</code></pre>
+<h3>现场验收单</h3>
+<p>只记录实际结果。勾选前核实对应证据，未测项写「未测」，不要填写地址、密码、地图名称、坐标、原始订单或访问令牌。</p>
+<table>
+<thead>
+<tr>
+<th>核对项目</th>
+<th>实测结果或未测原因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>日期、整机版本、开发版 HDU、程序摘要</td>
+<td>______________________________</td>
+</tr>
+<tr>
+<td>Windows 模拟器、依赖、保存重开</td>
+<td>______________________________</td>
+</tr>
+<tr>
+<td>采集模式、TF 名称、有效数 / 20</td>
+<td>______________________________</td>
+</tr>
+<tr>
+<td>工作图、两处实物、定位方向</td>
+<td>______________________________</td>
+</tr>
+<tr>
+<td>原图点、手动点、定位点、绑定数量</td>
+<td>______________________________</td>
+</tr>
+<tr>
+<td>切图、全局、手动重定位分别记录</td>
+<td>______________________________</td>
+</tr>
+<tr>
+<td>离线单点、完整遥测、独立监督</td>
+<td>______________________________</td>
+</tr>
+<tr>
+<td>预检 / 20、现场行走、停稳和接管</td>
+<td>______________________________</td>
+</tr>
+<tr>
+<td>关停、备份、未结事项及复核人</td>
+<td>______________________________</td>
+</tr>
+</tbody>
+</table>
+<h3>专题索引</h3>
+<p>新机先按本手册操作。随包《导航控制台》《真机导航部署》《导航地图与重定位》《导航现场操作卡》《导航试行》《导航Hub接入》用于逐项核对。其余文档供研发参考。附录提及的旧版面板、开发测试、打包和 Hub 服务不属于首次安装步骤。</p>
+<p>可选 Hub 需另外核准接入域名、独立凭据和数据范围。客户端使用已导出的本机地图快照。修改绑定需重新导出，待空闲再重启。只读客户端不执行运动。不要将设备令牌写入命令、导出文件或仓库。</p>
+</div><footer><span>WINDOWS　+　HDU　 /　程序　da2df29</span><b>10　/　10</b></footer></section><article id="ref1"><header><b>专题说明 / 新机命令请以部署手册为准</b><a href="#ref0">返回手册</a></header><h1>南湖礼宾导航控制台</h1>
+<p>部署到新电脑或新机器人时，请先按<a href="#ref0">导航新机部署手册</a>选择所需模式，核对新机坐标系、包摘要、转发与现场验收条件。</p>
+<p>现场需要选择机器人工作图、重定位或用已保存点位做单点演练时，使用 <a href="#ref3">地图与重定位控制台</a>。本页其余部分介绍模拟器与只读编辑器。</p>
+<p>在「预览路线 → 准备试行单」中导出单站、整条路线或返回原点，拖到离线校验脚本。操作步骤及机端边界见<a href="#ref5">单次试行说明</a>。</p>
+<p>新增 <a href="#ref2">HDU 真机只读联调包与现场核对顺序</a>。电脑只读端与下述模拟器使用独立进程、端口和存档。</p>
+<p>本机版在 Windows 双击 启动导航控制台.cmd，或在项目根目录用装有 <code>requirements.txt</code> 依赖的 Python 3.10 及以上版本执行 <code>rtk proxy python -X utf8 -B -m nanhu.navigation --open</code>。可直接打开 <a href="http://127.0.0.1:8732/">本机页面</a>。端口另选时加 <code>--port 8734</code>。默认仅监听本机，浏览器入口仅运行模拟器。关闭页面不会停止进程，在启动窗口按 Ctrl+C 可退出进程。</p>
+<h2>五分钟手动试用</h2>
+<ol>
+<li>先看左上地图名。示例大堂有 9 个点，含迎宾原点、7 个目的地和充电区。点「点位库」，搜索餐厅，点加号。地图上同一站可重复加入，各次停靠独立设置。</li>
+<li>点「地图标点」，在图内按下鼠标并拖出朝向，松开后命名。也能直接在表单里输入米制坐标和角度。空地图的第一个点须设为迎宾原点。点「保存点位」写入草稿，再点「保存草稿」或 Ctrl+S 落盘。</li>
+<li>点「模拟调试 → 移动模拟机器人」，在图内拖出朝向。等蓝色箭头到位后点「录制当前位置」。录点只在同图、模拟待命时开放。原图点位只读，控制台新增点保存在本机。</li>
+<li>拖动左侧站点排序，或在站点菜单上移、下移。右侧分开配置途中与到达播报、表情和停稳后的动作。停留设为 0 且关闭两个开关即可直接继续。组合时先等播报和动作，再停留，最后等人工确认。点「预览路线」逐站核对。虚线、直线插值和计时仅用于顺序演示，不能推断路线可通行。</li>
+<li>「保存草稿」只保存。「发布至模拟端」保存并固定执行版本，单独发布不会启动路线。底部「单点试跑」「开始模拟」「返回原点」会先保存并发布当前草稿，再启动模拟。单点使用所选站次规则。执行中改草稿不会改变当前任务，编辑图层仍显示草稿，实际目标以底栏为准。</li>
+<li>途中试暂停、继续和取消。点「模拟调试」注入低电或夜间触发，观察当前引导结束后回充。试严重低电、急停、定位丢失、错票、硬件告警、回充失败。模拟复核会把模拟位置和电量重置，不记为导航成功。</li>
+<li>在「能源管理」设置双电池预警与严重低电阈值、充电等待点、夜间触发时间和充满后返回。模拟默认取最低电量，30% 预警、20% 严重，夜间策略默认关闭。启用后按进程本地时间在指定分钟触发，每天至多一次。运行记录显示最近 40 条。</li>
+<li>右上「…」可导出、导入当前地图和路线 JSON。浏览器本机中文语音支持「试听」，也可在模拟调试里开启自动朗读。模拟器按字数估算时长，离线 PCM、表情和动作显示为提示与日志。不会执行硬件动作或播放机端文件。</li>
+</ol>
+<h2>数据与地图</h2>
+<p>需要对接云端的 11 个目的地时，打开「标准点位」，按现场位置逐项绑定并保存。原图点、地图标点和录制点都可选。参见<a href="#ref6">导航 Hub 接入与联调</a>。</p>
+<p>默认数据库为 <code>.local/navigation/station.sqlite</code>。按地图编号、底图、比例、原点、旋转信息和原图点位计算摘要。重复读取同一快照恢复本地点位和路线。变更生成独立版本，旧版可从地图列表打开。每个地图草稿和已发布快照分开保存，旧编辑版本与重复执行令牌会被拒绝。保留最近 120 条事件。未完成任务发生进程退出后进入人工复核，不自动重发。只允许一个实例使用同一库，模拟与适配器库隔离。用导出功能备份，勿提交本地地图或存档。</p>
+<p>点左上地图名可读取已接入的只读地图源，或导入 JSON 文件。默认未绑定设备。可用 <code>create_app(path, map_rpc=只读函数)</code> 接入测试源。函数签名为 <code>rpc(path, payload) -&gt; dict</code>。读取顺序为工作图、整图、拓扑点、复查工作图。无写回、切图、建图指令。离线 JSON 支持本机导出的完整配置和下列四项原始回执组合，参见<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-08-map">地图管理 §7.8</a>。</p>
+<table>
+<thead>
+<tr>
+<th>JSON 键</th>
+<th>数据来源</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>current</code></td>
+<td>GetCurrentWorkingMap 的完整响应</td>
+</tr>
+<tr>
+<td><code>whole</code></td>
+<td>Get2DWholeMap 的完整响应，含 PNG Base64 和地图几何</td>
+</tr>
+<tr>
+<td><code>topology_request</code></td>
+<td>GetTopoMsgs 请求，包含 command 和 map_id</td>
+</tr>
+<tr>
+<td><code>topology</code></td>
+<td>GetTopoMsgs 完整响应，保留导航点类型</td>
+</tr>
+</tbody>
+</table>
+<p>文件上限 8 MiB。坐标换算采用整图公式，横像素为 origin_x 加 x 乘 resolution，纵像素为 origin_y 减 y 乘 resolution。已标点的像素误差超过 2 像素拒绝导入。旋转信息参与版本隔离，未额外旋转图像。缺少世界角度的原图点以 0° 展示，需现场复核。无原图点时须手动标注并另行标定。不同图、比例或朝向未经核实不得启动现场导航。</p>
+<h2>常驻与接口边界</h2>
+<ul>
+<li>电脑测试进程包含独立于页面的常驻循环。机端集成入口为 <code>nanhu.navigation.resident.serve(path, incoming, port=port)</code>，只需标准库和项目模块。由宿主在同一事件循环提供 <code>asyncio.Queue</code>。队列项为请求和回传 Future 二元组，传入 None 结束。请求包含 operation 和 data，支持 map、workspace、save、action、status。可运行的合成集成示例见 test_navigation_bridge.py。本版不附跨机器传输、凭据或自启动安装器。</li>
+<li><code>A3Port(rpc, read, approved_map=已核准的地图摘要, pcm=文件名集合, skill=受控技能函数)</code> 只依赖注入。宿主须核实身份与地图标定，提供有超时的 RPC 和最新 <code>Reading</code>。其中 frames 使用 <a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-07-system_status">系统状态 §7.7</a> 双电池与急停、动作及地图的脱敏输入，另需独立定位 Fix、地图版本、净空、通道空闲、回充余量判定。时间均为同一单调时钟毫秒。缺少观测不能用目标值代填。</li>
+<li><a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-09-navigation">规划导航 §7.9</a> 采用按编号和按二维位姿两种规划请求。保存非零票号，状态查询间隔至少 5 秒。成功状态还需同图、同目标、两帧停稳定位唯一匹配。暂停与继续须核对后续状态。取消、异常中断和断流按未确认处理，禁止自动补发。软件等待复核不能证明本体停稳。</li>
+<li><a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-02-audio_play">音频 §7.2</a> 适配预置 PCM 和经宿主明确启用的在线文字合成。无有效播报结束证据时不自动推进。受控技能函数接收 cue_id、表情、动作，须由宿主核准资源并回报完成编号。动作要求到达、停稳、通道可用及至少 2 米净空。未提供实际设备技能资源。</li>
+<li><a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-10-skill_poilt">自主充电 §7.10</a> 使用独立会话，等待点只用于模拟和配置核对。实际桩位由设备侧配置。需要宿主独占会话并关联状态、插枪和 BMS，检查阶段顺序、拔枪、完成、回到空闲及充满后再返航。模拟阈值、两米净空、定位容差、5 分钟单段上限和充满判据均待现场核准。</li>
+<li>已接入现场地图与定位读取。依据<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/04-second_develop_constraints_overview">二次开发约束</a>使用 HDU，禁止部署到 MDU。实机规划避障、停稳、接管、讲解、回充及电脑断开后常驻仍待分项验证。</li>
+</ul>
+<h2>复验</h2>
+<p>在仓库根目录执行 <code>rtk proxy python -X utf8 -B -m pytest -q -p no:cacheprovider tests/test_navigation.py tests/test_navigation_bridge.py tests/test_navigation_ui.py --hypothesis-seed=20261215</code>。浏览器测试需要 Playwright 及本机 Chromium 或 Edge。所有应用请求走测试客户端。进程中断用独立临时库和自建子进程，未模拟硬盘损坏。</p>
+</article><article id="ref2"><header><b>专题说明 / 新机命令请以部署手册为准</b><a href="#ref0">返回手册</a></header><h1>南湖导航 · A3 Ultra V3.3 只读联调包</h1>
+<p>新机安装和传包见<a href="#ref0">导航新机部署手册</a>。其中 Windows 命令可直接使用部署包根目录的虚拟环境。下文的构建步骤仅用于从源码重建。</p>
+<p>首次到场请按<a href="#ref4">导航现场操作卡</a>逐步核对包、环境、采样结果和三种标点方式。只需编辑点位时，按操作卡的「只想标点时走这条短流程」操作。</p>
+<table>
+<thead>
+<tr>
+<th>只读包选项</th>
+<th>运行依赖</th>
+<th>电脑版可用功能</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>--map-only</code></td>
+<td>HDU 系统 Python 3.10+，无需 ROS 或协议绑定</td>
+<td>读取工作图、遥控器已存点，手动标点、编辑路线和保存草稿</td>
+</tr>
+<tr>
+<td><code>--map-tf</code></td>
+<td>上述环境加 ROS 2 Jazzy、rclpy 和 tf2_ros</td>
+<td>另可用同图、稳定的定位标点</td>
+</tr>
+<tr>
+<td>不加选项</td>
+<td>完整官方环境，含电池和急停绑定</td>
+<td>完整只读首检，达标后可准备现场候选单</td>
+</tr>
+</tbody>
+</table>
+<p>两种地图模式互斥，须在 <code>doctor</code>、<code>probe</code>、<code>observe</code> 各次调用时明确选择。它们只读地图相关 RPC，不查询运控，也不订阅电池和急停。未采集值保留未知。新版桌面端识别地图模式的版本 2 状态，仍兼容原版完整状态。仅在地图与定位都有效时开放本地定位标点，保存时复核地图版本、时间、位置和朝向。地图模式始终保留 <code>scope.map_edit</code> 限制，<code>can_record</code> 与 <code>motion_authorized</code> 均为假。只有电脑版的 <code>can_pin_pose</code> 可允许按当前位置保存本地点位。地图采样通过不计作完整首检，不能用于试行或自动回充。</p>
+<p>完成只读核对后，可按<a href="#ref5">单次试行说明</a>在电脑离线演练。机端候选执行包单独构建、单独授权。</p>
+<p>首轮目标是在电脑上看到当前地图和遥控器已存点位，核对定位后录制本地点位。<strong>只读包不含执行服务</strong>。它不建图、不写回地图、不切模式，不下发导航、动作、充电或急停指令。运动、避障、停稳、充电桩兼容性和机端自启动仍需另行验证。</p>
+<h2>先在电脑上演练</h2>
+<p>用已有项目环境即可，无需 SDK。以下两条命令在项目根目录的两个窗口运行，结束时各按 Ctrl+C。</p>
+<pre><code class="language-powershell">rtk proxy python -X utf8 -B -m nanhu.navigation.hdu demo
+rtk proxy python -X utf8 -B -m nanhu.navigation --mode field-demo --open
+</code></pre>
+<p><a href="http://127.0.0.1:8735/">样例界面</a> 应显示「只读样例」。点「读取机端地图」，查看「首检状态」。待「可录制点位」出现后录制、命名、保存草稿。刷新看点位保留。关闭样例机端后应显示断开、急停未知，隐藏坐标并禁止新录点。整个过程使用合成数据。原有 <a href="http://127.0.0.1:8732/">模拟控制台</a> 独立运行。</p>
+<h2>交付件和平台</h2>
+<table>
+<thead>
+<tr>
+<th>所在位置</th>
+<th>项目</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>电脑</td>
+<td>启动导航真机只读.cmd</td>
+<td>本机 8734，读取已经建立的受控转发。未接通时显示离线。</td>
+</tr>
+<tr>
+<td>HDU</td>
+<td><code>nanhu-hdu-readonly.pyz</code></td>
+<td>Python 源码包，默认只做环境检查。包含 ROS 2 订阅、四种只读 RPC 及仅监听回环地址的转接服务。</td>
+</tr>
+<tr>
+<td>电脑</td>
+<td><code>.local/navigation/field.sqlite</code></td>
+<td>真机只读编辑存档。样例为 <code>field-demo.sqlite</code>，模拟器为 <code>station.sqlite</code>。</td>
+</tr>
+</tbody>
+</table>
+<p>按智元<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/04-second_develop_constraints_overview">二次开发基本约束</a>和<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/05-second_develop_program_deployment">部署指南 §5.7</a>评估 <strong>HDU</strong>。禁止部署到 MDU，不修改系统参数、服务、自启动或软件依赖，不使用 apt。机端包不含 SDK 和第三方可执行文件。使用该设备匹配版本的官方 Python 环境。电脑环境继续使用项目原依赖。</p>
+<p>在仓库根目录可重建包，输出路径必须不存在，构建后打印 SHA-256。传递前后核对摘要。不要上传地图、轨迹、凭据或 SDK。</p>
+<pre><code class="language-powershell">rtk proxy python -B -S -O -m nanhu.navigation.hdu.package --kit .local/hdu/readonly
+</code></pre>
+<p>带 <code>--kit</code> 会独占新目录，输出只读程序、LF 换行的 <code>check.sh</code> 和清单 <code>SHA256SUMS</code>。省略该选项仍可指定单个新 <code>.pyz</code> 文件。HDU 端先核对两个文件的摘要，然后在包目录用 <code>bash check.sh</code> 检查系统解释器，或用 <code>bash check.sh &quot;$PY&quot;</code> 检查已核实的 Python 绝对路径。脚本只在子进程加载 Jazzy、原厂环境和消息包，依次运行 selftest 和 doctor。它不会连接业务接口、搜索其他项目、启动订阅或更改登录配置。</p>
+<h2>已获现场许可后的完整遥测顺序</h2>
+<ol>
+<li>现场人员先核实 A3 Ultra 开发版、实际 3.3.x 小版本、HDU 身份、设备已有定位与授权目录。确认本体静止，保持原有安全措施。首检不要求切换运控模式或解除急停。</li>
+<li>使用厂商允许的传递方式将已核对的自检包放到 HDU 用户目录。执行环境遵循<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/06-second_develop_quick_start">官方快速上手</a>及<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/03-second_develop_interface_overview">接口概述 §3.2</a>。采样前按操作卡第 3 步在当前终端重新加载环境。不得用未核实的 Python 替换机器原有环境。</li>
+<li>以下是传给官方 Python 解释器的参数。第一个命令仅测试缺失数据能否阻断，第二个仅检查运行环境。环境检查失败就停在本步。第三、四行会读取真实设备，须单独授权才可执行。尖括号内仅填现场已核实的实际版本号。</li>
+</ol>
+<pre><code class="language-text">-s -B nanhu-hdu-readonly.pyz selftest
+-s -B nanhu-hdu-readonly.pyz doctor
+-s -B nanhu-hdu-readonly.pyz probe --verified-hdu-devkit --software &lt;实际版本号&gt;
+-s -B nanhu-hdu-readonly.pyz observe --verified-hdu-devkit --software &lt;实际版本号&gt;
+</code></pre>
+<ol start="4">
+<li><code>doctor</code> 检查 Linux ARM64、Python 3.10+、ROS 2 Jazzy、ROS_SUPER_CLIENT、rclpy、tf2_ros、RosMsgWrapper 的本地类型支持、protobuf 6.31 至 7 之前的正式版和 AimDK 两类协议绑定。安装记录 <code>protobuf_version</code> 须与实际加载版本一致。按 <code>issues</code> 逐项排查，缺少发行包和缺少消息绑定会分别提示。不会启动 ROS 或向设备发请求。环境通过也不能证明是 HDU，请以现场核对为准。</li>
+<li><code>probe</code> 独占本机 18734 端口但不监听。预热 12 秒，再约每 500 毫秒汇总一次，共 20 次。留存结尾脱敏汇总，检查 <code>samples=20</code>、<code>valid=20</code>、<code>passed=true</code>，任何缺帧或换图均需核实。只证明采样窗口内达到本轮录点条件。退出后再运行 <code>observe</code>，两者不得并行。</li>
+<li><code>observe</code> 前台运行，按 Ctrl+C 结束。只在 HDU 的 127.0.0.1:18734 提供只读数据。由现场已有的受控、已认证通道将电脑 127.0.0.1:18734 对应至该地址。程序不配置通道或接收私钥，不开放局域网监听。未具备可信转发条件时停在本机探测步骤。</li>
+<li>电脑双击「启动导航真机只读.cmd」。<a href="http://127.0.0.1:8734/">只读界面</a> 应显示「真机只读」。打开首检状态，核对地图 ID、双槽电量、急停、运控、坐标与数据年龄。点「读取机端地图」，确认底图、原点和方向。<strong>未读取前显示的示例或本地草稿不能当作机端地图。</strong></li>
+<li>对照遥控器核对至少两个可辨认位置。点「录制当前位置」保存到本机。再在底图标一点，调整朝向，保存、重开、核对。录点只表示取得相对稳定的 TF 读数，并不证明实体停稳或规划可通行。要试跑请导出 JSON，在独立模拟控制台导入，绝不把样例运行记录当成实机结果。</li>
+</ol>
+<h2>读数与停线条件</h2>
+<ul>
+<li><a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-08-map">地图 §7.8</a> 使用 GetCurrentWorkingMap、Get2DWholeMap 和 GetTopoMsgs。读底图前后对照工作地图，约每分钟复核底图与拓扑。相同 ID 下刚修改的点位可能需等下一次复核后再次点击读取。名称相同但摘要不同的地图分开存储。</li>
+<li><a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control">运控 §7.1</a> 只查 GetAction。<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-07-system_status">系统状态 §7.7</a> 使用 ROS 2 电池和急停话题，BEST_EFFORT、KEEP_LAST、深度 10。定位默认查询 <code>map → base_link</code> 的最新变换，不从请求目标反填。</li>
+<li>本次 3.3.23 开发版未发布 <code>base_link</code>。静止时将 <code>map → pelvis_link</code> 与 <code>/slam/localization/odometry</code> 的 332 组同步观测对照，平面距离差与偏航差的中位数均接近零。仅在这类已核实的机器上，给只读包的 <code>probe</code> 和 <code>observe</code> 同时使用 <code>--map-tf --tf-frame pelvis_link</code>。程序不自动切换坐标系。变换不匹配、失效或超过 500 ms 时不能定位标点。完整遥测和试行默认使用 <code>base_link</code>，新版可显式选择 <code>--verified-trial-pelvis</code>，仍执行完整首检。地图切换及定位核对参见<a href="#ref3">独立地图服务</a>。</li>
+<li>本轮录点采用本地保守阈值。工作图和运控查询至少间隔 5 秒，读数超过 6500 毫秒失效。电池及急停接收时间超过 1000 毫秒失效。TF 源时间与 ROS 时钟偏差超限、倒序、无效四元数或末帧年龄超过 500 毫秒禁用录点。检查最近 0.5 至 1.5 秒内的位姿变化，要求不超过 5 厘米和 3°。这些条件不改变原有执行层门槛。</li>
+<li>任何 <code>blockers</code> 或 <code>missing</code> 非空均先核实。特别是 protobuf 省略布尔字段、急停 active 不明确、缺少协议绑定、坐标变换树不全、地图像素误差超过 2 像素。不要把未知手填为正常。源时钟和数据真实性仍需现场验证。</li>
+<li><code>local.port_unavailable</code> 先确认没有重复运行的本机探测、联调样例或观察进程。<code>source.unavailable</code> 检查只读通道及两端模式。现场可以只提供脱敏检查结果与实际软件小版本，无需地址、凭据、地图或人员信息。</li>
+</ul>
+</article><article id="ref3"><header><b>专题说明 / 新机命令请以部署手册为准</b><a href="#ref0">返回手册</a></header><h1>A3 Ultra 工作图与重定位</h1>
+<p>新机请先看<a href="#ref0">导航新机部署手册</a>第 02 至 06 节。电脑用 <code>.\.venv\Scripts\python.exe -X utf8 -B -m nanhu.navigation --mode manage --open</code> 启动<a href="http://127.0.0.1:8737/">地图管理控制台</a>。装有 RTK 的开发机也可双击 启动导航地图管理.cmd。草稿保存在 <code>.local/navigation/manage.sqlite</code>。启动器只开电脑页面，机端服务和 SSH 转发需保持在线。</p>
+<h2>已经用遥控器重定位</h2>
+<ol>
+<li>打开「机器人地图」。按名称或 ID 搜索，核对标有「当前工作图」的一行。左上角地图名打开本机存档，切换本机存档不会改变机端工作图。</li>
+<li>点击「读取机端地图」。相同底图和原图点会恢复本机已保存的路线、标点和标准点位绑定。版本变化后另存，不能自动套用旧绑定。其他控制台存档独立，未保存内容不会同步。</li>
+<li>选择「重定位 → 核对当前定位」。这一步只取新读数。看到「定位数据一致」后，现场比对箭头、朝向和至少两处实物参照。布局相似、定位漂移或朝向有误时不得试行。</li>
+<li>从点位库选点，保存草稿，打开「单点验证」。查看坐标、直线距离与现场条件。演练使用合成回执，单独验证派单和到达判定，不执行路线话术、动作或等待，不证明可通行。「导出演练单」生成 demo 单，不能用于真机。</li>
+</ol>
+<h2>主动切图或重定位</h2>
+<p>仅在已获现场许可、本体停稳、无导航或建图任务、其他控制端停止操作时使用。不要在运动或吊装过程中切换地图或发起重定位。保留遥控器供现场接管。</p>
+<ul>
+<li>切图前保存草稿。「机器人地图 → 切换」核对目标名称和 ID，勾选现场条件再确认。待机端回读新图完成，点击「读取新工作图」。切图不等于重定位。</li>
+<li>在当前工作图选择「全局重定位」或「在图上指定姿态」。手动时在机器人<strong>真实位置</strong>按下，向正前方拖动至少 12 个屏幕像素。检查坐标、方向和实测高度，再确认。按 Esc 放弃。手动方式需有稳定的同图定位与里程计，高度取最新实测值，方向按平面偏航构造，不用于坡道或非水平本体。失去初始定位时先尝试全局方式。</li>
+<li>预览 30 秒有效，确认一次后消耗。已发送的请求不自动重试，关闭窗口不会撤销。重开「机器人地图」查看进度。超过 60 秒未核实、通信异常或结果未知，先用遥控器核实实际工作图、定位与停稳状态。手动流程中断需按厂家说明恢复，现场核实后才可人工结案。服务重启会丢失本次内存状态，须先复核，不可直接重发。</li>
+<li>切图后回读新一代底图、工作图 ID、名称、摘要及列表身份。定位核对使用请求后更新的同图 TF 和 <code>/slam/localization/odometry</code>，至少 3 帧、覆盖 500 ms、相邻间隔不超过 500 ms，最新样本年龄不超过 500 ms。平面位置和朝向两源偏差上限 0.1 m / 5°，手动结果与指定姿态偏差上限 0.4 m / 15°。这些是本项目复核阈值，不能排除两路数据来自同一错误定位。始终需要人工复核。</li>
+</ul>
+<h2>下次启动</h2>
+<p>同版文件已在机端时，先核对文件和环境，再按<a href="#ref0">新机部署</a>第 04 节 A 和第 05 节恢复服务。两个 HDU 窗口须指向同一台机器人，分别运行带 <code>--map-tf</code> 的采集程序与地图服务。默认使用 <code>base_link</code>，仅在本机已独立核实坐标系后才可选择 <code>--tf-frame pelvis_link</code>。地图服务默认只读，写入按第 06 节另外开启。已有对应服务和转发时直接复用，不重复启动。</p>
+<p>需要重建时在项目根目录使用新文件名，独立构建地图包，核准新摘要。不要覆盖原只读包。</p>
+<pre><code class="language-powershell">rtk proxy python -X utf8 -B -S -O -m nanhu.navigation.hdu.package --map-service .local/hdu/mapdesk/nanhu-mapdesk.pyz
+</code></pre>
+<p>省略 <code>--allow-map-changes</code> 只允许读列表和核对定位。只允许可信电脑和可信本机账户使用，回环端口不提供用户身份认证，不要向局域网暴露。停止前确认无未结操作，先退出地图服务，再退出只读服务。未设置系统自启动。</p>
+<h2>真机试行前</h2>
+<ul>
+<li>此页面没有运动接口。控制器发出切图或重定位请求也不会启动导航。依据 <a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-08-map">智元 §7.8</a>，使用 GetStoredMapNames、SetCurrentWorkingMap、StartGlobalRelocalization 及手动 SLAMStartNormalRelocalization / SLAMStopNormalRelocalization。列表强制间隔 5.1 秒。机端不受理建图、删图、改点或导航请求。</li>
+<li>完成地图核对后，停止两项服务。先补齐匹配的 AimDK 电池和急停绑定、充电状态、运控与独立现场监督来源。使用本轮更新的完整只读包做 doctor、probe、observe。仅当已核实本机坐标系，完整 probe、observe 及试行 precheck、live、review 加 <code>--verified-trial-pelvis</code>，不加 <code>--map-tf</code>。默认仍是 base_link。</li>
+<li>完整首检通过后，在原存档读取同图并保存，从「预览路线」导出现场候选单，按 <a href="#ref5">单次试行</a> 执行。停止观察程序后再进试行终端。先核实落地停稳、双槽充电器断开、电池高于预警、急停与现场监护可用、MOTION 模式及至少两米净空。首次只做空场平地短距离单站，不走坡道、不载客。现场终端输入 <code>cancel</code> 请求取消，必须另行核实本体停稳和任务结束。</li>
+</ul>
+</article><article id="ref4"><header><b>专题说明 / 新机命令请以部署手册为准</b><a href="#ref0">返回手册</a></header><h1>A3 Ultra V3.3 导航现场操作卡</h1>
+<p><strong>新机从<a href="#ref0">导航新机部署手册</a>开始。</strong> 第 03 至 06 节涵盖传包、只读核对和 8737 地图管理。以下步骤为 8734 只读编辑和有人试行的补充。不要在两个窗口同时启动采集。</p>
+<p>适用于下表列出的南湖导航自检包和试行包。打勾代表现场通过，初始全部留空。<strong>首次到场先完成 1 至 4，只读采集和编辑不会让机器人走动。</strong> 电脑没有真机启动按钮。两台机器上的程序均为前台运行，未配置开机自启。</p>
+<table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>电脑</th>
+<th>机器人 HDU</th>
+<th>允许范围</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>开发机自测</td>
+<td>8732 模拟器</td>
+<td>无</td>
+<td>只用合成数据</td>
+</tr>
+<tr>
+<td>只编辑点位</td>
+<td>8734 真机只读界面</td>
+<td>只读包带 <code>--map-only</code> 或 <code>--map-tf</code></td>
+<td>读图、标点、保存草稿，到此结束</td>
+</tr>
+<tr>
+<td>到场核对</td>
+<td>8734 真机只读界面</td>
+<td>只读包的 probe、observe 依次运行</td>
+<td>读图、录点、保存、导出</td>
+</tr>
+<tr>
+<td>现场预检</td>
+<td>退出只读界面及转发</td>
+<td>试行包的 precheck</td>
+<td>读现场信号，不派单</td>
+</tr>
+<tr>
+<td>单次试行</td>
+<td>不发送控制命令</td>
+<td>试行包的 live，专人值守</td>
+<td>仅本次批准的导航单</td>
+</tr>
+</tbody>
+</table>
+<h2>1　准备设备和文件</h2>
+<ul>
+<li>[ ] 核实是 A3 Ultra 开发版及实际 3.3.x 软件版本。在遥控器完成建图、保存、选择工作图和重定位，保留迎宾原点及至少一个容易辨认的已标点。固定工作图，联调期间不改图。</li>
+<li>[ ] 确认厂商允许的 HDU 用户目录和匹配的官方 Python 环境。只向 HDU 传程序，禁止部署到 MDU，勿改系统依赖、配置或自启动。现场保持静止、清场，确认监护人和原厂急停可用。只读检查不要求切换模式或解除急停。</li>
+<li>[ ] 首次只读时传 <code>hdu/readonly</code> 内的两个文件及同目录的 <code>SHA256SUMS</code>，经现场授权方式复制到 HDU 单独的新目录。需要地图管理时另传 <code>hdu/mapdesk</code>。具备试行条件后单独传 <code>hdu/trial</code>。清单同名，不得混放。不要复制 Windows 虚拟环境、示例单、数据库或仓库。</li>
+</ul>
+<p>对照<a href="#ref0">新机手册</a>第 10 节核验摘要。重新构建应重新核准摘要。包不含厂商 SDK 或监督驱动。环境还未就绪时按官方<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/05-second_develop_program_deployment">部署指南</a>和<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/06-second_develop_quick_start">快速上手 §6.2</a>准备，遵守<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/04-second_develop_constraints_overview">二次开发约束</a>。</p>
+<h2>只想标点时走这条短流程</h2>
+<p>进入 HDU 的只读包目录，按新机手册核验摘要。两条路径都不需要 AimDK 电池、急停绑定或 Python protobuf。只使用新只读包及配套电脑版。<strong>不填正常值、不生成现场试行单，也不进入第 5、6 步。</strong> 若要做完整遥测首检，从第 2 步另行开始。</p>
+<ol>
+<li><strong>只读遥控器地图和手动标点</strong>，在 HDU 的 Bash 窗口逐行运行。此时不加载 ROS。也可以直接选下一种模式。</li>
+</ol>
+<pre><code class="language-bash">sha256sum --check --strict SHA256SUMS
+bash check.sh --map-only
+RUN=(/usr/bin/python3 -I -S -B nanhu-hdu-readonly.pyz)
+MODE=(--map-only)
+</code></pre>
+<ol start="2">
+<li><strong>同时显示当前位置</strong>，在 HDU 的新 Bash 窗口改用下面这组命令。用遥控器完成同图重定位，核实本体停稳。默认使用 <code>base_link</code>。仅已独立核实新机使用 <code>pelvis_link</code> 时改用 <code>MODE=(--map-tf --tf-frame pelvis_link)</code>。坐标系不明时只读图。</li>
+</ol>
+<pre><code class="language-bash">sha256sum --check --strict SHA256SUMS
+bash check.sh --map-tf
+unset PYTHONHOME PYTHONPATH
+source /opt/ros/jazzy/setup.bash
+source /agibot/software/v0/entry/env/env.sh
+export ROS_SUPER_CLIENT=1
+RUN=(/usr/bin/python3 -s -B nanhu-hdu-readonly.pyz)
+MODE=(--map-tf)
+</code></pre>
+<ol start="3">
+<li>两种路径任选其一。检查最后一行 <code>scope</code> 匹配、<code>passed=true</code>、<code>motion_authorized=false</code>。<strong>确认第 1 节的开发版身份、实际版本、只读授权和现场条件后</strong>才在所选窗口继续。</li>
+</ol>
+<pre><code class="language-bash">read -r -p '已核实的 3.3.x 数字版本号 &gt; ' VER
+ARGS=(&quot;${MODE[@]}&quot; --verified-hdu-devkit --software &quot;$VER&quot;)
+&quot;${RUN[@]}&quot; probe &quot;${ARGS[@]}&quot;
+</code></pre>
+<ol start="4">
+<li>核对探测最后一行 <code>scope</code> 与所选模式一致、<code>samples=valid=20</code>、<code>passed=true</code>、<code>blockers=[]</code>，定位模式还要核对 <code>tf_frame</code>。再运行 <code>&quot;${RUN[@]}&quot; observe &quot;${ARGS[@]}&quot;</code>。这只证明所选地图数据通过采样。服务在 HDU 回环地址 18734 前台运行，结束按 Ctrl+C。不要并行运行多个采集程序。</li>
+<li>建立第 3 节所述已认证的回环转发。电脑双击启动导航真机只读.cmd，确认底栏为「地图编辑」，电量、急停均未知。按第 4 节读取并核对原图点、手动标点。看到「定位稳定 · 可标点」后，先对照遥控器与现场，核实蓝色机器人箭头的位置和朝向。两者都一致后才使用「定位标点」。按「保存草稿」后刷新核对。<strong>到此结束</strong>，退出界面、转发及机端进程。</li>
+</ol>
+<h2>2　完整遥测的 HDU 环境检查</h2>
+<p>以下为 HDU 本地 Bash 终端操作。进入存放只读包和校验清单的目录。每行单独执行，任何错误都停在该行。不要把整份操作卡当作启动脚本。先比对清单与新机手册，再验证文件。下文完整遥测和试行命令按 <code>base_link</code> 给出，已核实 <code>pelvis_link</code> 的设备请按新机手册第 07、08 节显式指定坐标系。</p>
+<pre><code class="language-bash">sha256sum -c SHA256SUMS
+read -r -p '官方 Python 解释器绝对路径 &gt; ' PY
+bash check.sh &quot;$PY&quot;
+</code></pre>
+<ul>
+<li>[ ] 校验为 OK。两个命令均返回 <code>passed=true</code> 且 <code>motion_authorized=false</code>。前者验证缺少信号会阻断，后者检查运行环境。都不能证明实际定位正常。</li>
+<li>[ ] 查看最后一行的 <code>issues</code>。裸跑 <code>bash check.sh</code> 只诊断系统 Python。若出现 <code>aimdk_bindings</code>，核对厂家配套的 RK3588 Python 环境是否包含 <code>aimdk-proto</code> 和电池、急停两类消息。仅有 protobuf 或 C++ 动态库时停在这里。勿在设备上自行安装替代依赖。</li>
+</ul>
+<h2>3　经授权后只读采样</h2>
+<p>自检脚本退出后不保留子进程环境。确认 HDU 身份及只读授权后，在同一终端加载<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/03-second_develop_interface_overview">机内话题环境 §3.2</a>。新开终端须从第 2 步开始。版本填已核实的整机软件版本，不含 v 前缀，勿用单个应用的版本代替。</p>
+<pre><code class="language-bash">unset PYTHONHOME PYTHONPATH
+source /opt/ros/jazzy/setup.bash
+source /agibot/software/v0/entry/env/env.sh
+source /agibot/software/v0/share/ros2_package/aimrt_protocol_ros2_package/share/ros2_plugin_proto/local_setup.bash
+export ROS_SUPER_CLIENT=1
+read -r -p '已核实的 3.3.x 数字版本号 &gt; ' VER
+&quot;$PY&quot; -s -B nanhu-hdu-readonly.pyz probe --verified-hdu-devkit --software &quot;$VER&quot;
+</code></pre>
+<ul>
+<li>[ ] 预热约 12 秒，采样约 10 秒。检查<strong>最后一行</strong>，要求 <code>samples=20</code>、<code>valid=20</code>、<code>passed=true</code>、<code>blockers=[]</code>、<code>missing=[]</code>。前面的环境报告不代表采样通过。</li>
+<li>[ ] 若有缺项、地图变化、定位漂移或急停告警，暂停联调并核实。禁止填入默认正常值。探测进程结束后再启动下列只读服务，保持窗口打开。</li>
+</ul>
+<pre><code class="language-bash">&quot;$PY&quot; -s -B nanhu-hdu-readonly.pyz observe --verified-hdu-devkit --software &quot;$VER&quot;
+</code></pre>
+<ul>
+<li>[ ] HDU 显示 <code>HDU READ ONLY 127.0.0.1 18734</code>。通过现场已批准并认证的通道，将<strong>电脑本机 127.0.0.1:18734 转发到 HDU 本机 127.0.0.1:18734</strong>。两端都是各自的回环地址。项目不提供该通道，不开放局域网监听。缺少通道就停在探测结果。</li>
+</ul>
+<h2>4　Windows 读图、录点、验证存档</h2>
+<ul>
+<li>[ ] 双击启动导航真机只读.cmd，打开<a href="http://127.0.0.1:8734/">真机只读界面</a>。确认页面显示「真机只读」，点击「首检状态」和「读取机端地图」。核对地图 ID、方向、比例和至少两个可辨认位置。不要用 8732 模拟器或 8735 只读样例验收。</li>
+<li>[ ] <strong>原图点</strong>　在点位库核对遥控器上的名称和位置。确认迎宾原点选对，必要时用「设置迎宾原点」调整。</li>
+<li>[ ] <strong>手动点</strong>　点「地图标点」，在已检查的空地按下并拖出朝向，命名，选「保存点位」。不得把墙体、门槛或不可通行区域当作目标。</li>
+<li>[ ] <strong>当前点</strong>　在本体已停稳、界面允许录制后点「录制当前位置」，核对坐标和朝向再保存。首次试行目标及原点要能唯一识别，不要用重合点测试。</li>
+<li>[ ] 「保存草稿」后刷新并重新读取同图，新增点位和朝向应保留。电脑存档在 <code>.local/navigation/field.sqlite</code>，遥控器不应新增这两点。原图内容更新会生成另一版草稿。</li>
+<li>[ ] 先选一个已知、安全且不同于当前位置的原图点，加到路线，开启「等待人工确认」。选「预览路线 → 准备试行单 → 单站 → 导出试行单」。将 JSON 拖到校验导航试行单.cmd。确认首段 <code>source=field</code>、站点和朝向正确，末段 <code>source=synthetic</code>、<code>issued=completed=1</code>、<code>passed=true</code>。导出、检查均不启动机器人。</li>
+<li>[ ] 收好原单。现场地图、坐标和试行单只在获授权的设备之间传递。结束电脑只读进程、转发及 HDU 的 observe，后者用 Ctrl+C 结束。若仅测试标点和保存，到这里就完成了。</li>
+</ul>
+<h2>5　具备监督条件后做无运动预检</h2>
+<p><strong>当前包只提供监督数据写入接口。没有经过核实的独立监督源时不得继续到现场预检或运动。</strong> 监督源须按<a href="#ref5">单次试行说明</a>提供同机实时的 <code>observation.json</code>，绑定地图摘要、本单摘要、单调时钟、许可、重定位、净空、停稳、运动互斥。不得手写、复用演练数值或循环刷新旧数据。</p>
+<ul>
+<li>[ ] 现场经授权核对<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-09-navigation">导航前提 §7.9</a>，机器人已在同一张图重定位，MC 已处于 MOTION。确认两槽充电器均断开，已连接电池最低电量高于配置预警值，实测净空至少 2 米。软件不切运控模式。保持人员隔离和原厂监护条件。</li>
+<li>[ ] 将试行包、对应的校验清单和已核准的现场单放入另一授权目录。复用完成第 3 步的 HDU 终端，切换到该目录，确认 PY 和 VER 已设置。原 JSON 内容保持不变，可将文件名改为 <code>order.json</code>。</li>
+</ul>
+<pre><code class="language-bash">sha256sum -c SHA256SUMS
+&quot;$PY&quot; -B nanhu-navigation-trial.pyz inspect order.json
+&quot;$PY&quot; -B nanhu-navigation-trial.pyz rehearse order.json
+</code></pre>
+<ul>
+<li>[ ] 两端独立核对同一 <code>digest</code>、<code>map_key</code>、站序、朝向和人工条件。下方摘要是经核准的 <strong>订单 digest</strong>，不能填包的 SHA-256、原始 JSON 文件哈希或地图摘要。下方参数只在本次终端和本单有效。</li>
+</ul>
+<pre><code class="language-bash">read -r -p '核准的完整订单 digest &gt; ' DIGEST
+read -r -p '独立监督源 observation.json 绝对路径 &gt; ' SAFETY
+ARGS=(order.json --verified-hdu-devkit --software &quot;$VER&quot; --approved-digest &quot;$DIGEST&quot; --safety &quot;$SAFETY&quot;)
+&quot;$PY&quot; -B nanhu-navigation-trial.pyz precheck &quot;${ARGS[@]}&quot;
+</code></pre>
+<ul>
+<li>[ ] 最多等 30 秒取得稳定数据，随后约 5 秒完成 20 次检查。最后一行应为 <code>passed=true</code>、<code>samples=20</code>、<code>motion_authorized=false</code>。预检不消耗单号，不验证行走效果，单独的合成演练通过不算预检通过。</li>
+</ul>
+<h2>6　单独批准运动后才可试走</h2>
+<p>以下命令只适用于上一节通过的当前订单和同一终端。首试不带客，选平整、受控、无旁人的短路线，远离楼梯、电梯、玻璃和车流。由受训人员在场，随时能按原厂流程接管。自动回充、播报和肢体动作均未启用。</p>
+<pre><code class="language-bash">&quot;$PY&quot; -B nanhu-navigation-trial.pyz live &quot;${ARGS[@]}&quot;
+</code></pre>
+<p>现场预检会再次执行。核对目标后，在 30 秒内按终端提示输入 <code>start</code> 加本单短码。首试按下表逐项验证，每个新任务重新导出并核准单号、摘要和监督绑定。不要批量粘贴控制指令。</p>
+<table>
+<thead>
+<tr>
+<th>测试</th>
+<th>通过条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>单个原图点</td>
+<td>目标和行走方向正确。接单后不提前报到。成功终态后再取得两帧新的停稳定位，唯一命中目标，实物停稳且朝向正确。人工确认站须停等本次 <code>resume</code> 短码。</td>
+</tr>
+<tr>
+<td>单独返回原点</td>
+<td>新单选择「返回原点」，核实实际停靠位置和方向。普通单站不会自动返程。</td>
+</tr>
+<tr>
+<td>手动点、录制点</td>
+<td>分别使用新单逐点验证。检查坐标方向以及现场可通行性。</td>
+</tr>
+<tr>
+<td>两站路线</td>
+<td>第一站设人工确认，第二站设停留时间。未确认前不得发第二段，确认后只派一次。</td>
+</tr>
+<tr>
+<td>暂停与恢复</td>
+<td>受控区域输入 <code>pause</code>，等终端确认 paused 并目视停稳，再按提示输入 <code>resume</code> 和当前短码。仅返回受理不算暂停成功。</td>
+</tr>
+<tr>
+<td>取消与复核</td>
+<td>最后测试 <code>cancel</code>。核实原任务终止、本体停稳，不能自动续跑或重复出单。终点核验时只接受取消。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>异常停线</strong>　若偏航、意外运动、人员进入、失联、低电或出现告警，立即按厂商现场流程接管。软件取消、退出和断线都不能证明停稳。不要在真机行走中人为断网、断电、遮挡传感器或制造碰撞。此类异常只用模拟器测试。</p>
+<p>若有未结记录，现场先确认原任务终止、本体停稳且已按批准的方式归位。保留原单、原摘要和 <code>/agibot/data/home/nanhu-navigation/trials.sqlite</code>，用原单恢复监督后在 HDU 执行下列复核，按提示输入 <code>review</code> 及短码。复核仅结案，不能把失败记录算成成功或重跑旧单。</p>
+<pre><code class="language-bash">&quot;$PY&quot; -B nanhu-navigation-trial.pyz review &quot;${ARGS[@]}&quot;
+</code></pre>
+<p><strong>现场记录</strong>　设备软件小版本 ______　只读采样有效数 ____ / 20　地图核对 □　原图点 □　手动点 □　录制点 □　重开保留 □　预检 ____ / 20　试行结果 ______　异常及接管 ______。仅留脱敏结果，勿外发地图或账户资料。</p>
+</article><article id="ref5"><header><b>专题说明 / 新机命令请以部署手册为准</b><a href="#ref0">返回手册</a></header><h1>南湖导航 · A3 Ultra V3.3 单次试行</h1>
+<p>现场命令、通过条件和异常复核步骤见<a href="#ref4">导航现场操作卡</a>。</p>
+<p><strong>当前交付为离线验证过的候选包。未连接、部署或试跑机器人。</strong> 电脑负责编辑和导出，运动必须在受控的 HDU 交互终端另行批准。只读常驻程序与试行进程互斥。失去现场监护时停止测试，禁止无人值守或携客首试。</p>
+<h2>先在电脑上试</h2>
+<ol>
+<li>打开<a href="#ref1">导航控制台</a>，从行走路线中点选站次。通过「预览路线 → 准备试行单」选择单站、整条路线或返回原点。逐站核对名称、朝向、停留秒数和继续条件。点「导出试行单」。每次导出获得新单号，不下发任务。</li>
+<li>把导出的 JSON 拖到 校验导航试行单.cmd。需要 Python 3.10+，无需 SDK。先核对 <code>stations</code> 的顺序、来源、坐标（米）和朝向（度），再看 <code>passed</code>、<code>issued</code>、<code>completed</code> 和 <code>manual_simulated</code>。前台、自助入住机、电梯口、迎宾原点示例应为 4 次派发、4 次完成、3 次模拟确认。</li>
+<li><code>source=demo</code> 只能演练。现场候选单须先通过<a href="#ref2">只读首检</a>，读取机端地图、核对遥控器点位、保存草稿，保持同一张地图与可录制状态。三种点位都可加入路线。控制台新标和录制的点位保留在电脑，绝不回写遥控器。文件含地图与坐标，只经授权途径传递，请勿提交仓库。</li>
+</ol>
+<p>在仓库根目录用下列命令可复现离线检查。替换文件名，构建输出必须是新文件。构建会校验内容并打印包的 SHA-256。离线演练使用虚拟时钟、合成满电读数与模拟回执，只验证软件流程，无法判断现场可达性、实际耗时或避障效果。</p>
+<pre><code class="language-powershell">rtk proxy python -X utf8 -B -S -O -m nanhu.navigation.trial inspect order.json
+rtk proxy python -X utf8 -B -S -O -m nanhu.navigation.trial rehearse order.json
+rtk proxy python -X utf8 -B -S -O -m nanhu.navigation.trial.package .local/trial.pyz
+rtk proxy python -X utf8 -B -I -S -O .local/trial.pyz rehearse order.json
+</code></pre>
+<h2>现场接入条件</h2>
+<p>先按<a href="#ref2">只读流程</a>独立核实开发版 HDU、实际 3.3.x 小版本、官方 Python 环境、ROS 2、协议字段和定位。先核对至少两个可辨认位置及迎宾原点，并确认遥控器完成建图和重定位。停止只读进程后才能试行。试行独占本机 18734，不监听运动命令。禁止同时使用其他控制端、修改机上地图或修改运行配置。</p>
+<p><strong>缺少独立、可信的现场监督源时停在离线演练。</strong> 本包提供写入接口，未包含现场传感器或监督设备驱动。由同机经过核验的监督程序创建 <code>nanhu.navigation.trial.supervision.ObservationWriter(new_directory)</code>，向 <code>publish(measured)</code> 提交实测字典，每次使用新的测量时间。撤销调用 <code>withdraw()</code>。进程为同一用户，目录必须新建且私有，文件名为 <code>observation.json</code>，权限 0600。禁止用固定正常值、定时刷新旧数值或把演练数据接入现场。</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>现场含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>at_ms</code></td>
+<td>HDU 同一单调时钟的采样毫秒，最大年龄 500 毫秒</td>
+</tr>
+<tr>
+<td><code>map_key</code>、<code>order_digest</code></td>
+<td>经独立核对的地图摘要与本次试行单摘要，均为 64 位小写十六进制</td>
+</tr>
+<tr>
+<td><code>permitted</code>、<code>localized</code></td>
+<td>本次现场许可仍有效、当前地图重定位确认，均为布尔值</td>
+</tr>
+<tr>
+<td><code>clearance_m</code></td>
+<td>实测净空，试行要求至少 2 米</td>
+</tr>
+<tr>
+<td><code>stationary</code>、<code>motion_free</code></td>
+<td>独立停稳判断、运动通道空闲，均为布尔值。派单和确认到达时均须成立</td>
+</tr>
+</tbody>
+</table>
+<p>摘要用于核对内容，不能验证操作者身份。须在可信账户和受控终端独立核准，不能直接信任文件自报的来源。环境检查不会证明设备身份。首检中 protobuf 省略急停、充电器或异常状态等必需字段时保持阻断，先核对厂商协议和实测数据。</p>
+<h2>获得现场授权后的顺序</h2>
+<p>使用匹配的官方 Python 环境运行 <code>nanhu-navigation-trial.pyz</code>。以下各动作后都接试行单文件。仅 <code>inspect</code> 和 <code>rehearse</code> 可以在电脑离线完成。其余动作均需交互终端、<code>--verified-hdu-devkit</code>、<code>--software</code> 实际版本、<code>--approved-digest</code> 已核准的完整试行单摘要、<code>--safety</code> 私有监督文件绝对路径。机端运行需要官方环境依赖，勿加离线测试的 <code>-I -S</code>。</p>
+<ol>
+<li>用 <code>inspect</code> 核对站序、<code>digest</code>、<code>map_key</code> 与人工确认清单，确认 <code>source=field</code>。用 <code>rehearse</code> 检查。演练成功仍显示 <code>motion_authorized=false</code>。</li>
+<li>获得只读许可后使用 <code>precheck</code>。只读现场状态，最多等待 30 秒取得稳定读数，再以 250 毫秒间隔查 20 次。只看最后的预检报告与退出码，前面的 <code>synthetic</code> 是离线结果。预检不创建试行存档，不调用 PNC，不消耗单号。</li>
+<li>取得独立运动许可并具备厂商要求的监护、急停和隔离条件后，先试空场短距离单站。使用 <code>live</code>，再次预检通过后，30 秒内按提示输入 <code>start</code> 及本单短码。确认时重新核对当前地图与实时监督。运行中可输入 <code>pause</code> 或 <code>cancel</code>。遇到人工确认站或确认暂停后，核实现场再输入 <code>resume</code> 及当前短码。终点核验期间仅允许取消。</li>
+<li>若通信中断、退出、接管或上次试行未结案，须由现场人员先确认本体停稳、原任务终止、安全归位。用原单执行 <code>review</code>，按提示输入复核短码。还需同图迎宾原点、朝向与停稳定位核验。人工结案不计导航成功。试行记录保存在 HDU 用户私有目录 <code>/agibot/data/home/nanhu-navigation/trials.sqlite</code>，保留该库与原单，不删除记录重试。重新试行须重新导出、核准。</li>
+</ol>
+<h2>判定与边界</h2>
+<ul>
+<li>遵循智元 <a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-09-navigation">V3.3 规控导航</a>和<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/04-second_develop_constraints_overview">二次开发约束</a>。仅在 MC 已处于 MOTION 时派单。原图点用 PlanningNaviToGoal，本地点用 PlanningNaviToPose2D，朝向转弧度。保留规划避障，不切运控模式，不直线强行通过，不做精定位。持续导航状态查询间隔至少 5 秒。</li>
+<li>接单回执只表示受理。匹配当前票号的成功终态后，4 秒内须取得两帧新的停稳定位，间隔 0.5 至 1.5 秒，唯一匹配目标位置、朝向且通道空闲。单段查询超时、同图验证失败、定位或监督丢失、急停告警等均中止。仅向已有匹配票据尝试取消，回执丢失或控制进程消失时可能无法取消。<strong>软件中止不能证明本体停稳，现场须按厂商流程接管。</strong></li>
+<li>对照<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-07-system_status">系统状态 §7.7</a>，两槽都应明确充电器已断开，已连接电池最低电量须高于预警值。试行保留独立停留时间和人工条件，播报、表情、动作或等待播报结束均改由人工确认。原路线不变。试行禁用自动回充和定时任务，低电转人工接管。</li>
+</ul>
+</article><article id="ref6"><header><b>专题说明 / 新机命令请以部署手册为准</b><a href="#ref0">返回手册</a></header><h1>导航控制台与 Hub 联调</h1>
+<p>适用 <code>robot_ws_protocol</code> v1.0 和 POI 注册表 v1.0.0。编辑器、出站客户端和只读采集器独立运行。打开编辑器不会连接 Hub。</p>
+<h2>绑定工作地图</h2>
+<ol>
+<li>在导航控制台核对地图、机器人位置和箭头朝向。点位库可选遥控器原图点，也可以在图上拖出方向，或在定位稳定时选择「定位标点」。先保存草稿。</li>
+<li>打开「标准点位 → 地图设置」，核实迎宾原点和充电等待点。没有充电点时可留空。首次读取的默认原点需要现场复核。</li>
+<li>回到「标准点位」，按现场位置选择对应点，核对坐标、朝向与来源。可分批保存。每个图上点只能绑定一次。变更原点或充电等待点前，先解除相关绑定并保存。</li>
+<li>点击「保存绑定与草稿」，重开检查绑定数量。用「导出配置」或「导入导出 → 导出当前地图与路线」保存 JSON 到本机私有目录。试行单不包含 Hub 绑定。</li>
+<li>绑定随本机地图版本保存，不写回遥控器。更换底图或原图点后重新核对。客户端启动时读取导出的快照，修改后需重新导出并在空闲时重启客户端。不同编辑存档之间不会自动同步。</li>
+</ol>
+<p>全部 11 个目标位于 1F，包括二楼会议区指引口。没有按名称、序号或语音触发词自动配对。前台等普通目的地不得占用原点或充电等待点。自助入住机、电梯口和充电桩的后续流程来自注册表，抵达电梯口不会自动乘梯。</p>
+<p>本轮独立只读编辑器使用 <code>8736</code> 端口。需要重新打开同一份存档时，在本工作树根目录执行</p>
+<pre><code class="language-powershell">rtk proxy python -X utf8 -B -m nanhu.navigation --mode field --port 8736 --db .local/navigation/hub-editor.sqlite --open
+</code></pre>
+<p>原 <code>8734</code> 页面保留独立草稿。请固定在同一个编辑器中继续标点。</p>
+<h2>本机验证</h2>
+<p>从独立工作树根目录运行，使用安装了 <code>requirements.txt</code> 和测试依赖的 Python。以下测试动态申请回环端口，不占用 HDU 只读转发端口，不需要现场地图、密钥或外部 Hub。</p>
+<pre><code class="language-powershell">rtk proxy python -X utf8 -B -m pytest -q tests/test_navigation_poi.py tests/test_navigation_hub.py tests/test_navigation_ui.py
+</code></pre>
+<p>已在本机运行调试 Hub 时，可在当前进程环境注入专用测试值 <code>ROBOT_DEVICE_ID</code>、<code>ROBOT_DEVICE_TOKEN</code>。不要把密钥放进命令行、URL、配置导出或 Git。将上述导出文件放在 <code>.local/navigation/map.json</code> 后运行</p>
+<pre><code class="language-powershell">rtk proxy python -X utf8 -B -m nanhu.navigation.hub --mode simulation --base ws://127.0.0.1:8080 --map .local/navigation/map.json
+</code></pre>
+<p>模拟仅连接本机回环。心跳带 <code>SIMULATION</code> 告警。距离默认未知，仅模拟可追加 <code>--clearance-m 1.99</code> 或 <code>--clearance-m 2.0</code> 比较边界。两次请求必须使用不同的 <code>cmd_id</code>。模拟软急停会持久锁定该演练存档。协议没有解除指令，需另建独立演练环境再测。</p>
+<h2>现场只读接入</h2>
+<p>需先核实 HDU 只读采集器、授权的回环转发和地图一致。使用只读环境独立设备凭据，并将经确认的 <code>wss://域名</code> 根地址放入 <code>ROBOT_HUB_BASE</code>。仅当允许向该域名发送定位数据时运行</p>
+<pre><code class="language-powershell">rtk proxy python -X utf8 -B -m nanhu.navigation.hub --mode observe --base $env:ROBOT_HUB_BASE --map .local/navigation/map.json
+</code></pre>
+<p>客户端主动连接 <code>/ws/robot?device_id=…</code>，使用 Bearer 请求头，不接受重定向或 URL 密钥，外部连接强制 WSS。每秒发送一次全量心跳，Hub 应在 0.5 秒内回带时区的 <code>hub.pong</code>。超过 5 秒无有效响应或断连时，模拟端中止远程表演，保留本机避障暂停和回充。重连等待 1、2、4、8、10 秒，之后保持 10 秒。每次连接先发全量心跳，再发送待发事件。</p>
+<p>只读模式从现有采集链路获取状态，可以接收楼层策略。拒绝导航、语音、表情、动作、舞蹈、手势和软急停执行。没有可用的实测净空时拒绝扫描请求，返回 <code>CLEARANCE_UNAVAILABLE</code>。现场紧急处置仍须使用原厂手段。当前没有接入真实动作、安全姿态、净空扫描、梯控或提示语音驱动，未验证公网 Hub 和真机运动。</p>
+<h2>消息验收</h2>
+<table>
+<thead>
+<tr>
+<th>请求或场景</th>
+<th>检查结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>cmd.goto_poi</code></td>
+<td>必须已绑定目的地，自动返程还需已绑定原点。先 ACK 和 STARTED，匹配任务与票号后才报告 ARRIVED。返程单列 RETURNING_ORIGIN 和原点 ARRIVED。充电桩的到达只表示到桩。</td>
+</tr>
+<tr>
+<td><code>cmd.cancel_task</code>、<code>cmd.estop</code></td>
+<td>核对当前任务，拒绝跨任务取消和取消保护性回充。模拟软急停终止活动并锁定。</td>
+</tr>
+<tr>
+<td><code>cmd.check_clearance_2m</code>、<code>cmd.play_dance</code></td>
+<td>每次新舞蹈指令重新测量，距离小于 2 米回报 CLEARANCE_BLOCKED。无读数不填正常值。</td>
+</tr>
+<tr>
+<td><code>cmd.play_tts</code>、<code>cmd.set_expression</code>、<code>cmd.play_action</code>、<code>cmd.play_dance</code>、<code>cmd.checkin_gesture</code></td>
+<td>模拟动作互斥，按 STARTED 和 COMPLETED、FAILED 或 ABORTED 上报。模拟语速范围为 0.1 到 10。</td>
+</tr>
+<tr>
+<td><code>cmd.sync_floor_whitelist</code></td>
+<td>按 updated_at 拒绝旧版本。每次本地调用 <code>Controller.elevator</code> 都重查角色和楼层，不授权时上报 WHITELIST_BLOCKED，模拟提示语音。协议没有远程发起乘梯指令。</td>
+</tr>
+<tr>
+<td>重复或重启</td>
+<td>同一 cmd_id 同内容重发原 ACK 及已记录的最后结果，异内容拒绝。重复 task_id 不再派单。未完成导航重启报 FAILED，未完成表演报 ABORTED。</td>
+</tr>
+</tbody>
+</table>
+<p>设备和模式隔离的 SQLite 存档位于 <code>.local/navigation/hub/</code>。包含指令摘要、回执、待发事件和楼层策略，不保存设备令牌或播报原文。Hub 需按 <code>msg_id</code> 去重。协议没有事件确认帧，成功写入连接后移除待发记录，不能证明服务端已入库。</p>
+<p>待与 Hub 核定的约定包括朝向用弧度，未知电量、充电、急停和无效位置使用 <code>null</code> 并附告警，缺失关键读数时用 <code>FAULT</code>。手势回执暂用 <code>session_id</code> 作为 <code>program_id</code>，序号为 0。楼层同步和空闲软急停仅回 ACK。正式接入前需核实这些字段、Hub 域名和设备授权。</p>
+</article><article id="ref7"><header><b>项目参考 / 部分示例需完整开发仓库</b><a href="#ref0">返回手册</a></header><h1>01｜拿到 A3 Ultra 后的首轮只读核验</h1>
+<p><strong>首检不需要酒店地图。</strong> 现场核验须另行获准。只处理脱敏导出，不要为了首检切换运控、解除急停、启动定位或补填缺失字段。<code>nanhu.fieldcheck</code> 不连接设备、不写文件、不发指令。</p>
+<h2>生成空白表（Windows PowerShell）</h2>
+<p>在项目根目录运行。<code>--template</code> 只向标准输出发送一份 JSON，所有待填值均为 <code>null</code>，不读标准输入或资料文件。<strong>生成退出 <code>0</code> 只表示输出成功，未执行首检</strong>。与 <code>--now-ms</code> 二选一。</p>
+<pre><code class="language-powershell">rtk proxy .venv/Scripts/python.exe -X utf8 -B -S -O -m nanhu.fieldcheck --template
+</code></pre>
+<p><strong>保存且不覆盖</strong>：下面第二个进程先解析输出，再在仓库忽略的 <code>field-data/</code> 用 UTF-8 独占新建文件。若出现 <code>FileExistsError</code>，原文件不变，请换文件名；不要用 <code>&gt;</code> 覆盖原始资料。不要包含地址、口令、密钥、序列号、客人信息、轨迹或图像。</p>
+<pre><code class="language-powershell">rtk proxy .venv/Scripts/python.exe -X utf8 -B -S -O -m nanhu.fieldcheck --template | rtk proxy .venv/Scripts/python.exe -X utf8 -B -S -c &quot;import json,sys; from pathlib import Path; form=json.load(sys.stdin); target=Path('field-data/first.json'); target.parent.mkdir(exist_ok=True); stream=target.open('x',encoding='utf-8'); json.dump(form,stream,indent=2); stream.close()&quot;
+</code></pre>
+<h2>核对缺项</h2>
+<p>先原样回放空表。以下 <code>0</code> 仅用于空表自检；核验实际资料时换成<strong>导出时同一单调时钟的回放毫秒数</strong>，不是打开文件的时间。退出码见 PowerShell 的 <code>$LASTEXITCODE</code>。</p>
+<pre><code class="language-powershell">rtk proxy powershell -NoProfile -Command &quot;Get-Content -LiteralPath 'field-data/first.json' -Raw -Encoding UTF8&quot; | rtk proxy .venv/Scripts/python.exe -X utf8 -B -S -O -m nanhu.fieldcheck --now-ms 0
+</code></pre>
+<p>空表应退出 <code>1</code>，<code>basic_complete=false</code>，<code>blockers</code> 有 9 项。先查各路 <code>*.missing_or_invalid</code> 或 <code>*.stale</code>：时间缺失、未来时间或过期会使整路读数不可用。再按下表核对获准来源；没有证据就保留 <code>null</code>，不要照抄任何示例值。</p>
+<table>
+<thead>
+<tr>
+<th>空表阻断项</th>
+<th>应核对的原始资料</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>device.unconfirmed</code>、<code>device.devkit</code>、<code>device.software</code></td>
+<td>现场对照铭牌、交付清单和软件页面，确认型号、是否开发版及具体 <code>3.3.x</code> 版本；<code>checked_on_site</code> 只能由核对人据实填写。</td>
+</tr>
+<tr>
+<td><code>bms.missing_or_invalid</code>、<code>bms.dual_pack</code></td>
+<td>BMS 的 <code>received_ms</code> 和两个槽位的原始顺序、连接状态；已接槽另核电量百分比和异常状态。</td>
+</tr>
+<tr>
+<td><code>emergency.missing_or_invalid</code>、<code>emergency.clear_state</code></td>
+<td>急停帧的 <code>received_ms</code>、<code>active</code>、<code>reason</code>、三个急停位及十六个报警位。未出现的布尔值不能当成 <code>false</code>。</td>
+</tr>
+<tr>
+<td><code>action.missing_or_invalid</code>、<code>action.current_action</code></td>
+<td><code>GetAction</code> 的 <code>received_ms</code>、<code>header.code</code>、<code>info.current_action</code>、<code>info.status</code>，保留导出的类型和枚举名。</td>
+</tr>
+</tbody>
+</table>
+<p>三路通道名与字段依据见<a href="#ref8">本体遥测</a>。阻断项不是逐字段清单；如 <code>emergency.clear_state</code> 可能对应多处缺失，须逐一核对。</p>
+<h2>判读与下一步</h2>
+<ul>
+<li><code>basic_complete</code> 只看设备人工核对及三路基础读数。各路须在回放时刻前 0–1000 毫秒内收到。两个电池槽状态必须明确，至少一个已接；每个已接电池均须正常且电量 <strong>&gt;20%</strong>，不平均。时限和电量为项目保守阈值，不是官方运动准入值。</li>
+<li><code>blockers</code> 非空即停线核对。<code>PASSIVE</code> 是可识别读数，并不等于具备导航前提；首检不要求切到 <code>MOTION</code>。</li>
+<li><code>map_match=null</code> 表示未请求拓扑复核。需要时在根对象另加 <code>topology: {config, snapshot}</code>，结构见<a href="#ref9">只读核验</a>，仅留点位 ID、类型、可选地图 ID，省略名称、位姿、路线和区域。此时 <code>telemetry</code> 还需独立的 <code>GetCurrentWorkingMap</code> 新鲜回执，核对同图。不通过会出现 <code>topology.*</code>，不改变基础首检结论。不能据此推断地图文件的新鲜度或物理位置。</li>
+<li>回放退出 <code>0</code> 仅表示所选项目未发现阻断项；<code>1</code> 表示有阻断项；<code>2</code> 表示参数或资料格式错误。继续逐项落实 <code>next_checks</code>。即使报告无阻断，<code>source_verified</code>、<code>localization_verified</code>、<code>motion_allowed</code> 仍恒为 <code>false</code>。Python 入口为 <code>field_check(bundle, now_ms=export_ms)</code>。</li>
+</ul>
+</article><article id="ref8"><header><b>项目参考 / 部分示例需完整开发仓库</b><a href="#ref0">返回手册</a></header><h1>01 具身系统 · A3 Ultra 3.3 本体遥测离线核验</h1>
+<p>这个入口回答的是“在指定回放时刻，导出的状态说明了什么”，不是“现在能不能走”。只解析一份脱敏 JSON 或调用一次本地假源；不订阅 ROS 2、不发 RPC、不使用设备地址、不采图、不设置或解除急停。<code>source_verified</code>、<code>localization_verified</code> 和 <code>motion_allowed</code> <strong>恒为 <code>false</code></strong>，不可将结果接成运动使能。</p>
+<h2>已核对的官方依据</h2>
+<table>
+<thead>
+<tr>
+<th>来源</th>
+<th>输入及边界</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-07-system_status">§7.7.1 BMS</a></td>
+<td>ROS 2 Topic <code>/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel</code>，订阅端 <code>BEST_EFFORT</code>。<code>bms_datas</code> 是两个槽位的数组，<code>charge</code> 为电量百分比，<code>capacity</code> 为 mAh，不得混用。文档下标 0 未接、1 在用；转译保留索引，按各自 <code>bms_state</code> 判定，不推断左右或平均电量。</td>
+</tr>
+<tr>
+<td><a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-07-system_status">§7.7.2 急停</a></td>
+<td>ROS 2 Topic <code>/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel</code>，同为 <code>BEST_EFFORT</code>。示例 <code>data</code> 包含 <code>reason</code>、三个急停布尔值和十六个报警布尔值；<strong>文字解释了 <code>active</code>，JSON 示例却未列出该键</strong>。不能把缺失、默认值省略或丢包解读为已解除。§7.7.3 的写接口不在允许列表。</td>
+</tr>
+<tr>
+<td><a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control">§7.1.1–2 运控</a></td>
+<td>只解释 <code>GetAction</code> 的导出回执，不把切换请求受理当成运控完成。使用 <code>header.code</code>、<code>info.current_action</code> 和 <code>info.status</code>。文档示例为 <code>MotionControlAction_PASSIVE</code> 和 <code>MotionControlActionStatus_RUNNING</code>，<code>RUNNING</code> 并不表示处于 <code>MOTION</code>，更不表示正在移动。</td>
+</tr>
+<tr>
+<td><a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-08-map">§7.8.4、§7.8.14 地图与定位</a> · <a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-09-navigation">§7.9.1 导航前提</a></td>
+<td><code>GetCurrentWorkingMap</code> 的 <code>data.map_id</code> 仅是当前工作地图。§7.8.14 说明定位成功后 <code>/slam/localization/odometry</code> 会连续出数据，未在该处给出可据以验证定位质量、坐标系、持续性和地图绑定的完整协议。这里不编造定位消息、质量阈值或 ROS 2 类型，不把地图 ID 当成重定位成功。导航另要求重定位成功、任务地图一致及 MC 处于 motion。</td>
+</tr>
+</tbody>
+</table>
+<p>接口名是识别离线数据的常量，不是连接参数。运控与地图使用文档 URL 的路径作键，并非 ROS 2 话题。工具不会尝试通过这些路径获取缺失信息。</p>
+<h2>采样信封与回放</h2>
+<p>仅接受项目约定的单帧信封：外层键为上述两个话题或两个只读 RPC 路径，值仅含 <code>received_ms</code> 和 <code>payload</code>。<strong>信封不是厂商消息</strong>。<code>received_ms</code> 是导出端用同一单调时钟在原始接收时记录的非负整数毫秒，用于回放相对时差。不可用保存文件、打开文件、重新转发时的时间替换原始接收时刻。<code>payload</code> 是解码并脱敏后的 JSON 对象，不接受原始 CDR / Protobuf 字节。删去追踪号、地址、序列号、日志和其他非必要内容；不要自行填补缺失的安全字段。</p>
+<p>以下为<strong>合成片段</strong>，刻意只保留部分急停字段，用来验证降级；不是可供准入的现场证据。</p>
+<pre><code class="language-json">{
+  &quot;/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel&quot;: {
+    &quot;received_ms&quot;: 9000,
+    &quot;payload&quot;: {&quot;bms_datas&quot;: [
+      {&quot;bms_state&quot;: &quot;BatteryStatus_NotPulgin&quot;, &quot;charge&quot;: 0},
+      {&quot;bms_state&quot;: &quot;BatteryStatus_Connected&quot;, &quot;charge&quot;: 42, &quot;capacity&quot;: 4047, &quot;abnormal_state&quot;: &quot;PowerAbnormalStatus_NORMAL&quot;}
+    ]}
+  },
+  &quot;/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel&quot;: {
+    &quot;received_ms&quot;: 9000,
+    &quot;payload&quot;: {&quot;data&quot;: {&quot;reason&quot;: &quot;Reason_UNDEFINED&quot;, &quot;wired_emergency_stop&quot;: false}}
+  },
+  &quot;/rpc/aimdk.protocol.MotionControlActionService/GetAction&quot;: {
+    &quot;received_ms&quot;: 9000,
+    &quot;payload&quot;: {&quot;header&quot;: {&quot;code&quot;: &quot;0&quot;}, &quot;info&quot;: {&quot;current_action&quot;: &quot;MotionControlAction_PASSIVE&quot;, &quot;status&quot;: &quot;MotionControlActionStatus_RUNNING&quot;}}
+  },
+  &quot;/rpc/aimdk.protocol.MappingService/GetCurrentWorkingMap&quot;: {
+    &quot;received_ms&quot;: 9000,
+    &quot;payload&quot;: {&quot;data&quot;: {&quot;map_id&quot;: &quot;1764059676131&quot;}}
+  }
+}
+</code></pre>
+<p>把已脱敏的本地文件置于仓库忽略目录 <code>field-data/</code>，在项目根目录回放。CLI 只读标准输入，最多 64 KiB，不能指定主机、设备或任意操作。<code>--now-ms</code> 是同一批次、同一时钟域的回放时刻，不是 Windows 当前时间。退出码 <code>0</code> 仅表示已输出解码报告，<strong>包括未知、过期和报警结果</strong>；输入无效或参数不符返回 <code>2</code>。</p>
+<pre><code class="language-powershell">rtk proxy powershell -NoProfile -Command &quot;Get-Content -LiteralPath 'field-data/telemetry.json' -Raw -Encoding UTF8&quot; | rtk .venv/Scripts/python.exe -m nanhu.telemetry --now-ms 9100
+rtk .venv/Scripts/python.exe -m pytest -q tests/test_telemetry.py
+</code></pre>
+<p>程序内调用 <code>assess(snapshot, now_ms=9100)</code>；使用受信任的内存测试替身可调用 <code>inspect_source(lambda: snapshot, now_ms=9100)</code>。不要把外部脚本、设备客户端或网络读取函数作为注入源。</p>
+<h2>报告判读与反例</h2>
+<ul>
+<li><code>ages_ms</code> 按 <code>bms / emergency / action / map</code> 分别计算。<code>fresh</code> 仅表示四个信封都满足 <code>0 ≤ now_ms − received_ms ≤ max_age_ms</code>，<strong>不评价内容或来源</strong>。默认 1,000 ms，可用 <code>--max-age-ms</code> 缩短至 1–1,000 ms；这是本地回放策略，不是厂商安全时限。缺路、未来时戳、过期或非法时钟不复用上次值。单帧无法排除发送端积压、重放、丢包、时钟重置等问题。</li>
+<li><code>battery_pct</code> 和 <code>battery_connected</code> 按槽位返回。上例得到 <code>[null,42]</code>、<code>[false,true]</code>，不是“平均 21%”。仅承认 <code>BatteryStatus_Connected</code> 和文档原拼写 <code>BatteryStatus_NotPulgin</code>，百分比必须是 0–100 的整数。未插入或不明用 <code>null</code>；插入且真实为零保留 <code>0</code>。<code>battery_normal</code> 只有明确正常才标 <code>true</code>，未知或非正常均不作正常结论。未推导充电器安全、可用续航或起步电量。</li>
+<li><code>estop_active</code> 为 <code>true / false / null</code>。明确的急停触发原因、有线/无线/软件急停真值或显式触发优先。报警项显示在 <code>asserted_flags</code>；不把单独的传感器报警冒充已实际急停。离线约定仅在导出中<strong>显式提供</strong> <code>data.active=false</code>、<code>reason=Reason_UNDEFINED</code> 且示例全部 19 个布尔量均严格为 <code>false</code>、无未知键、该帧新鲜时，才标 <code>estop_clear_confirmed=true</code>。<code>data.active</code> 的实际线格式和默认值序列化行为仍需在对应固件核实；此标志只描述输入证据，不证明硬件解除、机器人停稳或可以运动。<strong>官方示例原样缺 <code>active</code> 时输出 <code>null/false</code>，不得手填。</strong></li>
+<li><code>motion_action</code> 只保留与 §7.1 动作表、示例枚举格式及成功头一致的运行状态，<code>map_id</code> 作为十进制字符串传出避免精度丢失；不能推导任务已执行、已到达或定位稳定。<code>unverified</code> 给出未核实原因，至少含 <code>source_authenticity</code>、<code>localization</code>。</li>
+<li>反例：把回放时刻从 9,100 改为 10,001，四路年龄从 100 变为 1,001 ms，<code>fresh=false</code>，两槽百分比、急停、运控、地图均不再提供当前数值。即使状态全为新鲜且显式解除，<code>motion_allowed</code> 仍为 <code>false</code>。</li>
+</ul>
+</article><article id="ref9"><header><b>项目参考 / 部分示例需完整开发仓库</b><a href="#ref0">返回手册</a></header><h1>A3 Ultra 3.3.x｜地图与点位只读核验</h1>
+<p>只回答一个问题：<strong>指定地图上的导航点 ID 是否覆盖这份目的地配置？</strong> 01 配置面板与命令行共用离线核验逻辑，可直接导入下方的两份示例。面板仅处理本机文件，不提供 <code>--read-adu</code> 现场查询。命令行没有参数时仅显示用法并退出；两种入口均不切图、不建图、不发重定位、导航或充电指令。</p>
+<h2>先用虚构数据复现</h2>
+<p>将两段 JSON 分别作为本机文件 <code>config.json</code> 和 <code>snapshot.json</code>。现场地图和拓扑可能包含酒店布局，请在获准的本地目录处理，不上传仓库。Python 3.10+，运行只依赖标准库和项目内模块。</p>
+<pre><code class="language-json">{
+  &quot;map_id&quot;: &quot;1234567890123&quot;,
+  &quot;targets&quot;: {
+    &quot;home&quot;: &quot;0&quot;, &quot;front&quot;: &quot;1&quot;, &quot;lift&quot;: &quot;2&quot;, &quot;wc&quot;: &quot;3&quot;,
+    &quot;bags&quot;: &quot;4&quot;, &quot;food&quot;: &quot;5&quot;, &quot;meeting&quot;: &quot;6&quot;, &quot;kiosk&quot;: &quot;7&quot;
+  }
+}
+</code></pre>
+<pre><code class="language-json">{
+  &quot;current&quot;: {&quot;data&quot;: {&quot;map_id&quot;: &quot;1234567890123&quot;}},
+  &quot;topology_request&quot;: {&quot;command&quot;: &quot;TopoCommand_GET_TOPO_MSG&quot;, &quot;map_id&quot;: 1234567890123},
+  &quot;topology&quot;: {&quot;data&quot;: {
+    &quot;points&quot;: [
+      {&quot;point_id&quot;: 0, &quot;point_type&quot;: &quot;NaviPointType_NAVI_POINT&quot;},
+      {&quot;point_id&quot;: 1, &quot;point_type&quot;: &quot;NaviPointType_NAVI_POINT&quot;},
+      {&quot;point_id&quot;: 2, &quot;point_type&quot;: &quot;NaviPointType_NAVI_POINT&quot;},
+      {&quot;point_id&quot;: 3, &quot;point_type&quot;: &quot;NaviPointType_NAVI_POINT&quot;},
+      {&quot;point_id&quot;: 4, &quot;point_type&quot;: &quot;NaviPointType_NAVI_POINT&quot;},
+      {&quot;point_id&quot;: 5, &quot;point_type&quot;: &quot;NaviPointType_NAVI_POINT&quot;},
+      {&quot;point_id&quot;: 6, &quot;point_type&quot;: &quot;NaviPointType_NAVI_POINT&quot;},
+      {&quot;point_id&quot;: 7, &quot;point_type&quot;: &quot;NaviPointType_NAVI_POINT&quot;}
+    ], &quot;paths&quot;: [], &quot;regions&quot;: []
+  }}
+}
+</code></pre>
+<p>在项目根目录执行：</p>
+<pre><code class="language-powershell">rtk python -X utf8 -m nanhu.mapcheck config.json --snapshot snapshot.json
+</code></pre>
+<p>成功退出码 <code>0</code>，输出 <code>source: &quot;snapshot&quot;</code>、字符串 ID、<code>map_match: true</code>、<code>localization_verified: false</code>、<code>motion_authorized: false</code>。把配置中的 <code>kiosk</code> 改为 <code>&quot;8&quot;</code>，应退出 <code>1</code> 并提示缺少导航点。命令行参数有误退出 <code>2</code>。任何失败都不能作为准入凭证。</p>
+<ul>
+<li><code>home</code> 是迎宾原点，<code>front/lift/wc/bags/food/meeting</code> 对应前台、电梯、卫生间、行李寄存、餐厅、会议室，<code>kiosk</code> 是自助区；可选 <code>dock</code> <strong>仅指充电区附近的普通导航等待点</strong>。同图、ID 互异是本项目约束，不是官方对所有场地的规定。</li>
+<li>配置和回执的 ID 可为整数或规范 ASCII 十进制字符串；仅接受无符号 64 位范围，地图 ID 不能为 0。拓扑请求的 <code>map_id</code> 按官方示例使用 JSON 整数。不要经由浮点数或浏览器 <code>Number</code> 转存大整数。</li>
+<li><code>current</code> 与 <code>topology</code> 是两次原始 JSON 回执，<code>topology_request</code> 是第二次请求的原始 JSON 请求体。官方拓扑示例不回显地图 ID，必须留存对应请求；不得事后从配置倒填。若拓扑数据或点位另带 <code>map_id</code>，同样必须一致。只接受示例中的 <code>data</code> 外层；遇到额外状态字段应先核对固件契约，不能删除错误字段来强行通过。</li>
+</ul>
+<h2>授权后可选：现场一次性只读查询</h2>
+<p>以 <a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-08-map">A3 Ultra 3.3.x 地图 §7.8.4–5</a> 为依据。须先由现场负责人核对赛机版本、设备身份和访问授权，在隔离的可信局域网中使用实际 <strong>ADU</strong> 地址。以下是参数说明，不是实机验收记录：</p>
+<pre><code class="language-powershell">rtk python -X utf8 -m nanhu.mapcheck config.json --read-adu &lt;已核实的ADU内网IPv4&gt; --confirm-read-only
+</code></pre>
+<p>仅限一个 RFC 1918 IPv4 字面量，拒绝重复地址参数、域名、URL、自选端口与公网地址。确认开关防误触，不提供身份认证。先校验本地配置，再向 ADU 固定端口 <code>50807</code> 发 HTTP POST，<code>Content-Type: application/json</code>：</p>
+<ol>
+<li><code>/rpc/aimdk.protocol.MappingService/GetCurrentWorkingMap</code>，请求 <code>{&quot;command&quot;:&quot;MappingCommand_GET_CURRENT_WORKING_MAP&quot;}</code>。失败或地图不符时立即停止。</li>
+<li><code>/rpc/aimdk.protocol.LocalizationService/GetTopoMsgs</code>，使用与示例 <code>topology_request</code> 同构的请求，仅查询已匹配的地图。</li>
+</ol>
+<p>不通过代理、不跟随重定向、不重试、不轮询。套接字超时 3 秒，单份输入上限 8 MiB；不落盘地图、点名或坐标。请勿将该命令包装成循环，遵循<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/04-second_develop_constraints_overview">官方二开约束</a>。</p>
+<h2>结果边界与反例</h2>
+<p><code>validate_config(config)</code> 只规范化 ID；<code>check_snapshot(config, snapshot)</code> 在此基础上核对当前地图、拓扑请求及每个目的地对应的唯一导航点。二者不联网，失败抛 <code>ValueError</code>。属性测试入口：</p>
+<pre><code class="language-powershell">rtk python -X utf8 -m pytest tests/test_mapcheck.py -q --hypothesis-show-statistics
+</code></pre>
+<p><strong>反例：</strong> 把前台和电梯的合法 ID 互换，仍会通过，因为点集未变。这说明结果不能证明语义、物理坐标或可达性；也不能证明导出文件来源、新鲜度或两次查询之间未发生切图。应由现场人员逐点核实名称、坐标、朝向与通行条件。点位数据不能代替<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-09-navigation">重定位、MC 模式和导航前置条件</a>，更不能代替急停、人员安全和六点往返实测。测试中的 HTTP 传输均为模拟，不宣称已连通赛机。</p>
+</article><article id="ref10"><header><b>项目参考 / 部分示例需完整开发仓库</b><a href="#ref0">返回手册</a></header><h1>建图、切图与重定位：离线复核</h1>
+<p>依据 <a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-08-map">A3 Ultra 3.3.x 开发指南 §7.8.4、§7.8.6–14</a>。<code>nanhu.mapplan.review_plan</code> <strong>只复核外部导出的记录</strong>，返回下一步名称和需要人工核对的字段，不生成可发送的请求，不接设备、改图、删图或授权运动。不把原始地图、轨迹或酒店布局放进代码仓库。</p>
+<h2>先厘清官方约束</h2>
+<table>
+<thead>
+<tr>
+<th>环节</th>
+<th>官方说明及本项目处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>开始与观察 §7.8.6、10</td>
+<td><code>StartMapping</code> 的 <code>no_realtime_data</code> 官方明确要求为 <code>true</code>。若提示已经在建图，不应重复开始；本工具不接管未知会话。<code>GetRealtimeMapData</code> 用于观察。项目要求至少一份有效地图尺寸记录，实际覆盖范围须人工确认。</td>
+</tr>
+<tr>
+<td>停止并保存 §7.8.7</td>
+<td><strong>文档冲突</strong>：<code>StopMapping</code> 的示例写 <code>MappingCommand_SAVING_MAP</code>，正文却写 <code>MappingCommand_START_MAPPING</code>。不替厂家选择、尝试或重试任一值。先向厂家核对赛机版本及配套示例，仅复核经批准流程产生的保存回执，要求地图名一致、新 ID 非零。没有另设虚构的“完成建图”接口。</td>
+</tr>
+<tr>
+<td>其他地图能力 §7.8.8、9、13</td>
+<td><code>SyncRegion</code> 修改底图，<code>RenameMap</code> 改名，不是必经步骤，均不实现。官方示例位置 <code>examples/mm/ui</code>，以赛机配套版本为准。</td>
+</tr>
+<tr>
+<td>切图 §7.8.12、4</td>
+<td>仅在明确指定 <code>switch=True</code> 时审查 <code>SetCurrentWorkingMap</code> 记录。无论是否需要切换，都独立回读 <code>GetCurrentWorkingMap</code>，必须与目标 ID 一致。不能按章节编号先重定位再切图。</td>
+</tr>
+<tr>
+<td>全局重定位 §7.8.11</td>
+<td><code>StartGlobalRelocalization</code> 指向刚核对的工作地图；正常回执仍然不证明定位成功。</td>
+</tr>
+<tr>
+<td>手动重定位 §7.8.14</td>
+<td>与全局分支二选一。先核对 <code>SLAMStartNormalRelocalization</code> 的 <code>related_map_dir</code>，再核对 <code>SLAMStopNormalRelocalization</code> 的 <code>command_type=0</code> 与预审位姿。官方建议从 <code>/slam/localization/odometry</code> 获取位姿，明确后一个调用的出参无实际意义；本工具不虚构应答格式。</td>
+</tr>
+<tr>
+<td>独立观测 §7.8.14</td>
+<td>定位成功时应有持续的 <code>/slam/localization/odometry</code>。本项目对两种分支都要求两帧新的同图记录，只表示短窗口证据齐全，不代表持续稳定或位置正确；导航前还需依照 <a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-09-navigation">§7.9</a> 单独核实现场状态。</td>
+</tr>
+</tbody>
+</table>
+<h2>离线示例：正常回执不能代替定位</h2>
+<p>以下是<strong>虚构回放数据</strong>，只验证程序行为，不是赛机记录。项目根目录可直接运行同样的 Python 逻辑：</p>
+<pre><code class="language-python">from nanhu.mapplan import review_plan
+
+events = [
+    {&quot;step&quot;: &quot;GetCurrentWorkingMap&quot;, &quot;at_ms&quot;: 100, &quot;evidence&quot;: {&quot;data&quot;: {&quot;map_id&quot;: &quot;42&quot;}}},
+    {&quot;step&quot;: &quot;StartGlobalRelocalization&quot;, &quot;at_ms&quot;: 200,
+     &quot;evidence&quot;: {&quot;map_id&quot;: 42, &quot;reply&quot;: {&quot;header&quot;: {&quot;code&quot;: &quot;0&quot;, &quot;msg&quot;: &quot;&quot;}}}},
+]
+report = review_plan(events, now_ms=210, map_id=&quot;42&quot;)
+assert report[&quot;next_step&quot;] == &quot;/slam/localization/odometry&quot;
+assert not report[&quot;odometry_evidence_complete&quot;]
+assert not report[&quot;localization_verified&quot;] and not report[&quot;motion_authorized&quot;]
+</code></pre>
+<p><code>review_plan([], now_ms=0, map_name=&quot;测试大堂&quot;)</code> 从新建流程开始；指定 <code>map_id</code> 则从已有地图开始，二者互斥。<code>switch</code> 默认 <code>False</code>；<code>manual_pose</code> 为空时选择全局分支，否则选择手动分支。每次都检查从头开始的有序记录，失败抛 <code>ValueError</code>，不补写缺失步骤。<code>next_step=None</code> 仅表示所需记录齐全。</p>
+<h2>记录格式及保守约束</h2>
+<p>每条记录固定为 <code>step</code>、<code>at_ms</code>、<code>evidence</code>。<code>step</code> 用上表完整方法名或里程计话题名。以下是<strong>本项目的离线封装</strong>，并非厂商新增的协议字段：</p>
+<ul>
+<li>开始、观察与当前地图：<code>evidence</code> 放官方回执；观察至少有 <code>data.map_info</code> 的正整数 <code>width/height/resolution</code>。不保存图像也能复核尺寸。</li>
+<li>保存：<code>{map_name, reply}</code>；切图和全局重定位：<code>{map_id, reply}</code>。名称或 ID 来自同次请求记录，不得用回执或计划倒填。带 <code>header</code> 的回执仅接受字符串 <code>code=&quot;0&quot;</code> 且 <code>msg=&quot;&quot;</code>，保存另需 <code>data.map_id</code>。</li>
+<li>手动准备：<code>{related_map_dir}</code>，仅匹配官方示例目录格式 <code>/agibot/data/var/MapManagerModule/&lt;地图ID&gt;/</code>。手动位姿：<code>{map_id, command_type, reloc_pose}</code>，<code>map_id</code> 为现场独立关联的地图元数据，不是要求向固件添加参数。位姿含 <code>position</code> 的 <code>x/y/z</code>、<code>orientation</code> 的 <code>x/y/z/w</code>；分量须为绝对值不超过一百万的有限数，四元数模长与 1 相差不超过 0.001。手动记录必须与预审位姿一致。</li>
+<li>里程计：<code>{map_id, sample_ms, pose}</code>，地图关联须独立核实；<code>pose</code> 同上。<code>sample_ms</code> 采样时刻、<code>at_ms</code> 收到记录的时刻、<code>now_ms</code> 回放时刻必须换算到同一单调毫秒时钟。无法可靠换算则不通过。回读后 1 秒内才接受重定位入口记录。两帧都须在重定位记录之后采样、采样时刻严格递增、不晚于接收、距回放时刻不超 1 秒、帧间隔不超 500 毫秒。这些窗口和数值界限是项目保守策略，不是厂家或赛题阈值。</li>
+</ul>
+<p><strong>反例</strong>：两帧新数据可能都来自错误的物理位置。检查只能排除记录内的跨图、跳步、重复时间和过期等矛盾，无法证明数据来源真实、时钟正确、轮次间无篡改，或机器人已经到点。点位覆盖另见 <a href="#ref9">只读核验</a>。</p>
+<pre><code class="language-powershell">rtk python -X utf8 -m pytest tests/test_mapplan.py -q --hypothesis-show-statistics
+</code></pre>
+</article><article id="ref11"><header><b>项目参考 / 部分示例需完整开发仓库</b><a href="#ref0">返回手册</a></header><h1>导航控制接口：离线验证</h1>
+<p><code>nanhu.pnc_control.RobotPort</code> 只接收调用方注入的同步模拟器；本项目在这里没有实现网络传输、机器人连接、自动调度或重试。它验证的是请求和回执的关系，不是实体运动。<strong>暂停、取消和轮询均不能替代急停。</strong></p>
+<h2>使用接口仿真台</h2>
+<p>打开<a href="http://127.0.0.1:8731/#pnc">本机面板 → 接口仿真</a>，或在开发机运行：</p>
+<pre><code class="language-powershell">rtk proxy .venv/Scripts/python.exe -X utf8 -B -S -O -m nanhu.robot pnc --place meeting --output .local/meeting-pnc.json
+</code></pre>
+<p><code>--place</code> 支持六个赛题引导点和自助区；<code>--config</code> 可指定面板导出的地图配置。省略配置时使用内置示例，<strong>不会自动读取面板存档</strong>。本机面板 <code>POST /api/pnc/verify</code> 只接收 <code>config</code> 与 <code>place</code>，以当前草稿计算，不保存草稿、不访问监控任务。页面自动展开断连或异常回执；可对照整条时序，也可导出所有案例。场景缺失、重复、结果矛盾或映射不符时不显示通过、不允许导出。有效报告中的失败案例可导出排错。</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>必须观察到的结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>正常往返、暂停与恢复</td>
+<td>去程和返程分别受理。每段同单完成后，用间隔 600 ms 的两帧模拟定位调用 <code>at_point</code>，分别核对目的地与原点。受理后或仍在 <code>RUNNING</code> 时尝试提前放行必须被拒。</td>
+</tr>
+<tr>
+<td>行进中断连</td>
+<td>第 6 秒查询断连，立即重查不发请求。第 11 秒用同一个端口查询同一票，成功也不放行。</td>
+</tr>
+<tr>
+<td>派单时断连、回执超时、回执字段冲突</td>
+<td>不能确定任务被正确受理。只发一次规划请求，无票不查最近任务、不重派。</td>
+</tr>
+<tr>
+<td>取消后报成功、任务号不符、仅收到受理</td>
+<td>不接受为到点；禁止重复取消、擅自恢复或再派单。</td>
+</tr>
+<tr>
+<td>定位与目标不符</td>
+<td>同票报告成功，但两帧都命中原点。报告记录实际命中点，拒绝放行并锁定；后补 <code>True</code> 也不得派返程。</td>
+</tr>
+</tbody>
+</table>
+<p><code>nanhu.pnc_sim.verify_pnc</code> 每案新建独立 <code>RobotPort</code>，用整数毫秒驱动内存传输，核对实际调用的 RPC 路径、请求体和时限。报告中的 <code>at_ms</code>、<code>elapsed_ms</code> 是脚本时刻与注入延迟，<strong>不是实测性能</strong>。<code>request_json</code>、<code>response_json</code> 保留 JSON 文本，防止浏览器舍入 64 位编号；<code>response_json=null</code> 表示没有收到回执。每例 <code>passed</code> 只表示行为符合预期，<code>outcome=hold</code> 不是归位。报告始终标明 <code>source=synthetic</code>、<code>field_verified=false</code> 和 <code>motion_authorized=false</code>。控制协议的同票恢复与礼宾演练的换票续行是两条独立路径，不能合并计算成功率。</p>
+<h2>厂商约束和本项目策略</h2>
+<p>依据 <a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-09-navigation">AIMDK A3 Ultra 3.3.x §7.9 导航</a> 和 <a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/04-second_develop_constraints_overview">§4 二次开发约束</a>。实机前置条件包括重定位成功、当前地图与目标地图一致、MC 处于 motion 模式。此模拟器不检查这些硬件条件。</p>
+<ol>
+<li><strong>请求受理</strong>：<code>PlanningNaviToGoal</code> 的 <code>task_id=0</code> 允许由 PNC 分配编号；<code>start(goal)</code> 仅在成功受理且返回非零编号时给出票据，否则返回 <code>None</code> 并锁定。<code>ActionPause</code>、<code>ActionResume</code>、<code>ActionCancel</code> 只提交该票据的编号。<code>CommonState_SUCCESS</code> 只说明受理，不是动作完成。回执明确失败为 <code>REJECTED</code>，超时、载荷畸形或关联不符为 <code>UNKNOWN</code>。</li>
+<li><strong>任务状态</strong>：<code>ActionGetState(0)</code> 会查询最近任务，禁止依赖它。§7.9.4 的控制示例中请求号 <code>6874745825616545102</code> 和回复号 <code>9820900024371944166</code> 不一致；本项目不据此放宽校验。回复必须与本单同号，若回显 <code>map_id</code>、<code>target_id</code> 也必须一致。保留整数精度，不经浮点转换。</li>
+<li><strong>现场结果</strong>：即使观察到同单 <code>PncServiceState_SUCCESS</code>，仍需独立确认位置与现场安全。只有无异常、未取消的正常完成才允许 <code>release_completed(ticket, location_verified=True)</code>；其他情况不能据此开下一单。返程也须单独验证，不能用去程成功代替。</li>
+</ol>
+<p>本地只接受规范化回执：必需 <code>task_id</code>、<code>state</code>，可选 <code>map_id</code>、<code>target_id</code>。带未核定 <code>header</code>、<code>error</code> 等字段一律拒绝。这是项目的保守策略，不表示厂商原始回复必无其他字段。<a href="https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-00-detailed_interface">接口总则</a>与导航示例不能代替适配实证；未来应先核对授权脱敏样本、错误码及字段语义，不能简单删掉未知字段以通过校验。</p>
+<h2>上层调用约定</h2>
+<table>
+<thead>
+<tr>
+<th>事件</th>
+<th>允许的后续处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>pause(ticket)</code> 受理</td>
+<td>等待同单 <code>PAUSED</code>，工作人员复核后才可 <code>resume(ticket, reviewed=True)</code>。暂停状态不证明实体停稳。</td>
+</tr>
+<tr>
+<td><code>resume</code> 受理</td>
+<td>等同单 <code>RUNNING</code> 才恢复正常跟踪。若未经恢复便从 <code>PAUSED</code> 变成 <code>RUNNING</code>，旧的暂停证据作废，锁定复核。</td>
+</tr>
+<tr>
+<td><code>cancel(ticket)</code> 尝试过一次</td>
+<td>不重发、不续跑。协议六态中没有 <code>CANCELED</code>；随后 <code>IDLE</code>、<code>FAILED</code>、<code>SUCCESS</code> 都不证明取消成功或到达。</td>
+</tr>
+<tr>
+<td><code>poll</code> 返回 <code>UNDEFINED</code></td>
+<td>可能限频、已终结或无法确定。限频和终结后不再请求、保持原门禁；真实未知状态、协议错误或超时锁定。其他模拟器异常先锁定再抛出。</td>
+</tr>
+<tr>
+<td>同单成功后核对位置</td>
+<td>省略 <code>location_verified</code> 或传 <code>None</code> 表示尚无证据，暂不释放；明确传 <code>False</code> 表示证据不符，锁定复核，不能改传 <code>True</code> 覆盖。布尔值只是上层判断，本接口不能鉴别虚构的位置证明。</td>
+</tr>
+<tr>
+<td><code>manual_review=True</code></td>
+<td>禁止自动派下一单。已观察暂停时仅允许经复核恢复；拒绝、未知、错单回执或取消后的锁定无自动清除路径。<code>False</code> 也不是空闲或到达证明。</td>
+</tr>
+</tbody>
+</table>
+<p>错票、旧票、非法状态直接抛 <code>PncError</code>，不发请求。由一个进程中的一个实例独占一个模拟机器人；实例内串行调用并拒绝复用已受理编号。重启不保存状态，不能靠重建实例解锁，跨进程或重启后需在外部重新核对未结任务、位置及现场安全。</p>
+<p>持续状态类 RPC 按厂家建议不超过 0.2 Hz。本实现以调用开始时的单调时钟读数计算下一次查询，至少间隔 5 秒，换单不重置。默认 <code>timeout_s=2.0</code> 是本地策略，不是厂家时延承诺。模拟器签名为 <code>(path, payload, timeout_s) -&gt; object</code>，须自行遵守超时并抛出 <code>TimeoutError</code> 或 <code>OSError</code>；本层也会拒绝到达或超过期限的回复，但不能中断永久阻塞的同步函数。禁止将该调用线程用作现场安全通道。</p>
+<p>注入时钟以秒为单位。每次从独立整数毫秒刻度换算，不要反复累加浮点秒。端口按读数的十进制文本做有理数比较，截止点不受调用方十进制精度设置影响；无法表示有效截止点时不发送请求。已在上游舍入的读数不能由接收端还原。</p>
+<h2>无网络复现</h2>
+<p>在仓库根目录的 Python 环境执行。这里的编号、时钟及位置确认均为模拟值，不能直接用于真机。</p>
+<pre><code class="language-python">from nanhu.aimdk import PncState, plan_goal
+from nanhu.pnc_control import ControlAck, RobotPort
+
+states = iter([
+    &quot;CommonState_SUCCESS&quot;, &quot;CommonState_SUCCESS&quot;, &quot;PncServiceState_PAUSED&quot;,
+    &quot;CommonState_SUCCESS&quot;, &quot;PncServiceState_RUNNING&quot;, &quot;PncServiceState_SUCCESS&quot;,
+])
+now = [0.0]
+
+def simulate(path, payload, timeout_s):
+    return {&quot;task_id&quot;: &quot;17&quot;, &quot;state&quot;: next(states)}
+
+port = RobotPort(simulate, clock=lambda: now[0])
+ticket = port.start(plan_goal(18, 0))
+assert ticket is not None and ticket.task_id == 17
+assert port.pause(ticket) is ControlAck.ACCEPTED
+assert port.poll(ticket) is PncState.PAUSED
+assert port.resume(ticket, reviewed=True) is ControlAck.ACCEPTED
+now[0] += 5
+assert port.poll(ticket) is PncState.RUNNING
+now[0] += 5
+assert port.poll(ticket) is PncState.SUCCESS
+port.release_completed(ticket, location_verified=True)
+</code></pre>
+<p>回归命令：<code>rtk proxy .venv/Scripts/python.exe -X utf8 -B -m pytest -q -p no:cacheprovider tests/test_aimdk.py tests/test_pnc_control.py tests/test_pnc_sim.py tests/test_pnc_entrypoints.py tests/test_panel_ui.py --hypothesis-seed=3313</code>。已复现并修复的反例包括：<code>PAUSED → RUNNING</code> 后仍允许恢复；查询前延迟 1 秒导致两次请求只隔 4 秒；查询抛出 <code>ValueError</code> 后仍把后续成功当成可放行。更多反例见验收记录。属性测试不代表已证明任意并发、硬件时序或导航成功率。</p>
+</article></main></body></html>

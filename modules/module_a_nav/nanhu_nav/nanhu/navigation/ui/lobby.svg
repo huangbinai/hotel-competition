@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1040 850">
+<defs>
+  <pattern id="tile" width="47" height="47" patternUnits="userSpaceOnUse"><rect width="47" height="47" fill="#fffdfa"/><path d="M0 47V0H47" fill="none" stroke="#ebe8df" stroke-width="1.6"/></pattern>
+  <pattern id="wood" width="32" height="48" patternUnits="userSpaceOnUse"><rect width="32" height="48" fill="#f6ecdc"/><path d="M0 0v48m16 0V0m0 12h16M0 36h16" stroke="#ebdfcb"/></pattern>
+  <pattern id="step" width="47" height="8" patternUnits="userSpaceOnUse"><rect width="47" height="8" fill="#e1e7e9"/><path d="M0 0h47" stroke="#879ca5" stroke-width="2"/></pattern>
+  <linearGradient id="desk" x2="0" y2="1"><stop stop-color="#f2deba"/><stop offset="1" stop-color="#d6b889"/></linearGradient>
+  <linearGradient id="rug" x2="0" y2="1"><stop stop-color="#d5ebe6"/><stop offset="1" stop-color="#e1efec"/></linearGradient>
+  <filter id="shade" x="-40%" y="-40%" width="180%" height="200%"><feDropShadow dx="1" dy="6" stdDeviation="4" flood-color="#273e48" flood-opacity=".17"/></filter>
+  <filter id="outer" x="-20%" y="-25%" width="140%" height="160%"><feDropShadow dx="0" dy="13" stdDeviation="15" flood-color="#22474b" flood-opacity=".19"/></filter>
+  <g id="plant">
+    <circle cy="4" r="17" fill="#476665" opacity=".22"/><circle r="17" fill="#fff" stroke="#dfdfce" stroke-width="2"/><circle r="13" fill="#947a56"/>
+    <path d="M0 1Q-25 4-20-15Q-5-17 0 1Q-8-25 8-20Q15-9 0 1Q19-17 21-4Q18 9 0 1Q22 3 11 19Q0 17 0 1Q0 26-17 13Q-19 0 0 1" fill="#77a584"/>
+    <path d="M-3 3Q-8-18 4-12Q12-8-3 3Q14-6 13 9Q-2 11-3 3Q-19 10-13-3Z" fill="#a0c69a"/>
+  </g>
+  <g id="chair" stroke="#95abae" stroke-width="1.8"><rect x="-13" y="-12" width="26" height="25" rx="8" fill="#dbe5e4"/><rect x="-13" y="6" width="26" height="8" rx="4" fill="#aec6c6"/></g>
+  <g id="table">
+    <use xlink:href="#chair" y="-39" transform="rotate(180)"/><use xlink:href="#chair" y="-39"/>
+    <use xlink:href="#chair" y="-39" transform="rotate(90)"/><use xlink:href="#chair" y="-39" transform="rotate(-90)"/>
+    <circle r="34" fill="url(#desk)" stroke="#c0a77e" stroke-width="2"/><circle r="29" fill="#fff7e7"/><use xlink:href="#plant" transform="scale(.48)"/>
+  </g>
+  <g id="sofa" stroke="#8faeab" stroke-width="1.8">
+    <rect x="-65" y="-22" width="130" height="44" rx="11" fill="#a5bfbd"/>
+    <rect x="-52" y="-22" width="52" height="36" rx="6" fill="#d0e0dd"/><rect x="0" y="-22" width="52" height="36" rx="6" fill="#d0e0dd"/>
+    <rect x="-59" y="11" width="118" height="12" rx="6" fill="#bad0ca"/>
+  </g>
+  <g id="lift" fill="#dfe9ee" stroke="#748893" stroke-width="3">
+    <rect x="-37" y="-38" width="74" height="76" rx="3"/><path d="M-37-38 37 38M37-38-37 38" stroke="#b4c3c9" stroke-width="2"/><rect x="-27" y="33" width="54" height="8" fill="#fff"/><path d="M0 33v8"/>
+  </g>
+  <g id="pillar"><rect x="-14" y="-11" width="28" height="29" rx="4" fill="#708082" opacity=".2"/><rect x="-13" y="-13" width="26" height="26" fill="#a6b5bc" stroke="#6d818d" stroke-width="3" rx="3"/><rect x="-8" y="-8" width="16" height="16" fill="#e1e7e9" rx="2"/></g>
+  <g id="terminal"><rect x="-22" y="-13" width="44" height="26" rx="5" fill="#557684"/><rect x="-17" y="-9" width="34" height="15" rx="3" fill="#b7e1e1"/><path d="M-7 10h14" stroke="#fff" stroke-width="2"/></g>
+  <path id="shell" d="M48 68H397V100H589V68H992V414H961V724H670V782H370V724H79V414H48Z"/>
+  <path id="walls" d="M211 68V215H176M48 215H94 M397 100V128M397 182V215H374M211 215H271M589 100V134M589 182V216H633M784 68V216H725M784 216H833M936 216H992 M48 313H114M79 414H157V318H208 M245 311H339V215 M374 215V378H346M157 378H255 M589 215V285H650 M706 216V285H935V216 M79 555H133 M176 555H334V627M334 686V724 M714 724V687M714 584V529H796 M881 529H961 M810 529V614 M810 693V724 M370 724H416 M624 724H670"/>
+</defs>
+<use xlink:href="#shell" fill="#b6c5c9" transform="translate(0 9)" stroke="#a4b6b9" stroke-width="15" filter="url(#outer)"/>
+<use xlink:href="#shell" fill="url(#tile)"/>
+<path fill="url(#wood)" d="M211 68H397V215H211zM589 68H784V216H589zM79 555H334V724H79zM157 310H374V378H157z"/>
+<path fill="#e9f0f4" d="M48 68H211V215H48zM784 68H992V216H784zM714 529H961V724H714zM706 216H935V285H706z"/>
+<path d="M398 102H588V195H398" fill="#f3f3eb"/>
+<path d="M399 170H589M430 100v70M557 100v70" fill="none" stroke="#b9c6ca" stroke-width="3"/>
+<rect x="86" y="566" width="239" height="148" rx="8" fill="url(#rug)" stroke="#aabeb0" stroke-width="2"/>
+<rect x="646" y="418" width="278" height="92" rx="46" fill="#f2e6cd" opacity=".9"/>
+<path d="M474 613h92v161h-92z" fill="#c3dfda"/><path d="M481 613v161M559 613v161" stroke="#fff" stroke-width="4"/>
+<circle cx="515" cy="466" r="104" fill="#f0eee8" stroke="#e0ded2" stroke-width="2"/>
+<circle cx="515" cy="466" r="95" fill="#faf8f2" stroke="#dddcd2" stroke-width="3"/>
+<path d="M515 372v188M421 466h188M450 397l130 138M450 535l130-138" stroke="#ebe5d5" stroke-width="2"/>
+<g filter="url(#shade)">
+  <circle cx="515" cy="466" r="65" fill="#f6ead4" stroke="#d5bf9d" stroke-width="5"/>
+  <circle cx="515" cy="466" r="53" fill="#b7dcd8" stroke="white" stroke-width="5"/>
+  <circle cx="515" cy="466" r="40" fill="none" stroke="#dbf2ec" stroke-width="2"/>
+  <path d="M515 426c-25 21-17 42 0 57 17-15 25-36 0-57zm-34 23c4 30 21 40 33 41-4-23-15-35-33-41zm68 0c-4 30-21 40-33 41 4-23 15-35 33-41z" fill="#fbfaf0"/>
+  <path d="M472 489q43 20 86 0" stroke="#fafaf4" stroke-width="3" fill="none"/>
+  <use xlink:href="#table" transform="translate(259 125) scale(.74)"/><use xlink:href="#table" transform="translate(351 123) scale(.74)"/>
+  <g transform="translate(688 112)"><use xlink:href="#chair" x="-45" y="23"/><use xlink:href="#chair" x="0" y="23"/><use xlink:href="#chair" x="45" y="23"/><rect x="-75" y="-24" width="150" height="41" rx="12" fill="url(#desk)" stroke="#bd9e70" stroke-width="2"/></g>
+  <use xlink:href="#lift" transform="translate(749 250) scale(.85)"/><use xlink:href="#lift" transform="translate(820 250) scale(.85)"/><use xlink:href="#lift" transform="translate(891 250) scale(.85)"/>
+  <rect x="602" y="226" width="44" height="52" fill="url(#step)" stroke="#869ca6" stroke-width="2"/>
+  <use xlink:href="#sofa" transform="translate(203 590) rotate(180)"/><use xlink:href="#sofa" transform="translate(203 685)"/>
+  <rect x="165" y="621" width="74" height="32" rx="11" fill="url(#desk)" stroke="#b9a892" stroke-width="2"/>
+  <use xlink:href="#plant" transform="translate(202 637) scale(.55)"/>
+  <use xlink:href="#sofa" transform="translate(707 463) scale(.77)"/><use xlink:href="#sofa" transform="translate(864 463) scale(.77)"/>
+  <use xlink:href="#plant" x="786" y="460"/>
+  <g fill="url(#desk)" stroke="#c6a677" stroke-width="2">
+    <rect x="65" y="85" width="34" height="112" rx="4"/><rect x="108" y="85" width="85" height="34" rx="4"/>
+    <rect x="161" y="361" width="209" height="47" rx="13"/>
+    <rect x="725" y="551" width="32" height="101" rx="4"/>
+  </g>
+  <use xlink:href="#chair" transform="translate(230 345) rotate(180)"/><use xlink:href="#chair" transform="translate(308 345) rotate(180)"/>
+  <use xlink:href="#terminal" transform="translate(230 383) scale(.7)"/><use xlink:href="#terminal" transform="translate(308 383) scale(.7)"/>
+  <use xlink:href="#terminal" x="435" y="189"/><use xlink:href="#terminal" x="494" y="189"/><use xlink:href="#terminal" x="553" y="189"/>
+  <rect x="912" y="610" width="32" height="80" rx="6" fill="#7d949a"/><path d="m930 628-11 23h10l-3 16 13-23h-10z" fill="white"/>
+  <path d="M795 158h100M831 75v80m36-80v80m38-80v80" stroke="#8397a4" fill="none" stroke-width="4"/>
+  <g fill="#fff" stroke="#b2c2c7" stroke-width="2"><rect x="798" y="91" width="24" height="43" rx="10"/><rect x="838" y="91" width="24" height="43" rx="10"/><rect x="874" y="91" width="24" height="43" rx="10"/></g>
+</g>
+<g stroke="#728692" stroke-linejoin="round" fill="none"><use xlink:href="#shell" stroke-width="15"/><use xlink:href="#walls" stroke-width="10"/></g>
+<g stroke="#b0bfc5" fill="none"><use xlink:href="#shell" stroke-width="6"/><use xlink:href="#walls" stroke-width="3"/></g>
+<path d="M417 782h206M79 430v104M961 319V407M421 100h146" stroke="#afd5dc" stroke-width="15"/>
+<path d="M417 782h206M79 430v104M961 319V407M421 100h146" stroke="white" stroke-width="4"/>
+<path d="M460 782v-66a66 66 0 0 1 60 66 66 66 0 0 1 60-66v66M272 215v-55q54 0 54 55m307 0v-46q46 0 46 46" fill="#ffffff55" stroke="#a1b5b8" stroke-width="2"/>
+<g><use xlink:href="#pillar" x="389" y="390"/><use xlink:href="#pillar" x="646" y="390"/><use xlink:href="#pillar" x="389" y="554"/><use xlink:href="#pillar" x="646" y="554"/></g>
+<g>
+  <use xlink:href="#plant" x="108" y="520"/><use xlink:href="#plant" x="300" y="680"/><use xlink:href="#plant" x="111" y="591"/>
+  <use xlink:href="#plant" x="399" y="742"/><use xlink:href="#plant" x="641" y="742"/>
+  <use xlink:href="#plant" x="681" y="274"/><use xlink:href="#plant" x="964" y="279"/>
+  <use xlink:href="#plant" x="80" y="285"/><use xlink:href="#plant" x="351" y="387"/>
+  <use xlink:href="#plant" x="769" y="696"/><use xlink:href="#plant" x="601" y="125"/>
+</g>
+<g fill="#859699" font-family="Microsoft YaHei, sans-serif" font-size="20" text-anchor="middle" letter-spacing="5"><text x="520" y="818">大堂入口</text><text x="205" y="648" fill="#597973" transform="translate(-79 0) rotate(-90 205 648)" font-size="16">休息区</text></g>
+</svg>

@@ -66,6 +66,7 @@
 ```
 - `active_mode` 枚举：`IDLE | NAVIGATING | CHECKIN_GUIDE | ELEVATOR_ESCORT | PROGRAM_PERFORMING | RECHARGING | ESTOP | FAULT`
 - `alerts` 元素格式：`{"code": "LOW_BATTERY", "severity": "warn", "message": "电量低于20%，准备自主回充"}`
+- `pose.yaw` 单位为弧度（rad）；在仅地图/只读遥测模式（如 `--mode observe` / `--map-tf`）下，`battery_pct`、`charging`、`estop` 与 `pose` 允许为 `null`，由 Hub 安全降级展示（不得手填伪造正常值）。
 
 ### 4.2 `cmd.ack`（收到指令即回执）
 ```json
@@ -165,7 +166,7 @@
 | `cmd.set_expression` | 切换机器人面部表情 | `{"cmd_id", "program_id", "item_index", "expression_id", "duration_sec"}` |
 | `cmd.play_action` | 执行礼仪动作/手势 | `{"cmd_id", "program_id", "item_index", "action_id"}` |
 | `cmd.play_dance` | 执行舞蹈动作（A 须先验 2m 净空） | `{"cmd_id", "program_id", "item_index", "dance_id", "require_clearance_2m": true}` |
-| `cmd.checkin_gesture` | 挑战 2 自助入住指路手势 | `{"cmd_id", "session_id", "state", "gesture_target": "kiosk_screen\|id_reader\|camera\|card_slot"}` |
+| `cmd.checkin_gesture` | 挑战 2 自助入住指路手势 | `{"cmd_id", "session_id", "state", "gesture_target": "kiosk_screen\|id_reader\|camera\|card_slot\|step_back_privacy\|wave_hands\|apology\|point_front_desk"}` |
 | `cmd.sync_floor_whitelist` | 同步客人/员工楼层白名单 | `{"cmd_id", "guest_floors": [1,2,12,13], "staff_floors": [1,2,12,13,18], "updated_at"}` |
 
 ### 标准动作与表情枚举建议（A/C 共识）

@@ -3,14 +3,15 @@
 [Unit]
 Description=Hotel Competition Unified Hub & Module C Dashboard Service
 After=network-online.target hotel-pms-server.service
-Wants=network-online.target
+Wants=network-online.target hotel-pms-server.service
 
 [Service]
 Type=simple
 User=hotel
 WorkingDirectory=/opt/hotel-competition
+Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=/opt/hotel-competition/.env
-ExecStart=/opt/hotel-competition/.venv/bin/uvicorn modules.module_c_dashboard.backend.main:app --host ${HUB_HOST} --port ${HUB_PORT}
+ExecStart=/opt/hotel-competition/.venv/bin/uvicorn modules.module_c_dashboard.backend.main:app --host ${HUB_HOST} --port ${HUB_PORT} --proxy-headers
 Restart=always
 RestartSec=3
 

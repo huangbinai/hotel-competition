@@ -1,0 +1,95 @@
+"""A ↔ Hub v1.0 frames and command validation."""
+
+import re
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from ..model import number, require, text
+
+
+EXPRESSIONS = ("smile", "welcome", "happy", "apology", "neutral")
+ACTIONS = ("wave_hands", "bow_welcome", "hand_heart", "point_left", "point_right", "point_front", "photo_pose")
+DANCES = ("welcome_dance_01", "wedding_celebration_01", "festival_dance_01")
+TARGETS = (
+    "kiosk_screen",
+    "id_reader",
+    "camera",
+    "card_slot",
+    "step_back_privacy",
+    "wave_hands",
+    "apology",
+    "point_front_desk",
+)
+PHASES = ("WHITELIST_BLOCKED", "CALLING_ELEVATOR", "ENTERING_CAR", "PRESSING_FLOOR",
+          "ASKING_BYSTANDER", "ARRIVED_FLOOR", "EXITING_RETURNING", "FAILED")
+PROGRAM = ("play_tts", "set_expression", "play_action", "play_dance", "checkin_gesture")
+
+
+def identifier(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[a-zA-Z0-9:_-][a-zA-Z0-9:_.-]{0,127}", value))
+
+
+def timestamp(value):
+    require(text(value, 48) and "T" in value, "INVALID_TIME")
+    parsed = datetime.fromisoformat(value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else ""))
+    require(parsed.tzinfo is not None, "INVALID_TIME")
+    return parsed
+
+
+def envelope(device, kind, payload):
+    return {"msg_id": uuid4().hex, "type": kind, "device_id": device,
+            "timestamp": datetime.now(timezone.utc).isoformat(), "payload": payload}
+
+
+def valid_frame(device, frame):
+    try:
+        if (not isinstance(frame, dict) or frame.get("device_id") != device
+                or not identifier(frame.get("msg_id")) or not identifier(frame.get("type"))
+                or not isinstance(frame.get("payload"), dict)):
+            return False
+        timestamp(frame.get("timestamp"))
+        return True
+    except (ValueError, OverflowError):
+        return False
+
+
+def action_valid(kind, data):
+    if kind == "checkin_gesture":
+        return (identifier(data.get("session_id")) and text(data.get("state"), 128)
+                and data.get("gesture_target") in TARGETS)
+    if not (identifier(data.get("program_id")) and type(data.get("item_index")) is int
+            and 0 <= data["item_index"] <= 2**31 - 1):
+        return False
+    if kind == "play_tts":
+        return (text(data.get("text"), 2000) and text(data.get("lang"), 32)
+                and number(data.get("speed")) and .1 <= data["speed"] <= 10)
+    if kind == "set_expression":
+        return (data.get("expression_id") in EXPRESSIONS and number(data.get("duration_sec"))
+                and data["duration_sec"] > 0)
+    if kind == "play_action":
+        return data.get("action_id") in ACTIONS
+    return data.get("dance_id") in DANCES and data.get("require_clearance_2m") is True
+
+
+def validate(kind, data):
+    if kind == "goto_poi":
+        valid = (identifier(data.get("task_id")) and identifier(data.get("poi_id"))
+                 and type(data.get("auto_return_origin")) is bool
+                 and (data.get("spoken_intro") == "" or text(data.get("spoken_intro"), 500)))
+    elif kind in ("cancel_task", "estop"):
+        valid = text(data.get("reason"), 500) and (kind == "estop" or identifier(data.get("task_id")))
+    elif kind == "check_clearance_2m":
+        valid = identifier(data.get("program_id")) and data.get("radius_m") == 2
+    elif kind in PROGRAM:
+        valid = action_valid(kind, data)
+    elif kind == "sync_floor_whitelist":
+        valid = all(type(data.get(key)) is list and len(data[key]) <= 512
+                    and all(type(floor) is int and abs(floor) <= 10000 for floor in data[key])
+                    for key in ("guest_floors", "staff_floors"))
+        try:
+            timestamp(data.get("updated_at"))
+        except (ValueError, OverflowError):
+            valid = False
+    else:
+        return "UNSUPPORTED_COMMAND"
+    return None if valid else "INVALID_PAYLOAD"

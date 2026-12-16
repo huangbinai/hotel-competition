@@ -10,12 +10,13 @@ import time
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from .config import HubConfig, get_poi_map, now_iso
+from .config import HubConfig, get_poi_map, now_iso, now_shanghai
 from .db import HubDatabase
 from .event_bus import EventBus, make_event
 from .mutex_lock import LockLease, RobotMutexLock, TaskPriority
@@ -50,11 +51,11 @@ class RobotRuntimeState:
 
     device_id: str
     online: bool = False
-    battery_pct: float = 100.0
-    charging: bool = False
-    estop: bool = False
+    battery_pct: float | None = 100.0
+    charging: bool | None = False
+    estop: bool | None = False
     localization_ok: bool = False
-    pose: dict[str, Any] = field(default_factory=lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0, "floor": "1F"})
+    pose: dict[str, Any] | None = field(default_factory=lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0, "floor": "1F"})
     active_mode: str = "OFFLINE"
     current_task_id: str | None = None
     alerts: list[dict[str, Any]] = field(default_factory=list)
@@ -69,7 +70,7 @@ class RobotRuntimeState:
             "charging": self.charging,
             "estop": self.estop,
             "localization_ok": self.localization_ok,
-            "pose": dict(self.pose),
+            "pose": dict(self.pose) if isinstance(self.pose, dict) else None,
             "active_mode": self.active_mode,
             "current_task_id": self.current_task_id,
             "alerts": list(self.alerts),
@@ -112,8 +113,11 @@ class RobotWSGateway:
         self._timeout_alerted: bool = False
         self._estop_active: bool = False
         self._last_alert_signature: str | None = None
+        self._last_pong_dt: datetime | None = None
 
         self._cmd_records: OrderedDict[str, _CommandRecord] = OrderedDict()
+        self._seen_msg_ids: OrderedDict[str, None] = OrderedDict()
+        self._max_seen_msg_ids: int = 1024
         self._clearance_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._watchdog_task: asyncio.Task[None] | None = None
         self.wire_commands_sent: int = 0
@@ -268,11 +272,28 @@ class RobotWSGateway:
                 with suppress(Exception):
                     await ws.close(code=4008, reason="heartbeat_timeout")
 
+    def _next_pong_server_time(self) -> str:
+        """Return a strictly monotonically increasing ISO-8601 server_time for hub.pong."""
+        current = now_shanghai()
+        if self._last_pong_dt is not None and current <= self._last_pong_dt:
+            current = self._last_pong_dt + timedelta(milliseconds=1)
+        self._last_pong_dt = current
+        return current.isoformat(timespec="milliseconds")
+
     async def _handle_incoming_frame(self, frame: dict[str, Any]) -> None:
         msg_type = frame.get("type")
+        msg_id = frame.get("msg_id")
         payload = frame.get("payload")
         if not isinstance(payload, dict):
             payload = {}
+
+        if msg_type != "robot.heartbeat" and isinstance(msg_id, str) and msg_id:
+            if msg_id in self._seen_msg_ids:
+                logger.debug("Ignoring duplicate msg_id=%s type=%s from robot", msg_id, msg_type)
+                return
+            self._seen_msg_ids[msg_id] = None
+            if len(self._seen_msg_ids) > self._max_seen_msg_ids:
+                self._seen_msg_ids.popitem(last=False)
 
         if msg_type == "robot.heartbeat":
             await self._handle_heartbeat(frame, payload)
@@ -294,11 +315,18 @@ class RobotWSGateway:
         self._timeout_alerted = False
 
         device_id = str(frame.get("device_id") or self.state.device_id)
-        battery_pct = float(payload.get("battery_pct", self.state.battery_pct))
-        charging = bool(payload.get("charging", False))
-        estop = bool(payload.get("estop", False))
-        localization_ok = bool(payload.get("localization_ok", True))
-        pose = payload.get("pose") if isinstance(payload.get("pose"), dict) else self.state.pose
+        raw_battery = payload.get("battery_pct")
+        battery_pct = float(raw_battery) if raw_battery is not None else None
+        raw_charging = payload.get("charging")
+        charging = None if raw_charging is None else bool(raw_charging)
+        raw_estop = payload.get("estop")
+        estop = None if raw_estop is None else bool(raw_estop)
+        if "pose" in payload:
+            raw_pose = payload.get("pose")
+            pose = dict(raw_pose) if isinstance(raw_pose, dict) else None
+        else:
+            pose = self.state.pose
+        localization_ok = bool(payload.get("localization_ok", pose is not None))
         active_mode = str(payload.get("active_mode") or "IDLE")
         current_task_id = payload.get("current_task_id")
         alerts = payload.get("alerts") if isinstance(payload.get("alerts"), list) else []
@@ -309,7 +337,7 @@ class RobotWSGateway:
         self.state.charging = charging
         self.state.estop = estop
         self.state.localization_ok = localization_ok
-        self.state.pose = dict(pose)
+        self.state.pose = dict(pose) if isinstance(pose, dict) else None
         self.state.active_mode = active_mode
         self.state.current_task_id = current_task_id
         self.state.alerts = list(alerts)
@@ -317,10 +345,15 @@ class RobotWSGateway:
 
         self.mutex_lock.set_battery_state(battery_pct, charging)
 
-        # Reply hub.pong within < 0.5s as required by robot_ws_protocol.md
-        await self._send_frame("hub.pong", {"server_time": now_iso()}, device_id=device_id)
+        # Reply hub.pong within < 0.5s with strictly increasing timestamp
+        await self._send_frame(
+            "hub.pong",
+            {"server_time": self._next_pong_server_time()},
+            device_id=device_id,
+        )
 
-        in_estop = estop or active_mode in {"ESTOP", "FAULT"}
+        observe_only = any(isinstance(a, dict) and a.get("code") == "OBSERVE_ONLY" for a in alerts)
+        in_estop = (estop is True) or active_mode in {"ESTOP", "FAULT"}
         estop_task_id = f"estop_{device_id}"
         if in_estop and not self._estop_active:
             self._estop_active = True
@@ -328,22 +361,34 @@ class RobotWSGateway:
                 estop_task_id,
                 TaskPriority.ESTOP_FAULT,
                 "module_a",
-                "estop_fault",
+                "observe_only" if (observe_only and estop is not True) else "estop_fault",
                 atomic=True,
                 force=True,
-                metadata={"active_mode": active_mode},
+                metadata={"active_mode": active_mode, "observe_only": observe_only},
             )
             if self.db is not None:
-                self.db.insert_alert(
-                    {
-                        "source_module": "module_a",
-                        "category": "robot_health",
-                        "code": "ROBOT_ESTOP" if estop else "ROBOT_FAULT",
-                        "severity": "critical",
-                        "location_poi": None,
-                        "message": f"Robot entered {active_mode} (estop={estop})",
-                    }
-                )
+                if observe_only and estop is not True:
+                    self.db.insert_alert(
+                        {
+                            "source_module": "module_a",
+                            "category": "robot_health",
+                            "code": "ROBOT_OBSERVE_ONLY",
+                            "severity": "warn",
+                            "location_poi": None,
+                            "message": "Robot connected in read-only observe mode (motion unauthorized)",
+                        }
+                    )
+                else:
+                    self.db.insert_alert(
+                        {
+                            "source_module": "module_a",
+                            "category": "robot_health",
+                            "code": "ROBOT_ESTOP" if estop else "ROBOT_FAULT",
+                            "severity": "critical",
+                            "location_poi": None,
+                            "message": f"Robot entered {active_mode} (estop={estop})",
+                        }
+                    )
             await self._publish_health_event(online=True, alerts=alerts)
         elif not in_estop and self._estop_active:
             self._estop_active = False
@@ -464,8 +509,9 @@ class RobotWSGateway:
     async def _handle_elevator_status(self, payload: dict[str, Any]) -> None:
         task_id = payload.get("task_id")
         phase = str(payload.get("phase") or "CALLING_ELEVATOR")
-        target_floor = int(payload.get("target_floor", 1))
-        role = str(payload.get("role") or "guest")
+        raw_floor = payload.get("target_floor")
+        target_floor = int(raw_floor) if raw_floor is not None else 0
+        role = str(payload.get("role") or "unknown")
         detail = payload.get("detail")
 
         event_status = (
@@ -624,7 +670,7 @@ class RobotWSGateway:
                 "task_id": task_id or f"nav_{uuid4().hex[:10]}",
                 "poi_id": poi_id,
                 "auto_return_origin": bool(auto_return_origin),
-                "spoken_intro": spoken_intro,
+                "spoken_intro": "" if spoken_intro is None else str(spoken_intro),
             },
             cmd_id=cmd_id,
             wait_ack=wait_ack,
@@ -715,7 +761,7 @@ class RobotWSGateway:
         return await self.send_command(
             "cmd.play_tts",
             {
-                "program_id": program_id,
+                "program_id": program_id or "adhoc",
                 "item_index": item_index,
                 "text": text,
                 "lang": lang,
@@ -738,7 +784,7 @@ class RobotWSGateway:
         return await self.send_command(
             "cmd.set_expression",
             {
-                "program_id": program_id,
+                "program_id": program_id or "adhoc",
                 "item_index": item_index,
                 "expression_id": expression_id,
                 "duration_sec": float(duration_sec),
@@ -759,7 +805,7 @@ class RobotWSGateway:
         return await self.send_command(
             "cmd.play_action",
             {
-                "program_id": program_id,
+                "program_id": program_id or "adhoc",
                 "item_index": item_index,
                 "action_id": action_id,
             },
@@ -780,7 +826,7 @@ class RobotWSGateway:
         return await self.send_command(
             "cmd.play_dance",
             {
-                "program_id": program_id,
+                "program_id": program_id or "adhoc",
                 "item_index": item_index,
                 "dance_id": dance_id,
                 "require_clearance_2m": bool(require_clearance_2m),

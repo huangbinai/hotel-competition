@@ -229,7 +229,11 @@ onMounted(() => {
                 (activeSummary?.robot.battery_pct ?? 100) < 20 ? 'text-red-600' : 'text-emerald-600'
               "
             />
-            {{ activeSummary ? `${activeSummary.robot.battery_pct.toFixed(0)}%` : '--' }}
+            {{
+              activeSummary && activeSummary.robot.battery_pct !== null
+                ? `${activeSummary.robot.battery_pct.toFixed(0)}%`
+                : '--'
+            }}
           </span>
           <span
             class="rounded-full px-2 py-0.5 text-[11px] font-semibold"

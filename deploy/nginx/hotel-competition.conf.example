@@ -25,6 +25,14 @@ server {
     ssl_certificate     /etc/letsencrypt/live/hotel.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/hotel.example.com/privkey.pem;
     ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+    # 基础安全响应头
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    # add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
     client_max_body_size 16m;
 
@@ -38,6 +46,7 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
     }
@@ -50,7 +59,11 @@ server {
         proxy_set_header Connection $connection_upgrade;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
         proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
     }
 
     # --- 3. /screen 大堂大屏 SSE 实时事件流（必须关闭缓冲） ---
@@ -59,14 +72,21 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Connection '';
         proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_buffering off;
         proxy_cache off;
         chunked_transfer_encoding off;
+        add_header X-Accel-Buffering no;
         proxy_read_timeout 3600s;
     }
 
     # --- 4. 可选：按需安全代理 Module B (Hotel-PMS) 前台页面 ---
     # 注意：B 模块校验 Origin 与 Host，且自身具备前台密码登录；建议额外加 Nginx Basic Auth 或 IP 白名单
+    location = /pms {
+        return 301 /pms/;
+    }
+
     location /pms/ {
         # auth_basic "Hotel PMS Restricted";
         # auth_basic_user_file /etc/nginx/.htpasswd_hotel;
@@ -76,9 +96,18 @@ server {
         proxy_set_header Host 127.0.0.1:8082;
         proxy_set_header Origin http://127.0.0.1:8082;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_cookie_path /api /pms/api;
     }
 
-    # --- 5. 默认流量：Hub + Module C 统一后端与 Vue 3 前端 ---
+    # --- 5. Vite 构建产物静态缓存 ---
+    location /assets/ {
+        proxy_pass http://127.0.0.1:8080/assets/;
+        proxy_set_header Host $host;
+        expires 7d;
+        add_header Cache-Control "public, immutable";
+    }
+
+    # --- 6. 默认流量：Hub + Module C 统一后端与 Vue 3 前端 SPA ---
     location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;

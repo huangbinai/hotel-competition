@@ -29,3 +29,4 @@
 *.onnx binary
 *.sqlite3 binary
 *.db binary
+*.pyz binary

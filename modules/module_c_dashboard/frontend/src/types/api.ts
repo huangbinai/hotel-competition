@@ -52,16 +52,16 @@ export interface PmsSummary {
 export interface RobotTelemetry {
   device_id: string
   online: boolean
-  battery_pct: number
-  charging: boolean
-  estop: boolean
+  battery_pct: number | null
+  charging: boolean | null
+  estop: boolean | null
   localization_ok: boolean
   pose: {
     x: number
     y: number
     yaw: number
     floor: string
-  }
+  } | null
   active_mode: string
   current_task_id: string | null
   alerts: Array<{ code: string; severity: string; message: string }>
@@ -81,8 +81,8 @@ export interface MutexSnapshot {
     atomic: boolean
     acquired_at: string
   } | null
-  battery_pct: number
-  charging: boolean
+  battery_pct: number | null
+  charging: boolean | null
   low_battery_blocked: boolean
   can_claim_pms_task: boolean
   proactive_dialogue_paused: boolean

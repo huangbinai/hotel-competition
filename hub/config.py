@@ -27,6 +27,11 @@ def now_iso() -> str:
     return now_shanghai().isoformat(timespec="seconds")
 
 
+def now_iso_ms() -> str:
+    """Return current ISO-8601 timestamp with millisecond precision and +08:00 offset."""
+    return now_shanghai().isoformat(timespec="milliseconds")
+
+
 @lru_cache(maxsize=1)
 def load_poi_catalog() -> list[dict[str, Any]]:
     """Load the 11 standard POI definitions from contracts/poi_catalog.json."""

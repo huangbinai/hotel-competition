@@ -79,8 +79,8 @@ class RobotMutexLock:
         self.low_battery_threshold_pct = float(low_battery_threshold_pct)
         self._lock = asyncio.Lock()
         self._current: LockLease | None = None
-        self._battery_pct: float = 100.0
-        self._charging: bool = False
+        self._battery_pct: float | None = 100.0
+        self._charging: bool | None = False
         self._low_battery_blocked: bool = False
         self._preemption_callback: PreemptionCallback | None = None
 
@@ -88,11 +88,19 @@ class RobotMutexLock:
         """Register an optional callback invoked when a higher-priority task preempts."""
         self._preemption_callback = callback
 
-    def set_battery_state(self, battery_pct: float, charging: bool = False) -> None:
+    def set_battery_state(
+        self,
+        battery_pct: float | None,
+        charging: bool | None = False,
+    ) -> None:
         """Update BMS battery state; low battery blocks new cloud dispatch tasks."""
-        self._battery_pct = float(battery_pct)
-        self._charging = bool(charging)
-        self._low_battery_blocked = self._battery_pct < self.low_battery_threshold_pct
+        if battery_pct is None:
+            self._battery_pct = None
+            self._low_battery_blocked = False
+        else:
+            self._battery_pct = float(battery_pct)
+            self._low_battery_blocked = self._battery_pct < self.low_battery_threshold_pct
+        self._charging = None if charging is None else bool(charging)
 
     @property
     def is_idle(self) -> bool:

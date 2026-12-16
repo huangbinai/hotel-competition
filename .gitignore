@@ -7,6 +7,9 @@
 
 # Runtime databases, passwords, and logs
 runtime/
+.local/
+*.sqlite
+*.sqlite-*
 *.sqlite3
 *.sqlite3-*
 *.db

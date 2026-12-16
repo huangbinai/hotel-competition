@@ -70,7 +70,7 @@
 ---
 
 ## M6：公网 Nginx HTTPS/WSS 部署联调 & 局域网兜底演练
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **目标**：完成公网 Linux 服务器部署脚本、Nginx 配置验证与 B+C/Hub+D+Mock A 四端全链路联调。
 - **允许范围**：`deploy/`、`docs/03-DEPLOYMENT-AND-OPS.md`、微调配置。
 - **验收标准**：公网域名下店长端登录、Mock A 出站 WSS、B 派单、D 指标/OTA 全部打通；验证 `lan_fallback` 模式可在 3 分钟内切换成功。
@@ -78,7 +78,10 @@
 ---
 
 ## M7：A 模块真机接入 & 赛前彩排总验收
-- **状态**：`PENDING`
-- **目标**：用真机 A 模块替换 Mock A，完成赛题全部任务（基础 1/2 + 挑战 1/2/3/4 + 加分 P1/P2/P3）现场彩排与压测。
-- **允许范围**：`modules/module_a_nav/`、联调微调与 Bug 修复。
-- **验收标准**：真机实测连续跑通迎宾、带路、VIP 派单、自助入住异常接管、电梯白名单拦截、节目单 2m 净空保护与 OTA 评价全闭环。
+- **状态**：`DONE`（软件集成、契约对齐、HDU Desktop 部署、`18734` 只读遥测实机联调与 6 赛道自动化验收已通过；物理本体移动/声学/电梯联动仍需赛场有监护实测并在 `docs/05-REHEARSAL-CHECKLIST.md` 逐项签收）
+- **目标**：整合 `da2df29` 真机部署包至 `modules/module_a_nav/nanhu_nav/`（保留 `mock_robot.py` 回归能力），完成契约一致性对齐、HDU Desktop 部署与赛题全流程（基础 1/2 + 挑战 1/2/3/4 + 加分 P1/P2/P3）验收清单与彩排脚本落地。
+- **允许范围**：`contracts/`、`hub/`、`modules/module_a_nav/`、`modules/module_c_dashboard/frontend/`、`deploy/scripts/`、`docs/`、`tests/`。
+- **验收标准**：
+  - `pytest -v tests/`（含 M7 真实 A 客户端契约联调测试）与 `deploy/scripts/rehearsal_smoke.py`（B/Hub+C/D/A 6 主线全流程）全部通过；
+  - 真实 HDU（`192.168.1.108`）桌面部署目录检查、`bash check.sh --map-tf` 与只读 `Observer ↔ Hub` 实时遥测/白名单同步验证通过；
+  - 真机物理运动部分严格按 [05-REHEARSAL-CHECKLIST.md](05-REHEARSAL-CHECKLIST.md) 现场监护执行并记录，严禁未经核实的实机声明。

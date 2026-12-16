@@ -3,12 +3,15 @@
 [Unit]
 Description=Hotel Competition Module B (Hotel-PMS Server Only)
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=hotel
 WorkingDirectory=/opt/hotel-competition/modules/module_b_pms/src
-ExecStart=/opt/hotel-competition/modules/module_b_pms/.venv/bin/python -m hotel_b
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/hotel-competition/modules/module_b_pms/src
+ExecStart=/opt/hotel-competition/modules/module_b_pms/.venv/bin/python -u -m hotel_b
 Restart=always
 RestartSec=3
 
