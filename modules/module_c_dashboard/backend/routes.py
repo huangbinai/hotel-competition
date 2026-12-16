@@ -6,15 +6,18 @@ import asyncio
 import json
 from contextlib import suppress
 from typing import Any
+from uuid import uuid4
 
 import jsonschema
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from hub.a_ws_gateway import RobotOfflineError
 from hub.checkin_fsm import CheckinConflictError, CheckinFsmError
 from hub.config import get_poi_map, now_iso
 from hub.event_bus import make_event
+from hub.mutex_lock import TaskPriority
 from hub.program_runner import ProgramBusyError
 
 from .analytics import build_dashboard_summary
@@ -59,6 +62,10 @@ class ProgramStartBody(BaseModel):
 
 
 class ProgramStopBody(BaseModel):
+    reason: str = "manager_estop"
+
+
+class RobotEstopBody(BaseModel):
     reason: str = "manager_estop"
 
 
@@ -473,6 +480,76 @@ async def list_all_program_runs(
 ) -> dict[str, Any]:
     items = request.app.state.program_runner.list_runs(limit=limit)
     return {"items": items, "count": len(items)}
+
+
+@router.post("/api/robot/estop")
+async def trigger_robot_estop(
+    request: Request,
+    body: RobotEstopBody | None = None,
+    manager: str = Depends(require_manager),
+) -> dict[str, Any]:
+    """Manager-initiated soft E-STOP halting active programs and notifying Module A."""
+    reason = (body.reason if body is not None else "manager_estop") or "manager_estop"
+    program_stopped = False
+    if request.app.state.program_runner.is_running:
+        stop_res = await request.app.state.program_runner.stop_active_program(reason=reason)
+        program_stopped = bool(stop_res.get("stopped"))
+
+    await request.app.state.mutex_lock.acquire(
+        f"manual_estop_{uuid4().hex[:8]}",
+        TaskPriority.MANUAL_OVERRIDE,
+        "module_c",
+        "manual_estop",
+        atomic=False,
+        force=True,
+        metadata={"manager": manager, "reason": reason},
+    )
+
+    robot_notified = False
+    gw = request.app.state.robot_gateway
+    if gw.is_online:
+        with suppress(RobotOfflineError):
+            await gw.send_estop(reason=reason, wait_ack=False)
+            robot_notified = True
+
+    alert_id = f"alt_{uuid4().hex[:12]}"
+    message = f"店长 {manager} 触发云端软急停（{reason}）"
+    request.app.state.db.insert_alert(
+        {
+            "alert_id": alert_id,
+            "source_module": "module_c",
+            "category": "robot_health",
+            "code": "MANAGER_ESTOP",
+            "severity": "urgent",
+            "location_poi": None,
+            "message": message,
+        }
+    )
+    await request.app.state.event_bus.publish(
+        make_event(
+            "robot_health_alert",
+            "module_c",
+            {
+                "device_id": gw.state.device_id,
+                "online": gw.is_online,
+                "battery_pct": gw.state.battery_pct,
+                "charging": gw.state.charging,
+                "estop": True,
+                "localization_ok": gw.state.localization_ok,
+                "active_mode": "ESTOP",
+                "alerts": [{"code": "MANAGER_ESTOP", "severity": "critical", "message": message}],
+            },
+            status="failed",
+        )
+    )
+    return {
+        "ok": True,
+        "reason": reason,
+        "triggered_by": manager,
+        "program_stopped": program_stopped,
+        "robot_notified": robot_notified,
+        "alert_id": alert_id,
+    }
 
 
 # --- /screen state & SSE stream + /ws/dashboard ---

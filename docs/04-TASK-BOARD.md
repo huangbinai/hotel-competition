@@ -47,7 +47,7 @@
 ---
 
 ## M4：C 模块前端（店长端 PC / 手机看板）
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **目标**：使用 Vue 3 + Vite + TypeScript + Tailwind + ECharts 构建店长端看板。
 - **允许范围**：`modules/module_c_dashboard/frontend/`、`modules/module_c_dashboard/backend/app.py`（静态托管对接）。
 - **核心页面**：
@@ -59,7 +59,7 @@
 ---
 
 ## M5：C 模块前端（P2 节目单拖拽编辑器 + `/screen` 大堂大屏）
-- **状态**：`PENDING`
+- **状态**：`DONE`
 - **目标**：完成可视化时间轴节目单编辑器，以及统一大堂大屏 `/screen`。
 - **允许范围**：`modules/module_c_dashboard/frontend/`、`hub/program_runner.py`。
 - **核心功能**：

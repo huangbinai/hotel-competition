@@ -1,0 +1,205 @@
+import { useAuthStore } from '@/stores/auth'
+import type {
+  AlertItem,
+  DashboardSummary,
+  HubEventItem,
+  ProgramRecord,
+  ProgramRunRecord,
+  ScreenState,
+  WhitelistResponse
+} from '@/types/api'
+
+export class ApiError extends Error {
+  status: number
+  detail: string
+
+  constructor(status: number, detail: string) {
+    super(detail)
+    this.status = status
+    this.detail = detail
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null
+
+export function registerUnauthorizedHandler(handler: () => void) {
+  unauthorizedHandler = handler
+}
+
+async function requestJson<T>(path: string, init: RequestInit = {}, auth = true): Promise<T> {
+  const authStore = useAuthStore()
+  const headers = new Headers(init.headers)
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  if (auth && authStore.token.value) {
+    headers.set('Authorization', `Bearer ${authStore.token.value}`)
+  }
+
+  const resp = await fetch(path, { ...init, headers })
+  const text = await resp.text()
+  let parsed: Record<string, unknown> = {}
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>
+    } catch {
+      parsed = { detail: text }
+    }
+  }
+
+  if (!resp.ok) {
+    if (resp.status === 401 && auth) {
+      authStore.clearSession()
+      unauthorizedHandler?.()
+    }
+    const detail = typeof parsed.detail === 'string' ? parsed.detail : `HTTP ${resp.status}`
+    throw new ApiError(resp.status, detail)
+  }
+
+  return parsed as T
+}
+
+export interface LoginResponse {
+  access_token: string
+  token_type: string
+  expires_in: number
+  username: string
+}
+
+export const api = {
+  login(username: string, password: string) {
+    return requestJson<LoginResponse>(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username, password })
+      },
+      false
+    )
+  },
+
+  me() {
+    return requestJson<{ username: string; role: string }>('/api/auth/me')
+  },
+
+  getDashboardSummary() {
+    return requestJson<DashboardSummary>('/api/dashboard/summary')
+  },
+
+  getEvents(limit = 30, eventType?: string) {
+    const params = new URLSearchParams({ limit: String(limit) })
+    if (eventType) params.set('event_type', eventType)
+    return requestJson<{ items: HubEventItem[]; count: number }>(`/api/events?${params.toString()}`)
+  },
+
+  getAlerts(unacknowledgedOnly = false, limit = 50) {
+    return requestJson<{ items: AlertItem[]; count: number }>(
+      `/api/alerts?unacknowledged_only=${String(unacknowledgedOnly)}&limit=${limit}`
+    )
+  },
+
+  acknowledgeAlert(alertId: string, note = '') {
+    return requestJson<{ ok: boolean; alert: AlertItem }>(`/api/alerts/${encodeURIComponent(alertId)}/ack`, {
+      method: 'POST',
+      body: JSON.stringify({ note: note || null })
+    })
+  },
+
+  getFloorWhitelist() {
+    return requestJson<WhitelistResponse>('/api/whitelist/floors')
+  },
+
+  updateFloorWhitelist(guestFloors: number[], staffFloors: number[], autoSync = true) {
+    return requestJson<{ synced: boolean; reason?: string; cmd_id?: string; whitelist: WhitelistResponse['whitelist'] }>(
+      '/api/whitelist/floors',
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          guest_floors: guestFloors,
+          staff_floors: staffFloors,
+          auto_sync: autoSync
+        })
+      }
+    )
+  },
+
+  syncFloorWhitelist() {
+    return requestJson<{ synced: boolean; reason?: string; cmd_id?: string; whitelist: WhitelistResponse['whitelist'] }>(
+      '/api/whitelist/floors/sync',
+      { method: 'POST' }
+    )
+  },
+
+  triggerRobotEstop(reason = 'manager_estop') {
+    return requestJson<{
+      ok: boolean
+      reason: string
+      triggered_by: string
+      program_stopped: boolean
+      robot_notified: boolean
+      alert_id: string
+    }>('/api/robot/estop', {
+      method: 'POST',
+      body: JSON.stringify({ reason })
+    })
+  },
+
+  getPrograms() {
+    return requestJson<{ items: ProgramRecord[]; count: number }>('/api/programs')
+  },
+
+  createProgram(program: ProgramRecord) {
+    return requestJson<{ ok: boolean; program: ProgramRecord }>('/api/programs', {
+      method: 'POST',
+      body: JSON.stringify(program)
+    })
+  },
+
+  updateProgram(programId: string, program: ProgramRecord) {
+    return requestJson<{ ok: boolean; program: ProgramRecord }>(
+      `/api/programs/${encodeURIComponent(programId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(program)
+      }
+    )
+  },
+
+  deleteProgram(programId: string) {
+    return requestJson<{ ok: boolean; program_id: string }>(
+      `/api/programs/${encodeURIComponent(programId)}`,
+      { method: 'DELETE' }
+    )
+  },
+
+  startProgram(programId: string, timeScale = 1.0, triggerSource = 'manual') {
+    return requestJson<{ ok: boolean; run: ProgramRunRecord }>(
+      `/api/programs/${encodeURIComponent(programId)}/start`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ trigger_source: triggerSource, time_scale: timeScale })
+      }
+    )
+  },
+
+  stopActiveProgram(reason = 'manager_estop') {
+    return requestJson<{ stopped: boolean; run?: ProgramRunRecord | null; reason?: string }>(
+      '/api/programs/stop',
+      {
+        method: 'POST',
+        body: JSON.stringify({ reason })
+      }
+    )
+  },
+
+  getProgramRuns(programId?: string, limit = 20) {
+    const path = programId
+      ? `/api/programs/${encodeURIComponent(programId)}/runs?limit=${limit}`
+      : `/api/program-runs?limit=${limit}`
+    return requestJson<{ items: ProgramRunRecord[]; count: number }>(path)
+  },
+
+  getScreenState() {
+    return requestJson<ScreenState>('/api/screen/state', {}, false)
+  }
+}

@@ -556,6 +556,14 @@ class ProgramRunner:
                 error=final_error,
             )
 
+            if mutex_policy.get("lock_robot", True):
+                await self.mutex_lock.release(lock_task_id, reason=final_status.lower())
+
+            if self._active_run_id == run_id:
+                self._active_run_id = None
+                self._active_program_id = None
+                self._active_task = None
+
             phase = (
                 "COMPLETED"
                 if final_status == "COMPLETED"
@@ -585,22 +593,23 @@ class ProgramRunner:
                     )
                 )
 
-            await self.event_bus.publish(
-                make_event(
-                    "ui_screen_action",
-                    "module_c",
-                    {
-                        "action": "IDLE",
-                        "lang": "zh",
-                        "duration_sec": 1,
-                        "title": None,
-                        "subtitle": None,
-                        "countdown_sec": None,
-                    },
-                    task_id=lock_task_id,
-                    status="succeeded",
+            if final_status != "CLEARANCE_BLOCKED":
+                await self.event_bus.publish(
+                    make_event(
+                        "ui_screen_action",
+                        "module_c",
+                        {
+                            "action": "IDLE",
+                            "lang": "zh",
+                            "duration_sec": 1,
+                            "title": None,
+                            "subtitle": None,
+                            "countdown_sec": None,
+                        },
+                        task_id=lock_task_id,
+                        status="succeeded",
+                    )
                 )
-            )
 
             if self.dialogue_client is not None and mutex_policy.get("pause_proactive_dialogue", True):
                 await self.dialogue_client.set_proactive_mute(
@@ -608,14 +617,6 @@ class ProgramRunner:
                     reason="program_ended",
                     program_id=program_id,
                 )
-
-            if mutex_policy.get("lock_robot", True):
-                await self.mutex_lock.release(lock_task_id, reason=final_status.lower())
-
-            if self._active_run_id == run_id:
-                self._active_run_id = None
-                self._active_program_id = None
-                self._active_task = None
 
     async def _verify_dance_clearance(
         self,
@@ -651,6 +652,22 @@ class ProgramRunner:
                         "item_type": "dance",
                         "clearance_ok": False,
                         "min_obstacle_m": None,
+                    },
+                    task_id=lock_task_id,
+                    status="failed",
+                )
+            )
+            await self.event_bus.publish(
+                make_event(
+                    "ui_screen_action",
+                    "module_c",
+                    {
+                        "action": "SHOW_EVENT_BANNER",
+                        "lang": "zh",
+                        "duration_sec": 10,
+                        "title": "安全净空不足",
+                        "subtitle": f"节目《{program_name}》无法起舞：机器人离线，未能完成 2 米净空校验",
+                        "countdown_sec": None,
                     },
                     task_id=lock_task_id,
                     status="failed",
@@ -723,4 +740,21 @@ class ProgramRunner:
             )
             return {"ok": False, "reason": reason}
 
+        await self.event_bus.publish(
+            make_event(
+                "program_execution_event",
+                "module_c",
+                {
+                    "program_id": program_id,
+                    "program_name": program_name,
+                    "phase": "CLEARANCE_CHECKED",
+                    "item_index": item_index,
+                    "item_type": "dance",
+                    "clearance_ok": True,
+                    "min_obstacle_m": min_m,
+                },
+                task_id=lock_task_id,
+                status="succeeded",
+            )
+        )
         return {"ok": True, "min_obstacle_m": min_m}

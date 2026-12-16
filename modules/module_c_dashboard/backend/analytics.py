@@ -92,8 +92,12 @@ def build_dashboard_summary(app_state: Any) -> dict[str, Any]:
         ).fetchall()
         pms_ok = 0
         pms_fail = 0
+        vip_welcome_count = 0
         for r in pms_rows:
-            st = json.loads(r["payload_json"]).get("pms_status")
+            p_payload = json.loads(r["payload_json"])
+            st = p_payload.get("pms_status")
+            if p_payload.get("kind") == "vip_welcome":
+                vip_welcome_count += 1
             if st in {"acknowledged", "completed"}:
                 pms_ok += 1
             elif st in {"failed", "cancelled"}:
@@ -145,6 +149,8 @@ def build_dashboard_summary(app_state: Any) -> dict[str, Any]:
             "occupancy": pms_bridge.occupancy_cache,
             "replenishment_alerts": urgent_replenishment,
             "replenishment_date": rep_cache.get("date"),
+            "vip_welcome_count": vip_welcome_count,
+            "public_view_url": app_state.config.pms_public_view_url,
         },
         "robot": robot_gateway.snapshot(),
         "mutex": mutex_lock.snapshot(),

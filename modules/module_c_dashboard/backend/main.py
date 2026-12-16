@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from hub.a_ws_gateway import RobotWSGateway
 from hub.b_pms_bridge import BPmsBridge
@@ -24,6 +27,34 @@ from modules.module_a_nav.mock_robot import MockRobotClient
 from .routes import router as module_c_router
 
 
+DEFAULT_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+
+def mount_frontend_dist(app: FastAPI, dist_dir: Path | None = None) -> bool:
+    """Serve built Vite assets and SPA fallback when frontend/dist exists."""
+    target = (dist_dir or DEFAULT_FRONTEND_DIST).resolve()
+    index_file = target / "index.html"
+    if not index_file.is_file():
+        return False
+
+    assets_dir = target / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def spa_fallback(full_path: str):
+        clean = full_path.lstrip("/")
+        if clean == "api" or clean.startswith("api/") or clean == "ws" or clean.startswith("ws/"):
+            raise HTTPException(status_code=404, detail="not_found")
+        if clean:
+            candidate = (target / clean).resolve()
+            if candidate.is_relative_to(target) and candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(index_file)
+
+    return True
+
+
 def create_app(
     config: HubConfig | None = None,
     *,
@@ -31,6 +62,7 @@ def create_app(
     pms_http_client: httpx.AsyncClient | None = None,
     dialogue_http_client: httpx.AsyncClient | None = None,
     scheduler_poll_sec: float = 1.0,
+    frontend_dist_dir: Path | None = None,
 ) -> FastAPI:
     """Assemble the single-process FastAPI app combining Hub and Module C."""
     cfg = config or HubConfig.from_env()
@@ -159,6 +191,7 @@ def create_app(
         await app.state.robot_gateway.handle_websocket(websocket)
 
     app.include_router(module_c_router)
+    mount_frontend_dist(app, frontend_dist_dir)
     return app
 
 
