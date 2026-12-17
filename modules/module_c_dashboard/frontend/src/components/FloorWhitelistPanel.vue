@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Check, Plus, RefreshCw, ShieldAlert, ShieldCheck, X } from 'lucide-vue-next'
 import { ref, watch } from 'vue'
+import { getFloorLabel, QUICK_SELECT_FLOORS } from '@/data/hotelCatalog'
 import { api } from '@/services/api'
 import type { FloorWhitelist, HubEventItem } from '@/types/api'
 
@@ -31,6 +32,19 @@ watch(
   { immediate: true, deep: true }
 )
 
+function addSpecificFloor(target: 'guest' | 'staff', floor: number) {
+  if (target === 'guest') {
+    if (!guestFloors.value.includes(floor)) {
+      guestFloors.value = [...guestFloors.value, floor].sort((a, b) => a - b)
+    }
+    if (!staffFloors.value.includes(floor)) {
+      staffFloors.value = [...staffFloors.value, floor].sort((a, b) => a - b)
+    }
+  } else if (!staffFloors.value.includes(floor)) {
+    staffFloors.value = [...staffFloors.value, floor].sort((a, b) => a - b)
+  }
+}
+
 function addFloor(target: 'guest' | 'staff') {
   const raw = target === 'guest' ? newGuestFloor.value : newStaffFloor.value
   const parsed = Number.parseInt(raw, 10)
@@ -38,18 +52,10 @@ function addFloor(target: 'guest' | 'staff') {
     feedback.value = { ok: false, text: '请输入 -5 ~ 100 之间的有效楼层号' }
     return
   }
+  addSpecificFloor(target, parsed)
   if (target === 'guest') {
-    if (!guestFloors.value.includes(parsed)) {
-      guestFloors.value = [...guestFloors.value, parsed].sort((a, b) => a - b)
-    }
-    if (!staffFloors.value.includes(parsed)) {
-      staffFloors.value = [...staffFloors.value, parsed].sort((a, b) => a - b)
-    }
     newGuestFloor.value = ''
   } else {
-    if (!staffFloors.value.includes(parsed)) {
-      staffFloors.value = [...staffFloors.value, parsed].sort((a, b) => a - b)
-    }
     newStaffFloor.value = ''
   }
 }
@@ -98,22 +104,24 @@ async function handleSyncOnly() {
 </script>
 
 <template>
-  <section class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+  <section class="nanhu-card p-4 sm:p-5">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2">
-        <ShieldCheck class="h-4 w-4 text-brand-gold-dark" />
-        <h2 class="text-sm font-semibold text-slate-900 sm:text-base">挑战 3 · 电梯楼层白名单管理</h2>
+        <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-nanhu-gold-wash text-nanhu-gold-dark">
+          <ShieldCheck class="h-4 w-4" />
+        </span>
+        <h2 class="font-serif text-sm font-bold text-nanhu-jade sm:text-base">电梯楼层权限白名单</h2>
       </div>
       <div class="flex items-center gap-2 text-xs">
-        <span class="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-slate-600">
+        <span class="rounded-md border border-nanhu-border bg-white px-2 py-0.5 font-mono text-nanhu-ink-muted">
           v{{ props.whitelist?.version ?? 1 }}
         </span>
         <span
-          class="rounded-full px-2.5 py-0.5 font-medium"
+          class="rounded-full border px-2.5 py-0.5 font-medium"
           :class="
             props.whitelist?.synced_to_robot
-              ? 'bg-emerald-100 text-emerald-700'
-              : 'bg-amber-100 text-amber-800'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+              : 'border-nanhu-gold/40 bg-nanhu-gold-wash text-nanhu-gold-dark'
           "
         >
           {{ props.whitelist?.synced_to_robot ? '已同步至 A' : '待同步' }}
@@ -123,18 +131,21 @@ async function handleSyncOnly() {
 
     <div class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
       <!-- Guest Floors -->
-      <div class="rounded-xl border border-slate-100 bg-slate-50/70 p-3.5">
-        <p class="text-xs font-semibold text-slate-700">客人允许楼层（guest_floors）</p>
+      <div class="rounded-xl border border-nanhu-border bg-white p-3.5">
+        <p class="text-xs font-semibold text-nanhu-jade">客人允许楼层（guest_floors）</p>
         <div class="mt-2.5 flex flex-wrap gap-1.5">
           <span
             v-for="fl in guestFloors"
             :key="`g-${fl}`"
-            class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 tabular-nums"
+            class="inline-flex items-center gap-1 rounded-lg border border-nanhu-celadon bg-nanhu-mist px-2.5 py-1 text-xs font-semibold text-nanhu-jade tabular-nums"
           >
-            {{ fl }}F
+            <span>{{ fl }}F</span>
+            <span v-if="getFloorLabel(fl)" class="text-[10px] font-normal text-nanhu-jade-soft">
+              · {{ getFloorLabel(fl) }}
+            </span>
             <button
               type="button"
-              class="text-slate-400 hover:text-red-600"
+              class="ml-0.5 text-nanhu-ink-subtle hover:text-nanhu-cinnabar"
               aria-label="删除客人楼层"
               @click="removeFloor('guest', fl)"
             >
@@ -142,17 +153,31 @@ async function handleSyncOnly() {
             </button>
           </span>
         </div>
-        <div class="mt-3 flex gap-2">
+
+        <div class="mt-2.5 flex flex-wrap items-center gap-1">
+          <span class="text-[10px] text-nanhu-ink-subtle">常用:</span>
+          <button
+            v-for="qfl in QUICK_SELECT_FLOORS"
+            :key="`qg-${qfl}`"
+            type="button"
+            class="rounded border border-nanhu-border bg-nanhu-paper px-1.5 py-0.5 text-[10px] font-medium text-nanhu-ink-muted hover:border-nanhu-gold hover:text-nanhu-jade"
+            @click="addSpecificFloor('guest', qfl)"
+          >
+            +{{ qfl }}F
+          </button>
+        </div>
+
+        <div class="mt-2.5 flex gap-2">
           <input
             v-model="newGuestFloor"
             type="number"
             placeholder="楼层号如 15"
-            class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+            class="w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
             @keyup.enter="addFloor('guest')"
           />
           <button
             type="button"
-            class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-700"
+            class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-nanhu-jade px-3 py-1.5 text-xs font-medium text-nanhu-gold-light hover:bg-nanhu-jade-mid"
             @click="addFloor('guest')"
           >
             <Plus class="h-3.5 w-3.5" />
@@ -162,18 +187,21 @@ async function handleSyncOnly() {
       </div>
 
       <!-- Staff Floors -->
-      <div class="rounded-xl border border-slate-100 bg-slate-50/70 p-3.5">
-        <p class="text-xs font-semibold text-slate-700">员工允许楼层（staff_floors）</p>
+      <div class="rounded-xl border border-nanhu-border bg-white p-3.5">
+        <p class="text-xs font-semibold text-nanhu-jade">员工允许楼层（staff_floors）</p>
         <div class="mt-2.5 flex flex-wrap gap-1.5">
           <span
             v-for="fl in staffFloors"
             :key="`s-${fl}`"
-            class="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-900 tabular-nums"
+            class="inline-flex items-center gap-1 rounded-lg border border-nanhu-gold/35 bg-nanhu-gold-wash px-2.5 py-1 text-xs font-semibold text-nanhu-gold-dark tabular-nums"
           >
-            {{ fl }}F
+            <span>{{ fl }}F</span>
+            <span v-if="getFloorLabel(fl)" class="text-[10px] font-normal text-nanhu-gold-dark/80">
+              · {{ getFloorLabel(fl) }}
+            </span>
             <button
               type="button"
-              class="text-amber-500 hover:text-red-600"
+              class="ml-0.5 text-nanhu-gold-dark/70 hover:text-nanhu-cinnabar"
               aria-label="删除员工楼层"
               @click="removeFloor('staff', fl)"
             >
@@ -181,17 +209,31 @@ async function handleSyncOnly() {
             </button>
           </span>
         </div>
-        <div class="mt-3 flex gap-2">
+
+        <div class="mt-2.5 flex flex-wrap items-center gap-1">
+          <span class="text-[10px] text-nanhu-ink-subtle">常用:</span>
+          <button
+            v-for="qfl in QUICK_SELECT_FLOORS"
+            :key="`qs-${qfl}`"
+            type="button"
+            class="rounded border border-nanhu-border bg-nanhu-paper px-1.5 py-0.5 text-[10px] font-medium text-nanhu-ink-muted hover:border-nanhu-gold hover:text-nanhu-jade"
+            @click="addSpecificFloor('staff', qfl)"
+          >
+            +{{ qfl }}F
+          </button>
+        </div>
+
+        <div class="mt-2.5 flex gap-2">
           <input
             v-model="newStaffFloor"
             type="number"
             placeholder="楼层号如 18"
-            class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+            class="w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
             @keyup.enter="addFloor('staff')"
           />
           <button
             type="button"
-            class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-700"
+            class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-nanhu-jade px-3 py-1.5 text-xs font-medium text-nanhu-gold-light hover:bg-nanhu-jade-mid"
             @click="addFloor('staff')"
           >
             <Plus class="h-3.5 w-3.5" />
@@ -205,20 +247,20 @@ async function handleSyncOnly() {
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-xl bg-brand-navy px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+          class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-jade px-4 py-2 text-xs font-semibold text-nanhu-gold-light transition hover:bg-nanhu-jade-mid disabled:opacity-60"
           :disabled="saving"
           @click="handleSaveAndSync"
         >
-          <Check class="h-3.5 w-3.5 text-brand-gold" />
+          <Check class="h-3.5 w-3.5" />
           {{ saving ? '保存同步中...' : '保存并一键同步 A' }}
         </button>
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+          class="inline-flex items-center gap-1.5 rounded-xl border border-nanhu-border bg-white px-3 py-2 text-xs font-medium text-nanhu-jade hover:bg-nanhu-gold-wash/40 disabled:opacity-60"
           :disabled="syncing"
           @click="handleSyncOnly"
         >
-          <RefreshCw class="h-3.5 w-3.5" :class="syncing ? 'animate-spin' : ''" />
+          <RefreshCw class="h-3.5 w-3.5 text-nanhu-gold-dark" :class="syncing ? 'animate-spin' : ''" />
           仅重发同步
         </button>
       </div>
@@ -226,34 +268,37 @@ async function handleSyncOnly() {
       <p
         v-if="feedback"
         class="text-xs font-medium"
-        :class="feedback.ok ? 'text-emerald-600' : 'text-amber-700'"
+        :class="feedback.ok ? 'text-emerald-700' : 'text-nanhu-gold-dark'"
       >
         {{ feedback.text }}
       </p>
     </div>
 
     <!-- Recent Elevator Events -->
-    <div v-if="props.elevatorEvents.length > 0" class="mt-4 border-t border-slate-100 pt-3">
-      <p class="text-xs font-medium text-slate-600">近期梯控与本机限权记录</p>
+    <div v-if="props.elevatorEvents.length > 0" class="mt-4 border-t border-nanhu-border pt-3">
+      <p class="text-xs font-semibold text-nanhu-jade">近期梯控与本机限权记录</p>
       <div class="mt-2 space-y-1.5">
         <div
           v-for="evt in props.elevatorEvents.slice(0, 4)"
           :key="evt.event_id"
-          class="flex flex-wrap items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs"
           :class="
             evt.payload.phase === 'WHITELIST_BLOCKED'
-              ? 'bg-red-50 text-red-800'
-              : 'bg-slate-50 text-slate-700'
+              ? 'border-nanhu-cinnabar/25 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
+              : 'border-nanhu-border bg-white text-nanhu-ink'
           "
         >
           <span class="inline-flex items-center gap-1.5 font-medium">
             <ShieldAlert
               v-if="evt.payload.phase === 'WHITELIST_BLOCKED'"
-              class="h-3.5 w-3.5 text-red-600"
+              class="h-3.5 w-3.5 text-nanhu-cinnabar"
             />
-            <span>{{ evt.payload.target_floor }}F ({{ evt.payload.role }}) · {{ evt.payload.phase }}</span>
+            <span>
+              {{ evt.payload.target_floor }}F ({{ evt.payload.role }}) ·
+              {{ evt.payload.phase === 'WHITELIST_BLOCKED' ? '限权拦截' : evt.payload.phase }}
+            </span>
           </span>
-          <span class="text-[11px] text-slate-500">{{ evt.payload.detail || evt.timestamp }}</span>
+          <span class="text-[11px] text-nanhu-ink-muted">{{ evt.payload.detail || evt.timestamp }}</span>
         </div>
       </div>
     </div>

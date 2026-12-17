@@ -291,6 +291,38 @@ async function handleEstopConfirm(reason: string) {
   }
 }
 
+function runStatusLabel(status: string) {
+  switch (status) {
+    case 'COMPLETED':
+      return '已完成'
+    case 'CLEARANCE_BLOCKED':
+      return '2m 净空拦截'
+    case 'STOPPED':
+      return '已急停'
+    case 'RUNNING':
+      return '演出中'
+    case 'FAILED':
+      return '执行异常'
+    default:
+      return status
+  }
+}
+
+function themeSceneTag(theme: string) {
+  switch (theme) {
+    case 'wedding':
+      return '四季国际宴会厅 · 婚宴盛典'
+    case 'banquet':
+      return '宴会厅礼宾主持'
+    case 'lobby_activity':
+      return '1F 迎宾大堂 · 互动演出'
+    case 'vip_ceremony':
+      return 'VIP 贵宾专享迎宾礼'
+    default:
+      return '自定义礼宾编排'
+  }
+}
+
 onMounted(async () => {
   await refreshAll()
   if (programs.value.length > 0) {
@@ -315,7 +347,7 @@ onMounted(async () => {
       :class="
         toast.ok
           ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-          : 'border-red-200 bg-red-50 text-red-800'
+          : 'border-nanhu-cinnabar/30 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
       "
     >
       {{ toast.text }}
@@ -324,41 +356,47 @@ onMounted(async () => {
     <div class="grid grid-cols-1 gap-4 xl:grid-cols-12">
       <!-- Left Column: Presets + Saved Programs -->
       <aside class="space-y-4 xl:col-span-4">
-        <section class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+        <section class="nanhu-card p-4">
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2">
-              <Sparkles class="h-4 w-4 text-brand-gold-dark" />
-              <h2 class="text-sm font-semibold text-slate-900">酒店预设演示模板</h2>
+              <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-nanhu-gold-wash text-nanhu-gold-dark">
+                <Sparkles class="h-4 w-4" />
+              </span>
+              <h2 class="font-serif text-sm font-bold text-nanhu-jade">南湖酒店盛典预设模板</h2>
             </div>
           </div>
-          <div class="mt-3 space-y-2">
+          <div class="mt-3 space-y-2.5">
             <button
               v-for="tpl in PRESET_PROGRAMS"
               :key="tpl.program_id"
               type="button"
-              class="flex w-full items-center justify-between rounded-xl border border-amber-200 bg-amber-50/60 px-3 py-2.5 text-left transition hover:bg-amber-100/70"
+              class="flex w-full items-center justify-between rounded-xl border border-nanhu-gold/35 bg-nanhu-gold-wash/60 px-3.5 py-2.5 text-left transition hover:border-nanhu-gold hover:bg-nanhu-gold-wash"
               @click="importTemplate(tpl)"
             >
               <div class="min-w-0">
-                <p class="truncate text-xs font-semibold text-slate-900">{{ tpl.name }}</p>
-                <p class="truncate text-[11px] text-slate-500">{{ tpl.items.length }} 节点 · 含 2m 净空舞蹈</p>
+                <p class="truncate text-xs font-bold text-nanhu-jade">{{ tpl.name }}</p>
+                <p class="mt-0.5 truncate text-[11px] text-nanhu-ink-muted">
+                  {{ themeSceneTag(tpl.theme) }} · {{ tpl.items.length }} 节点
+                </p>
               </div>
-              <span class="ml-2 shrink-0 rounded-lg bg-brand-navy px-2 py-1 text-[11px] font-medium text-brand-gold">
+              <span class="ml-2 shrink-0 rounded-lg bg-nanhu-jade px-2.5 py-1 text-[11px] font-semibold text-nanhu-gold-light">
                 导入
               </span>
             </button>
           </div>
         </section>
 
-        <section class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+        <section class="nanhu-card p-4">
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2">
-              <CalendarClock class="h-4 w-4 text-brand-gold-dark" />
-              <h2 class="text-sm font-semibold text-slate-900">节目单列表 ({{ programs.length }})</h2>
+              <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-nanhu-mist text-nanhu-jade">
+                <CalendarClock class="h-4 w-4" />
+              </span>
+              <h2 class="font-serif text-sm font-bold text-nanhu-jade">节目单列表 ({{ programs.length }})</h2>
             </div>
             <button
               type="button"
-              class="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+              class="inline-flex items-center gap-1 rounded-lg bg-nanhu-jade px-2.5 py-1.5 text-xs font-semibold text-nanhu-gold-light hover:bg-nanhu-jade-mid"
               @click="createBlankProgram"
             >
               <Plus class="h-3.5 w-3.5" />
@@ -366,34 +404,41 @@ onMounted(async () => {
             </button>
           </div>
 
-          <div v-if="programs.length === 0" class="mt-4 rounded-xl border border-dashed border-slate-200 py-8 text-center text-xs text-slate-400">
-            暂无已保存节目单，可点击上方预设模板一键导入
+          <div
+            v-if="programs.length === 0"
+            class="mt-4 rounded-xl border border-dashed border-nanhu-border bg-white/60 py-8 text-center text-xs text-nanhu-ink-subtle"
+          >
+            暂无已保存节目单，可点击上方南湖预设模板一键导入
           </div>
 
           <div v-else class="mt-3 space-y-2">
             <div
               v-for="prog in programs"
               :key="prog.program_id"
-              class="cursor-pointer rounded-xl border p-3 transition"
+              class="relative cursor-pointer rounded-xl border p-3 transition"
               :class="
                 draft.program_id === prog.program_id
-                  ? 'border-brand-gold bg-amber-50/40 ring-1 ring-brand-gold/30'
-                  : 'border-slate-200 bg-slate-50/60 hover:bg-slate-100/70'
+                  ? 'border-nanhu-gold bg-nanhu-gold-wash/60 ring-1 ring-nanhu-gold/30'
+                  : 'border-nanhu-border bg-white hover:border-nanhu-gold/50 hover:bg-nanhu-gold-wash/25'
               "
               @click="selectProgram(prog)"
             >
-              <div class="flex items-start justify-between gap-2">
+              <span
+                v-if="draft.program_id === prog.program_id"
+                class="absolute left-0 top-2 bottom-2 w-1 rounded-r-full bg-nanhu-gold-dark"
+              />
+              <div class="flex items-start justify-between gap-2 pl-1">
                 <div class="min-w-0">
-                  <p class="truncate text-xs font-semibold text-slate-900">{{ prog.name }}</p>
-                  <p class="mt-0.5 text-[11px] text-slate-500">
-                    {{ prog.theme }} · {{ prog.items.length }} 节点 ·
+                  <p class="truncate text-xs font-bold text-nanhu-jade">{{ prog.name }}</p>
+                  <p class="mt-0.5 text-[11px] text-nanhu-ink-muted">
+                    {{ themeSceneTag(prog.theme) }} · {{ prog.items.length }} 节点 ·
                     {{ prog.schedule.mode === 'scheduled' ? (prog.schedule.enabled ? '定时已开启' : '定时已关闭') : '手动触发' }}
                   </p>
                 </div>
                 <div class="flex shrink-0 items-center gap-1" @click.stop>
                   <button
                     type="button"
-                    class="rounded-md p-1 text-slate-400 hover:bg-white hover:text-slate-700"
+                    class="rounded-md p-1 text-nanhu-ink-subtle hover:bg-nanhu-mist hover:text-nanhu-jade"
                     title="复制"
                     @click="duplicateProgram(prog)"
                   >
@@ -401,7 +446,7 @@ onMounted(async () => {
                   </button>
                   <button
                     type="button"
-                    class="rounded-md p-1 text-slate-400 hover:bg-white hover:text-red-600"
+                    class="rounded-md p-1 text-nanhu-ink-subtle hover:bg-nanhu-cinnabar-wash hover:text-nanhu-cinnabar"
                     title="删除"
                     @click="handleDelete(prog)"
                   >
@@ -417,19 +462,21 @@ onMounted(async () => {
       <!-- Right Column: Program Control + Timeline Editor + Runs -->
       <div class="space-y-4 xl:col-span-8">
         <!-- Control Bar -->
-        <section class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+        <section class="nanhu-card p-4 sm:p-5">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 class="text-base font-bold text-slate-900">{{ draft.name || '未命名节目单' }}</h2>
-              <p class="text-xs text-slate-500">
-                ID: <code class="font-mono">{{ draft.program_id }}</code> · 演出期自动加锁并暂停 B 领单与 D 主动迎宾
+              <h2 class="font-serif text-base font-bold text-nanhu-jade sm:text-lg">
+                {{ draft.name || '未命名节目单' }}
+              </h2>
+              <p class="mt-0.5 text-xs text-nanhu-ink-muted">
+                编号 <code class="rounded bg-white px-1.5 py-0.5 font-mono text-[11px] text-nanhu-jade">{{ draft.program_id }}</code> · 演出期间自动加锁，暂停后台派单与主动迎宾
               </p>
             </div>
 
             <div class="flex flex-wrap items-center gap-2">
               <select
                 v-model.number="timeScale"
-                class="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-700"
+                class="rounded-xl border border-nanhu-border bg-white px-2.5 py-2 text-xs text-nanhu-ink focus:border-nanhu-gold focus:outline-none"
                 title="演示速度倍率"
               >
                 <option :value="1.0">1.0x 原速</option>
@@ -438,27 +485,27 @@ onMounted(async () => {
 
               <button
                 type="button"
-                class="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                class="inline-flex items-center gap-1.5 rounded-xl border border-nanhu-border bg-white px-3.5 py-2 text-xs font-semibold text-nanhu-jade hover:bg-nanhu-mist disabled:opacity-50"
                 :disabled="saving"
                 @click="handleSave"
               >
-                <Save class="h-3.5 w-3.5 text-slate-600" />
+                <Save class="h-3.5 w-3.5 text-nanhu-gold-dark" />
                 {{ saving ? '保存中...' : '保存' }}
               </button>
 
               <button
                 type="button"
-                class="inline-flex items-center gap-1.5 rounded-xl bg-brand-navy px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-jade px-4 py-2 text-xs font-semibold text-nanhu-gold-light shadow-sm hover:bg-nanhu-jade-mid disabled:opacity-50"
                 :disabled="starting || isProgramRunning"
                 @click="handleStart()"
               >
-                <Play class="h-3.5 w-3.5 text-brand-gold" />
+                <Play class="h-3.5 w-3.5 text-nanhu-gold-light" />
                 {{ starting ? '启动中...' : '一键启动' }}
               </button>
 
               <button
                 type="button"
-                class="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-cinnabar px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-red-700 disabled:opacity-50"
                 :disabled="stopping"
                 @click="handleStopProgram"
               >
@@ -468,10 +515,10 @@ onMounted(async () => {
 
               <RouterLink
                 to="/screen"
-                class="inline-flex items-center gap-1 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                class="inline-flex items-center gap-1 rounded-xl border border-nanhu-gold/40 bg-nanhu-gold-wash px-3 py-2 text-xs font-semibold text-nanhu-gold-dark hover:bg-nanhu-gold/20"
               >
-                <MonitorPlay class="h-3.5 w-3.5 text-brand-gold-dark" />
-                打开 /screen
+                <MonitorPlay class="h-3.5 w-3.5" />
+                预览大堂大屏
               </RouterLink>
             </div>
           </div>
@@ -482,8 +529,8 @@ onMounted(async () => {
             class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs"
             :class="
               lastClearanceInfo && !lastClearanceInfo.ok
-                ? 'border-red-200 bg-red-50 text-red-800'
-                : 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
+                ? 'border-nanhu-cinnabar/35 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
+                : 'border-emerald-200 bg-emerald-50/80 text-emerald-900'
             "
           >
             <span class="font-medium">{{ liveStatusText }}</span>
@@ -498,20 +545,20 @@ onMounted(async () => {
           </div>
 
           <!-- Metadata & Schedule Form -->
-          <div class="mt-4 grid grid-cols-1 gap-3 border-t border-slate-100 pt-4 sm:grid-cols-12">
+          <div class="mt-4 grid grid-cols-1 gap-3 border-t border-nanhu-border pt-4 sm:grid-cols-12">
             <div class="sm:col-span-5">
-              <label class="block text-[11px] font-medium text-slate-500">节目名称</label>
+              <label class="block text-[11px] font-semibold text-nanhu-jade">节目名称</label>
               <input
                 v-model="draft.name"
                 type="text"
-                class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+                class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
               />
             </div>
             <div class="sm:col-span-3">
-              <label class="block text-[11px] font-medium text-slate-500">活动主题</label>
+              <label class="block text-[11px] font-semibold text-nanhu-jade">活动主题</label>
               <select
                 v-model="draft.theme"
-                class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+                class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
               >
                 <option v-for="opt in THEME_OPTIONS" :key="opt.value" :value="opt.value">
                   {{ opt.label }}
@@ -519,32 +566,32 @@ onMounted(async () => {
               </select>
             </div>
             <div class="sm:col-span-2">
-              <label class="block text-[11px] font-medium text-slate-500">调度方式</label>
+              <label class="block text-[11px] font-semibold text-nanhu-jade">调度方式</label>
               <select
                 v-model="draft.schedule.mode"
-                class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+                class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
               >
                 <option value="manual">手动启动</option>
                 <option value="scheduled">定时启动</option>
               </select>
             </div>
             <div class="flex items-end sm:col-span-2">
-              <label class="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700">
-                <input v-model="draft.schedule.enabled" type="checkbox" class="rounded text-brand-gold-dark" />
+              <label class="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs font-medium text-nanhu-jade">
+                <input v-model="draft.schedule.enabled" type="checkbox" class="rounded text-nanhu-jade" />
                 启用定时
               </label>
             </div>
 
             <div class="sm:col-span-7">
-              <label class="block text-[11px] font-medium text-slate-500">节目描述</label>
+              <label class="block text-[11px] font-semibold text-nanhu-jade">节目描述</label>
               <input
                 v-model="draft.description"
                 type="text"
-                class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+                class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
               />
             </div>
             <div class="sm:col-span-5">
-              <label class="block text-[11px] font-medium text-slate-500">
+              <label class="block text-[11px] font-semibold text-nanhu-jade">
                 Cron 表达式（如 0 18 * * *）
               </label>
               <input
@@ -552,14 +599,14 @@ onMounted(async () => {
                 type="text"
                 :disabled="draft.schedule.mode !== 'scheduled'"
                 placeholder="0 18 * * *"
-                class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-100 focus:border-brand-gold focus:outline-none"
+                class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 font-mono text-xs disabled:bg-nanhu-mist focus:border-nanhu-gold focus:outline-none"
               />
             </div>
           </div>
         </section>
 
         <!-- Timeline Drag Editor -->
-        <section class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+        <section class="nanhu-card p-4 sm:p-5">
           <ProgramTimelineEditor
             v-model:items="draft.items"
             :active-item-index="activeItemIndex"
@@ -568,13 +615,18 @@ onMounted(async () => {
         </section>
 
         <!-- Execution History -->
-        <section class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+        <section class="nanhu-card p-4 sm:p-5">
           <div class="flex items-center gap-2">
-            <Clock class="h-4 w-4 text-slate-500" />
-            <h3 class="text-sm font-semibold text-slate-900">近期演出执行记录</h3>
+            <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-nanhu-mist text-nanhu-jade">
+              <Clock class="h-4 w-4" />
+            </span>
+            <h3 class="font-serif text-sm font-bold text-nanhu-jade">近期演出执行记录</h3>
           </div>
 
-          <div v-if="runs.length === 0" class="py-6 text-center text-xs text-slate-400">
+          <div
+            v-if="runs.length === 0"
+            class="mt-3 rounded-xl border border-dashed border-nanhu-border bg-white/60 py-6 text-center text-xs text-nanhu-ink-subtle"
+          >
             暂无执行记录
           </div>
 
@@ -582,29 +634,29 @@ onMounted(async () => {
             <div
               v-for="run in runs.slice(0, 8)"
               :key="run.run_id"
-              class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-nanhu-border bg-white px-3 py-2 text-xs"
             >
               <div class="flex flex-wrap items-center gap-2">
                 <span
                   class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold"
                   :class="
                     run.status === 'COMPLETED'
-                      ? 'bg-emerald-100 text-emerald-700'
+                      ? 'bg-emerald-100 text-emerald-800'
                       : run.status === 'CLEARANCE_BLOCKED' || run.status === 'STOPPED' || run.status === 'FAILED'
-                        ? 'bg-red-100 text-red-700'
-                        : 'bg-amber-100 text-amber-800'
+                        ? 'bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
+                        : 'bg-nanhu-gold-wash text-nanhu-gold-dark'
                   "
                 >
                   <Check v-if="run.status === 'COMPLETED'" class="h-3 w-3" />
-                  {{ run.status }}
+                  {{ runStatusLabel(run.status) }}
                 </span>
-                <span class="font-medium text-slate-800">{{ run.program_id }}</span>
-                <span class="text-slate-400">({{ run.trigger_source }})</span>
-                <span v-if="run.min_obstacle_m !== null" class="tabular-nums text-slate-600">
+                <span class="font-semibold text-nanhu-jade">{{ run.program_id }}</span>
+                <span class="text-nanhu-ink-subtle">({{ run.trigger_source }})</span>
+                <span v-if="run.min_obstacle_m !== null" class="tabular-nums text-nanhu-ink-muted">
                   净空: {{ run.min_obstacle_m.toFixed(2) }}m
                 </span>
               </div>
-              <span class="tabular-nums text-[11px] text-slate-400">
+              <span class="tabular-nums text-[11px] text-nanhu-ink-subtle">
                 {{ run.started_at.replace('T', ' ').slice(0, 19) }}
                 <template v-if="run.duration_ms !== null"> · {{ run.duration_ms }} ms</template>
               </span>

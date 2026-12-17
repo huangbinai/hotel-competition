@@ -174,15 +174,15 @@ function updateItemParam(idx: number, key: string, value: unknown) {
 function nodeMeta(type: ProgramItem['type']) {
   switch (type) {
     case 'speech':
-      return { name: '主持词播报', color: 'bg-sky-500', badge: 'bg-sky-100 text-sky-800', icon: MessageSquareText }
+      return { name: '主持词播报', color: 'bg-[#2d6a87]', badge: 'bg-sky-50 text-[#2d6a87] border border-sky-200', icon: MessageSquareText }
     case 'expression':
-      return { name: '表情控制', color: 'bg-violet-500', badge: 'bg-violet-100 text-violet-800', icon: Smile }
+      return { name: '表情控制', color: 'bg-[#6c567b]', badge: 'bg-purple-50 text-[#6c567b] border border-purple-200', icon: Smile }
     case 'gesture':
-      return { name: '礼仪动作', color: 'bg-emerald-500', badge: 'bg-emerald-100 text-emerald-800', icon: Hand }
+      return { name: '礼仪动作', color: 'bg-[#2f7a5e]', badge: 'bg-nanhu-mist text-nanhu-jade border border-nanhu-celadon', icon: Hand }
     case 'dance':
-      return { name: '舞蹈演出', color: 'bg-amber-500', badge: 'bg-amber-100 text-amber-900', icon: Music2 }
+      return { name: '舞蹈演出', color: 'bg-[#c49a52]', badge: 'bg-nanhu-gold-wash text-nanhu-gold-dark border border-nanhu-gold/40', icon: Music2 }
     case 'countdown_photo':
-      return { name: '倒计时合影', color: 'bg-rose-500', badge: 'bg-rose-100 text-rose-800', icon: Camera }
+      return { name: '倒计时合影', color: 'bg-[#b94a48]', badge: 'bg-nanhu-cinnabar-wash text-nanhu-cinnabar border border-nanhu-cinnabar/30', icon: Camera }
   }
 }
 </script>
@@ -190,30 +190,30 @@ function nodeMeta(type: ProgramItem['type']) {
 <template>
   <div class="space-y-4">
     <!-- Visual Horizontal Timeline Track -->
-    <div class="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5">
+    <div class="rounded-2xl border border-nanhu-border bg-white p-3.5">
       <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span class="font-semibold text-slate-700">
+        <span class="font-semibold text-nanhu-jade">
           时间轴预览（总时长 {{ totalDuration.toFixed(1) }} s · 支持拖拽下方卡片排序）
         </span>
         <button
           type="button"
-          class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+          class="inline-flex items-center gap-1 rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1 text-[11px] font-medium text-nanhu-jade hover:border-nanhu-gold hover:bg-nanhu-gold-wash/40 disabled:opacity-50"
           :disabled="props.disabled"
           @click="handleAutoReflow"
         >
-          <Sparkles class="h-3 w-3 text-brand-gold-dark" />
+          <Sparkles class="h-3 w-3 text-nanhu-gold-dark" />
           自动重排时间偏移
         </button>
       </div>
 
-      <div class="mt-3 flex min-h-[2.75rem] w-full overflow-hidden rounded-xl border border-slate-200 bg-white p-1 gap-1">
+      <div class="mt-3 flex min-h-[2.75rem] w-full gap-1 overflow-hidden rounded-xl border border-nanhu-border bg-nanhu-paper p-1">
         <div
           v-for="(item, idx) in props.items"
           :key="item.item_id"
           class="flex min-w-[2.5rem] items-center justify-center truncate rounded-lg px-2 text-[11px] font-semibold text-white transition-all"
           :class="[
             nodeMeta(item.type).color,
-            props.activeItemIndex === idx ? 'ring-2 ring-red-500 ring-offset-1 animate-pulse scale-[1.02]' : ''
+            props.activeItemIndex === idx ? 'ring-2 ring-nanhu-cinnabar ring-offset-1 animate-pulse scale-[1.02]' : ''
           ]"
           :style="{ flexGrow: Math.max(0.5, Number(item.duration_sec) || 1) }"
           :title="`${item.label || nodeMeta(item.type).name} (${item.offset_sec}s ~ ${(Number(item.offset_sec) + Number(item.duration_sec)).toFixed(1)}s)`"
@@ -225,10 +225,10 @@ function nodeMeta(type: ProgramItem['type']) {
 
     <!-- Add Node Toolbar -->
     <div class="flex flex-wrap items-center gap-2">
-      <span class="text-xs font-medium text-slate-500">添加节点：</span>
+      <span class="text-xs font-semibold text-nanhu-ink-muted">添加节点：</span>
       <button
         type="button"
-        class="rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50"
+        class="rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-medium text-[#2d6a87] hover:bg-sky-100 disabled:opacity-50"
         :disabled="props.disabled"
         @click="addItem('speech')"
       >
@@ -236,7 +236,7 @@ function nodeMeta(type: ProgramItem['type']) {
       </button>
       <button
         type="button"
-        class="rounded-lg border border-violet-200 bg-violet-50 px-2.5 py-1.5 text-xs font-medium text-violet-800 hover:bg-violet-100 disabled:opacity-50"
+        class="rounded-lg border border-purple-200 bg-purple-50 px-2.5 py-1.5 text-xs font-medium text-[#6c567b] hover:bg-purple-100 disabled:opacity-50"
         :disabled="props.disabled"
         @click="addItem('expression')"
       >
@@ -244,7 +244,7 @@ function nodeMeta(type: ProgramItem['type']) {
       </button>
       <button
         type="button"
-        class="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+        class="rounded-lg border border-nanhu-celadon bg-nanhu-mist px-2.5 py-1.5 text-xs font-medium text-nanhu-jade hover:bg-nanhu-celadon/60 disabled:opacity-50"
         :disabled="props.disabled"
         @click="addItem('gesture')"
       >
@@ -252,16 +252,16 @@ function nodeMeta(type: ProgramItem['type']) {
       </button>
       <button
         type="button"
-        class="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+        class="inline-flex items-center gap-1 rounded-lg border border-nanhu-gold/50 bg-nanhu-gold-wash px-2.5 py-1.5 text-xs font-semibold text-nanhu-gold-dark hover:bg-nanhu-gold/25 disabled:opacity-50"
         :disabled="props.disabled"
         @click="addItem('dance')"
       >
-        <ShieldCheck class="h-3.5 w-3.5 text-amber-700" />
+        <ShieldCheck class="h-3.5 w-3.5 text-nanhu-gold-dark" />
         + 舞蹈（2m净空）
       </button>
       <button
         type="button"
-        class="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+        class="rounded-lg border border-nanhu-cinnabar/30 bg-nanhu-cinnabar-wash px-2.5 py-1.5 text-xs font-medium text-nanhu-cinnabar hover:bg-red-100/80 disabled:opacity-50"
         :disabled="props.disabled"
         @click="addItem('countdown_photo')"
       >
@@ -278,10 +278,10 @@ function nodeMeta(type: ProgramItem['type']) {
         class="rounded-2xl border bg-white p-4 shadow-sm transition"
         :class="[
           props.activeItemIndex === idx
-            ? 'border-red-500 ring-2 ring-red-200 bg-red-50/20'
+            ? 'border-nanhu-cinnabar ring-2 ring-nanhu-cinnabar/20 bg-nanhu-cinnabar-wash/30'
             : dragOverIdx === idx
-              ? 'border-brand-gold ring-2 ring-brand-gold/30'
-              : 'border-slate-200'
+              ? 'border-nanhu-gold ring-2 ring-nanhu-gold/30'
+              : 'border-nanhu-border'
         ]"
         @dragstart="onDragStart(idx)"
         @dragover.prevent="onDragOver(idx)"
@@ -290,7 +290,7 @@ function nodeMeta(type: ProgramItem['type']) {
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-2">
-            <span class="cursor-grab text-slate-400 hover:text-slate-700" title="拖拽调整顺序">
+            <span class="cursor-grab text-nanhu-ink-subtle hover:text-nanhu-jade" title="拖拽调整顺序">
               <GripVertical class="h-4 w-4" />
             </span>
             <span
@@ -312,7 +312,7 @@ function nodeMeta(type: ProgramItem['type']) {
 
             <span
               v-if="props.activeItemIndex === idx"
-              class="rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white animate-pulse"
+              class="rounded-full bg-nanhu-cinnabar px-2 py-0.5 text-[10px] font-bold text-white animate-pulse"
             >
               正在执行
             </span>
@@ -321,7 +321,7 @@ function nodeMeta(type: ProgramItem['type']) {
           <div class="flex items-center gap-1">
             <button
               type="button"
-              class="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40"
+              class="rounded-lg p-1 text-nanhu-ink-subtle hover:bg-nanhu-mist hover:text-nanhu-jade disabled:opacity-40"
               title="上移"
               :disabled="props.disabled || idx === 0"
               @click="moveItem(idx, idx - 1)"
@@ -330,7 +330,7 @@ function nodeMeta(type: ProgramItem['type']) {
             </button>
             <button
               type="button"
-              class="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40"
+              class="rounded-lg p-1 text-nanhu-ink-subtle hover:bg-nanhu-mist hover:text-nanhu-jade disabled:opacity-40"
               title="下移"
               :disabled="props.disabled || idx === props.items.length - 1"
               @click="moveItem(idx, idx + 1)"
@@ -339,7 +339,7 @@ function nodeMeta(type: ProgramItem['type']) {
             </button>
             <button
               type="button"
-              class="rounded-lg p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
+              class="rounded-lg p-1 text-nanhu-ink-subtle hover:bg-nanhu-cinnabar-wash hover:text-nanhu-cinnabar disabled:opacity-40"
               title="删除节点"
               :disabled="props.disabled || props.items.length <= 1"
               @click="removeItem(idx)"
@@ -352,36 +352,36 @@ function nodeMeta(type: ProgramItem['type']) {
         <!-- Common timing & label -->
         <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-12">
           <div class="sm:col-span-6">
-            <label class="block text-[11px] font-medium text-slate-500">节点名称</label>
+            <label class="block text-[11px] font-medium text-nanhu-ink-muted">节点名称</label>
             <input
               :value="item.label || ''"
               type="text"
               :disabled="props.disabled"
-              class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+              class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
               @input="updateItemField(idx, { label: ($event.target as HTMLInputElement).value })"
             />
           </div>
           <div class="sm:col-span-3">
-            <label class="block text-[11px] font-medium text-slate-500">起始偏移 (s)</label>
+            <label class="block text-[11px] font-medium text-nanhu-ink-muted">起始偏移 (s)</label>
             <input
               :value="item.offset_sec"
               type="number"
               min="0"
               step="0.5"
               :disabled="props.disabled"
-              class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs tabular-nums focus:border-brand-gold focus:outline-none"
+              class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs tabular-nums focus:border-nanhu-gold focus:outline-none"
               @input="updateItemField(idx, { offset_sec: Math.max(0, Number(($event.target as HTMLInputElement).value) || 0) })"
             />
           </div>
           <div class="sm:col-span-3">
-            <label class="block text-[11px] font-medium text-slate-500">持续时长 (s)</label>
+            <label class="block text-[11px] font-medium text-nanhu-ink-muted">持续时长 (s)</label>
             <input
               :value="item.duration_sec"
               type="number"
               min="0.5"
               step="0.5"
               :disabled="props.disabled"
-              class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs tabular-nums focus:border-brand-gold focus:outline-none"
+              class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs tabular-nums focus:border-nanhu-gold focus:outline-none"
               @input="updateItemField(idx, { duration_sec: Math.max(0.5, Number(($event.target as HTMLInputElement).value) || 0.5) })"
             />
           </div>
@@ -390,21 +390,21 @@ function nodeMeta(type: ProgramItem['type']) {
         <!-- Type-specific parameters -->
         <div v-if="item.type === 'speech'" class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-12">
           <div class="sm:col-span-8">
-            <label class="block text-[11px] font-medium text-slate-500">语音播报主持词</label>
+            <label class="block text-[11px] font-medium text-nanhu-ink-muted">语音播报主持词</label>
             <input
               :value="(item.params.text as string) || ''"
               type="text"
               :disabled="props.disabled"
-              class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+              class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
               @input="updateItemParam(idx, 'text', ($event.target as HTMLInputElement).value)"
             />
           </div>
           <div class="sm:col-span-2">
-            <label class="block text-[11px] font-medium text-slate-500">语种</label>
+            <label class="block text-[11px] font-medium text-nanhu-ink-muted">语种</label>
             <select
               :value="(item.params.lang as string) || 'zh'"
               :disabled="props.disabled"
-              class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+              class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
               @change="updateItemParam(idx, 'lang', ($event.target as HTMLSelectElement).value)"
             >
               <option value="zh">中文 (zh)</option>
@@ -414,7 +414,7 @@ function nodeMeta(type: ProgramItem['type']) {
             </select>
           </div>
           <div class="sm:col-span-2">
-            <label class="block text-[11px] font-medium text-slate-500">语速</label>
+            <label class="block text-[11px] font-medium text-nanhu-ink-muted">语速</label>
             <input
               :value="(item.params.speed as number) ?? 1.0"
               type="number"
@@ -422,17 +422,17 @@ function nodeMeta(type: ProgramItem['type']) {
               max="1.5"
               step="0.1"
               :disabled="props.disabled"
-              class="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 text-xs tabular-nums focus:border-brand-gold focus:outline-none"
+              class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2 py-1.5 text-xs tabular-nums focus:border-nanhu-gold focus:outline-none"
               @input="updateItemParam(idx, 'speed', Number(($event.target as HTMLInputElement).value) || 1.0)"
             />
           </div>
           <div class="sm:col-span-12">
-            <label class="block text-[11px] font-medium text-slate-500">/screen 同步大字幕</label>
+            <label class="block text-[11px] font-medium text-nanhu-ink-muted">/screen 同步大字幕</label>
             <input
               :value="(item.params.screen_subtitle as string) || ''"
               type="text"
               :disabled="props.disabled"
-              class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+              class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
               placeholder="留空则默认使用主持词文本"
               @input="updateItemParam(idx, 'screen_subtitle', ($event.target as HTMLInputElement).value)"
             />
@@ -440,11 +440,11 @@ function nodeMeta(type: ProgramItem['type']) {
         </div>
 
         <div v-else-if="item.type === 'expression'" class="mt-3">
-          <label class="block text-[11px] font-medium text-slate-500">标准表情 (expression_id)</label>
+          <label class="block text-[11px] font-medium text-nanhu-ink-muted">标准表情 (expression_id)</label>
           <select
             :value="(item.params.expression_id as string) || 'welcome'"
             :disabled="props.disabled"
-            class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-brand-gold focus:outline-none sm:max-w-xs"
+            class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none sm:max-w-xs"
             @change="updateItemParam(idx, 'expression_id', ($event.target as HTMLSelectElement).value)"
           >
             <option v-for="opt in EXPRESSION_OPTIONS" :key="opt.value" :value="opt.value">
@@ -454,11 +454,11 @@ function nodeMeta(type: ProgramItem['type']) {
         </div>
 
         <div v-else-if="item.type === 'gesture'" class="mt-3">
-          <label class="block text-[11px] font-medium text-slate-500">标准礼仪动作 (action_id)</label>
+          <label class="block text-[11px] font-medium text-nanhu-ink-muted">标准礼仪动作 (action_id)</label>
           <select
             :value="(item.params.action_id as string) || 'wave_hands'"
             :disabled="props.disabled"
-            class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-brand-gold focus:outline-none sm:max-w-xs"
+            class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none sm:max-w-xs"
             @change="updateItemParam(idx, 'action_id', ($event.target as HTMLSelectElement).value)"
           >
             <option v-for="opt in GESTURE_OPTIONS" :key="opt.value" :value="opt.value">
@@ -469,11 +469,11 @@ function nodeMeta(type: ProgramItem['type']) {
 
         <div v-else-if="item.type === 'dance'" class="mt-3 flex flex-wrap items-center gap-4">
           <div class="min-w-[220px] flex-1">
-            <label class="block text-[11px] font-medium text-slate-500">舞蹈曲目 (dance_id)</label>
+            <label class="block text-[11px] font-medium text-nanhu-ink-muted">舞蹈曲目 (dance_id)</label>
             <select
               :value="(item.params.dance_id as string) || 'wedding_celebration_01'"
               :disabled="props.disabled"
-              class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+              class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
               @change="updateItemParam(idx, 'dance_id', ($event.target as HTMLSelectElement).value)"
             >
               <option v-for="opt in DANCE_OPTIONS" :key="opt.value" :value="opt.value">
@@ -494,23 +494,23 @@ function nodeMeta(type: ProgramItem['type']) {
 
         <div v-else-if="item.type === 'countdown_photo'" class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-12">
           <div class="sm:col-span-3">
-            <label class="block text-[11px] font-medium text-slate-500">倒计时秒数</label>
+            <label class="block text-[11px] font-medium text-nanhu-ink-muted">倒计时秒数</label>
             <input
               :value="(item.params.countdown_sec as number) ?? 3"
               type="number"
               min="1"
               max="10"
               :disabled="props.disabled"
-              class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs tabular-nums focus:border-brand-gold focus:outline-none"
+              class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs tabular-nums focus:border-nanhu-gold focus:outline-none"
               @input="updateItemParam(idx, 'countdown_sec', Math.max(1, Number(($event.target as HTMLInputElement).value) || 3))"
             />
           </div>
           <div class="sm:col-span-3">
-            <label class="block text-[11px] font-medium text-slate-500">合影姿势</label>
+            <label class="block text-[11px] font-medium text-nanhu-ink-muted">合影姿势</label>
             <select
               :value="(item.params.pose_action_id as string) || 'photo_pose'"
               :disabled="props.disabled"
-              class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+              class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
               @change="updateItemParam(idx, 'pose_action_id', ($event.target as HTMLSelectElement).value)"
             >
               <option v-for="opt in GESTURE_OPTIONS" :key="opt.value" :value="opt.value">
@@ -519,12 +519,12 @@ function nodeMeta(type: ProgramItem['type']) {
             </select>
           </div>
           <div class="sm:col-span-6">
-            <label class="block text-[11px] font-medium text-slate-500">合影提示语</label>
+            <label class="block text-[11px] font-medium text-nanhu-ink-muted">合影提示语</label>
             <input
               :value="(item.params.prompt_text as string) || ''"
               type="text"
               :disabled="props.disabled"
-              class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:border-brand-gold focus:outline-none"
+              class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
               @input="updateItemParam(idx, 'prompt_text', ($event.target as HTMLInputElement).value)"
             />
           </div>

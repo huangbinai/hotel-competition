@@ -18,26 +18,29 @@ function renderChart() {
   chart.setOption({
     tooltip: {
       trigger: 'axis',
-      axisPointer: { type: 'shadow' }
+      axisPointer: { type: 'shadow' },
+      backgroundColor: '#16312a',
+      borderColor: '#c49a52',
+      textStyle: { color: '#fbf9f4', fontSize: 12 }
     },
     grid: {
       left: 10,
-      right: 20,
-      top: 10,
-      bottom: 10,
+      right: 22,
+      top: 12,
+      bottom: 8,
       containLabel: true
     },
     xAxis: {
       type: 'value',
       minInterval: 1,
-      splitLine: { lineStyle: { color: '#f1f5f9' } },
-      axisLabel: { color: '#64748b', fontSize: 11 }
+      splitLine: { lineStyle: { color: '#eae3d5' } },
+      axisLabel: { color: '#7d8c86', fontSize: 11 }
     },
     yAxis: {
       type: 'category',
       data: list.map((item) => item.category),
-      axisLine: { lineStyle: { color: '#e2e8f0' } },
-      axisLabel: { color: '#334155', fontSize: 12 }
+      axisLine: { lineStyle: { color: '#e4ddd0' } },
+      axisLabel: { color: '#1b2622', fontSize: 12 }
     },
     series: [
       {
@@ -48,8 +51,9 @@ function renderChart() {
         itemStyle: {
           borderRadius: [0, 6, 6, 0],
           color: new echarts.graphic.LinearGradient(0, 0, 1, 0, [
-            { offset: 0, color: '#1e293b' },
-            { offset: 1, color: '#c89d54' }
+            { offset: 0, color: '#16312a' },
+            { offset: 0.55, color: '#3f6d5e' },
+            { offset: 1, color: '#c49a52' }
           ])
         }
       }
@@ -75,17 +79,25 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+  <section class="nanhu-card p-4 sm:p-5">
     <div class="flex items-center justify-between gap-2">
       <div class="flex items-center gap-2">
-        <BarChart3 class="h-4 w-4 text-brand-gold-dark" />
-        <h2 class="text-sm font-semibold text-slate-900 sm:text-base">TOP 宾客需求分布</h2>
+        <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-nanhu-gold-wash text-nanhu-gold-dark">
+          <BarChart3 class="h-4 w-4" />
+        </span>
+        <h2 class="font-serif text-sm font-bold text-nanhu-jade sm:text-base">TOP 宾客需求分布</h2>
       </div>
-      <span class="text-xs text-slate-400">Module D 语义聚合</span>
+      <span class="rounded-full border border-nanhu-border bg-white px-2.5 py-0.5 text-[11px] font-medium text-nanhu-ink-muted">
+        四语礼宾语义聚合
+      </span>
     </div>
 
-    <div v-if="props.items.length === 0" class="flex h-60 items-center justify-center text-xs text-slate-400">
-      暂无对话需求数据，等待宾客交互上报
+    <div
+      v-if="props.items.length === 0"
+      class="mt-3 flex h-60 flex-col items-center justify-center rounded-xl border border-dashed border-nanhu-border bg-white/50 text-xs text-nanhu-ink-subtle"
+    >
+      <p>暂无对话需求数据</p>
+      <p class="mt-1">等待大堂宾客语音交互或导览上报</p>
     </div>
     <div v-show="props.items.length > 0" ref="chartEl" class="mt-3 h-60 w-full" />
   </section>
