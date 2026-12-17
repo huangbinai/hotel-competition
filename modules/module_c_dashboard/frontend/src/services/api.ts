@@ -20,6 +20,13 @@ export class ApiError extends Error {
   }
 }
 
+const BASE_PREFIX = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '')
+
+export function withBase(path: string): string {
+  const clean = path.startsWith('/') ? path : `/${path}`
+  return BASE_PREFIX ? `${BASE_PREFIX}${clean}` : clean
+}
+
 let unauthorizedHandler: (() => void) | null = null
 
 export function registerUnauthorizedHandler(handler: () => void) {
@@ -36,7 +43,7 @@ async function requestJson<T>(path: string, init: RequestInit = {}, auth = true)
     headers.set('Authorization', `Bearer ${authStore.token.value}`)
   }
 
-  const resp = await fetch(path, { ...init, headers })
+  const resp = await fetch(withBase(path), { ...init, headers })
   const text = await resp.text()
   let parsed: Record<string, unknown> = {}
   if (text) {

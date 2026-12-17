@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Camera, Clock, MapPin, ShieldAlert, Sparkles, Star } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { api } from '@/services/api'
+import { api, withBase } from '@/services/api'
 import type { ScreenState } from '@/types/api'
 
 const OTA_COPY: Record<string, { label: string; title: string; subtitle: string; gift: string }> = {
@@ -125,7 +125,7 @@ function connectSse() {
     es.close()
     es = null
   }
-  es = new EventSource('/api/screen/stream')
+  es = new EventSource(withBase('/api/screen/stream'))
   es.onopen = () => {
     sseConnected.value = true
   }

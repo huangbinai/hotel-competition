@@ -6,7 +6,7 @@ import ProgramsView from '@/views/ProgramsView.vue'
 import ScreenView from '@/views/ScreenView.vue'
 
 const router = createRouter({
-  history: createWebHistory(),
+  history: createWebHistory(import.meta.env.BASE_URL),
   routes: [
     { path: '/login', name: 'login', component: LoginView, meta: { public: true } },
     { path: '/screen', name: 'screen', component: ScreenView, meta: { public: true } },

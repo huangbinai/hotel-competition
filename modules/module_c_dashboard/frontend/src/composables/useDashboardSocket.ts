@@ -1,4 +1,5 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { withBase } from '@/services/api'
 import type { DashboardSummary, HubEventItem } from '@/types/api'
 
 export function useDashboardSocket(onEvent?: (evt: HubEventItem) => void) {
@@ -15,7 +16,7 @@ export function useDashboardSocket(onEvent?: (evt: HubEventItem) => void) {
 
   function buildWsUrl() {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    return `${proto}//${window.location.host}/ws/dashboard`
+    return `${proto}//${window.location.host}${withBase('/ws/dashboard')}`
   }
 
   function scheduleRefresh() {

@@ -21,7 +21,12 @@ from hub.mutex_lock import TaskPriority
 from hub.program_runner import ProgramBusyError
 
 from .analytics import build_dashboard_summary
-from .auth import create_access_token, require_manager, verify_manager_credentials
+from .auth import (
+    create_access_token,
+    require_hub_ingest_token,
+    require_manager,
+    verify_manager_credentials,
+)
 
 router = APIRouter()
 
@@ -92,7 +97,10 @@ async def auth_me(manager: str = Depends(require_manager)) -> dict[str, str]:
 
 
 @router.post("/api/hub/events/dialogue")
-async def ingest_dialogue_event(request: Request) -> dict[str, Any]:
+async def ingest_dialogue_event(
+    request: Request,
+    _: None = Depends(require_hub_ingest_token),
+) -> dict[str, Any]:
     body = await request.json()
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="invalid_event_body")
@@ -133,7 +141,10 @@ async def ingest_dialogue_event(request: Request) -> dict[str, Any]:
 
 
 @router.post("/api/hub/events/ota-screen")
-async def ingest_ota_screen_event(request: Request) -> dict[str, Any]:
+async def ingest_ota_screen_event(
+    request: Request,
+    _: None = Depends(require_hub_ingest_token),
+) -> dict[str, Any]:
     body = await request.json()
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="invalid_event_body")
@@ -168,7 +179,10 @@ async def ingest_ota_screen_event(request: Request) -> dict[str, Any]:
 
 
 @router.post("/api/hub/events/nav-request")
-async def ingest_nav_request_event(request: Request) -> dict[str, Any]:
+async def ingest_nav_request_event(
+    request: Request,
+    _: None = Depends(require_hub_ingest_token),
+) -> dict[str, Any]:
     body = await request.json()
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="invalid_event_body")
@@ -605,8 +619,11 @@ async def dashboard_ws(websocket: WebSocket) -> None:
 
     async def _forward_events() -> None:
         while True:
-            evt = await queue.get()
-            await websocket.send_json({"type": "hub.event", "event": evt})
+            try:
+                evt = await asyncio.wait_for(queue.get(), timeout=30.0)
+                await websocket.send_json({"type": "hub.event", "event": evt})
+            except asyncio.TimeoutError:
+                await websocket.send_json({"type": "hub.ping", "timestamp": now_iso()})
 
     forward_task: asyncio.Task[None] | None = None
     try:

@@ -209,11 +209,17 @@ class OtaReviewManager:
         default_duration_sec: int = 30,
         session_reset_sec: float = 90.0,
         hub_bridge: HubBridge | None = None,
+        ingest_token: str = "",
     ) -> None:
         self.webhook_url = webhook_url.strip()
         self.default_duration_sec = max(5, default_duration_sec)
         self.session_reset_sec = session_reset_sec
         self._hub_bridge = hub_bridge
+        self.ingest_token = (
+            ingest_token.strip()
+            or (hub_bridge.ingest_token if hub_bridge is not None else "")
+            or os.getenv("HUB_INGEST_TOKEN", "").strip()
+        )
         self._lock = threading.Lock()
         self._sessions: dict[str, _SessionState] = {}
         self._state = OtaScreenPayload()
@@ -446,10 +452,13 @@ class OtaReviewManager:
 
     def _post_webhook(self, snapshot: dict[str, Any]) -> None:
         body = self._build_webhook_event(snapshot)
+        headers = {"Content-Type": "application/json"}
+        if self.ingest_token:
+            headers["X-Hub-Token"] = self.ingest_token
         req = urllib.request.Request(
             self.webhook_url,
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:

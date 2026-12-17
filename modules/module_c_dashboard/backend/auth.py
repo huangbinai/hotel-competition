@@ -101,3 +101,19 @@ async def require_manager(request: Request) -> str:
     except Exception:
         raise HTTPException(status_code=401, detail="invalid_or_expired_token") from None
     return str(claims["sub"])
+
+
+async def require_hub_ingest_token(request: Request) -> None:
+    """Protect /api/hub/events/* with shared HUB_INGEST_TOKEN when configured."""
+    config: HubConfig = request.app.state.config
+    expected = config.hub_ingest_token.strip()
+    if not expected:
+        return
+    provided = (request.headers.get("x-hub-token") or "").strip()
+    if not provided:
+        auth_header = request.headers.get("authorization") or ""
+        parts = auth_header.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            provided = parts[1].strip()
+    if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="invalid_hub_ingest_token")

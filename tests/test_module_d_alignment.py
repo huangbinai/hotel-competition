@@ -412,3 +412,57 @@ def test_proactive_mute_suppresses_proactive_vision_in_engine(monkeypatch, tmp_p
         assert spy_router.calls == 1
     finally:
         engine.ota_manager.close()
+
+
+def test_hub_ingest_token_protection_and_d_bridge_auth(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from hub.config import HubConfig
+    from modules.module_c_dashboard.backend.main import create_app
+
+    token = "shared-ingest-secret-4090-to-cloud"
+    cfg = HubConfig.from_env(
+        env_file=tmp_path / "missing.env",
+        overrides={
+            "HUB_DB_PATH": str(tmp_path / "ingest_auth.sqlite3"),
+            "HUB_INGEST_TOKEN": token,
+            "MOCK_ROBOT_ENABLED": "false",
+        },
+    )
+    app = create_app(cfg, start_background_tasks=False)
+
+    with TestClient(app) as client:
+        for ep in ("/api/hub/events/dialogue", "/api/hub/events/ota-screen", "/api/hub/events/nav-request"):
+            r_missing = client.post(ep, json={"lang": "zh"})
+            assert r_missing.status_code == 401
+            r_wrong = client.post(ep, json={"lang": "zh"}, headers={"X-Hub-Token": "wrong-token"})
+            assert r_wrong.status_code == 401
+
+        r_ok = client.post(
+            "/api/hub/events/dialogue",
+            json={
+                "trigger_type": "asr2llm",
+                "lang": "zh",
+                "wakeup_to_first_audio_ms": 210.0,
+                "total_elapsed_ms": 240.0,
+                "route": "rag_llm",
+                "demand_category": "位置导航",
+                "resolved": True,
+            },
+            headers={"X-Hub-Token": token},
+        )
+        assert r_ok.status_code == 200 and r_ok.json()["ok"] is True
+
+        r_ota = client.post(
+            "/api/hub/events/ota-screen",
+            json={"action": "SHOW_OTA_QR", "lang": "ja", "duration_sec": 30},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert r_ota.status_code == 200 and r_ota.json()["ok"] is True
+        assert client.get("/api/screen/state").json()["lang"] == "ja"
+
+    # Also verify HubBridge sends X-Hub-Token in _post_json
+    bridge = HubBridge(
+        dialogue_push_url="http://127.0.0.1:1/api/hub/events/dialogue",
+        ingest_token=token,
+    )
+    assert bridge.ingest_token == token

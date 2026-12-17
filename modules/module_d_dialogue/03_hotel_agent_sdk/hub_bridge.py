@@ -369,12 +369,14 @@ class HubBridge:
         dialogue_push_url: str = DEFAULT_DIALOGUE_PUSH_URL,
         ota_webhook_url: str = DEFAULT_OTA_WEBHOOK_URL,
         nav_request_url: str = DEFAULT_NAV_REQUEST_URL,
+        ingest_token: str = "",
         timeout_sec: float = 2.0,
         max_queue_size: int = 256,
     ) -> None:
         self.dialogue_push_url = dialogue_push_url.strip()
         self.ota_webhook_url = ota_webhook_url.strip()
         self.nav_request_url = nav_request_url.strip()
+        self.ingest_token = ingest_token.strip()
         self.timeout_sec = max(0.1, float(timeout_sec))
 
         self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(
@@ -392,6 +394,7 @@ class HubBridge:
         dialogue_url = os.getenv("DIALOGUE_METRICS_PUSH_URL", DEFAULT_DIALOGUE_PUSH_URL).strip()
         ota_url = os.getenv("OTA_SCREEN_WEBHOOK_URL", DEFAULT_OTA_WEBHOOK_URL).strip()
         nav_url = os.getenv("HUB_NAV_REQUEST_URL", DEFAULT_NAV_REQUEST_URL).strip()
+        ingest_token = os.getenv("HUB_INGEST_TOKEN", "").strip()
         try:
             timeout = float(os.getenv("HUB_PUSH_TIMEOUT_SEC", "2.0"))
         except ValueError:
@@ -400,6 +403,7 @@ class HubBridge:
             dialogue_push_url=dialogue_url,
             ota_webhook_url=ota_url,
             nav_request_url=nav_url,
+            ingest_token=ingest_token,
             timeout_sec=timeout,
         )
 
@@ -449,10 +453,13 @@ class HubBridge:
 
     def _post_json(self, url: str, payload: dict[str, Any]) -> bool:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.ingest_token:
+            headers["X-Hub-Token"] = self.ingest_token
         req = urllib.request.Request(
             url,
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:

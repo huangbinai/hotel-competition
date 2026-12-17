@@ -138,6 +138,7 @@ class HubConfig:
     dialogue_metrics_push_url: str = "http://127.0.0.1:8080/api/hub/events/dialogue"
     ota_screen_webhook_url: str = "http://127.0.0.1:8080/api/hub/events/ota-screen"
     ota_display_duration_sec: int = 30
+    hub_ingest_token: str = ""
 
     checkin_max_retry: int = 2
     dance_require_clearance_2m: bool = True
@@ -232,6 +233,7 @@ class HubConfig:
                 get_val("OTA_DISPLAY_DURATION_SEC", "ota_display_duration_sec"),
                 30,
             ),
+            hub_ingest_token=str(get_val("HUB_INGEST_TOKEN", "hub_ingest_token", "")).strip(),
             checkin_max_retry=_parse_int(get_val("CHECKIN_MAX_RETRY", "checkin_max_retry"), 2),
             dance_require_clearance_2m=_parse_bool(
                 get_val("DANCE_REQUIRE_CLEARANCE_2M", "dance_require_clearance_2m"),
