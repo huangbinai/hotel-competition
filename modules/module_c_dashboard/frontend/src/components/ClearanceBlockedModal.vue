@@ -31,7 +31,7 @@ const emit = defineEmits<{
             </div>
             <div>
               <h3 class="font-serif text-lg font-bold text-nanhu-jade">2 米安全净空不足，已阻止起舞</h3>
-              <p class="text-xs text-nanhu-ink-muted">CLEARANCE_BLOCKED · 智元 A3-Ultra 安全门控</p>
+              <p class="text-xs text-nanhu-ink-muted">智元 A3-Ultra 现场安全门控拦截</p>
             </div>
           </div>
           <button

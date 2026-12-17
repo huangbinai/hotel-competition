@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { Camera, Clock, MapPin, ShieldAlert, Sparkles, Star } from 'lucide-vue-next'
+import { Camera, Languages, MapPinned, DoorOpen, ArrowUpDown, ShieldAlert, Sparkles, Star } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import nanhuLandscape from '@/assets/nanhu-landscape.svg'
+import pagoda from '@/assets/nanhu-pagoda.svg'
 import HotelBrand from '@/components/HotelBrand.vue'
 import { HOTEL_FACILITY_HOURS, HOTEL_PROFILE } from '@/data/hotelCatalog'
 import { api, withBase } from '@/services/api'
@@ -44,11 +44,17 @@ const state = ref<ScreenState>({
   action: 'IDLE',
   lang: 'zh',
   duration_sec: 30,
-  title: '欢迎莅临嘉兴南湖雷迪森酒店',
-  subtitle: '智元 A3-Ultra 智能迎宾助手为您提供多语问答、大堂带路与自助入住引导',
+  title: HOTEL_PROFILE.name,
+  subtitle: '智能迎宾助手为您服务',
   countdown_sec: null
 })
 
+const services = [
+  { icon: Languages, title: '四语问答', detail: '中文 · English · 日本語 · 한국어' },
+  { icon: MapPinned, title: '大堂带路', detail: '前台 · 餐厅 · 宴会厅 · 电梯' },
+  { icon: DoorOpen, title: '自助入住', detail: '读证 · 核验 · 取卡指引' },
+  { icon: ArrowUpDown, title: '乘梯引导', detail: '前往已授权楼层' }
+]
 const sseConnected = ref(false)
 const nowTime = ref(new Date())
 const activeOtaLang = ref<'zh' | 'en' | 'ja' | 'ko'>('zh')
@@ -178,55 +184,17 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="relative flex min-h-screen w-full flex-col justify-between overflow-hidden bg-gradient-to-b from-nanhu-jade-deep via-nanhu-jade to-nanhu-jade-deep text-nanhu-ivory select-none">
-    <!-- Ambient Nanhu Landscape & Lattice Frame -->
-    <div class="nanhu-lattice-dark pointer-events-none absolute inset-0 opacity-60" />
-    <img
-      :src="nanhuLandscape"
-      alt=""
-      aria-hidden="true"
-      class="pointer-events-none absolute inset-x-0 bottom-0 h-[66vh] w-full object-cover object-bottom opacity-35 mix-blend-luminosity"
-      style="mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.45) 38%, black 100%); -webkit-mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.45) 38%, black 100%);"
-    />
-    <div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-nanhu-jade-deep/90 via-nanhu-jade/55 to-nanhu-jade-deep/90" />
-    <div class="pointer-events-none absolute -left-24 -top-24 h-96 w-96 rounded-full bg-nanhu-gold/10 blur-3xl" />
-    <div class="pointer-events-none absolute -bottom-24 -right-24 h-[28rem] w-[28rem] rounded-full bg-nanhu-jade-soft/25 blur-3xl" />
-
-    <!-- Delicate Gold Corner Brackets -->
-    <div class="pointer-events-none absolute inset-4 hidden border border-nanhu-gold/15 sm:block" />
-
-    <!-- Top Brand & Clock Bar (Fullscreen Read-Only, Zero Nav Links) -->
-    <header class="relative z-10 flex flex-wrap items-center justify-between gap-4 px-6 pt-5 sm:px-12 sm:pt-7">
-      <div class="flex items-center gap-3">
-        <HotelBrand light subtitle="LANDISON HOTEL JIAXING NANHU" />
-        <span class="hidden rounded border border-nanhu-cinnabar/70 bg-nanhu-cinnabar/85 px-2 py-0.5 font-brush text-xs tracking-widest text-white sm:inline-flex">
-          烟雨南湖
-        </span>
-      </div>
-
-      <div class="flex items-center gap-4 text-right">
-        <div class="hidden sm:block">
-          <p class="font-serif text-2xl font-bold tabular-nums tracking-wider text-nanhu-gold-light">
-            {{ formattedClock }}
-          </p>
-          <p class="text-xs text-nanhu-celadon/80">{{ formattedDate }}</p>
-        </div>
-        <span
-          class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium backdrop-blur-sm"
-          :class="
-            sseConnected
-              ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
-              : 'border-nanhu-gold/40 bg-nanhu-gold/15 text-nanhu-gold-light'
-          "
-        >
-          <span class="h-2 w-2 rounded-full" :class="sseConnected ? 'bg-emerald-400 animate-pulse' : 'bg-nanhu-gold-light'" />
-          {{ sseConnected ? 'SSE 实时同步' : '重连中' }}
-        </span>
+  <div class="screen relative isolate flex min-h-screen w-full select-none flex-col overflow-hidden text-white">
+    <img :src="pagoda" alt="" class="scenery pointer-events-none absolute right-0 -z-10 max-w-none" />
+    <header class="flex items-center justify-between gap-3 px-[5vw] pt-[4vh]">
+      <HotelBrand light class="min-w-0 max-sm:[&_.hotel-brand-en]:hidden" />
+      <div class="shrink-0 text-right">
+        <p class="text-xl font-medium tabular-nums sm:text-3xl">{{ formattedClock }}</p>
+        <p class="mt-1 hidden text-sm text-nanhu-celadon sm:block">{{ formattedDate }}</p>
+        <p v-if="!sseConnected" role="status" class="text-xs text-nanhu-gold-light">正在连接</p>
       </div>
     </header>
-
-    <!-- Main Dynamic Stage -->
-    <main class="relative z-10 mx-auto flex w-full max-w-6xl flex-1 items-center justify-center px-6 py-6 sm:px-12">
+    <main class="flex flex-1 items-center justify-center px-[5vw] py-6">
       <Transition name="screen-fade" mode="out-in">
         <!-- 1. SHOW_COUNTDOWN: Fullscreen 3-2-1 Photo Countdown -->
         <section
@@ -258,7 +226,7 @@ onBeforeUnmount(() => {
         <section
           v-else-if="state.action === 'SHOW_OTA_QR'"
           key="SHOW_OTA_QR"
-          class="w-full rounded-3xl border border-nanhu-gold/40 bg-nanhu-jade-deep/88 p-6 shadow-2xl backdrop-blur-md sm:p-10"
+          class="w-full max-w-5xl rounded-3xl border border-nanhu-gold/40 bg-nanhu-jade-deep/95 p-5 shadow-2xl sm:p-7"
         >
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex items-center gap-2">
@@ -384,89 +352,45 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <!-- 4. IDLE: High-End Hotel Welcome Screen + Real-Time Clock + Facility Hours -->
-        <section
-          v-else
-          key="IDLE"
-          class="w-full max-w-5xl rounded-3xl border border-nanhu-gold/35 bg-nanhu-jade-deep/80 p-7 text-center shadow-2xl backdrop-blur-md sm:p-12"
-        >
-          <div class="inline-flex items-center gap-2 rounded-full border border-nanhu-gold/40 bg-nanhu-gold/10 px-4 py-1.5 text-xs font-semibold text-nanhu-gold-light">
-            <Clock class="h-3.5 w-3.5" />
-            <span>{{ formattedDate }} · {{ formattedClock }}</span>
-          </div>
-
-          <p class="mt-5 font-brush text-4xl tracking-[0.22em] text-nanhu-gold-light/95 sm:text-5xl">
-            欢迎莅临
-          </p>
-
-          <h1 class="mt-2 font-serif text-3xl font-bold tracking-wider text-white sm:text-5xl">
-            {{ state.title || '欢迎莅临嘉兴南湖雷迪森酒店' }}
-          </h1>
-
-          <div class="mx-auto mt-4 h-px w-48 bg-gradient-to-r from-transparent via-nanhu-gold/70 to-transparent" />
-
-          <p class="mx-auto mt-4 max-w-2xl text-sm leading-relaxed text-nanhu-celadon/90 sm:text-lg">
-            {{ state.subtitle || '智元 A3-Ultra 智能迎宾助手为您服务' }}
-          </p>
-
-          <!-- 4 Core Embodied Concierge Services -->
-          <div class="mt-8 grid grid-cols-2 gap-3 text-left sm:grid-cols-4">
-            <div class="rounded-2xl border border-nanhu-gold/20 bg-nanhu-jade/65 p-4 backdrop-blur-sm">
-              <p class="font-serif text-sm font-bold text-nanhu-gold-light">四语迎宾问答</p>
-              <p class="mt-1 text-[11px] text-nanhu-celadon/80">中 / EN / 日本語 / 한국어</p>
-            </div>
-            <div class="rounded-2xl border border-nanhu-gold/20 bg-nanhu-jade/65 p-4 backdrop-blur-sm">
-              <p class="font-serif text-sm font-bold text-nanhu-gold-light">大堂 11 点带路</p>
-              <p class="mt-1 text-[11px] text-nanhu-celadon/80">前台 · 餐厅 · 宴会厅 · 电梯</p>
-            </div>
-            <div class="rounded-2xl border border-nanhu-gold/20 bg-nanhu-jade/65 p-4 backdrop-blur-sm">
-              <p class="font-serif text-sm font-bold text-nanhu-gold-light">自助入住指引</p>
-              <p class="mt-1 text-[11px] text-nanhu-celadon/80">身份证 · 人脸 · 取卡分步引导</p>
-            </div>
-            <div class="rounded-2xl border border-nanhu-gold/20 bg-nanhu-jade/65 p-4 backdrop-blur-sm">
-              <p class="font-serif text-sm font-bold text-nanhu-gold-light">安全梯控护送</p>
-              <p class="mt-1 text-[11px] text-nanhu-celadon/80">授权楼层精准乘梯送达</p>
-            </div>
-          </div>
-
-          <!-- Hotel Dining & Wellness Hours -->
-          <div class="mt-6 border-t border-nanhu-gold/20 pt-5 text-left">
-            <p class="mb-2.5 text-center text-[11px] font-semibold uppercase tracking-[0.22em] text-nanhu-gold-light/85">
-              酒店餐饮与康体营业礼遇指南
-            </p>
-            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-              <div
-                v-for="fac in HOTEL_FACILITY_HOURS"
-                :key="fac.name"
-                class="rounded-xl border border-nanhu-gold/15 bg-nanhu-jade-deep/65 px-3.5 py-2.5"
-              >
-                <div class="flex items-center justify-between gap-2">
-                  <span class="font-serif text-xs font-bold text-white">{{ fac.name }}</span>
-                  <span class="rounded bg-nanhu-gold/20 px-1.5 py-0.5 text-[10px] font-semibold text-nanhu-gold-light">
-                    {{ fac.floor }}
-                  </span>
-                </div>
-                <p class="mt-1 text-xs font-medium tabular-nums text-nanhu-gold-light/95">{{ fac.hours }}</p>
-                <p class="mt-0.5 text-[10px] text-nanhu-celadon/75">{{ fac.desc }}</p>
-              </div>
-            </div>
-          </div>
+        <section v-else key="IDLE" class="w-full">
+          <p v-if="!state.title?.startsWith('欢迎莅临')" class="welcome font-brush tracking-[0.22em] text-nanhu-gold-light">欢迎莅临</p>
+          <h1 class="hotel-title mt-2 font-serif font-semibold leading-tight tracking-wide">{{ state.title || HOTEL_PROFILE.name }}</h1>
+          <p class="mt-4 text-base tracking-widest text-nanhu-celadon sm:text-xl">{{ state.subtitle || '智能迎宾助手为您服务' }}</p>
         </section>
       </Transition>
     </main>
-
-    <!-- Footer Location Bar -->
-    <footer class="relative z-10 flex flex-wrap items-center justify-between gap-2 px-6 pb-5 text-xs text-nanhu-celadon/75 sm:px-12">
-      <span class="inline-flex items-center gap-1.5">
-        <MapPin class="h-3.5 w-3.5 text-nanhu-gold-light" />
-        {{ HOTEL_PROFILE.address }}
-      </span>
-      <span class="tracking-wider text-nanhu-gold-light/80">Landison Hotel Jiaxing Nanhu · A3-Ultra 具身礼宾</span>
+    <footer class="bg-nanhu-jade-deep/90 px-[5vw] py-[3vh]">
+      <div v-if="state.action === 'IDLE'" class="grid grid-cols-2 gap-x-4 gap-y-5 border-b border-white/15 pb-[3vh] lg:grid-cols-4">
+        <div v-for="service in services" :key="service.title" class="flex items-start gap-3">
+          <component :is="service.icon" class="mt-0.5 hidden h-6 w-6 shrink-0 text-nanhu-gold-light sm:block" />
+          <div>
+            <p class="font-medium tracking-wider sm:text-xl">{{ service.title }}</p>
+            <p class="mt-1.5 text-xs text-nanhu-celadon sm:text-sm xl:text-base">{{ service.detail }}</p>
+          </div>
+        </div>
+      </div>
+      <div v-if="state.action === 'IDLE'" class="mt-[2.5vh] grid grid-cols-2 gap-3 text-xs text-nanhu-celadon sm:text-sm lg:grid-cols-4">
+        <div v-for="fac in HOTEL_FACILITY_HOURS" :key="fac.name">
+          <span class="block font-medium text-nanhu-gold-light">{{ fac.floor }} {{ fac.name }}</span>
+          <span class="mt-1 block tabular-nums">{{ fac.hours }}</span>
+        </div>
+      </div>
+      <p v-else class="text-center text-sm text-nanhu-celadon">{{ HOTEL_PROFILE.address }}</p>
     </footer>
   </div>
 </template>
 
 <style scoped>
+.screen { min-height: 100svh; background: linear-gradient(115deg, #0c302d 15%, #164d46 75%, #285e56); }
+.scenery { width: 115%; bottom: 22%; }
+.welcome { font-size: clamp(2rem, 3.8vw, 5rem); }
+.hotel-title { font-size: clamp(1.65rem, 4.5vw, 6rem); }
+@media (max-width: 1023px) {
+  .scenery { width: 150%; opacity: 0.45; bottom: 28%; }
+}
+@media (max-width: 639px) {
+  .scenery { width: 180%; opacity: 0.4; bottom: 32%; }
+}
 .screen-fade-enter-active,
 .screen-fade-leave-active {
   transition: opacity 0.35s ease, transform 0.35s ease;

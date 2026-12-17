@@ -1,17 +1,21 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
-import DashboardView from '@/views/DashboardView.vue'
 import LoginView from '@/views/LoginView.vue'
-import ProgramsView from '@/views/ProgramsView.vue'
-import ScreenView from '@/views/ScreenView.vue'
 
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
+  scrollBehavior(to, _, savedPosition) {
+    if (savedPosition) return savedPosition
+    if (to.name === 'lobby' && to.hash === '#activity') return { el: '#activity', top: 84 }
+    return { top: 0 }
+  },
   routes: [
     { path: '/login', name: 'login', component: LoginView, meta: { public: true } },
-    { path: '/screen', name: 'screen', component: ScreenView, meta: { public: true } },
-    { path: '/', name: 'dashboard', component: DashboardView },
-    { path: '/programs', name: 'programs', component: ProgramsView },
+    { path: '/screen', name: 'screen', component: () => import('@/views/ScreenView.vue'), meta: { public: true } },
+    { path: '/', name: 'dashboard', component: () => import('@/views/DashboardView.vue') },
+    { path: '/lobby', name: 'lobby', component: () => import('@/views/LobbyOpsView.vue') },
+    { path: '/security', name: 'security', component: () => import('@/views/SecurityView.vue') },
+    { path: '/programs', name: 'programs', component: () => import('@/views/ProgramsView.vue') },
     { path: '/:pathMatch(.*)*', redirect: '/' }
   ]
 })

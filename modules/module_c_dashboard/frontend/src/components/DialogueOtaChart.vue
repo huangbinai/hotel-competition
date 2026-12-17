@@ -1,138 +1,66 @@
 <script setup lang="ts">
-import * as echarts from 'echarts'
-import { Languages, Sparkles } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { MessagesSquare } from 'lucide-vue-next'
+import { computed } from 'vue'
+import { useDashboardChart } from '@/composables/useDashboardChart'
 import type { DialogueStats } from '@/types/api'
 
-const props = defineProps<{
-  stats: DialogueStats
-}>()
-
-const chartEl = ref<HTMLDivElement | null>(null)
-let chart: echarts.ECharts | null = null
-let resizeObserver: ResizeObserver | null = null
-
-const langSeries = computed(() => {
-  const by = props.stats.by_lang || {}
-  return [
-    { name: '中文 (ZH)', value: by.zh || 0, itemStyle: { color: '#16312a' } },
-    { name: 'English (EN)', value: by.en || 0, itemStyle: { color: '#c49a52' } },
-    { name: '日本語 (JA)', value: by.ja || 0, itemStyle: { color: '#3f6d5e' } },
-    { name: '한국어 (KO)', value: by.ko || 0, itemStyle: { color: '#3b6978' } }
-  ]
-})
-
-const resolutionRate = computed(() => {
-  if (!props.stats.total_turns) return '0.0%'
-  return `${((props.stats.resolved_turns / props.stats.total_turns) * 100).toFixed(1)}%`
-})
-
-function renderChart() {
-  if (!chart) return
-  chart.setOption({
-    tooltip: {
-      trigger: 'item',
-      backgroundColor: '#16312a',
-      borderColor: '#c49a52',
-      textStyle: { color: '#fbf9f4', fontSize: 12 }
-    },
-    legend: {
-      bottom: 0,
-      textStyle: { color: '#556660', fontSize: 11 }
-    },
-    graphic: [
-      {
-        type: 'text',
-        left: 'center',
-        top: '36%',
-        style: {
-          text: String(props.stats.total_turns || 0),
-          textAlign: 'center',
-          fill: '#16312a',
-          fontSize: 20,
-          fontWeight: 'bold'
-        }
-      },
-      {
-        type: 'text',
-        left: 'center',
-        top: '49%',
-        style: {
-          text: '总轮次',
-          textAlign: 'center',
-          fill: '#7d8c86',
-          fontSize: 11
-        }
-      }
-    ],
-    series: [
-      {
-        name: '语种交互',
-        type: 'pie',
-        radius: ['48%', '74%'],
-        center: ['50%', '43%'],
-        itemStyle: { borderColor: '#fbf9f4', borderWidth: 2 },
-        label: { show: false },
-        data: langSeries.value
-      }
-    ]
-  })
-}
-
-onMounted(() => {
-  if (!chartEl.value) return
-  chart = echarts.init(chartEl.value)
-  renderChart()
-  resizeObserver = new ResizeObserver(() => chart?.resize())
-  resizeObserver.observe(chartEl.value)
-})
-
-watch(() => props.stats, renderChart, { deep: true })
-
-onBeforeUnmount(() => {
-  resizeObserver?.disconnect()
-  chart?.dispose()
-  chart = null
-})
+const props = defineProps<{ stats?: DialogueStats }>()
+const languages = [
+  { code: 'zh', name: '中文', color: '#17675b' },
+  { code: 'en', name: '英语', color: '#d7a653' },
+  { code: 'ja', name: '日语', color: '#82b8a9' },
+  { code: 'ko', name: '韩语', color: '#6b83a5' }
+]
+const breakdown = computed(() => languages.map(lang => ({
+  ...lang, value: props.stats?.by_lang[lang.code] ?? 0
+})))
+const total = computed(() => props.stats?.total_turns ?? 0)
+const chartEl = useDashboardChart(() => ({
+  animation: false,
+  tooltip: { trigger: 'item', renderMode: 'richText', formatter: '{b}  {c} 轮 ({d}%)' },
+  series: [{
+    type: 'pie', radius: ['67%', '94%'], stillShowZeroSum: false,
+    label: { show: false }, emphasis: { scaleSize: 3 },
+    itemStyle: { borderColor: '#fff', borderWidth: 2, borderRadius: 3 },
+    data: breakdown.value.map(({ name, value, color }) => ({ name, value, itemStyle: { color } }))
+  }]
+}))
 </script>
 
 <template>
-  <section class="nanhu-card p-4 sm:p-5">
-    <div class="flex items-center justify-between gap-2">
-      <div class="flex items-center gap-2">
-        <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-nanhu-gold-wash text-nanhu-gold-dark">
-          <Languages class="h-4 w-4" />
-        </span>
-        <h2 class="font-serif text-sm font-bold text-nanhu-jade sm:text-base">四语交互 &amp; OTA 评价统计</h2>
+  <section class="nanhu-card flex flex-col p-4 sm:p-6">
+    <h2 class="panel-heading">多语种对话与评价</h2>
+    <div v-if="total" class="my-3 grid flex-1 grid-cols-[42%_1fr] items-center gap-3 sm:gap-8">
+      <div class="relative mx-auto aspect-square w-full max-w-[166px]">
+        <div ref="chartEl" aria-hidden="true" class="absolute inset-0" />
+        <div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
+          <strong class="max-w-[64%] break-all text-center text-lg font-semibold leading-tight tabular-nums sm:text-2xl">{{ total }}</strong>
+          <span class="mt-0.5 text-xs text-nanhu-ink-muted">总轮次</span>
+        </div>
       </div>
-      <span class="inline-flex items-center gap-1 rounded-full border border-nanhu-gold/30 bg-nanhu-gold-wash px-2.5 py-0.5 text-[11px] font-semibold text-nanhu-gold-dark">
-        <Sparkles class="h-3 w-3" />
-        OTA 触发 {{ props.stats.ota_triggered_count }} 次
-      </span>
+      <ul class="space-y-3 text-xs tabular-nums sm:pr-4 sm:text-sm">
+        <li v-for="lang in breakdown" :key="lang.code" class="grid grid-cols-[auto_1fr_3rem] items-center gap-1 sm:gap-3">
+          <span class="inline-flex items-center gap-1.5 sm:gap-2.5">
+            <span class="h-2.5 w-2.5 rounded-[3px]" :style="{ backgroundColor: lang.color }" />{{ lang.name }}
+          </span>
+          <strong class="text-right font-semibold">{{ lang.value }} 轮</strong>
+          <span class="text-right text-nanhu-ink-muted">{{ ((lang.value / total) * 100).toFixed(1) }}%</span>
+        </li>
+      </ul>
     </div>
-
-    <div class="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-12">
-      <div class="sm:col-span-7">
-        <div ref="chartEl" class="h-52 w-full" />
+    <div v-else class="chart-empty"><MessagesSquare class="h-7 w-7 text-nanhu-jade-soft" />暂无对话记录</div>
+    <dl class="grid grid-cols-3 border-t border-nanhu-border pt-3 text-center text-xs text-nanhu-ink-muted sm:text-[13px]">
+      <div>
+        <dt>对话解决率</dt>
+        <dd>{{ stats && total ? `${((stats.resolved_turns / total) * 100).toFixed(1)}%` : '—' }}</dd>
       </div>
-      <div class="grid grid-cols-2 gap-2.5 sm:col-span-5 sm:grid-cols-1">
-        <div class="rounded-xl border border-nanhu-border bg-white p-3">
-          <p class="text-[11px] text-nanhu-ink-muted">总对话轮次</p>
-          <p class="mt-1 text-xl font-bold tabular-nums text-nanhu-jade">{{ props.stats.total_turns }}</p>
-        </div>
-        <div class="rounded-xl border border-nanhu-celadon bg-nanhu-mist p-3">
-          <p class="text-[11px] text-nanhu-jade-soft">一次解决率</p>
-          <p class="mt-1 text-xl font-bold tabular-nums text-emerald-700">{{ resolutionRate }}</p>
-        </div>
-        <div class="rounded-xl border border-nanhu-gold/30 bg-nanhu-gold-wash/75 p-3">
-          <p class="text-[11px] text-nanhu-gold-dark">OTA 亮码引流</p>
-          <p class="mt-1 text-xl font-bold tabular-nums text-nanhu-gold-dark">{{ props.stats.ota_triggered_count }}</p>
-        </div>
-        <div class="rounded-xl border border-nanhu-cinnabar/20 bg-nanhu-cinnabar-wash/70 p-3">
-          <p class="text-[11px] text-nanhu-cinnabar">转人工升级</p>
-          <p class="mt-1 text-xl font-bold tabular-nums text-nanhu-cinnabar">{{ props.stats.escalated_count }}</p>
-        </div>
-      </div>
-    </div>
+      <div><dt>OTA 评价引导</dt><dd>{{ stats?.ota_triggered_count ?? '—' }} <span>次</span></dd></div>
+      <div><dt>转人工</dt><dd>{{ stats?.escalated_count ?? '—' }} <span>次</span></dd></div>
+    </dl>
   </section>
 </template>
+
+<style scoped>
+dd { @apply mt-1 text-lg font-semibold leading-tight tabular-nums text-nanhu-ink sm:text-xl; }
+dd span { @apply text-xs font-normal text-nanhu-ink-muted; }
+</style>

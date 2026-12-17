@@ -127,33 +127,104 @@ export function getFloorLabel(floor: number): string {
 }
 
 const EVENT_TYPE_LABELS: Record<string, string> = {
-  dialogue_metric: '四语礼宾交互统计',
-  nav_status_changed: '大堂带路导航状态',
-  front_desk_assist: '前台人工接手请求',
-  elevator_task_event: '智能梯控乘梯事件',
-  program_execution_event: '大堂节目单演出',
-  robot_health_alert: '机器人安全健康告警',
-  ui_screen_action: '大堂公屏画面联动',
-  checkin_fsm_state: '自助入住引导流程',
-  pms_task_claimed: 'PMS 工单领单调度',
-  pms_vip_welcome: 'VIP 贵宾抵店迎宾',
+  dialogue_metric: '四语礼宾交互',
+  dialogue_turn_metrics: '四语礼宾交互',
+  nav_task_event: '大堂带路',
+  nav_status_changed: '大堂带路导航',
+  nav_request: '大堂带路派发',
+  front_desk_assist: '前台人工接手',
+  elevator_task_event: '智能梯控乘梯',
+  program_execution_event: '大堂节目演出',
+  robot_health_alert: '机器人状态更新',
+  robot_telemetry: '机器人状态心跳',
+  ui_screen_action: '大堂公屏联动',
+  checkin_fsm_event: '自助入住引导',
+  checkin_fsm_state: '自助入住引导',
+  checkin_event: '自助入住引导',
+  pms_task_claimed: '客房礼宾派单',
+  pms_task_event: '客房礼宾派单',
+  pms_vip_welcome: 'VIP 贵宾迎宾',
   whitelist_synced: '梯控白名单同步'
 }
 
 const SOURCE_MODULE_LABELS: Record<string, string> = {
-  module_a_nav: 'A · 导航运控',
-  module_b_pms: 'B · 酒店 PMS',
-  module_c_dashboard: 'C · 礼宾看板',
-  module_d_dialogue: 'D · 四语对话',
-  hub: 'Hub · 联调中枢'
+  module_a: '导航与运控',
+  module_a_nav: '导航与运控',
+  module_b: '酒店房态系统',
+  module_b_pms: '酒店房态系统',
+  module_c: '礼宾管理台',
+  module_c_dashboard: '礼宾管理台',
+  module_d: '四语语音助手',
+  module_d_dialogue: '四语语音助手',
+  hub: '礼宾调度中枢'
+}
+
+const EVENT_STATUS_LABELS: Record<string, string> = {
+  started: '已开始',
+  cancelled: '已取消',
+  escalated: '已转人工',
+  succeeded: '已完成',
+  completed: '已完成',
+  arrived: '已抵达',
+  in_progress: '执行中',
+  running: '执行中',
+  failed: '需关注',
+  blocked: '已拦截',
+  stopped: '已中止'
+}
+
+const ROBOT_MODE_LABELS: Record<string, string> = {
+  IDLE: '大堂待命',
+  NAVIGATING: '带路引导中',
+  CHECKIN_GUIDE: '入住引导中',
+  ELEVATOR_ESCORT: '乘梯护送中',
+  PROGRAM_PERFORMING: '演出中',
+  RECHARGING: '回充中',
+  FAULT: '设备故障',
+  PERFORMING: '盛典演出中',
+  CHARGING: '回充补能中',
+  ESTOP: '安全急停',
+  OFFLINE: '离线待连'
 }
 
 export function formatEventType(type: string): string {
-  return EVENT_TYPE_LABELS[type] || type
+  if (EVENT_TYPE_LABELS[type]) return EVENT_TYPE_LABELS[type]
+  return '礼宾联动事件'
 }
 
 export function formatSourceModule(mod: string): string {
-  return SOURCE_MODULE_LABELS[mod] || mod
+  if (SOURCE_MODULE_LABELS[mod]) return SOURCE_MODULE_LABELS[mod]
+  return '礼宾中心'
+}
+
+export function formatEventStatus(status: string | null | undefined): string {
+  if (!status) return ''
+  const key = status.toLowerCase()
+  return EVENT_STATUS_LABELS[key] || '状态待确认'
+}
+
+export function eventStatusClass(status: string): string {
+  switch (status.toLowerCase()) {
+    case 'succeeded':
+    case 'completed':
+    case 'arrived':
+      return 'bg-emerald-50 text-emerald-800'
+    case 'failed':
+    case 'blocked':
+    case 'escalated':
+      return 'bg-nanhu-cinnabar-wash text-red-800'
+    case 'started':
+    case 'running':
+    case 'in_progress':
+      return 'bg-sky-50 text-sky-800'
+    default:
+      return 'bg-nanhu-mist text-nanhu-ink-muted'
+  }
+}
+
+export function formatRobotMode(mode: string | null | undefined): string {
+  if (!mode) return '状态未上报'
+  return ROBOT_MODE_LABELS[mode.toUpperCase()] || mode
 }
 
 export function getTimeGreeting(now: Date): { period: string; greeting: string; tip: string } {

@@ -13,9 +13,8 @@
 @layer base {
   html,
   body {
-    overflow-x: hidden;
-    background-color: #f6f3ec;
-    color: #1b2622;
+    background-color: #f4f6f5;
+    color: #1a312e;
     font-family: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui,
       -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   }
@@ -27,29 +26,23 @@
 
 @layer components {
   .nanhu-card {
-    @apply rounded-2xl border border-nanhu-border bg-nanhu-ivory shadow-[0_8px_28px_-14px_rgba(22,49,42,0.14)];
+    @apply min-w-0 rounded-2xl border border-nanhu-border bg-white shadow-[0_2px_5px_rgba(17,59,51,0.025)];
   }
 
-  .nanhu-seal {
-    @apply inline-flex items-center justify-center rounded border border-nanhu-cinnabar/60 bg-nanhu-cinnabar/10 px-1.5 py-0.5 text-[11px] font-semibold tracking-widest text-nanhu-cinnabar;
+  .panel-heading {
+    @apply text-base font-semibold text-nanhu-ink sm:text-[17px];
   }
 
-  .nanhu-lattice-dark {
-    background-image:
-      linear-gradient(to right, rgba(223, 190, 128, 0.055) 1px, transparent 1px),
-      linear-gradient(to bottom, rgba(223, 190, 128, 0.055) 1px, transparent 1px);
-    background-size: 28px 28px;
+  .panel-link {
+    @apply inline-flex items-center gap-1 text-[13px] font-medium text-nanhu-jade-soft hover:underline;
   }
 
-  .nanhu-lattice-light {
-    background-image:
-      linear-gradient(to right, rgba(22, 49, 42, 0.035) 1px, transparent 1px),
-      linear-gradient(to bottom, rgba(22, 49, 42, 0.035) 1px, transparent 1px);
-    background-size: 24px 24px;
+  .chart-empty {
+    @apply flex flex-1 flex-col items-center justify-center gap-2 py-8 text-sm text-nanhu-ink-muted;
   }
 
   .hotel-brand {
-    @apply inline-flex items-center gap-3 text-nanhu-jade;
+    @apply inline-flex items-center gap-2.5 text-nanhu-jade;
   }
 
   .hotel-brand-light {
@@ -57,7 +50,7 @@
   }
 
   .hotel-brand-mark {
-    @apply h-10 w-9 shrink-0 text-nanhu-gold-dark;
+    @apply h-10 w-8 shrink-0 text-nanhu-gold-dark;
   }
 
   .hotel-brand-light .hotel-brand-mark {
@@ -69,7 +62,7 @@
   }
 
   .hotel-brand-name {
-    @apply font-serif text-base font-bold tracking-[0.06em] leading-tight text-current;
+    @apply font-serif text-base font-bold tracking-[0.04em] leading-tight text-current;
   }
 
   .hotel-brand-compact .hotel-brand-name {
@@ -95,4 +88,19 @@
 }
 ::-webkit-scrollbar-track {
   background: rgba(228, 221, 208, 0.35);
+}
+
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 3px solid #b88939;
+  outline-offset: 2px;
+}
+
+input, select, textarea { min-width: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

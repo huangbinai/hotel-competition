@@ -5,30 +5,30 @@ module.exports = {
     extend: {
       colors: {
         nanhu: {
-          paper: '#f6f3ec',
-          ivory: '#fbf9f4',
-          mist: '#eef2ec',
+          paper: '#f4f6f5',
+          ivory: '#fcfbf8',
+          mist: '#edf4f1',
           celadon: '#d8e4dc',
-          border: '#e4ddd0',
-          jade: '#16312a',
-          'jade-deep': '#0e221c',
-          'jade-mid': '#234a3f',
-          'jade-soft': '#3f6d5e',
+          border: '#dfe6e2',
+          jade: '#123e39',
+          'jade-deep': '#0c302d',
+          'jade-mid': '#1b514a',
+          'jade-soft': '#316b60',
           gold: '#c49a52',
-          'gold-light': '#dfbe80',
-          'gold-dark': '#967032',
+          'gold-light': '#eed098',
+          'gold-dark': '#876123',
           'gold-wash': '#f6eedc',
-          cinnabar: '#b9382c',
+          cinnabar: '#c93e32',
           'cinnabar-wash': '#fdf1ef',
-          ink: '#1b2622',
-          'ink-muted': '#556660',
-          'ink-subtle': '#7d8c86'
+          ink: '#1a312e',
+          'ink-muted': '#506661',
+          'ink-subtle': '#647570'
         },
         brand: {
           gold: '#c49a52',
-          'gold-dark': '#967032',
-          navy: '#16312a',
-          slate: '#234a3f'
+          'gold-dark': '#876123',
+          navy: '#123e39',
+          slate: '#1b514a'
         }
       },
       fontFamily: {

@@ -1,35 +1,35 @@
 import type { ProgramRecord } from '@/types/api'
 
 export const EXPRESSION_OPTIONS = [
-  { value: 'welcome', label: '热情迎宾 (welcome)' },
-  { value: 'smile', label: '礼貌微笑 (smile)' },
-  { value: 'happy', label: '开心庆祝 (happy)' },
-  { value: 'apology', label: '安抚致歉 (apology)' },
-  { value: 'neutral', label: '默认待机 (neutral)' }
+  { value: 'welcome', label: '热情迎宾' },
+  { value: 'smile', label: '礼貌微笑' },
+  { value: 'happy', label: '开心庆祝' },
+  { value: 'apology', label: '安抚致歉' },
+  { value: 'neutral', label: '默认待机' }
 ]
 
 export const GESTURE_OPTIONS = [
-  { value: 'wave_hands', label: '挥手致意 (wave_hands)' },
-  { value: 'bow_welcome', label: '轻躬身礼 (bow_welcome)' },
-  { value: 'hand_heart', label: '比心礼仪 (hand_heart)' },
-  { value: 'point_left', label: '左向指引 (point_left)' },
-  { value: 'point_right', label: '右向指引 (point_right)' },
-  { value: 'point_front', label: '前方指引 (point_front)' },
-  { value: 'photo_pose', label: '合影比耶 (photo_pose)' }
+  { value: 'wave_hands', label: '挥手致意' },
+  { value: 'bow_welcome', label: '轻躬身礼' },
+  { value: 'hand_heart', label: '比心礼仪' },
+  { value: 'point_left', label: '左向指引' },
+  { value: 'point_right', label: '右向指引' },
+  { value: 'point_front', label: '前方指引' },
+  { value: 'photo_pose', label: '合影比耶' }
 ]
 
 export const DANCE_OPTIONS = [
-  { value: 'wedding_celebration_01', label: '婚宴庆典迎宾舞 (wedding_celebration_01)' },
-  { value: 'welcome_dance_01', label: '礼宾欢快迎宾舞 (welcome_dance_01)' },
-  { value: 'festival_dance_01', label: '节日盛典主题舞 (festival_dance_01)' }
+  { value: 'wedding_celebration_01', label: '婚宴庆典迎宾舞' },
+  { value: 'welcome_dance_01', label: '礼宾欢快迎宾舞' },
+  { value: 'festival_dance_01', label: '节日盛典主题舞' }
 ]
 
 export const THEME_OPTIONS = [
-  { value: 'wedding', label: '婚宴迎宾 (wedding)' },
-  { value: 'banquet', label: '宴会厅活动 (banquet)' },
-  { value: 'lobby_activity', label: '大堂活动 (lobby_activity)' },
-  { value: 'vip_ceremony', label: '贵宾仪式 (vip_ceremony)' },
-  { value: 'custom', label: '自定义 (custom)' }
+  { value: 'wedding', label: '婚宴迎宾' },
+  { value: 'banquet', label: '宴会厅活动' },
+  { value: 'lobby_activity', label: '大堂活动' },
+  { value: 'vip_ceremony', label: '贵宾仪式' },
+  { value: 'custom', label: '自定义编排' }
 ]
 
 export const PRESET_PROGRAMS: ProgramRecord[] = [

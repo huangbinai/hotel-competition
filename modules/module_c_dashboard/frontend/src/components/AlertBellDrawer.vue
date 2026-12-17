@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { AlertTriangle, Bell, CheckCircle2, MapPin, X } from 'lucide-vue-next'
+import { ref, watch } from 'vue'
+import { formatSourceModule } from '@/data/hotelCatalog'
 import type { AlertItem } from '@/types/api'
 
 const props = defineProps<{
@@ -12,6 +14,12 @@ const emit = defineEmits<{
   close: []
   acknowledge: [alertId: string]
 }>()
+
+const drawer = ref<HTMLDialogElement>()
+watch(() => props.open, (open) => {
+  if (open) drawer.value?.showModal()
+  else drawer.value?.close()
+}, { flush: 'post' })
 
 function formatTime(iso: string) {
   if (!iso) return ''
@@ -31,9 +39,11 @@ function severityBadge(sev: string) {
 
 <template>
   <Teleport to="body">
-    <div
-      v-if="props.open"
-      class="fixed inset-0 z-50 flex justify-end bg-nanhu-jade-deep/55 backdrop-blur-[2px]"
+    <dialog
+      ref="drawer"
+      class="m-0 ml-auto h-dvh max-h-full w-full max-w-md bg-white p-0 backdrop:bg-nanhu-jade-deep/55 backdrop:backdrop-blur-[2px]"
+      aria-labelledby="alerts-title"
+      @cancel.prevent="emit('close')"
       @click.self="emit('close')"
     >
       <aside class="flex h-full w-full max-w-md flex-col border-l border-nanhu-border bg-nanhu-ivory shadow-2xl">
@@ -43,12 +53,12 @@ function severityBadge(sev: string) {
               <Bell class="h-4 w-4" />
             </div>
             <div>
-              <h2 class="font-serif text-base font-bold text-nanhu-jade">前台人工接手与安全告警</h2>
+              <h2 id="alerts-title" class="panel-heading">前台人工接手与安全告警</h2>
               <p class="text-xs text-nanhu-ink-muted">自助入住异常 · 缺卡提醒 · 急停与安全告警</p>
             </div>
           </div>
           <button
-            type="button"
+            type="button" aria-label="关闭告警"
             class="rounded-lg p-1.5 text-nanhu-ink-subtle hover:bg-nanhu-mist hover:text-nanhu-jade"
             @click="emit('close')"
           >
@@ -63,7 +73,7 @@ function severityBadge(sev: string) {
           >
             <CheckCircle2 class="h-10 w-10 text-emerald-600" />
             <p class="mt-3 font-serif text-sm font-semibold text-nanhu-jade">当前暂无待处置告警</p>
-            <p class="mt-1 text-xs text-nanhu-ink-subtle">大堂礼宾设备与自助入住流程运行平稳</p>
+            <p class="mt-1 text-xs text-nanhu-ink-subtle">有新告警时会在这里显示</p>
           </div>
 
           <article
@@ -76,7 +86,7 @@ function severityBadge(sev: string) {
                 : 'border-nanhu-cinnabar/30 bg-nanhu-cinnabar-wash/60 shadow-sm'
             "
           >
-            <div class="flex items-start justify-between gap-2">
+            <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="flex flex-wrap items-center gap-2">
                 <span
                   class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold"
@@ -85,7 +95,7 @@ function severityBadge(sev: string) {
                   <AlertTriangle class="h-3 w-3" />
                   {{ alert.severity.toUpperCase() }}
                 </span>
-                <span class="rounded-md border border-nanhu-border bg-white px-2 py-0.5 font-mono text-[11px] text-nanhu-ink-muted">
+                <span class="break-all rounded-md border border-nanhu-border bg-white px-2 py-0.5 font-mono text-[11px] text-nanhu-ink-muted">
                   {{ alert.code }}
                 </span>
               </div>
@@ -95,8 +105,8 @@ function severityBadge(sev: string) {
             <p class="mt-2.5 text-sm font-medium leading-snug text-nanhu-ink">{{ alert.message }}</p>
 
             <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-3 text-xs text-nanhu-ink-muted">
-                <span>来源: {{ alert.source_module }}</span>
+              <div class="flex flex-wrap items-center gap-3 text-xs text-nanhu-ink-muted">
+                <span>来源 {{ formatSourceModule(alert.source_module) }}</span>
                 <span v-if="alert.location_poi" class="inline-flex items-center gap-1">
                   <MapPin class="h-3.5 w-3.5 text-nanhu-gold-dark" />
                   {{ alert.location_poi }}
@@ -124,6 +134,6 @@ function severityBadge(sev: string) {
           </article>
         </div>
       </aside>
-    </div>
+    </dialog>
   </Teleport>
 </template>

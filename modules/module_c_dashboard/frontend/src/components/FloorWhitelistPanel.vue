@@ -110,7 +110,7 @@ async function handleSyncOnly() {
         <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-nanhu-gold-wash text-nanhu-gold-dark">
           <ShieldCheck class="h-4 w-4" />
         </span>
-        <h2 class="font-serif text-sm font-bold text-nanhu-jade sm:text-base">电梯楼层权限白名单</h2>
+        <h2 class="panel-heading">楼层通行权限</h2>
       </div>
       <div class="flex items-center gap-2 text-xs">
         <span class="rounded-md border border-nanhu-border bg-white px-2 py-0.5 font-mono text-nanhu-ink-muted">
@@ -124,29 +124,29 @@ async function handleSyncOnly() {
               : 'border-nanhu-gold/40 bg-nanhu-gold-wash text-nanhu-gold-dark'
           "
         >
-          {{ props.whitelist?.synced_to_robot ? '已同步至 A' : '待同步' }}
+          {{ props.whitelist?.synced_to_robot ? '已同步机器人' : '待同步' }}
         </span>
       </div>
     </div>
 
     <div class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
       <!-- Guest Floors -->
-      <div class="rounded-xl border border-nanhu-border bg-white p-3.5">
-        <p class="text-xs font-semibold text-nanhu-jade">客人允许楼层（guest_floors）</p>
-        <div class="mt-2.5 flex flex-wrap gap-1.5">
+      <div class="flex min-w-0 flex-col rounded-xl border border-nanhu-border bg-white p-3.5">
+        <p class="text-xs font-semibold text-nanhu-jade">宾客授权楼层</p>
+        <div class="mt-3 mb-auto flex flex-wrap gap-2">
           <span
             v-for="fl in guestFloors"
             :key="`g-${fl}`"
             class="inline-flex items-center gap-1 rounded-lg border border-nanhu-celadon bg-nanhu-mist px-2.5 py-1 text-xs font-semibold text-nanhu-jade tabular-nums"
           >
             <span>{{ fl }}F</span>
-            <span v-if="getFloorLabel(fl)" class="text-[10px] font-normal text-nanhu-jade-soft">
+            <span v-if="getFloorLabel(fl)" class="text-xs font-normal text-nanhu-jade-soft">
               · {{ getFloorLabel(fl) }}
             </span>
             <button
               type="button"
-              class="ml-0.5 text-nanhu-ink-subtle hover:text-nanhu-cinnabar"
-              aria-label="删除客人楼层"
+              class="ml-0.5 p-1 text-nanhu-ink-subtle hover:text-nanhu-cinnabar"
+              :aria-label="`移除宾客 ${fl} 楼权限`"
               @click="removeFloor('guest', fl)"
             >
               <X class="h-3 w-3" />
@@ -155,23 +155,23 @@ async function handleSyncOnly() {
         </div>
 
         <div class="mt-2.5 flex flex-wrap items-center gap-1">
-          <span class="text-[10px] text-nanhu-ink-subtle">常用:</span>
+          <span class="text-xs text-nanhu-ink-subtle">常用</span>
           <button
             v-for="qfl in QUICK_SELECT_FLOORS"
             :key="`qg-${qfl}`"
             type="button"
-            class="rounded border border-nanhu-border bg-nanhu-paper px-1.5 py-0.5 text-[10px] font-medium text-nanhu-ink-muted hover:border-nanhu-gold hover:text-nanhu-jade"
+            class="rounded border border-nanhu-border bg-nanhu-paper px-2 py-1.5 text-xs font-medium text-nanhu-ink-muted hover:border-nanhu-gold hover:text-nanhu-jade"
             @click="addSpecificFloor('guest', qfl)"
           >
             +{{ qfl }}F
           </button>
         </div>
 
-        <div class="mt-2.5 flex gap-2">
+        <div class="mt-3 flex gap-2">
           <input
             v-model="newGuestFloor"
             type="number"
-            placeholder="楼层号如 15"
+            aria-label="添加宾客楼层" placeholder="输入楼层号"
             class="w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
             @keyup.enter="addFloor('guest')"
           />
@@ -187,22 +187,22 @@ async function handleSyncOnly() {
       </div>
 
       <!-- Staff Floors -->
-      <div class="rounded-xl border border-nanhu-border bg-white p-3.5">
-        <p class="text-xs font-semibold text-nanhu-jade">员工允许楼层（staff_floors）</p>
-        <div class="mt-2.5 flex flex-wrap gap-1.5">
+      <div class="flex min-w-0 flex-col rounded-xl border border-nanhu-border bg-white p-3.5">
+        <p class="text-xs font-semibold text-nanhu-jade">员工授权楼层</p>
+        <div class="mt-3 mb-auto flex flex-wrap gap-2">
           <span
             v-for="fl in staffFloors"
             :key="`s-${fl}`"
             class="inline-flex items-center gap-1 rounded-lg border border-nanhu-gold/35 bg-nanhu-gold-wash px-2.5 py-1 text-xs font-semibold text-nanhu-gold-dark tabular-nums"
           >
             <span>{{ fl }}F</span>
-            <span v-if="getFloorLabel(fl)" class="text-[10px] font-normal text-nanhu-gold-dark/80">
+            <span v-if="getFloorLabel(fl)" class="text-xs font-normal text-nanhu-gold-dark/80">
               · {{ getFloorLabel(fl) }}
             </span>
             <button
               type="button"
-              class="ml-0.5 text-nanhu-gold-dark/70 hover:text-nanhu-cinnabar"
-              aria-label="删除员工楼层"
+              class="ml-0.5 p-1 text-nanhu-gold-dark/70 hover:text-nanhu-cinnabar"
+              :aria-label="`移除员工 ${fl} 楼权限`"
               @click="removeFloor('staff', fl)"
             >
               <X class="h-3 w-3" />
@@ -211,23 +211,23 @@ async function handleSyncOnly() {
         </div>
 
         <div class="mt-2.5 flex flex-wrap items-center gap-1">
-          <span class="text-[10px] text-nanhu-ink-subtle">常用:</span>
+          <span class="text-xs text-nanhu-ink-subtle">常用</span>
           <button
             v-for="qfl in QUICK_SELECT_FLOORS"
             :key="`qs-${qfl}`"
             type="button"
-            class="rounded border border-nanhu-border bg-nanhu-paper px-1.5 py-0.5 text-[10px] font-medium text-nanhu-ink-muted hover:border-nanhu-gold hover:text-nanhu-jade"
+            class="rounded border border-nanhu-border bg-nanhu-paper px-2 py-1.5 text-xs font-medium text-nanhu-ink-muted hover:border-nanhu-gold hover:text-nanhu-jade"
             @click="addSpecificFloor('staff', qfl)"
           >
             +{{ qfl }}F
           </button>
         </div>
 
-        <div class="mt-2.5 flex gap-2">
+        <div class="mt-3 flex gap-2">
           <input
             v-model="newStaffFloor"
             type="number"
-            placeholder="楼层号如 18"
+            aria-label="添加员工楼层" placeholder="输入楼层号"
             class="w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
             @keyup.enter="addFloor('staff')"
           />
@@ -252,7 +252,7 @@ async function handleSyncOnly() {
           @click="handleSaveAndSync"
         >
           <Check class="h-3.5 w-3.5" />
-          {{ saving ? '保存同步中...' : '保存并一键同步 A' }}
+          {{ saving ? '保存同步中...' : '保存并同步梯控' }}
         </button>
         <button
           type="button"
@@ -261,7 +261,7 @@ async function handleSyncOnly() {
           @click="handleSyncOnly"
         >
           <RefreshCw class="h-3.5 w-3.5 text-nanhu-gold-dark" :class="syncing ? 'animate-spin' : ''" />
-          仅重发同步
+          重发同步
         </button>
       </div>
 
@@ -294,11 +294,11 @@ async function handleSyncOnly() {
               class="h-3.5 w-3.5 text-nanhu-cinnabar"
             />
             <span>
-              {{ evt.payload.target_floor }}F ({{ evt.payload.role }}) ·
-              {{ evt.payload.phase === 'WHITELIST_BLOCKED' ? '限权拦截' : evt.payload.phase }}
+              {{ evt.payload.target_floor }}F ({{ evt.payload.role === 'staff' ? '员工' : '宾客' }}) ·
+              {{ evt.payload.phase === 'WHITELIST_BLOCKED' ? '限权拦截' : '乘梯通行' }}
             </span>
           </span>
-          <span class="text-[11px] text-nanhu-ink-muted">{{ evt.payload.detail || evt.timestamp }}</span>
+          <span class="text-xs text-nanhu-ink-muted">{{ evt.payload.detail || evt.timestamp }}</span>
         </div>
       </div>
     </div>
