@@ -4,6 +4,7 @@ import json
 import os
 import re
 import string
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -100,29 +101,38 @@ class LlmModelConfig:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "LlmModelConfig":
-        timeout_seconds = get_float(payload, "timeout_seconds", 3.0)
+        timeout_seconds = _get_positive_float_env(
+            "HOTEL_LLM_TIMEOUT_SEC",
+            get_float(payload, "timeout_seconds", 3.0),
+        )
+        business_timeout_seconds = _get_positive_float_env(
+            "HOTEL_LLM_BUSINESS_TIMEOUT_SEC",
+            get_float(payload, "business_timeout_seconds", timeout_seconds),
+        )
+        base_url = _get_env_override("HOTEL_LLM_BASE_URL") or require_str(payload, "base_url")
+        model = _get_env_override("HOTEL_LLM_MODEL") or require_str(payload, "model")
+        extra_body = _resolve_extra_body(
+            base_url=base_url,
+            configured_extra_body=get_optional_dict(payload, "extra_body"),
+        )
         return cls(
             provider=require_str(payload, "provider"),
-            model=require_str(payload, "model"),
-            base_url=require_str(payload, "base_url"),
+            model=model,
+            base_url=base_url,
             api_key_env=get_optional_str(payload, "api_key_env"),
             api_key=get_optional_str(payload, "api_key"),
             temperature=get_float(payload, "temperature", 0.0),
             max_tokens=get_int(payload, "max_tokens", 256),
             timeout_seconds=timeout_seconds,
-            business_timeout_seconds=get_float(
-                payload,
-                "business_timeout_seconds",
-                timeout_seconds,
-            ),
+            business_timeout_seconds=business_timeout_seconds,
             stream=get_bool(payload, "stream", False),
-            extra_body=get_optional_dict(payload, "extra_body"),
+            extra_body=extra_body,
         )
 
 
 @dataclass(frozen=True)
 class KnowledgeBaseConfig:
-    """Optional remote knowledge-base retrieval settings."""
+    """Optional remote or local RAGFlow knowledge-base retrieval settings."""
 
     enabled: bool = False
     top_k: int = 10
@@ -135,8 +145,21 @@ class KnowledgeBaseConfig:
     context_prompt: str | None = None
     empty_result: str | None = None
     error_result: str | None = None
+    provider: str = "agibot"
+    ragflow_base_url: str | None = None
+    ragflow_api_key: str | None = None
+    ragflow_faq_dataset_ids: tuple[str, ...] = ()
+    ragflow_doc_dataset_ids: tuple[str, ...] = ()
+    ragflow_vector_weight: float = 0.6
+    rerank_base_url: str | None = None
+    rerank_model: str = "BAAI/bge-reranker-v2-m3"
+    rerank_score_threshold: float | None = None
 
     def __post_init__(self) -> None:
+        if self.provider not in {"agibot", "ragflow_local"}:
+            raise ValueError(
+                "knowledge_base.provider must be 'agibot' or 'ragflow_local'"
+            )
         if self.top_k <= 0:
             raise ValueError("knowledge_base.top_k must be greater than 0")
         if self.timeout_seconds <= 0:
@@ -145,14 +168,33 @@ class KnowledgeBaseConfig:
             raise ValueError(
                 "knowledge_base.business_timeout_seconds must be greater than 0"
             )
-        if self.enabled and not self.api_url:
-            raise ValueError("knowledge_base.api_url is required when enabled")
-        if self.enabled and not self.context_prompt:
-            raise ValueError("knowledge_base.context_prompt is required when enabled")
-        if self.enabled and not self.empty_result:
-            raise ValueError("knowledge_base.empty_result is required when enabled")
-        if self.enabled and not self.error_result:
-            raise ValueError("knowledge_base.error_result is required when enabled")
+        if not 0.0 <= self.ragflow_vector_weight <= 1.0:
+            raise ValueError(
+                "knowledge_base.ragflow_vector_weight must be between 0 and 1"
+            )
+        if self.enabled:
+            if not self.context_prompt:
+                raise ValueError("knowledge_base.context_prompt is required when enabled")
+            if not self.empty_result:
+                raise ValueError("knowledge_base.empty_result is required when enabled")
+            if not self.error_result:
+                raise ValueError("knowledge_base.error_result is required when enabled")
+            if self.provider == "agibot" and not self.api_url:
+                raise ValueError("knowledge_base.api_url is required when enabled")
+            if self.provider == "ragflow_local":
+                if not self.ragflow_base_url:
+                    raise ValueError(
+                        "RAGFLOW_BASE_URL is required when provider is ragflow_local"
+                    )
+                if not self.ragflow_api_key:
+                    raise ValueError(
+                        "RAGFLOW_API_KEY is required when provider is ragflow_local"
+                    )
+                if not (self.ragflow_faq_dataset_ids or self.ragflow_doc_dataset_ids):
+                    raise ValueError(
+                        "RAGFLOW_FAQ_DATASET_IDS or RAGFLOW_DOC_DATASET_IDS is required "
+                        "when provider is ragflow_local"
+                    )
 
     @classmethod
     def disabled(cls) -> "KnowledgeBaseConfig":
@@ -161,6 +203,41 @@ class KnowledgeBaseConfig:
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "KnowledgeBaseConfig":
         timeout_seconds = get_float(payload, "timeout_seconds", 5.0)
+        provider = (
+            _get_env_override("HOTEL_KB_PROVIDER")
+            or get_optional_str(payload, "provider")
+            or "agibot"
+        ).lower()
+        ragflow_base_url = _get_env_override("RAGFLOW_BASE_URL") or get_optional_str(
+            payload, "ragflow_base_url"
+        )
+        ragflow_api_key = _get_env_override("RAGFLOW_API_KEY") or get_optional_str(
+            payload, "ragflow_api_key"
+        )
+        ragflow_faq_dataset_ids = _parse_dataset_ids(
+            _get_env_override("RAGFLOW_FAQ_DATASET_IDS"),
+            _get_optional_str_tuple(payload, "ragflow_faq_dataset_ids"),
+        )
+        ragflow_doc_dataset_ids = _parse_dataset_ids(
+            _get_env_override("RAGFLOW_DOC_DATASET_IDS"),
+            _get_optional_str_tuple(payload, "ragflow_doc_dataset_ids"),
+        )
+        ragflow_vector_weight = _get_float_env(
+            "RAGFLOW_VECTOR_WEIGHT",
+            get_float(payload, "ragflow_vector_weight", 0.6),
+        )
+        rerank_base_url = _get_env_override("RERANK_BASE_URL") or get_optional_str(
+            payload, "rerank_base_url"
+        )
+        rerank_model = (
+            _get_env_override("RERANK_MODEL")
+            or get_optional_str(payload, "rerank_model")
+            or "BAAI/bge-reranker-v2-m3"
+        )
+        rerank_score_threshold = _get_optional_float_env(
+            "RERANK_SCORE_THRESHOLD",
+            _get_optional_float(payload, "rerank_score_threshold"),
+        )
         return cls(
             enabled=get_bool(payload, "enabled", False),
             top_k=get_int(payload, "top_k", 10),
@@ -177,6 +254,15 @@ class KnowledgeBaseConfig:
             context_prompt=get_optional_str(payload, "context_prompt"),
             empty_result=get_optional_str(payload, "empty_result"),
             error_result=get_optional_str(payload, "error_result"),
+            provider=provider,
+            ragflow_base_url=ragflow_base_url,
+            ragflow_api_key=ragflow_api_key,
+            ragflow_faq_dataset_ids=ragflow_faq_dataset_ids,
+            ragflow_doc_dataset_ids=ragflow_doc_dataset_ids,
+            ragflow_vector_weight=ragflow_vector_weight,
+            rerank_base_url=rerank_base_url,
+            rerank_model=rerank_model,
+            rerank_score_threshold=rerank_score_threshold,
         )
 
 
@@ -539,3 +625,96 @@ def _resolve(payload: dict[str, Any], field_path: str, *, required: bool = True)
             return None
         current = current[part]
     return current
+
+
+def _get_env_override(name: str) -> str | None:
+    value = os.getenv(name)
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _get_float_env(name: str, default: float) -> float:
+    raw = _get_env_override(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be a number") from exc
+
+
+def _get_positive_float_env(name: str, default: float) -> float:
+    value = _get_float_env(name, default)
+    if value <= 0:
+        raise ValueError(f"Environment variable {name} must be greater than 0")
+    return value
+
+
+def _get_optional_float_env(name: str, default: float | None) -> float | None:
+    raw = _get_env_override(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be a number") from exc
+
+
+def _get_optional_float(payload: dict[str, Any], field_path: str) -> float | None:
+    value = _resolve(payload, field_path, required=False)
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Config field must be a number: {field_path}") from exc
+
+
+def _get_optional_str_tuple(
+    payload: dict[str, Any],
+    field_path: str,
+) -> tuple[str, ...]:
+    value = _resolve(payload, field_path, required=False)
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return tuple(item.strip() for item in value.split(",") if item.strip())
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return tuple(item.strip() for item in value if item.strip())
+    raise ValueError(f"Config field must be a string list or comma-separated string: {field_path}")
+
+
+def _parse_dataset_ids(
+    env_value: str | None,
+    fallback: tuple[str, ...],
+) -> tuple[str, ...]:
+    if env_value is None:
+        return fallback
+    return tuple(item.strip() for item in env_value.split(",") if item.strip())
+
+
+def _is_local_ollama_url(base_url: str) -> bool:
+    parsed = urllib.parse.urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    return host in {"localhost", "127.0.0.1", "::1"} and parsed.port == 11434
+
+
+def _resolve_extra_body(
+    *,
+    base_url: str,
+    configured_extra_body: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    mode = (_get_env_override("HOTEL_LLM_THINK_MODE") or "auto").lower()
+    if mode not in {"auto", "ollama", "deepseek", "none"}:
+        raise ValueError(
+            "HOTEL_LLM_THINK_MODE must be one of: auto, ollama, deepseek, none"
+        )
+    if mode == "ollama" or (mode == "auto" and _is_local_ollama_url(base_url)):
+        return {"reasoning_effort": "none"}
+    if mode == "deepseek":
+        return {"thinking": {"type": "disabled"}}
+    if mode == "none":
+        return None
+    return configured_extra_body

@@ -284,12 +284,19 @@ class ScopeRouter:
                 session_id=session_id,
                 event_id=event_id,
             )
-        if not isinstance(arguments, dict) or arguments:
+        if not isinstance(arguments, dict):
             return self._fallback(
                 reason="router_tool_arguments_must_be_empty",
                 raw_output=raw_output,
                 session_id=session_id,
                 event_id=event_id,
+            )
+        if arguments:
+            logger.warning(
+                "scope_router_ignoring_extra_tool_args session_id=%s event_id=%s args=%s",
+                session_id,
+                event_id,
+                arguments,
             )
         route = parse_scope_route(
             function.get("name"),
