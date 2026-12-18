@@ -17,6 +17,8 @@ import {
 const {
   activeSummary,
   alerts,
+  alertNotice,
+  estopNotice,
   mergedEvents,
   unackedCount,
   wsConnected,
@@ -31,19 +33,26 @@ const {
   handleEstopConfirm
 } = useHotelWorkspace({ eventLimit: 18 })
 
-const recentVisitedPois = computed(() => {
-  const visited = new Set<string>()
-  for (const evt of mergedEvents.value) {
-    const p = evt.payload || {}
-    for (const key of ['poi_id', 'target_poi', 'location_poi', 'poi']) {
-      const val = p[key]
-      if (typeof val === 'string' && val) {
-        visited.add(val)
-      }
-    }
-  }
-  return visited
+const robot = computed(() => activeSummary.value?.robot)
+const navigation = computed(() => mergedEvents.value.filter(evt =>
+  evt.event_type === 'nav_task_event' && evt.source_module === 'module_a'
+))
+const recentVisitedPois = computed(() => new Set(navigation.value
+  .filter(evt => evt.payload.nav_status === 'ARRIVED')
+  .map(evt => evt.payload.poi_id)
+))
+const destination = computed(() => {
+  const current = robot.value
+  if (!wsConnected.value || !current?.online || current.estop || current.active_mode !== 'NAVIGATING' || !current.current_task_id) return
+  const latest = navigation.value.find(evt => evt.task_id === current.current_task_id)?.payload
+  if (!latest) return
+  if (latest.nav_status === 'RETURNING_ORIGIN') return 'welcome_origin'
+  if (latest.nav_status === 'STARTED' || latest.nav_status === 'AVOIDING_OBSTACLE') return latest.poi_id
 })
+
+function poiName(id: unknown) {
+  return HOTEL_POIS.find(poi => poi.poi_id === id)?.name_zh
+}
 
 const poiGroups = computed(() => {
   const zones: Array<'礼宾接待' | '餐饮会宴' | '交通与运维'> = ['礼宾接待', '餐饮会宴', '交通与运维']
@@ -56,6 +65,7 @@ const poiGroups = computed(() => {
 
 <template>
   <AppShell
+    :estop-notice="estopNotice"
     :ws-connected="wsConnected"
     :robot-online="Boolean(activeSummary?.robot.online)"
     :unacked-count="unackedCount"
@@ -114,6 +124,9 @@ const poiGroups = computed(() => {
                 <Activity class="h-3.5 w-3.5 shrink-0 text-nanhu-gold-dark" />
                 <span class="font-medium text-nanhu-ink">
                   {{ formatEventType(evt.event_type) }}
+                  <template v-if="evt.event_type === 'nav_task_event' && poiName(evt.payload.poi_id)">
+                    · {{ poiName(evt.payload.poi_id) }}
+                  </template>
                 </span>
                 <span class="text-xs text-nanhu-ink-muted">{{ formatSourceModule(evt.source_module) }}</span>
                 <span
@@ -145,6 +158,10 @@ const poiGroups = computed(() => {
             <span class="text-xs text-nanhu-ink-subtle">{{ HOTEL_POIS.length }} 个服务点</span>
           </div>
 
+          <div class="mt-3 flex flex-wrap justify-between gap-2 rounded-xl bg-nanhu-mist px-3 py-2 text-xs text-nanhu-jade">
+            <span>机器人楼层 · {{ wsConnected && robot?.online && robot.localization_ok && robot.pose?.floor || '未知' }}</span>
+            <span v-if="poiName(destination)">正在前往 · {{ poiName(destination) }}</span>
+          </div>
           <div class="mt-4 space-y-3.5">
             <div v-for="group in poiGroups" :key="group.zone">
               <p class="mb-1.5 text-xs font-semibold tracking-wider text-nanhu-gold-dark">
@@ -156,20 +173,18 @@ const poiGroups = computed(() => {
                   :key="poi.poi_id"
                   class="flex flex-col-reverse items-start justify-end gap-1.5 rounded-xl border px-3 py-3 text-[13px] transition xl:flex-row xl:justify-between"
                   :class="
-                    recentVisitedPois.has(poi.poi_id)
-                      ? 'border-nanhu-gold bg-nanhu-gold-wash/65 shadow-sm'
-                      : 'border-nanhu-border bg-white/90'
+                    destination === poi.poi_id ? 'border-nanhu-jade bg-nanhu-mist'
+                      : recentVisitedPois.has(poi.poi_id) ? 'border-nanhu-gold bg-nanhu-gold-wash/65'
+                        : 'border-nanhu-border bg-white/90'
                   "
                 >
                   <div class="min-w-0">
                     <div class="flex items-center gap-1.5">
-                      <span
-                        v-if="recentVisitedPois.has(poi.poi_id)"
-                        class="h-2 w-2 shrink-0 rounded-full bg-nanhu-gold-dark animate-pulse"
-                      />
                       <p class="font-semibold leading-snug text-nanhu-jade">{{ poi.name_zh }}</p>
                     </div>
                     <p class="mt-0.5 text-xs leading-relaxed text-nanhu-ink-subtle">{{ poi.note }}</p>
+                    <p v-if="destination === poi.poi_id" class="mt-1 text-xs font-medium text-nanhu-jade">当前目的地</p>
+                    <p v-else-if="recentVisitedPois.has(poi.poi_id)" class="mt-1 text-xs font-medium text-nanhu-gold-dark">近期已到达</p>
                   </div>
                   <span class="shrink-0 rounded bg-nanhu-mist px-1.5 py-0.5 text-[11px] font-medium text-nanhu-jade-soft">
                     {{ poi.floor }}
@@ -183,6 +198,8 @@ const poiGroups = computed(() => {
     </div>
 
     <AlertBellDrawer
+      :notice="alertNotice"
+      :unacked-count="unackedCount"
       :open="alertDrawerOpen"
       :alerts="alerts"
       :acking-id="ackingId"

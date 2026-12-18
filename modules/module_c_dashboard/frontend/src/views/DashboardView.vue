@@ -10,15 +10,18 @@ import AppShell from '@/components/AppShell.vue'
 import DialogueOtaChart from '@/components/DialogueOtaChart.vue'
 import EstopModal from '@/components/EstopModal.vue'
 import TopDemandsChart from '@/components/TopDemandsChart.vue'
+import { useDialogueTrend } from '@/composables/useDialogueTrend'
 import { useHotelWorkspace } from '@/composables/useHotelWorkspace'
 import { eventStatusClass, formatEventStatus, formatEventType, formatRobotMode, formatSourceModule } from '@/data/hotelCatalog'
 
+const { status: trendStatus, refreshTrend, recordDialogue, trendAt } = useDialogueTrend()
 const {
-  activeSummary, alerts, mergedEvents, unackedCount, wsConnected, lastUpdatedAt,
+  activeSummary, alerts, alertNotice, estopNotice, mergedEvents, unackedCount, wsConnected, lastUpdatedAt,
   alertDrawerOpen, estopModalOpen, estopLoading, ackingId, toastMsg, refreshBase,
   handleAcknowledge, handleEstopConfirm
-} = useHotelWorkspace({ eventLimit: 6 })
+} = useHotelWorkspace({ eventLimit: 6, onEvent: recordDialogue, onRefresh: refreshTrend })
 
+const trend = computed(() => trendAt(activeSummary.value?.generated_at))
 const robot = computed(() => activeSummary.value?.robot)
 const kpis = computed(() => activeSummary.value?.kpis)
 const pms = computed(() => activeSummary.value?.pms_summary)
@@ -27,8 +30,8 @@ const batteryPct = computed(() => robot.value?.online ? robot.value.battery_pct 
 const robotStatus = computed(() => {
   const current = robot.value
   if (!current) return '正在连接'
-  if (current.estop) return '已急停'
   if (!current.online) return '机器人离线'
+  if (current.estop) return '已急停'
   return formatRobotMode(current.active_mode)
 })
 const metrics = computed(() => {
@@ -55,6 +58,7 @@ const metrics = computed(() => {
 
 <template>
   <AppShell
+    :estop-notice="estopNotice"
     :ws-connected="wsConnected" :robot-online="Boolean(robot?.online)" :unacked-count="unackedCount"
     :last-updated-at="activeSummary?.generated_at || lastUpdatedAt"
     @open-alerts="alertDrawerOpen = true" @open-estop="estopModalOpen = true" @refresh="refreshBase"
@@ -102,6 +106,36 @@ const metrics = computed(() => {
         </article>
       </section>
 
+      <section class="nanhu-card flex flex-wrap items-center gap-x-6 gap-y-3 px-4 py-4 sm:px-6 lg:col-span-12" aria-label="今日对话趋势">
+        <h2 class="panel-heading">今日对话</h2>
+        <template v-if="trend">
+          <strong class="text-xl tabular-nums text-nanhu-jade">{{ trend.todayPartial ? '至少 ' : '' }}{{ trend.today }} 轮</strong>
+          <div class="text-sm text-nanhu-ink-muted">
+            <template v-if="trend.comparable">
+              昨日同期 {{ trend.yesterday }} 轮
+              <span class="ml-2 font-medium text-nanhu-jade">
+                {{ trend.today === trend.yesterday ? '持平' : `${trend.today > trend.yesterday ? '增加' : '减少'} ${Math.abs(trend.today - trend.yesterday)} 轮` }}
+              </span>
+            </template>
+            <span v-else-if="trend.partial">仅统计最近 500 轮，昨日同期数据不完整</span>
+            <span v-else>暂无昨日对话记录可供对比</span>
+          </div>
+          <figure v-if="!trend.todayPartial && trend.today" class="min-w-[12rem] flex-1 sm:ml-auto sm:max-w-md" aria-label="今日各小时对话轮次">
+            <div class="flex h-8 items-end gap-1">
+              <div v-for="(count, h) in trend.hours" :key="h" class="flex h-full flex-1 items-end border-b border-nanhu-border"
+                :title="`${h} 时 · ${count} 轮`">
+                <span class="w-full rounded-t-sm bg-nanhu-jade-soft" :style="{ height: count ? `max(2px, ${count / trend.peak * 100}%)` : '0' }" />
+                <span class="sr-only">{{ h }} 时 {{ count }} 轮</span>
+              </div>
+            </div>
+            <figcaption class="mt-1 flex justify-between text-[11px] tabular-nums text-nanhu-ink-muted">
+              <span v-for="h in ['00', '06', '12', '18', '24']" :key="h">{{ h }} 时</span>
+            </figcaption>
+          </figure>
+        </template>
+        <p v-else class="text-sm text-nanhu-ink-muted">{{ trendStatus === 'loading' ? '正在加载对话记录…' : '对话趋势暂不可用，请刷新重试' }}</p>
+      </section>
+
       <TopDemandsChart class="lg:col-span-6" :items="activeSummary?.top_demands ?? []" />
       <DialogueOtaChart class="lg:col-span-6" :stats="activeSummary?.dialogue_stats" />
 
@@ -146,7 +180,7 @@ const metrics = computed(() => {
       </section>
     </div>
 
-    <AlertBellDrawer :open="alertDrawerOpen" :alerts="alerts" :acking-id="ackingId" @close="alertDrawerOpen = false" @acknowledge="handleAcknowledge" />
+    <AlertBellDrawer :open="alertDrawerOpen" :alerts="alerts" :acking-id="ackingId" :notice="alertNotice" :unacked-count="unackedCount" @close="alertDrawerOpen = false" @acknowledge="handleAcknowledge" />
     <EstopModal :open="estopModalOpen" :loading="estopLoading" @close="estopModalOpen = false" @confirm="handleEstopConfirm" />
   </AppShell>
 </template>

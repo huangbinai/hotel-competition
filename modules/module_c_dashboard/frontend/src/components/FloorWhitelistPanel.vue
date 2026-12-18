@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Check, Plus, RefreshCw, ShieldAlert, ShieldCheck, X } from 'lucide-vue-next'
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { getFloorLabel, QUICK_SELECT_FLOORS } from '@/data/hotelCatalog'
 import { api } from '@/services/api'
 import type { FloorWhitelist, HubEventItem } from '@/types/api'
@@ -21,18 +21,25 @@ const newStaffFloor = ref('')
 const saving = ref(false)
 const syncing = ref(false)
 const feedback = ref<{ ok: boolean; text: string } | null>(null)
+const busy = computed(() => !props.whitelist || saving.value || syncing.value)
+const modified = computed(() => !!props.whitelist && (
+  guestFloors.value.join() !== props.whitelist.guest_floors.join()
+  || staffFloors.value.join() !== props.whitelist.staff_floors.join()
+))
 
 watch(
-  () => props.whitelist,
-  (wl) => {
+  () => props.whitelist?.version,
+  () => {
+    const wl = props.whitelist
     if (!wl) return
     guestFloors.value = [...wl.guest_floors]
     staffFloors.value = [...wl.staff_floors]
   },
-  { immediate: true, deep: true }
+  { immediate: true }
 )
 
 function addSpecificFloor(target: 'guest' | 'staff', floor: number) {
+  feedback.value = null
   if (target === 'guest') {
     if (!guestFloors.value.includes(floor)) {
       guestFloors.value = [...guestFloors.value, floor].sort((a, b) => a - b)
@@ -47,9 +54,9 @@ function addSpecificFloor(target: 'guest' | 'staff', floor: number) {
 
 function addFloor(target: 'guest' | 'staff') {
   const raw = target === 'guest' ? newGuestFloor.value : newStaffFloor.value
-  const parsed = Number.parseInt(raw, 10)
-  if (Number.isNaN(parsed) || parsed < -5 || parsed > 100) {
-    feedback.value = { ok: false, text: '请输入 -5 ~ 100 之间的有效楼层号' }
+  const parsed = Number(raw)
+  if (raw === '' || !Number.isInteger(parsed) || parsed < -5 || parsed > 100) {
+    feedback.value = { ok: false, text: '请输入 -5 至 100 之间的整数楼层号' }
     return
   }
   addSpecificFloor(target, parsed)
@@ -61,11 +68,12 @@ function addFloor(target: 'guest' | 'staff') {
 }
 
 function removeFloor(target: 'guest' | 'staff', floor: number) {
+  feedback.value = null
   if (target === 'guest') {
     if (guestFloors.value.length <= 1) return
     guestFloors.value = guestFloors.value.filter((f) => f !== floor)
   } else {
-    if (staffFloors.value.length <= 1) return
+    if (staffFloors.value.length <= 1 || guestFloors.value.includes(floor)) return
     staffFloors.value = staffFloors.value.filter((f) => f !== floor)
   }
 }
@@ -114,22 +122,22 @@ async function handleSyncOnly() {
       </div>
       <div class="flex items-center gap-2 text-xs">
         <span class="rounded-md border border-nanhu-border bg-white px-2 py-0.5 font-mono text-nanhu-ink-muted">
-          v{{ props.whitelist?.version ?? 1 }}
+          {{ props.whitelist ? `v${props.whitelist.version}` : '—' }}
         </span>
         <span
           class="rounded-full border px-2.5 py-0.5 font-medium"
           :class="
-            props.whitelist?.synced_to_robot
+            !modified && props.whitelist?.synced_to_robot
               ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
               : 'border-nanhu-gold/40 bg-nanhu-gold-wash text-nanhu-gold-dark'
           "
         >
-          {{ props.whitelist?.synced_to_robot ? '已同步机器人' : '待同步' }}
+          {{ !props.whitelist ? '未获取' : modified ? '有未保存的修改' : props.whitelist.synced_to_robot ? '已同步机器人' : '待同步' }}
         </span>
       </div>
     </div>
 
-    <div class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
+    <fieldset :disabled="busy" class="mt-4 grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
       <!-- Guest Floors -->
       <div class="flex min-w-0 flex-col rounded-xl border border-nanhu-border bg-white p-3.5">
         <p class="text-xs font-semibold text-nanhu-jade">宾客授权楼层</p>
@@ -147,6 +155,7 @@ async function handleSyncOnly() {
               type="button"
               class="ml-0.5 p-1 text-nanhu-ink-subtle hover:text-nanhu-cinnabar"
               :aria-label="`移除宾客 ${fl} 楼权限`"
+              :disabled="guestFloors.length <= 1"
               @click="removeFloor('guest', fl)"
             >
               <X class="h-3 w-3" />
@@ -188,7 +197,7 @@ async function handleSyncOnly() {
 
       <!-- Staff Floors -->
       <div class="flex min-w-0 flex-col rounded-xl border border-nanhu-border bg-white p-3.5">
-        <p class="text-xs font-semibold text-nanhu-jade">员工授权楼层</p>
+        <p class="text-xs font-semibold text-nanhu-jade">员工授权楼层 <span class="font-normal text-nanhu-ink-muted">· 包含全部宾客楼层</span></p>
         <div class="mt-3 mb-auto flex flex-wrap gap-2">
           <span
             v-for="fl in staffFloors"
@@ -203,6 +212,8 @@ async function handleSyncOnly() {
               type="button"
               class="ml-0.5 p-1 text-nanhu-gold-dark/70 hover:text-nanhu-cinnabar"
               :aria-label="`移除员工 ${fl} 楼权限`"
+              :disabled="staffFloors.length <= 1 || guestFloors.includes(fl)"
+              :title="guestFloors.includes(fl) ? '需先移除对应的宾客楼层权限' : undefined"
               @click="removeFloor('staff', fl)"
             >
               <X class="h-3 w-3" />
@@ -241,14 +252,14 @@ async function handleSyncOnly() {
           </button>
         </div>
       </div>
-    </div>
+    </fieldset>
 
     <div class="mt-4 flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-jade px-4 py-2 text-xs font-semibold text-nanhu-gold-light transition hover:bg-nanhu-jade-mid disabled:opacity-60"
-          :disabled="saving"
+          :disabled="busy"
           @click="handleSaveAndSync"
         >
           <Check class="h-3.5 w-3.5" />
@@ -257,7 +268,7 @@ async function handleSyncOnly() {
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-xl border border-nanhu-border bg-white px-3 py-2 text-xs font-medium text-nanhu-jade hover:bg-nanhu-gold-wash/40 disabled:opacity-60"
-          :disabled="syncing"
+          :disabled="busy || modified"
           @click="handleSyncOnly"
         >
           <RefreshCw class="h-3.5 w-3.5 text-nanhu-gold-dark" :class="syncing ? 'animate-spin' : ''" />

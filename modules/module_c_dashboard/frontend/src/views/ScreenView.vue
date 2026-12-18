@@ -1,53 +1,61 @@
 <script setup lang="ts">
 import { Camera, Languages, MapPinned, DoorOpen, ArrowUpDown, ShieldAlert, Sparkles, Star } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import ctripHotel from '@/assets/ctrip-hotel.png'
 import pagoda from '@/assets/nanhu-pagoda.svg'
 import HotelBrand from '@/components/HotelBrand.vue'
 import { HOTEL_FACILITY_HOURS, HOTEL_PROFILE } from '@/data/hotelCatalog'
 import { api, withBase } from '@/services/api'
 import type { ScreenState } from '@/types/api'
 
-const OTA_COPY: Record<string, { label: string; title: string; subtitle: string; gift: string }> = {
+const languages = ['zh', 'en', 'ja', 'ko'] as const
+const OTA_COPY = {
   zh: {
-    label: '中文',
-    title: '诚邀留下您的五星好评',
-    subtitle: '感谢选择嘉兴南湖雷迪森酒店，欢迎扫码分享您的入住体验',
-    gift: '凭好评截图前往大堂前台，即可领取酒店专属迎宾小礼遇一份'
+    label: '中文', title: '欢迎分享您的入住体验',
+    subtitle: '离店后，请在原预订平台打开酒店订单，按提示填写真实评价。',
+    hotel: '查看酒店与住客点评', review: '扫码前往评价', timer: '返回欢迎屏',
+    gift: '如需了解酒店礼遇，请咨询大堂前台。'
   },
   en: {
-    label: 'EN',
-    title: 'Share Your 5-Star Stay Experience',
-    subtitle: 'Thank you for choosing Landison Hotel Jiaxing Nanhu',
-    gift: 'Show your review screenshot at the Front Desk for a complimentary welcome gift'
+    label: 'EN', title: 'How was your stay?',
+    subtitle: 'After checkout, open your reservation on the original booking platform to share your experience.',
+    hotel: 'View hotel and guest reviews', review: 'Scan to review', timer: 'Welcome screen in',
+    gift: 'Ask the front desk about guest benefits.'
   },
   ja: {
-    label: '日本語',
-    title: '5つ星レビューをお待ちしております',
-    subtitle: '嘉興南湖レディソンホテルをご利用いただきありがとうございます',
-    gift: 'フロントにてレビュー画面をご提示いただくと、ささやかな記念品を差し上げます'
+    label: '日本語', title: 'ご宿泊の感想をお聞かせください',
+    subtitle: 'チェックアウト後、ご利用の予約サイトの予約履歴からクチコミをご投稿ください。',
+    hotel: 'ホテル情報とクチコミを見る', review: 'スキャンして投稿', timer: '案内画面に戻るまで',
+    gift: 'ご宿泊特典についてはフロントにお問い合わせください。'
   },
   ko: {
-    label: '한국어',
-    title: '별점 5점 리뷰를 남겨 주세요',
-    subtitle: '자싱 난후 래디슨 호텔을 이용해 주셔서 감사합니다',
-    gift: '프런트에 리뷰 화면을 보여 주시면 소정의 감사 선물을 드립니다'
+    label: '한국어', title: '투숙 경험을 들려주세요',
+    subtitle: '체크아웃 후 예약하신 플랫폼의 예약 내역에서 솔직한 후기를 남겨 주세요.',
+    hotel: '호텔 정보 및 후기 보기', review: '스캔하여 후기 작성', timer: '환영 화면으로 돌아가기까지',
+    gift: '투숙객 혜택은 프런트 데스크에 문의해 주세요.'
   }
 }
 
-const OTA_PLATFORMS = [
-  { id: 'ctrip', name: '携程旅行 Ctrip', badge: '精选好评榜', accent: 'text-sky-700 border-sky-200 bg-sky-50' },
-  { id: 'meituan', name: '美团酒店 Meituan', badge: '品质优选', accent: 'text-nanhu-gold-dark border-nanhu-gold/40 bg-nanhu-gold-wash' },
-  { id: 'dianping', name: '大众点评 Dianping', badge: '热门打卡', accent: 'text-nanhu-cinnabar border-nanhu-cinnabar/30 bg-nanhu-cinnabar-wash' }
+// Only hotel-supplied review codes may be labelled as review links.
+const reviewCodes = import.meta.glob<string>('../assets/qr/*.png', { eager: true, import: 'default' })
+const platforms = [
+  { id: 'ctrip', name: '携程旅行 Ctrip' },
+  { id: 'meituan', name: '美团酒店 Meituan' },
+  { id: 'dianping', name: '大众点评 Dianping' }
 ]
+const failedImages = ref(new Set<string>())
+const otaPlatforms = computed(() => platforms.flatMap(platform => {
+  const review = reviewCodes[`../assets/qr/${platform.id}.png`]
+  const useReview = Boolean(review && !failedImages.value.has(review))
+  const src = useReview ? review : platform.id === 'ctrip' ? ctripHotel : ''
+  return src && !failedImages.value.has(src) ? [{ ...platform, src, useReview }] : []
+}))
 
-const state = ref<ScreenState>({
-  action: 'IDLE',
-  lang: 'zh',
-  duration_sec: 30,
-  title: HOTEL_PROFILE.name,
-  subtitle: '智能迎宾助手为您服务',
-  countdown_sec: null
-})
+const welcome: ScreenState = {
+  action: 'IDLE', lang: 'zh', duration_sec: 1, title: HOTEL_PROFILE.name,
+  subtitle: '智能迎宾助手为您服务', countdown_sec: null
+}
+const state = ref<ScreenState>(welcome)
 
 const services = [
   { icon: Languages, title: '四语问答', detail: '中文 · English · 日本語 · 한국어' },
@@ -57,15 +65,15 @@ const services = [
 ]
 const sseConnected = ref(false)
 const nowTime = ref(new Date())
-const activeOtaLang = ref<'zh' | 'en' | 'ja' | 'ko'>('zh')
-const otaRemainingSec = ref<number>(30)
-
+const activeOtaLang = ref<typeof languages[number]>('zh')
+const otaRemainingSec = ref(0)
 let es: EventSource | null = null
 let reconnectTimer: number | null = null
 let clockTimer: number | null = null
-let otaLangTimer: number | null = null
-let otaTickTimer: number | null = null
-let otaExpiresAtMs = 0
+let otaTickTimer: number | undefined
+let receivedStreamState = false
+let disposed = false
+let lastOtaEventId: string | undefined
 
 const formattedClock = computed(() =>
   nowTime.value.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
@@ -77,57 +85,38 @@ const formattedDate = computed(() =>
 
 const isSafetyWarning = computed(() => (state.value.title || '').includes('净空'))
 
-const otaDurationSec = computed(() => Math.max(5, Number(state.value.duration_sec) || 30))
+const otaDurationSec = computed(() => Math.max(1, Number(state.value.duration_sec) || 30))
+const otaProgressPct = computed(() => Math.min(100, otaRemainingSec.value / otaDurationSec.value * 100))
+const activeOtaText = computed(() => OTA_COPY[activeOtaLang.value])
 
-const otaProgressPct = computed(() => {
-  const pct = (otaRemainingSec.value / otaDurationSec.value) * 100
-  return Math.max(0, Math.min(100, pct))
-})
+function applyScreenState(next: ScreenState) {
+  if (!next || !['IDLE', 'SHOW_EVENT_BANNER', 'SHOW_COUNTDOWN', 'SHOW_OTA_QR'].includes(next.action)) return
+  if (next.action === 'SHOW_OTA_QR' && next.event_id && next.event_id === lastOtaEventId) return
+  window.clearInterval(otaTickTimer)
+  state.value = next
+  if (next.action !== 'SHOW_OTA_QR') return
 
-const activeOtaText = computed(() => OTA_COPY[activeOtaLang.value] || OTA_COPY.zh)
-
-function startOtaTimers() {
-  stopOtaTimers()
-  const initialLang = (state.value.lang || 'zh') as 'zh' | 'en' | 'ja' | 'ko'
-  activeOtaLang.value = OTA_COPY[initialLang] ? initialLang : 'zh'
-  const dur = otaDurationSec.value
-  otaExpiresAtMs = Date.now() + dur * 1000
-  otaRemainingSec.value = dur
-
-  const langs: Array<'zh' | 'en' | 'ja' | 'ko'> = ['zh', 'en', 'ja', 'ko']
-  otaLangTimer = window.setInterval(() => {
-    const idx = langs.indexOf(activeOtaLang.value)
-    activeOtaLang.value = langs[(idx + 1) % langs.length]
-  }, 4000)
-
-  otaTickTimer = window.setInterval(() => {
-    const left = Math.max(0, (otaExpiresAtMs - Date.now()) / 1000)
-    otaRemainingSec.value = Number(left.toFixed(1))
-  }, 200)
-}
-
-function stopOtaTimers() {
-  if (otaLangTimer !== null) {
-    window.clearInterval(otaLangTimer)
-    otaLangTimer = null
-  }
-  if (otaTickTimer !== null) {
-    window.clearInterval(otaTickTimer)
-    otaTickTimer = null
-  }
-}
-
-watch(
-  () => [state.value.action, state.value.timestamp, state.value.lang, state.value.duration_sec],
-  ([action]) => {
-    if (action === 'SHOW_OTA_QR') {
-      startOtaTimers()
-    } else {
-      stopOtaTimers()
+  lastOtaEventId = next.event_id
+  const now = Date.now()
+  const timestamp = Date.parse(next.timestamp || '')
+  // HTTP snapshots and SSE reconnects can replay a long-expired Hub event.
+  const start = Number.isFinite(timestamp) ? Math.min(now, timestamp) : now
+  const expires = start + otaDurationSec.value * 1000
+  const firstLang = Math.max(0, languages.findIndex(lang => lang === next.lang))
+  function tick() {
+    const current = Date.now()
+    if (current >= expires) {
+      window.clearInterval(otaTickTimer)
+      state.value = welcome
+      return
     }
-  },
-  { immediate: true }
-)
+    otaRemainingSec.value = (expires - current) / 1000
+    const offset = Math.floor(Math.max(0, current - start) / 4000)
+    activeOtaLang.value = languages[(firstLang + offset) % languages.length]
+  }
+  tick()
+  if (state.value.action === 'SHOW_OTA_QR') otaTickTimer = window.setInterval(tick, 200)
+}
 
 function connectSse() {
   if (es) {
@@ -141,7 +130,8 @@ function connectSse() {
   es.onmessage = (evt) => {
     try {
       const next = JSON.parse(evt.data) as ScreenState
-      state.value = next
+      applyScreenState(next)
+      receivedStreamState = true
     } catch {
       // Ignore malformed SSE packets
     }
@@ -166,16 +156,18 @@ onMounted(async () => {
     nowTime.value = new Date()
   }, 1000)
 
+  connectSse()
   try {
-    state.value = await api.getScreenState()
+    const snapshot = await api.getScreenState()
+    if (!disposed && !receivedStreamState) applyScreenState(snapshot)
   } catch {
     // Fallback to initial SSE push
   }
-  connectSse()
 })
 
 onBeforeUnmount(() => {
-  stopOtaTimers()
+  disposed = true
+  window.clearInterval(otaTickTimer)
   if (clockTimer !== null) window.clearInterval(clockTimer)
   if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
   es?.close()
@@ -222,18 +214,19 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <!-- 2. SHOW_OTA_QR: 4-Language Auto-Switching + Local Vector QR Cards + 30s Bar -->
+        <!-- 2. Four-language review guidance -->
         <section
           v-else-if="state.action === 'SHOW_OTA_QR'"
           key="SHOW_OTA_QR"
-          class="w-full max-w-5xl rounded-3xl border border-nanhu-gold/40 bg-nanhu-jade-deep/95 p-5 shadow-2xl sm:p-7"
+          :lang="activeOtaLang"
+          class="ota-panel w-full max-w-5xl rounded-3xl border border-nanhu-gold/40 bg-nanhu-jade-deep/95 p-5 shadow-2xl sm:p-7"
         >
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex items-center gap-2">
               <Star class="h-6 w-6 fill-nanhu-gold-light text-nanhu-gold-light" />
-              <span class="text-sm font-semibold tracking-wider text-nanhu-gold-light">五星好评专属礼遇</span>
+              <span class="text-sm font-semibold tracking-wider text-nanhu-gold-light">{{ HOTEL_PROFILE.enName }}</span>
             </div>
-            <div class="flex items-center gap-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
               <span
                 v-for="(copy, code) in OTA_COPY"
                 :key="code"
@@ -254,46 +247,28 @@ onBeforeUnmount(() => {
             <p class="mt-2 text-base text-nanhu-celadon/90 sm:text-lg">{{ activeOtaText.subtitle }}</p>
           </div>
 
-          <!-- 3 Offline Vector QR Platform Cards -->
-          <div class="mt-7 grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div
-              v-for="plat in OTA_PLATFORMS"
-              :key="plat.id"
-              class="flex flex-col items-center rounded-2xl border border-nanhu-gold/40 bg-nanhu-ivory p-5 text-nanhu-ink shadow-xl"
+          <div v-if="otaPlatforms.length" class="mt-5 flex flex-wrap justify-center gap-4">
+            <figure
+              v-for="plat in otaPlatforms" :key="plat.src"
+              class="flex w-full max-w-[16rem] flex-col items-center rounded-2xl bg-nanhu-ivory px-3 py-4 text-center text-nanhu-ink"
             >
-              <span class="rounded-full border px-2.5 py-0.5 text-[11px] font-semibold" :class="plat.accent">
-                {{ plat.badge }}
-              </span>
-              <!-- Deterministic Offline SVG QR Placeholder -->
-              <svg viewBox="0 0 120 120" class="mt-3 h-36 w-36 rounded-xl border border-nanhu-border bg-white p-2">
-                <rect x="6" y="6" width="32" height="32" rx="4" fill="#16312a" />
-                <rect x="12" y="12" width="20" height="20" rx="2" fill="#fbf9f4" />
-                <rect x="17" y="17" width="10" height="10" fill="#16312a" />
-                <rect x="82" y="6" width="32" height="32" rx="4" fill="#16312a" />
-                <rect x="88" y="12" width="20" height="20" rx="2" fill="#fbf9f4" />
-                <rect x="93" y="17" width="10" height="10" fill="#16312a" />
-                <rect x="6" y="82" width="32" height="32" rx="4" fill="#16312a" />
-                <rect x="12" y="88" width="20" height="20" rx="2" fill="#fbf9f4" />
-                <rect x="17" y="93" width="10" height="10" fill="#16312a" />
-                <path
-                  d="M46 10h8v8h-8zm16 0h12v8H62zm-16 16h14v8H46zm22 10h8v14h-8zM10 46h16v8H10zm24 0h18v12H34zm28 12h12v14H62zm22-12h28v10H84zm0 20h14v12H84zm18 14h10v28h-10zM46 72h14v12H46zm22 16h16v10H68zm-22 16h14v10H46zm38 0h28v10H84z"
-                  fill="#16312a"
-                />
-                <circle cx="60" cy="60" r="8" fill="#c49a52" />
-              </svg>
-              <p class="mt-3 font-serif text-sm font-bold text-nanhu-jade">{{ plat.name }}</p>
-            </div>
+              <img :src="plat.src" :alt="`${plat.name} · ${plat.useReview ? activeOtaText.review : activeOtaText.hotel}`"
+                class="aspect-square w-[clamp(9rem,22vh,13rem)] bg-white object-contain" @error="failedImages.add(plat.src)" />
+              <figcaption class="mt-2 text-sm text-nanhu-jade">
+                <strong class="block text-base">{{ plat.name }}</strong>
+                {{ plat.useReview ? activeOtaText.review : activeOtaText.hotel }}
+              </figcaption>
+            </figure>
           </div>
 
-          <div class="mt-6 rounded-2xl border border-nanhu-gold/35 bg-nanhu-gold/15 px-5 py-3.5 text-center text-sm font-medium text-nanhu-gold-light sm:text-base">
+          <div class="ota-benefits mt-6 rounded-2xl border border-nanhu-gold/35 bg-nanhu-gold/15 px-5 py-3.5 text-center text-sm font-medium text-nanhu-gold-light sm:text-base">
             {{ activeOtaText.gift }}
           </div>
 
-          <!-- 30s Smooth Countdown Progress Bar -->
           <div class="mt-5">
             <div class="flex items-center justify-between text-xs text-nanhu-celadon/80">
-              <span>大屏展示自动倒计时</span>
-              <span class="tabular-nums font-semibold text-nanhu-gold-light">{{ otaRemainingSec.toFixed(0) }} s</span>
+              <span>{{ activeOtaText.timer }}</span>
+              <span class="tabular-nums font-semibold text-nanhu-gold-light">{{ Math.ceil(otaRemainingSec) }} s</span>
             </div>
             <div class="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-nanhu-jade">
               <div
@@ -390,6 +365,13 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 639px) {
   .scenery { width: 180%; opacity: 0.4; bottom: 32%; }
+}
+@media (max-height: 800px) {
+  main { padding-block: 0.75rem; }
+  .ota-panel { padding-block: 1rem; }
+  .ota-panel > div + div { margin-top: 0.75rem; }
+  .ota-panel figure, .ota-benefits { padding-block: 0.5rem; }
+  footer { padding-block: 1.5vh; }
 }
 .screen-fade-enter-active,
 .screen-fade-leave-active {

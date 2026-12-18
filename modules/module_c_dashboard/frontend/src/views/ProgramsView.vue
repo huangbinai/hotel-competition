@@ -14,22 +14,26 @@ import {
   Sparkles,
   Trash2
 } from 'lucide-vue-next'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AlertBellDrawer from '@/components/AlertBellDrawer.vue'
 import AppShell from '@/components/AppShell.vue'
 import ClearanceBlockedModal from '@/components/ClearanceBlockedModal.vue'
 import EstopModal from '@/components/EstopModal.vue'
 import ProgramStepInspector from '@/components/ProgramStepInspector.vue'
 import ProgramTimelineEditor from '@/components/ProgramTimelineEditor.vue'
-import { useDashboardSocket } from '@/composables/useDashboardSocket'
+import { useHotelWorkspace } from '@/composables/useHotelWorkspace'
+import { cloneProgram, useProgramDraft } from '@/composables/useProgramDraft'
 import { PRESET_PROGRAMS, THEME_OPTIONS } from '@/data/programTemplates'
 import { api } from '@/services/api'
-import type { AlertItem, HubEventItem, ProgramItem, ProgramRecord, ProgramRunRecord } from '@/types/api'
+import type { HubEventItem, ProgramItem, ProgramRecord, ProgramRunRecord } from '@/types/api'
 
 const programs = ref<ProgramRecord[]>([])
 const runs = ref<ProgramRunRecord[]>([])
-const alerts = ref<AlertItem[]>([])
-const draft = ref<ProgramRecord>(cloneProgram(PRESET_PROGRAMS[0]))
+const { draft, dirty, cached, restored, canReplace, replaceDraft } = useProgramDraft(PRESET_PROGRAMS[0])
+const mobilePanels = [{ id: 'library', label: '节目库' }, { id: 'timeline', label: '时间轴' }, { id: 'inspector', label: '编辑与定时' }] as const
+const mobilePanel = ref<'library' | 'timeline' | 'inspector'>('timeline')
+const libraryReady = ref(false)
+const runningId = ref('')
 const selectedStepIndex = ref<number>(0)
 const inspectorTab = ref<'step' | 'schedule' | 'runs'>('step')
 const showAdvancedSettings = ref(false)
@@ -41,11 +45,21 @@ const timeScale = ref<number>(1.0)
 const saving = ref(false)
 const starting = ref(false)
 const stopping = ref(false)
-const alertDrawerOpen = ref(false)
-const estopModalOpen = ref(false)
-const estopLoading = ref(false)
-const ackingId = ref<string | null>(null)
-const toast = ref<{ ok: boolean; text: string } | null>(null)
+let startAttempt = 0
+let programEvent = 0
+const {
+  activeSummary: summary, wsConnected, requestRefresh, refreshBase, unackedCount,
+  alerts, alertNotice, alertDrawerOpen, ackingId, handleAcknowledge,
+  estopModalOpen, estopLoading, estopNotice, handleEstopConfirm, toastMsg: toast, showToast
+} = useHotelWorkspace({
+  eventLimit: 0,
+  onEvent: handleHubEvent,
+  onProgramStopped: () => {
+    clearRunningProgram()
+    liveStatusText.value = '演出已中止'
+    void loadRuns()
+  }
+})
 
 const clearanceModal = ref<{
   open: boolean
@@ -61,22 +75,18 @@ const clearanceModal = ref<{
   reason: ''
 })
 
-function cloneProgram(src: ProgramRecord): ProgramRecord {
-  return JSON.parse(JSON.stringify(src)) as ProgramRecord
-}
-
-function showToast(ok: boolean, text: string) {
-  toast.value = { ok, text }
-  window.setTimeout(() => {
-    toast.value = null
-  }, 4500)
+function clearRunningProgram() {
+  runningId.value = ''
+  activeItemIndex.value = null
 }
 
 function handleHubEvent(evt: HubEventItem) {
   if (evt.event_type === 'program_execution_event') {
+    programEvent++
     const p = evt.payload
     const pid = String(p.program_id || '')
     const phase = String(p.phase || '')
+    if (phase === 'STARTED' || phase === 'ITEM_STARTED') runningId.value = pid
     if (phase === 'STARTED') {
       activeItemIndex.value = 0
       liveStatusText.value = `正在执行《${String(p.program_name || pid)}》...`
@@ -91,7 +101,7 @@ function handleHubEvent(evt: HubEventItem) {
       liveStatusText.value = `2 米净空校验通过${dist !== null ? `（最近障碍物 ${dist.toFixed(2)} m）` : ''}`
     } else if (phase === 'CLEARANCE_BLOCKED') {
       const dist = typeof p.min_obstacle_m === 'number' ? p.min_obstacle_m : null
-      activeItemIndex.value = null
+      clearRunningProgram()
       lastClearanceInfo.value = { ok: false, distance: dist }
       liveStatusText.value = '2 米净空不足，已阻止起舞'
       clearanceModal.value = {
@@ -101,24 +111,20 @@ function handleHubEvent(evt: HubEventItem) {
         minObstacleM: dist,
         reason: dist === null ? '机器人未在线或未收到 2 米净空检测响应' : `最近障碍物 ${dist.toFixed(2)} m < 2.00 m`
       }
-      void refreshRunsAndAlerts()
+      void loadRuns()
     } else if (phase === 'COMPLETED' || phase === 'STOPPED' || phase === 'FAILED') {
-      activeItemIndex.value = null
+      clearRunningProgram()
       liveStatusText.value =
         phase === 'COMPLETED' ? '节目演出已圆满完成' : phase === 'STOPPED' ? '节目已被紧急中止' : '节目执行失败'
-      void refreshRunsAndAlerts()
-      window.setTimeout(() => requestRefresh(), 150)
+      void loadRuns()
     }
-  } else if (evt.event_type === 'front_desk_assist' || evt.event_type === 'robot_health_alert') {
-    void loadAlerts()
   }
 }
 
-const { summary, wsConnected, lastUpdatedAt, requestRefresh } = useDashboardSocket(handleHubEvent)
-const unackedCount = computed(() => alerts.value.filter((a) => !a.acknowledged).length)
-const isProgramRunning = computed(
-  () => activeItemIndex.value !== null || summary.value?.mutex.current?.task_kind === 'program_performing'
-)
+const isProgramRunning = computed(() => Boolean(runningId.value) || summary.value?.mutex.current?.task_kind === 'program_performing')
+const editingDisabled = computed(() => !libraryReady.value || saving.value || starting.value || stopping.value || isProgramRunning.value)
+const startBlocked = computed(() => estopLoading.value || estopModalOpen.value || summary.value?.robot.estop
+  || summary.value?.mutex.current?.task_kind === 'manual_estop')
 
 const selectedStep = computed(() => {
   if (draft.value.items.length === 0) return null
@@ -126,9 +132,10 @@ const selectedStep = computed(() => {
   return draft.value.items[idx]
 })
 
-function handleSelectStep(idx: number) {
+function handleSelectStep(idx: number, openInspector = true) {
   selectedStepIndex.value = idx
   inspectorTab.value = 'step'
+  if (openInspector) mobilePanel.value = 'inspector'
 }
 
 function updateStepField(idx: number, patch: Partial<ProgramItem>) {
@@ -151,46 +158,61 @@ function updateStepParam(idx: number, key: string, value: unknown) {
   draft.value.items = list
 }
 
+let libraryRequest = 0
 async function loadPrograms() {
-  const res = await api.getPrograms()
-  programs.value = res.items
+  const request = ++libraryRequest
+  try {
+    const res = await api.getPrograms()
+    if (request !== libraryRequest) return
+    programs.value = res.items
+    if (!libraryReady.value && !dirty.value && res.items.length) openProgram(res.items[0])
+    libraryReady.value = true
+  } catch {
+    showToast(false, '节目库加载失败，请刷新后重试。')
+  }
 }
 
+let runRequest = 0
 async function loadRuns() {
-  const res = await api.getProgramRuns(undefined, 15)
-  runs.value = res.items
+  const request = ++runRequest
+  const event = programEvent
+  try {
+    const res = await api.getProgramRuns(undefined, 15)
+    if (request !== runRequest) return
+    runs.value = res.items
+    if (event !== programEvent) return
+    const latest = res.items[0]
+    if (latest?.status === 'RUNNING') runningId.value = latest.program_id
+    else if (runningId.value) {
+      clearRunningProgram()
+      liveStatusText.value = latest ? runStatusLabel(latest.status) : ''
+    }
+  } catch {
+    showToast(false, '执行记录刷新失败，请核实演出状态。')
+  }
 }
 
-async function loadAlerts() {
-  const res = await api.getAlerts(false, 30)
-  alerts.value = res.items
+function refreshAll() {
+  void refreshBase()
+  void loadPrograms()
+  void loadRuns()
 }
 
-async function refreshRunsAndAlerts() {
-  await Promise.all([loadRuns(), loadAlerts()])
-  requestRefresh()
-}
-
-async function refreshAll() {
-  await Promise.all([loadPrograms(), loadRuns(), loadAlerts()])
-  requestRefresh()
+function openProgram(prog: ProgramRecord) {
+  replaceDraft(prog)
+  selectedStepIndex.value = 0
+  mobilePanel.value = 'timeline'
 }
 
 function selectProgram(prog: ProgramRecord) {
-  draft.value = cloneProgram({
-    ...prog,
-    mutex_policy: prog.mutex_policy || {
-      lock_robot: true,
-      pause_proactive_dialogue: true,
-      pause_pms_claim: true
-    }
-  })
-  selectedStepIndex.value = 0
+  if (saving.value || !canReplace()) return
+  openProgram(prog)
 }
 
 function createBlankProgram() {
+  if (saving.value || !canReplace()) return
   const suffix = Date.now().toString(36)
-  draft.value = {
+  replaceDraft({
     program_id: `prog_custom_${suffix}`,
     name: '新建大堂活动节目单',
     theme: 'lobby_activity',
@@ -208,18 +230,24 @@ function createBlankProgram() {
         params: { text: '欢迎来到嘉兴南湖雷迪森酒店！', lang: 'zh', speed: 1.0, screen_subtitle: '欢迎莅临嘉兴南湖雷迪森酒店' }
       }
     ]
-  }
+  }, false)
   selectedStepIndex.value = 0
+  mobilePanel.value = 'timeline'
 }
 
-async function importTemplate(template: ProgramRecord) {
-  const copy = cloneProgram(template)
+async function createCopy(prog: ProgramRecord, template = false) {
+  if (saving.value || !canReplace()) return
+  const copy = cloneProgram(prog)
+  // POST is an upsert. Never reuse an existing ID when importing a template.
+  copy.program_id = `prog_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+  if (!template) copy.name = `${prog.name.slice(0, 75)} (副本)`
+  copy.schedule = { ...copy.schedule, mode: 'manual', enabled: false }
   saving.value = true
   try {
     const res = await api.createProgram(copy)
+    openProgram(res.program)
+    showToast(true, `已${template ? '导入' : '复制'}「${res.program.name}」，默认手动启动`)
     await loadPrograms()
-    selectProgram(res.program)
-    showToast(true, `已导入预设模板「${res.program.name}」并保存`)
   } catch (err) {
     showToast(false, (err as Error).message)
   } finally {
@@ -227,30 +255,27 @@ async function importTemplate(template: ProgramRecord) {
   }
 }
 
-async function duplicateProgram(prog: ProgramRecord) {
-  const copy = cloneProgram(prog)
-  copy.program_id = `${prog.program_id}_copy_${Date.now().toString(36).slice(-4)}`
-  copy.name = `${prog.name} (副本)`
-  const res = await api.createProgram(copy)
-  await loadPrograms()
-  selectProgram(res.program)
-  showToast(true, `已复制生成「${res.program.name}」`)
-}
-
 async function handleDelete(prog: ProgramRecord) {
-  await api.deleteProgram(prog.program_id)
-  await loadPrograms()
-  if (draft.value.program_id === prog.program_id) {
-    if (programs.value.length > 0) {
-      selectProgram(programs.value[0])
-    } else {
-      createBlankProgram()
-    }
+  if (saving.value || isProgramRunning.value) return
+  const current = draft.value.program_id === prog.program_id
+  const warning = current && dirty.value ? '未保存的修改也会丢失。' : ''
+  if (!window.confirm(`确定删除节目单「${prog.name}」吗？${warning}删除后无法恢复。`)) return
+  saving.value = true
+  try {
+    const result = await api.deleteProgram(prog.program_id)
+    if (!result.ok) throw new Error('删除失败，请刷新后重试。')
+    programs.value = programs.value.filter(item => item.program_id !== prog.program_id)
+    if (current) openProgram(programs.value[0] ?? PRESET_PROGRAMS[0])
+    showToast(true, `已删除「${prog.name}」`)
+  } catch (err) {
+    showToast(false, (err as Error).message)
+  } finally {
+    saving.value = false
   }
-  showToast(true, `已删除「${prog.name}」`)
 }
 
 async function handleSave(): Promise<ProgramRecord | null> {
+  if (saving.value || !libraryReady.value || isProgramRunning.value) return null
   saving.value = true
   try {
     const payload = cloneProgram(draft.value)
@@ -258,9 +283,9 @@ async function handleSave(): Promise<ProgramRecord | null> {
     const res = exists
       ? await api.updateProgram(payload.program_id, payload)
       : await api.createProgram(payload)
-    await loadPrograms()
-    selectProgram(res.program)
+    replaceDraft(res.program)
     showToast(true, `节目单「${res.program.name}」保存成功`)
+    await loadPrograms()
     return res.program
   } catch (err) {
     showToast(false, (err as Error).message)
@@ -271,6 +296,9 @@ async function handleSave(): Promise<ProgramRecord | null> {
 }
 
 async function handleStart(programIdOverride?: string) {
+  if (editingDisabled.value || startBlocked.value) return
+  const attempt = ++startAttempt
+  const event = programEvent
   starting.value = true
   try {
     let targetId = programIdOverride
@@ -279,9 +307,16 @@ async function handleStart(programIdOverride?: string) {
       if (!saved) return
       targetId = saved.program_id
     }
-    await api.startProgram(targetId, timeScale.value, 'manual')
-    clearanceModal.value.open = false
-    liveStatusText.value = '已下发启动大堂演出'
+    // Saving can outlive this page or an operator's decision to stop.
+    if (attempt !== startAttempt || startBlocked.value || isProgramRunning.value || event !== programEvent) return
+    const res = await api.startProgram(targetId, timeScale.value, 'manual')
+    if (!res.ok) throw new Error('演出启动失败。')
+    if (attempt !== startAttempt) return
+    if (event === programEvent) {
+      runningId.value = targetId
+      liveStatusText.value = '已下发启动大堂演出'
+    }
+    if (event === programEvent || runningId.value) clearanceModal.value.open = false
     await loadRuns()
     requestRefresh()
   } catch (err) {
@@ -292,40 +327,27 @@ async function handleStart(programIdOverride?: string) {
 }
 
 async function handleStopProgram() {
+  if (stopping.value || !isProgramRunning.value) return
+  startAttempt++
   stopping.value = true
   try {
-    await api.stopActiveProgram('manager_program_stop')
-    activeItemIndex.value = null
-    liveStatusText.value = '已触发节目单急停'
-    await refreshRunsAndAlerts()
-    showToast(true, '已紧急中止当前节目演出')
-  } catch (err) {
-    showToast(false, (err as Error).message)
+    const result = await api.stopActiveProgram('manager_program_stop')
+    if (!result.stopped) {
+      const idle = result.reason === 'no_active_program'
+      if (idle) clearRunningProgram()
+      liveStatusText.value = idle ? '当前没有正在执行的演出' : '未能确认演出已停止，请核实现场状态'
+      showToast(false, liveStatusText.value)
+    } else {
+      clearRunningProgram()
+      liveStatusText.value = result.run?.status === 'STOPPED' ? '演出已中止' : '已提交停止请求，请核实执行记录'
+      showToast(result.run?.status === 'STOPPED', liveStatusText.value)
+    }
+  } catch {
+    showToast(false, '停止请求失败，请立即核实现场状态。')
   } finally {
     stopping.value = false
-  }
-}
-
-async function handleAcknowledge(alertId: string) {
-  ackingId.value = alertId
-  try {
-    await api.acknowledgeAlert(alertId)
-    await loadAlerts()
-  } finally {
-    ackingId.value = null
-  }
-}
-
-async function handleEstopConfirm(reason: string) {
-  estopLoading.value = true
-  try {
-    await api.triggerRobotEstop(reason)
-    estopModalOpen.value = false
-    activeItemIndex.value = null
-    await refreshRunsAndAlerts()
-    showToast(true, '已执行机器人软急停')
-  } finally {
-    estopLoading.value = false
+    void refreshBase()
+    void loadRuns()
   }
 }
 
@@ -336,7 +358,7 @@ function runStatusLabel(status: string) {
     case 'CLEARANCE_BLOCKED':
       return '2m 净空拦截'
     case 'STOPPED':
-      return '已急停'
+      return '已中止'
     case 'RUNNING':
       return '演出中'
     case 'FAILED':
@@ -361,28 +383,34 @@ function themeSceneTag(theme: string) {
   }
 }
 
-onMounted(async () => {
-  await refreshAll()
-  if (programs.value.length > 0) {
-    selectProgram(programs.value[0])
-  }
+onMounted(() => {
+  void loadPrograms()
+  void loadRuns()
+})
+onBeforeUnmount(() => { startAttempt++ })
+watch(startBlocked, blocked => {
+  if (blocked) startAttempt++
+}, { flush: 'sync' })
+watch(wsConnected, connected => {
+  if (connected) void loadRuns()
 })
 </script>
 
 <template>
   <AppShell
     full-height
+    :estop-notice="estopNotice"
     :ws-connected="wsConnected"
     :robot-online="Boolean(summary?.robot.online)"
     :unacked-count="unackedCount"
-    :last-updated-at="lastUpdatedAt"
+    :last-updated-at="summary?.generated_at ?? ''"
     @open-alerts="alertDrawerOpen = true"
     @open-estop="estopModalOpen = true"
     @refresh="refreshAll"
   >
     <div class="flex min-h-0 flex-1 flex-col gap-3">
       <div
-        v-if="toast"
+        v-if="toast" role="status"
         class="shrink-0 rounded-xl border px-4 py-2 text-xs font-medium shadow-sm"
         :class="
           toast.ok
@@ -393,10 +421,23 @@ onMounted(async () => {
         {{ toast.text }}
       </div>
 
-      <!-- 3-Column Fixed-Height Commercial Studio -->
+      <div v-if="dirty" role="status" class="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-900">
+        <span>{{ restored ? '已恢复未保存的草稿' : '有未保存的修改' }} · {{ cached ? '仅保留在此标签页' : '浏览器暂时无法暂存' }}</span>
+        <button type="button" class="rounded-lg bg-nanhu-jade px-3 py-2 text-white disabled:opacity-50 lg:hidden" :disabled="editingDisabled" @click="handleSave">保存节目单</button>
+      </div>
+      <nav aria-label="节目编排面板" class="grid grid-cols-3 gap-1 rounded-xl border border-nanhu-border bg-white p-1 text-sm lg:hidden">
+        <button v-for="panel in mobilePanels" :key="panel.id" type="button" class="rounded-lg py-2.5 font-medium"
+          :aria-pressed="mobilePanel === panel.id" :class="mobilePanel === panel.id ? 'bg-nanhu-jade text-white' : 'text-nanhu-ink-muted'"
+          @click="mobilePanel = panel.id">{{ panel.label }}</button>
+      </nav>
+      <button v-if="isProgramRunning && mobilePanel !== 'timeline'" type="button"
+        class="flex items-center justify-center gap-2 rounded-xl bg-nanhu-cinnabar px-3 py-2.5 text-sm font-semibold text-white disabled:opacity-50 lg:hidden"
+        :disabled="stopping" @click="handleStopProgram">
+        <AlertOctagon class="h-4 w-4" />停止演出
+      </button>
       <div class="grid min-h-0 flex-1 grid-cols-1 gap-3.5 lg:grid-cols-[21%_minmax(0,1fr)_28%]">
         <!-- Left Column: Saved Programs & Templates -->
-        <aside class="nanhu-card flex min-h-0 flex-col p-3.5">
+        <aside :class="{ 'max-lg:hidden': mobilePanel !== 'library' }" class="nanhu-card flex min-h-0 flex-col p-3.5">
           <div class="flex shrink-0 items-center justify-between gap-2">
             <div class="flex items-center gap-1.5">
               <CalendarClock class="h-4 w-4 text-nanhu-gold-dark" />
@@ -405,7 +446,7 @@ onMounted(async () => {
             <button
               type="button"
               class="inline-flex items-center gap-1 rounded-lg bg-nanhu-jade px-2 py-1 text-xs font-semibold text-nanhu-gold-light hover:bg-nanhu-jade-mid"
-              @click="createBlankProgram"
+              :disabled="saving || !libraryReady" @click="createBlankProgram"
             >
               <Plus class="h-3 w-3" />
               新建
@@ -447,15 +488,15 @@ onMounted(async () => {
                   <button
                     type="button"
                     class="rounded p-1 text-nanhu-ink-subtle hover:bg-nanhu-mist hover:text-nanhu-jade"
-                    title="复制"
-                    @click="duplicateProgram(prog)"
+                    title="复制" :disabled="saving || !libraryReady"
+                    @click="createCopy(prog)"
                   >
                     <Copy class="h-3 w-3" />
                   </button>
                   <button
                     type="button"
                     class="rounded p-1 text-nanhu-ink-subtle hover:bg-nanhu-cinnabar-wash hover:text-nanhu-cinnabar"
-                    title="删除"
+                    title="删除" :disabled="editingDisabled"
                     @click="handleDelete(prog)"
                   >
                     <Trash2 class="h-3 w-3" />
@@ -476,7 +517,7 @@ onMounted(async () => {
                 :key="tpl.program_id"
                 type="button"
                 class="flex w-full items-center justify-between rounded-xl border border-nanhu-gold/30 bg-nanhu-gold-wash/55 px-2.5 py-2 text-left transition hover:border-nanhu-gold hover:bg-nanhu-gold-wash"
-                @click="importTemplate(tpl)"
+                :disabled="saving || !libraryReady" @click="createCopy(tpl, true)"
               >
                 <div class="min-w-0">
                   <p class="truncate text-xs font-bold text-nanhu-jade">{{ tpl.name }}</p>
@@ -491,7 +532,7 @@ onMounted(async () => {
         </aside>
 
         <!-- Center Column: Stage Controls + Timeline + Compact Step List -->
-        <section class="nanhu-card flex min-h-0 flex-col p-3 sm:p-4">
+        <section class="nanhu-card flex min-h-0 flex-col p-3 sm:p-4" :class="{ 'max-lg:hidden': mobilePanel !== 'timeline' }">
           <div class="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-nanhu-border pb-3">
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
@@ -511,7 +552,7 @@ onMounted(async () => {
               <button
                 type="button"
                 class="inline-flex items-center gap-1 rounded-xl border border-nanhu-border bg-white px-3 py-1.5 text-xs font-semibold text-nanhu-jade hover:bg-nanhu-mist disabled:opacity-50"
-                :disabled="saving"
+                :disabled="editingDisabled"
                 @click="handleSave"
               >
                 <Save class="h-3.5 w-3.5 text-nanhu-gold-dark" />
@@ -521,7 +562,7 @@ onMounted(async () => {
               <button
                 type="button"
                 class="inline-flex items-center gap-1 rounded-xl bg-nanhu-jade px-3.5 py-1.5 text-xs font-semibold text-nanhu-gold-light shadow-sm hover:bg-nanhu-jade-mid disabled:opacity-50"
-                :disabled="starting || isProgramRunning"
+                :disabled="editingDisabled || startBlocked"
                 @click="handleStart()"
               >
                 <Play class="h-3.5 w-3.5" />
@@ -531,7 +572,7 @@ onMounted(async () => {
               <button
                 type="button"
                 class="inline-flex items-center gap-1 rounded-xl bg-nanhu-cinnabar px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
-                :disabled="stopping"
+                :disabled="stopping || !isProgramRunning"
                 @click="handleStopProgram"
               >
                 <AlertOctagon class="h-3.5 w-3.5" />
@@ -551,7 +592,7 @@ onMounted(async () => {
                 type="button"
                 class="inline-flex items-center justify-center rounded-xl border border-nanhu-border bg-white p-1.5 text-nanhu-ink-muted hover:border-nanhu-gold hover:text-nanhu-jade"
                 title="演示速度与定时高级设置"
-                @click="inspectorTab = 'schedule'; showAdvancedSettings = true"
+                @click="inspectorTab = 'schedule'; mobilePanel = 'inspector'; showAdvancedSettings = true"
               >
                 <Settings2 class="h-3.5 w-3.5" />
               </button>
@@ -565,7 +606,7 @@ onMounted(async () => {
             :class="
               lastClearanceInfo && !lastClearanceInfo.ok
                 ? 'border-nanhu-cinnabar/35 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
-                : 'border-emerald-200 bg-emerald-50/80 text-emerald-900'
+                : 'border-nanhu-border bg-nanhu-mist text-nanhu-jade'
             "
           >
             <span class="font-medium">{{ liveStatusText }}</span>
@@ -583,15 +624,15 @@ onMounted(async () => {
             <ProgramTimelineEditor
               v-model:items="draft.items"
               :selected-index="selectedStepIndex"
-              :active-item-index="activeItemIndex"
-              :disabled="isProgramRunning"
+              :active-item-index="runningId === draft.program_id ? activeItemIndex : null"
+              :disabled="editingDisabled"
               @select="handleSelectStep"
             />
           </div>
         </section>
 
         <!-- Right Column: Step Inspector / Schedule & Demo Settings / Run Logs -->
-        <aside class="nanhu-card flex min-h-0 flex-col p-3.5">
+        <aside :class="{ 'max-lg:hidden': mobilePanel !== 'inspector' }" class="nanhu-card flex min-h-0 flex-col p-3.5">
           <div class="grid shrink-0 grid-cols-3 gap-1 rounded-xl border border-nanhu-border bg-white p-1 text-xs">
             <button
               type="button"
@@ -625,18 +666,18 @@ onMounted(async () => {
               v-if="inspectorTab === 'step'"
               :item="selectedStep"
               :index="selectedStepIndex"
-              :disabled="isProgramRunning"
+              :disabled="editingDisabled"
               @update-field="updateStepField"
               @update-param="updateStepParam"
             />
 
             <!-- Tab 2: Program Metadata, Schedule & Quiet Demo Settings -->
-            <div v-else-if="inspectorTab === 'schedule'" class="space-y-3 text-xs">
+            <fieldset v-else-if="inspectorTab === 'schedule'" :disabled="editingDisabled" class="min-w-0 space-y-3 text-xs">
               <div class="rounded-xl border border-nanhu-border bg-white p-3 space-y-3">
                 <div>
                   <label class="block text-xs font-semibold text-nanhu-jade">节目名称</label>
                   <input
-                    v-model="draft.name"
+                    v-model="draft.name" maxlength="80" aria-label="节目名称"
                     type="text"
                     class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-ivory px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
                   />
@@ -721,7 +762,7 @@ onMounted(async () => {
                   </div>
                 </div>
               </div>
-            </div>
+            </fieldset>
 
             <!-- Tab 3: Recent Execution Runs -->
             <div v-else class="space-y-2">
@@ -778,6 +819,8 @@ onMounted(async () => {
     />
 
     <AlertBellDrawer
+      :notice="alertNotice"
+      :unacked-count="unackedCount"
       :open="alertDrawerOpen"
       :alerts="alerts"
       :acking-id="ackingId"

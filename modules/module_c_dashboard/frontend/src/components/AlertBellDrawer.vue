@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { AlertTriangle, Bell, CheckCircle2, MapPin, X } from 'lucide-vue-next'
 import { ref, watch } from 'vue'
-import { formatSourceModule } from '@/data/hotelCatalog'
+import { formatAlertCode, formatAlertLocation, formatSeverity, formatSourceModule } from '@/data/hotelCatalog'
 import type { AlertItem } from '@/types/api'
 
 const props = defineProps<{
   open: boolean
   alerts: AlertItem[]
   ackingId: string | null
+  notice: string
+  unackedCount: number
 }>()
 
 const emit = defineEmits<{
@@ -54,7 +56,7 @@ function severityBadge(sev: string) {
             </div>
             <div>
               <h2 id="alerts-title" class="panel-heading">前台人工接手与安全告警</h2>
-              <p class="text-xs text-nanhu-ink-muted">自助入住异常 · 缺卡提醒 · 急停与安全告警</p>
+              <p class="text-xs text-nanhu-ink-muted">待接手 {{ props.unackedCount }} 条 · 待处理优先，附近期记录</p>
             </div>
           </div>
           <button
@@ -66,9 +68,10 @@ function severityBadge(sev: string) {
           </button>
         </header>
 
+        <p v-if="props.notice" role="status" class="bg-amber-50 px-4 py-2 text-sm text-amber-900">{{ props.notice }}</p>
         <div class="flex-1 space-y-3 overflow-y-auto p-4">
           <div
-            v-if="props.alerts.length === 0"
+            v-if="!props.notice && props.alerts.length === 0"
             class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-nanhu-border bg-white/60 py-14 text-center"
           >
             <CheckCircle2 class="h-10 w-10 text-emerald-600" />
@@ -93,10 +96,10 @@ function severityBadge(sev: string) {
                   :class="severityBadge(alert.severity)"
                 >
                   <AlertTriangle class="h-3 w-3" />
-                  {{ alert.severity.toUpperCase() }}
+                  {{ formatSeverity(alert.severity) }}
                 </span>
                 <span class="break-all rounded-md border border-nanhu-border bg-white px-2 py-0.5 font-mono text-[11px] text-nanhu-ink-muted">
-                  {{ alert.code }}
+                  {{ formatAlertCode(alert.code) }}
                 </span>
               </div>
               <span class="text-[11px] tabular-nums text-nanhu-ink-subtle">{{ formatTime(alert.created_at) }}</span>
@@ -109,7 +112,7 @@ function severityBadge(sev: string) {
                 <span>来源 {{ formatSourceModule(alert.source_module) }}</span>
                 <span v-if="alert.location_poi" class="inline-flex items-center gap-1">
                   <MapPin class="h-3.5 w-3.5 text-nanhu-gold-dark" />
-                  {{ alert.location_poi }}
+                  {{ formatAlertLocation(alert.location_poi) }}
                 </span>
               </div>
 
@@ -124,11 +127,11 @@ function severityBadge(sev: string) {
                 v-else
                 type="button"
                 class="inline-flex items-center gap-1.5 rounded-lg bg-nanhu-jade px-3 py-1.5 text-xs font-semibold text-nanhu-gold-light hover:bg-nanhu-jade-mid disabled:opacity-50"
-                :disabled="props.ackingId === alert.alert_id"
+                :disabled="props.ackingId !== null"
                 @click="emit('acknowledge', alert.alert_id)"
               >
                 <CheckCircle2 class="h-3.5 w-3.5" />
-                {{ props.ackingId === alert.alert_id ? '处理中...' : '已接手确认' }}
+                {{ props.ackingId === alert.alert_id ? '处理中…' : '确认接手' }}
               </button>
             </div>
           </article>
