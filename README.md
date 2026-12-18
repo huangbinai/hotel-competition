@@ -2,6 +2,24 @@
 
 基于 **智元远征 A3-Ultra** 的酒店机器人多模块协同系统，覆盖迎宾多语对话、大堂多点位引导、PMS 业务联动、自助入住引导、物理梯控与楼层限权、店长端服务看板及可编排大堂节目单。
 
+## 单人维护入口
+
+在仓库根目录使用装好项目依赖的 Python 运行以下命令。前端需已安装 `node_modules`。
+
+```powershell
+D:/esp/python.exe deploy/scripts/verify_offline.py
+```
+
+该命令依次检查契约、全量测试、六条离线彩排主线、前端构建和 Git 空白差异。每次都会打印独立临时目录，内含日志和前端产物。彩排使用本机临时数据库、B 的 HTTP 服务、D 的本机 HTTP 钩子和 A 仿真，不启动 B receiver 或 LinkSoul。物理动作和声学表现按[现场清单](docs/05-REHEARSAL-CHECKLIST.md)另行签收。
+
+| 要处理的事 | 从哪里开始 |
+|---|---|
+| 看服务状态、处理告警、派发带路和编排节目 | C 看板与 `/api/health`。C 和 Hub 由同一 FastAPI 应用装配 |
+| 排查接待单 | 从 `pms_task_id` 查接单与执行终态，再用 `pms_<pms_task_id>` 查播报和往返。对接逻辑在 `hub/` |
+| 排查对话带路 | 查看 D 的意图事件、Hub 的派发回执和 A 的 `nav.status`。两端配置相同的 `HUB_INGEST_TOKEN` 后才允许自动派发 |
+| 修改跨模块行为 | 先改 `contracts/` 和 `.env.example`。A 保留本机安全保护，B 只开 server，D 同一应用只开一个实例 |
+| 启停部署服务 | 见[部署脚本说明](deploy/scripts/README.md)。生产启停与离线验证分开执行 |
+
 ## 模块分工与服务端口
 
 | 模块 | 职责 | 技术栈 | 默认本机绑定端口 | 代码位置 |

@@ -7,7 +7,7 @@ const props = defineProps<{ items: TopDemandItem[] }>()
 const chartEl = useDashboardChart(() => ({
   animation: false,
   tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, renderMode: 'richText' },
-  grid: { top: 3, bottom: 3, left: 66, right: 46 },
+  grid: { top: 4, bottom: 4, left: 6, right: 44, containLabel: true },
   xAxis: { type: 'value', show: false, max: 'dataMax' },
   yAxis: {
     type: 'category', inverse: true, data: props.items.map(item => item.category),

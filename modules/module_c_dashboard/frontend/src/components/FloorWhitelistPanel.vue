@@ -177,7 +177,7 @@ async function handleSyncOnly() {
           />
           <button
             type="button"
-            class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-nanhu-jade px-3 py-1.5 text-xs font-medium text-nanhu-gold-light hover:bg-nanhu-jade-mid"
+            class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-nanhu-jade px-3 py-1.5 text-xs font-medium text-white hover:bg-nanhu-jade-mid"
             @click="addFloor('guest')"
           >
             <Plus class="h-3.5 w-3.5" />
@@ -233,7 +233,7 @@ async function handleSyncOnly() {
           />
           <button
             type="button"
-            class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-nanhu-jade px-3 py-1.5 text-xs font-medium text-nanhu-gold-light hover:bg-nanhu-jade-mid"
+            class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-nanhu-jade px-3 py-1.5 text-xs font-medium text-white hover:bg-nanhu-jade-mid"
             @click="addFloor('staff')"
           >
             <Plus class="h-3.5 w-3.5" />
@@ -247,7 +247,7 @@ async function handleSyncOnly() {
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-jade px-4 py-2 text-xs font-semibold text-nanhu-gold-light transition hover:bg-nanhu-jade-mid disabled:opacity-60"
+          class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-jade px-4 py-2 text-xs font-semibold text-white transition hover:bg-nanhu-jade-mid disabled:opacity-60"
           :disabled="saving"
           @click="handleSaveAndSync"
         >

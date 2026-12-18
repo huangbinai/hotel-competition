@@ -39,10 +39,11 @@ from skill_handler import SkillHandler
 
 logger = logging.getLogger(__name__)
 
-_STREAMING_DELTA_EVENT_TYPES = (
-    "agentsdk.llm_response.item.delta",
-    "agentsdk.vlm_response.item.delta",
-)
+_DIALOGUE_LOGGERS = {
+    "hotel_extensions", "multilingual_asr", "scope_router", "skill_handler",
+    "llm_client", "knowledge_retriever", "route_dispatcher",
+    "handlers.business_handler", "handlers.general_chat_handler",
+}
 
 
 def _load_dotenv_if_present(env_path: Path | None = None) -> None:
@@ -61,14 +62,31 @@ def _load_dotenv_if_present(env_path: Path | None = None) -> None:
             os.environ[key] = val
 
 
-class _SdkStreamingDeltaLogFilter(logging.Filter):
-    """Hide successful per-chunk SDK logs while preserving failures and lifecycle logs."""
+class _DialoguePrivacyFilter(logging.Filter):
+    """Keep component locations only. SDK frames can contain whole turns."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if record.levelno > logging.INFO:
+        if record.name == "linksoul_agentsdk" or record.name.startswith("linksoul_agentsdk."):
+            if record.levelno < logging.WARNING:
+                return False
+            record.msg = "sdk_warning_or_error"
+        elif record.name in _DIALOGUE_LOGGERS:
+            # Derive the label from code metadata without formatting the payload.
+            record.msg = f"dialogue_component_event function={record.funcName} line={record.lineno}"
+        else:
             return True
-        message = record.getMessage()
-        return not any(event_type in message for event_type in _STREAMING_DELTA_EVENT_TYPES)
+        record.args = ()
+        record.exc_info = record.exc_text = record.stack_info = None
+        return True
+
+
+def _install_dialogue_log_filters() -> None:
+    privacy = _DialoguePrivacyFilter()
+    for name in _DIALOGUE_LOGGERS | {"linksoul_agentsdk.client"}:
+        logging.getLogger(name).addFilter(privacy)
+    # SDK child loggers propagate directly to handlers, bypassing parent filters.
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(privacy)
 
 
 def log_conversation(
@@ -81,32 +99,17 @@ def log_conversation(
     elapsed_ms: float,
 ) -> None:
     logger.info(
-        "conversation_user_input agent_id=%s event_id=%s user_text=%s",
-        agent_id,
-        event_id,
-        json.dumps(user_text, ensure_ascii=False),
-    )
-    logger.info(
-        "conversation_intent agent_id=%s event_id=%s intent=%s elapsed_ms=%.1f",
-        agent_id,
-        event_id,
-        intent,
-        elapsed_ms,
-    )
-    logger.info(
-        "conversation_robot_response agent_id=%s event_id=%s assistant_text=%s",
-        agent_id,
-        event_id,
-        json.dumps(assistant_text, ensure_ascii=False),
+        "conversation_turn intent=%s elapsed_ms=%.1f reply_chars=%d",
+        intent, elapsed_ms, len(assistant_text),
     )
 
 
 class MyAuth(AgentAuthCallback):
     def on_auth_state(self, app_id: str, code: int, msg: str) -> None:
         if code == 0:
-            logger.info("agent_auth_succeeded app_id=%s", app_id)
+            logger.info("agent_auth_succeeded")
         else:
-            logger.error("agent_auth_failed app_id=%s code=%s message=%s", app_id, code, msg)
+            logger.error("agent_auth_failed code=%s", code)
 
 
 def load_llm_waiting_replies(config_path: str = "config.json") -> dict[str, tuple[str, ...]]:
@@ -185,7 +188,7 @@ class HotelDialogueEngine:
                 self.tts_state = tts_state
                 logger.info("tts_state_changed previous=%s current=%s", previous, self.tts_state)
         elif state_name == "robot_form":
-            logger.info("robot_form value=%s", state_value)
+            logger.info("robot_form_updated")
 
     def handle_text_request(
         self,
@@ -198,11 +201,11 @@ class HotelDialogueEngine:
         trigger_type: str = "asr2llm",
     ) -> None:
         if not raw_text or not raw_text.strip():
-            logger.info("asr_text_empty agent_id=%s event_id=%s", agent_id, event_id)
+            logger.info("asr_text_empty")
             return
 
         if trigger_type == "proactive_vision" and self.control_state.proactive_muted:
-            logger.info("proactive_dialogue_muted agent_id=%s event_id=%s", agent_id, event_id)
+            logger.info("proactive_dialogue_muted")
             return
 
         started_at = time.perf_counter()
@@ -217,12 +220,7 @@ class HotelDialogueEngine:
             history=history,
         )
         current_route = route_name(route_result.route)
-        logger.info(
-            "scope_route_decided agent_id=%s event_id=%s result=%s",
-            agent_id,
-            event_id,
-            route_result.to_dict(),
-        )
+        logger.info("scope_route_decided route=%s", current_route)
 
         item_id = IdGenerator.generate_item_id()
         if route_result.route is ScopeRoute.TIMEOUT:
@@ -249,27 +247,22 @@ class HotelDialogueEngine:
                 route=current_route,
                 assistant_text=timeout_reply,
                 elapsed_ms=elapsed_ms,
-                wakeup_to_first_audio_ms=elapsed_ms,
+                reply_succeeded=False,
                 trigger_type=trigger_type,
             )
             return
 
         if route_result.route is ScopeRoute.NOISE:
-            logger.info("noise_input_ignored agent_id=%s event_id=%s", agent_id, event_id)
+            logger.info("noise_input_ignored")
             return
 
         if route_result.route is ScopeRoute.STOP:
-            logger.info("stop_intent_received agent_id=%s event_id=%s", agent_id, event_id)
+            logger.info("stop_intent_received")
             response.on_interrupt(event_id, "chat", None)
             return
 
         if self.tts_state == "playing":
-            logger.info(
-                "request_ignored_while_speaking agent_id=%s event_id=%s route=%s",
-                agent_id,
-                event_id,
-                current_route,
-            )
+            logger.info("request_ignored_while_speaking route=%s", current_route)
             return
 
         if route_result.route is ScopeRoute.SKILL:
@@ -302,7 +295,6 @@ class HotelDialogueEngine:
                 route=current_route,
                 assistant_text=skill_result.assistant_text,
                 elapsed_ms=elapsed_ms,
-                wakeup_to_first_audio_ms=elapsed_ms,
                 trigger_type=trigger_type,
             )
             return
@@ -368,7 +360,7 @@ class HotelDialogueEngine:
             route=current_route,
             assistant_text=spoken_text,
             elapsed_ms=elapsed_ms,
-            wakeup_to_first_audio_ms=elapsed_ms,
+            reply_succeeded=bool(reply_text),
             trigger_type=trigger_type,
         )
 
@@ -412,9 +404,7 @@ class HotelAudio2LlmCallback(Audio2LlmCallback):
                 with self._lock:
                     self._buffers[event_id][2].extend(buf)
             logger.info(
-                "audio_request_start agent_id=%s event_id=%s sr=%d init_bytes=%d",
-                agent_id,
-                event_id,
+                "audio_request_start sr=%d init_bytes=%d",
                 sr,
                 len(buf) if buf else 0,
             )
@@ -444,16 +434,13 @@ class HotelAudio2LlmCallback(Audio2LlmCallback):
                 audio_bytes = bytes(ba)
 
             logger.info(
-                "audio_request_commit agent_id=%s event_id=%s sr=%d total_bytes=%d head_hex=%s",
-                agent_id,
-                event_id,
+                "audio_request_commit sr=%d total_bytes=%d",
                 sr,
                 len(audio_bytes),
-                audio_bytes[:8].hex(),
             )
             raw_text, lang, _ = self._asr.transcribe_pcm(audio_bytes, sample_rate=sr)
             if not raw_text:
-                logger.info("audio_asr_empty agent_id=%s event_id=%s", agent_id, event_id)
+                logger.info("audio_asr_empty")
                 return
 
             normalized = self._engine.asr_corrector.normalize(raw_text)
@@ -461,7 +448,7 @@ class HotelAudio2LlmCallback(Audio2LlmCallback):
             self._engine.handle_text_request(
                 agent_id=agent_id,
                 event_id=event_id,
-                raw_text=normalized,
+                raw_text=raw_text,
                 param=param,
                 response=UnifiedResponseAdapter(response, mode="llm"),
                 trigger_type="audio2llm",
@@ -552,7 +539,7 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    logging.getLogger("linksoul_agentsdk.client").addFilter(_SdkStreamingDeltaLogFilter())
+    _install_dialogue_log_filters()
 
     agent_config = load_agent_config("config.json")
     hub_bridge = HubBridge.from_env()

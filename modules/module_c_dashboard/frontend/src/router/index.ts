@@ -14,7 +14,8 @@ const router = createRouter({
     { path: '/screen', name: 'screen', component: () => import('@/views/ScreenView.vue'), meta: { public: true } },
     { path: '/', name: 'dashboard', component: () => import('@/views/DashboardView.vue') },
     { path: '/lobby', name: 'lobby', component: () => import('@/views/LobbyOpsView.vue') },
-    { path: '/security', name: 'security', component: () => import('@/views/SecurityView.vue') },
+    { path: '/dispatch', name: 'dispatch', component: () => import('@/views/DispatchView.vue') },
+    { path: '/security', redirect: '/dispatch' },
     { path: '/programs', name: 'programs', component: () => import('@/views/ProgramsView.vue') },
     { path: '/:pathMatch(.*)*', redirect: '/' }
   ]

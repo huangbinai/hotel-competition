@@ -35,13 +35,23 @@ class Controller:
             self.backend.close()
 
     def connected(self):
+        if self.last_pong is not None:
+            # A replacement connection cannot inherit work from the previous session.
+            self.disconnected()
         self.last_pong = self.clock()
         self.server_time = None
 
     def disconnected(self):
         self.last_pong = None
-        if self.action:
-            with self.journal.db:
+        if not (self.nav or self.action or self.escort):
+            return
+        with self.journal.db:
+            if self.nav:
+                self.backend.stop_remote_navigation()
+                self._navigation("CANCELLED", "HUB_DISCONNECTED", terminal=True)
+            if self.escort:
+                self._end_escort("HUB_DISCONNECTED")
+            if self.action:
                 self._end_action("ABORTED", "HUB_DISCONNECTED")
 
     def watchdog(self):
@@ -210,7 +220,7 @@ class Controller:
             with self.journal.db:
                 self._navigation("AVOIDING_OBSTACLE")
             return True
-        if not blocked and agent.phase == "paused":
+        if not blocked and agent.phase == "paused" and self.watchdog():
             agent.command("resume")
             return True
         return False
@@ -259,13 +269,17 @@ class Controller:
 
     def elevator(self, task, role, floor, phase, detail=""):
         require(identifier(task) and phase in PHASES and (detail == "" or text(detail, 500)), "梯控状态无效")
-        if self.escort and self.escort["task_id"] != task:
+        if not self.watchdog() or (self.escort and self.escort["task_id"] != task):
             return False
         if self.backend.simulation and (self.nav or self.action or self.backend.ready()):
             return False
+        matches = self.journal.escort_allowed(task, role, floor)
+        if not self.escort and not matches:
+            # Late callbacks for a closed escort must not create another terminal event.
+            return False
         policy = self.journal.policy()
         valid_floor = type(floor) is int and abs(floor) <= 10000
-        allowed = (role in ("guest", "staff") and valid_floor and self.journal.escort_allowed(task, role, floor)
+        allowed = (role in ("guest", "staff") and valid_floor and matches
                    and floor in policy.get(role + "_floors", []) and phase != "WHITELIST_BLOCKED")
         if not allowed:
             phase, detail = "WHITELIST_BLOCKED", "该楼层未授权，请联系前台。"

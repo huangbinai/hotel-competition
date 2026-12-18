@@ -29,18 +29,18 @@ B 模块源码保持 **零修改**，由 `hub` 主动对接 B 暴露的现有 HT
 | 15 秒内接单回执 | `POST /api/tasks/{task_id}/ack` (`{"claim_token","success":true}`) | 领取后立即发送回执 |
 | 脱敏订单查询 | `GET /api/orders/{order_id}` | 仅取脱敏姓氏（如 `张**`）与 VIP 标识 |
 
+`acknowledged` 表示 Hub 已接单。`vip_welcome` 播报脱敏欢迎语后引导至前台，`guide_check_in` 引导至自助机。缺少可用称呼时 VIP 统一称“贵宾”。Hub 核对播报完成、导航受理、目的地到达和返航到达，再以同一 `pms_<pms_task_id>` 记录 `completed`。执行失败或 A 失联时记录 `failed` 并提醒前台接手，抢占取消记录 `cancelled`。看板按业务单计一次。
+
 > **关键运维提醒**：联调时 B 务必只运行 `server`，**禁止启动内置 `receiver`**，避免抢走 `reception` 任务。
 
 ---
 
 ## 3. 给 D 模块队友（LinkSoul 对话与知识库）— M2 轻量对齐清单
 
-D 现有交付包非常完善，M2 仅需做 4 项轻量契约对齐（不改核心 RAG/LinkSoul 结构）：
-
-1. **实时指标推送**：[metrics_logger.py](../modules/module_d_dialogue/03_hotel_agent_sdk/metrics_logger.py) 在保留本地 `dialogue_metrics.jsonl` 的同时，异步非阻塞 POST 上报至 `DIALOGUE_METRICS_PUSH_URL`（默认 `http://127.0.0.1:8080/api/hub/events/dialogue`），统一同时填充 `wakeup_to_first_audio_ms` 与 `total_elapsed_ms`。
-2. **POI 规则补齐 11 个点位**：补全 `restaurant`（全日餐厅）、`charging_station`（充电桩）与 `meeting_stairs`（二楼会议区指引口）的识别规则，并在识别到带路意图时向 Hub 上报带路请求事件。
-3. **OTA 大屏联动**：在 `.env` 配置 `OTA_SCREEN_WEBHOOK_URL=http://127.0.0.1:8080/api/hub/events/ota-screen`，由 C 的 `/screen` 统一展示四语 OTA 二维码与活动主持画面。
-4. **互斥静音 & 状态机话术触发**：接收 Hub 在演出期间下发的“暂停主动迎宾”状态位；以及接收 Hub 在挑战 2 状态变更时触发的分步语音/OTA 完成播报（复用 D 已有的 `POST /api/event/service_completed` 并扩展状态机播报接口）。
+1. [metrics_logger.py](../modules/module_d_dialogue/03_hotel_agent_sdk/metrics_logger.py) 只将脱敏元数据写入本地 JSONL 并异步上报到 `DIALOGUE_METRICS_PUSH_URL`。未测得的首音耗时留空，`total_elapsed_ms` 单独记录。看板缺少实测样本时显示 `--`。
+2. D 可识别 11 个点位。问路只记录提示。明确请求去单一对客点位时，D 才向 `HUB_NAV_REQUEST_URL` 提交 `dispatch_requested=true`。D 和 Hub 必须设置相同的非空 `HUB_INGEST_TOKEN`，两端时钟偏差与排队耗时合计应控制在 10 秒内。Hub 仅在机器人空闲时派发，按 `event_id` 去重。回原点和充电由运维端控制。
+3. `OTA_SCREEN_WEBHOOK_URL` 只控制二维码和待机切换。C 的 `/screen` 使用内置四语文案，节目字幕由编排器管理。
+4. 演出前后确认 D 暂停及恢复主动问候。入住状态变化则走本机状态机和服务完成钩子。恢复失败时检查 `D_RESTORE_UNCONFIRMED` 告警。
 
 ---
 
@@ -48,4 +48,4 @@ D 现有交付包非常完善，M2 仅需做 4 项轻量契约对齐（不改核
 
 - **看板 & 运维 REST API**：`/api/dashboard/summary`、`/api/events`、`/api/alerts`、`/api/whitelist/floors`、`/api/programs/*`、`/api/checkin/*`、`/api/auth/login`
 - **实时推送**：`/ws/dashboard`（看板实时指标/告警推送）、`/api/screen/stream`（`/screen` 大堂大屏 SSE 实时指令流）
-- **Hub 内部接收口**：`/api/hub/events/dialogue`、`/api/hub/events/ota-screen`、`/ws/robot`
+- **Hub 内部接收口**包含 `/api/hub/events/dialogue`、`/api/hub/events/nav-request`、`/api/hub/events/ota-screen` 和 `/ws/robot`。

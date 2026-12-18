@@ -1,9 +1,20 @@
 <script setup lang="ts">
 import {
-  ArrowUpRight, Battery, BatteryCharging, Bot, ChevronRight, CircleCheckBig,
-  Clock3, Compass, MapPin, ShieldAlert
+  Activity,
+  AlertTriangle,
+  ArrowUpRight,
+  Battery,
+  BatteryCharging,
+  BedDouble,
+  Bot,
+  CheckCircle2,
+  Clock,
+  MapPin,
+  Navigation,
+  PackageCheck
 } from 'lucide-vue-next'
 import { computed } from 'vue'
+import { RouterLink } from 'vue-router'
 import pagoda from '@/assets/nanhu-pagoda.svg'
 import AlertBellDrawer from '@/components/AlertBellDrawer.vue'
 import AppShell from '@/components/AppShell.vue'
@@ -11,142 +22,375 @@ import DialogueOtaChart from '@/components/DialogueOtaChart.vue'
 import EstopModal from '@/components/EstopModal.vue'
 import TopDemandsChart from '@/components/TopDemandsChart.vue'
 import { useHotelWorkspace } from '@/composables/useHotelWorkspace'
-import { eventStatusClass, formatEventStatus, formatEventType, formatRobotMode, formatSourceModule } from '@/data/hotelCatalog'
+import {
+  eventStatusClass,
+  formatEventStatus,
+  formatEventType,
+  formatRobotMode,
+  formatSourceModule
+} from '@/data/hotelCatalog'
+import type { HubEventItem } from '@/types/api'
 
 const {
-  activeSummary, alerts, mergedEvents, unackedCount, wsConnected, lastUpdatedAt,
-  alertDrawerOpen, estopModalOpen, estopLoading, ackingId, toastMsg, refreshBase,
-  handleAcknowledge, handleEstopConfirm
-} = useHotelWorkspace({ eventLimit: 6 })
+  activeSummary,
+  alerts,
+  mergedEvents,
+  unackedCount,
+  wsConnected,
+  lastUpdatedAt,
+  alertDrawerOpen,
+  estopModalOpen,
+  estopLoading,
+  ackingId,
+  toastMsg,
+  refreshBase,
+  handleAcknowledge,
+  handleEstopConfirm
+} = useHotelWorkspace({ eventLimit: 8 })
 
 const robot = computed(() => activeSummary.value?.robot)
 const kpis = computed(() => activeSummary.value?.kpis)
-const pms = computed(() => activeSummary.value?.pms_summary)
-const occupancy = computed(() => pms.value?.occupancy)
-const batteryPct = computed(() => robot.value?.online ? robot.value.battery_pct : null)
+const pmsSummary = computed(() => activeSummary.value?.pms_summary)
+const occupancy = computed(() => pmsSummary.value?.occupancy ?? null)
+
+const batteryPct = computed(() => {
+  const val = robot.value?.battery_pct
+  return typeof val === 'number' && Number.isFinite(val) ? val : null
+})
+
 const robotStatus = computed(() => {
-  const current = robot.value
-  if (!current) return '正在连接'
-  if (current.estop) return '已急停'
-  if (!current.online) return '机器人离线'
-  return formatRobotMode(current.active_mode)
+  if (!robot.value) return '连接中'
+  if (robot.value.estop) return '急停锁定'
+  if (!robot.value.online) return '当前离线'
+  return formatRobotMode(robot.value.active_mode)
 })
-const metrics = computed(() => {
-  const k = kpis.value
-  return [
-    {
-      label: '平均首响时间', icon: Clock3, unit: 'ms',
-      value: k?.total_dialogue_turns && k.avg_response_ms > 0 ? k.avg_response_ms : null,
-      note: k ? `累计对话 ${k.total_dialogue_turns} 轮` : '等待数据'
-    },
-    {
-      label: '带路成功率', icon: Compass, unit: '%',
-      value: k?.nav_total_terminal ? k.nav_success_rate : null,
-      note: k?.nav_total_terminal ? `成功 ${k.nav_arrived_count} / ${k.nav_total_terminal} 次` : '暂无带路记录'
-    },
-    {
-      label: '任务完成率', icon: CircleCheckBig, unit: '%',
-      value: k?.task_completion_rate ?? null,
-      note: '全部服务任务'
-    }
-  ]
+
+const robotLocation = computed(() => {
+  const r = robot.value
+  if (!r || !r.online || !r.localization_ok || !r.pose?.floor) return '位置未知'
+  return `${r.pose.floor}`
 })
+
+const firstResponseText = computed(() => {
+  const ms = kpis.value?.avg_response_ms
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '--'
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}`
+  return `${Math.round(ms)}`
+})
+
+const firstResponseUnit = computed(() => {
+  const ms = kpis.value?.avg_response_ms
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return ''
+  return ms >= 1000 ? 's' : 'ms'
+})
+
+const replenishmentAlerts = computed(() => pmsSummary.value?.replenishment_alerts ?? [])
+
+function formatTime(iso: string) {
+  if (!iso) return ''
+  return iso.replace('T', ' ').slice(11, 19)
+}
+
+function summarizeEvent(evt: HubEventItem): string {
+  const p = evt.payload || {}
+  const parts: string[] = []
+  if (typeof p.target_poi === 'string' && p.target_poi) parts.push(`点位 ${p.target_poi}`)
+  if (typeof p.poi === 'string' && p.poi) parts.push(`点位 ${p.poi}`)
+  if (typeof p.room_no === 'string' && p.room_no) parts.push(`房号 ${p.room_no}`)
+  if (typeof p.demand_category === 'string' && p.demand_category) parts.push(p.demand_category)
+  if (typeof p.message === 'string' && p.message) parts.push(p.message)
+  if (typeof p.program_name === 'string' && p.program_name) parts.push(p.program_name)
+  if (parts.length > 0) return parts.join(' · ')
+  if (evt.task_id) return `任务 ${evt.task_id}`
+  return '状态已同步'
+}
 </script>
 
 <template>
   <AppShell
-    :ws-connected="wsConnected" :robot-online="Boolean(robot?.online)" :unacked-count="unackedCount"
-    :last-updated-at="activeSummary?.generated_at || lastUpdatedAt"
-    @open-alerts="alertDrawerOpen = true" @open-estop="estopModalOpen = true" @refresh="refreshBase"
+    :ws-connected="wsConnected"
+    :robot-online="robot?.online ?? false"
+    :unacked-count="unackedCount"
+    :last-updated-at="lastUpdatedAt"
+    @open-alerts="alertDrawerOpen = true"
+    @open-estop="estopModalOpen = true"
+    @refresh="refreshBase"
   >
-    <div v-if="toastMsg" role="status" class="mb-4 rounded-xl border px-4 py-3 text-sm"
-      :class="toastMsg.ok ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-red-200 bg-red-50 text-red-800'">
+    <div class="space-y-4 sm:space-y-5">
+      <section
+        aria-label="核心运行指标"
+        class="nanhu-hero-banner relative isolate overflow-hidden rounded-[18px] px-6 py-5 text-white shadow-sm sm:px-7 sm:py-6"
+      >
+        <img
+          :src="pagoda"
+          alt=""
+          class="pointer-events-none absolute bottom-0 right-2 -z-10 h-[92%] max-w-none select-none opacity-65 sm:right-6"
+        />
+        <div
+          class="pointer-events-none absolute inset-0 -z-10 bg-gradient-to-r from-nanhu-jade-deep/75 via-nanhu-jade-deep/30 to-nanhu-jade-deep/45"
+        />
+
+        <div class="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4 lg:gap-0 lg:divide-x lg:divide-white/15">
+          <RouterLink
+            to="/dispatch"
+            class="group flex flex-col justify-between gap-2 transition hover:opacity-95 lg:pr-6"
+          >
+            <div class="flex items-center justify-between text-[13px] text-white/80">
+              <span class="inline-flex items-center gap-1.5">
+                <Bot class="h-4 w-4 text-nanhu-gold-light" />
+                A3-Ultra 礼宾状态
+              </span>
+              <ArrowUpRight class="h-4 w-4 text-white/70 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+            </div>
+            <div class="flex items-center gap-2.5 text-[24px] font-semibold leading-tight tracking-tight sm:text-[26px]">
+              <span
+                class="h-2.5 w-2.5 rounded-full"
+                :class="
+                  robot?.estop || robot?.active_mode === 'FAULT'
+                    ? 'bg-red-400'
+                    : robot?.online
+                      ? 'bg-emerald-300'
+                      : 'bg-amber-300'
+                "
+              />
+              {{ robotStatus }}
+            </div>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/80">
+              <span class="inline-flex items-center gap-1 tabular-nums">
+                <component
+                  :is="robot?.charging ? BatteryCharging : Battery"
+                  class="h-3.5 w-3.5"
+                  :class="batteryPct != null && batteryPct < 20 ? 'text-red-300' : 'text-emerald-200'"
+                />
+                {{ batteryPct != null ? `${robot?.charging ? '充电中' : '电量'} ${batteryPct.toFixed(0)}%` : '电量未知' }}
+              </span>
+              <span class="inline-flex items-center gap-1">
+                <MapPin class="h-3.5 w-3.5 text-white/75" />
+                {{ robotLocation }}
+              </span>
+            </div>
+          </RouterLink>
+
+          <div class="flex flex-col justify-between gap-2 lg:px-6">
+            <div class="flex items-center gap-1.5 text-[13px] text-white/80">
+              <Clock class="h-4 w-4 text-white/75" />
+              对话首响时间
+            </div>
+            <div class="flex items-baseline gap-1.5 text-[26px] font-semibold leading-tight tabular-nums sm:text-[28px]">
+              <span>{{ firstResponseText }}</span>
+              <span v-if="firstResponseUnit" class="text-sm font-normal text-white/80">{{ firstResponseUnit }}</span>
+            </div>
+            <div class="text-xs text-white/80 tabular-nums">
+              累计接待 {{ kpis?.total_dialogue_turns ?? 0 }} 轮 · OTA 引导 {{ kpis?.ota_triggered_count ?? 0 }} 次
+            </div>
+          </div>
+
+          <div class="flex flex-col justify-between gap-2 lg:px-6">
+            <div class="flex items-center gap-1.5 text-[13px] text-white/80">
+              <Navigation class="h-4 w-4 text-white/75" />
+              带路与任务履约
+            </div>
+            <div class="flex items-baseline gap-1 text-[26px] font-semibold leading-tight tabular-nums sm:text-[28px]">
+              <span>{{ kpis ? kpis.task_completion_rate.toFixed(1) : '--' }}</span>
+              <span v-if="kpis" class="text-sm font-normal text-white/80">%</span>
+            </div>
+            <div class="text-xs text-white/80 tabular-nums">
+              带路成功率 {{ kpis ? `${kpis.nav_success_rate.toFixed(1)}%` : '--' }} · 到位
+              {{ kpis?.nav_arrived_count ?? 0 }}/{{ kpis?.nav_total_terminal ?? 0 }}
+            </div>
+          </div>
+
+          <RouterLink
+            to="/lobby"
+            class="group flex flex-col justify-between gap-2 transition hover:opacity-95 lg:pl-6"
+          >
+            <div class="flex items-center justify-between text-[13px] text-white/80">
+              <span class="inline-flex items-center gap-1.5">
+                <BedDouble class="h-4 w-4 text-nanhu-gold-light" />
+                今日客房入住率
+              </span>
+              <ArrowUpRight class="h-4 w-4 text-white/70 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+            </div>
+            <div class="flex items-baseline gap-1 text-[26px] font-semibold leading-tight tabular-nums sm:text-[28px]">
+              <span>{{ occupancy ? occupancy.occupancy_rate.toFixed(1) : '--' }}</span>
+              <span v-if="occupancy" class="text-sm font-normal text-white/80">%</span>
+            </div>
+            <div class="text-xs text-white/80 tabular-nums">
+              {{ occupancy ? `在住 ${occupancy.occupied}/${occupancy.total} 间` : '等待 PMS 同步' }} · 待补货
+              {{ replenishmentAlerts.length }} 项
+            </div>
+          </RouterLink>
+        </div>
+      </section>
+
+      <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <TopDemandsChart class="lg:col-span-6" :items="activeSummary?.top_demands ?? []" />
+        <DialogueOtaChart class="lg:col-span-6" :stats="activeSummary?.dialogue_stats" />
+      </div>
+
+      <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <section class="nanhu-card p-5 lg:col-span-8">
+          <div class="mb-3 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <Activity class="h-4 w-4 text-nanhu-jade" />
+              <h2 class="text-base font-semibold text-nanhu-ink">最近联调与服务动态</h2>
+            </div>
+            <RouterLink
+              to="/dispatch"
+              class="inline-flex items-center gap-1 text-xs font-medium text-nanhu-jade hover:underline"
+            >
+              前往带路调度台
+              <ArrowUpRight class="h-3.5 w-3.5" />
+            </RouterLink>
+          </div>
+
+          <div v-if="mergedEvents.length === 0" class="rounded-xl border border-dashed border-nanhu-border py-10 text-center text-xs text-nanhu-ink-muted">
+            暂无实时服务动态，A3-Ultra 调度或对话交互后将自动刷新
+          </div>
+
+          <ul v-else class="divide-y divide-nanhu-border">
+            <li
+              v-for="evt in mergedEvents.slice(0, 6)"
+              :key="evt.event_id"
+              class="flex flex-wrap items-center justify-between gap-2 py-2.5 text-[13px]"
+            >
+              <div class="flex min-w-0 items-center gap-2.5">
+                <span class="shrink-0 font-mono text-xs text-nanhu-ink-muted tabular-nums">
+                  {{ formatTime(evt.timestamp) }}
+                </span>
+                <span class="shrink-0 rounded-md bg-nanhu-mist px-2 py-0.5 text-[11px] font-medium text-nanhu-jade">
+                  {{ formatSourceModule(evt.source_module) }}
+                </span>
+                <span class="shrink-0 font-medium text-nanhu-ink">
+                  {{ formatEventType(evt.event_type) }}
+                </span>
+                <span class="truncate text-xs text-nanhu-ink-muted">
+                  {{ summarizeEvent(evt) }}
+                </span>
+              </div>
+              <span
+                v-if="evt.status"
+                class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                :class="eventStatusClass(evt.status)"
+              >
+                {{ formatEventStatus(evt.status) }}
+              </span>
+            </li>
+          </ul>
+        </section>
+
+        <section class="nanhu-card flex flex-col justify-between p-5 lg:col-span-4">
+          <div class="space-y-4">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <BedDouble class="h-4 w-4 text-nanhu-jade" />
+                <h2 class="text-base font-semibold text-nanhu-ink">PMS 业务与补货摘要</h2>
+              </div>
+              <span
+                class="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                :class="
+                  pmsSummary?.bridge.online
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
+                "
+              >
+                {{ pmsSummary?.bridge.online ? '直连在线' : '离线' }}
+              </span>
+            </div>
+
+            <div class="rounded-xl border border-nanhu-border bg-nanhu-paper/70 p-3.5">
+              <div class="flex items-baseline justify-between text-xs text-nanhu-ink-muted">
+                <span>今日实时房态（{{ occupancy?.date ?? '--' }}）</span>
+                <span class="font-semibold text-nanhu-ink tabular-nums">
+                  {{ occupancy ? `${occupancy.occupied} / ${occupancy.total} 间` : '--' }}
+                </span>
+              </div>
+              <div class="mt-2 h-2 w-full overflow-hidden rounded-full bg-nanhu-celadon/60">
+                <div
+                  class="h-full rounded-full bg-nanhu-jade transition-all duration-500"
+                  :style="{ width: `${Math.min(100, Math.max(0, occupancy?.occupancy_rate ?? 0))}%` }"
+                />
+              </div>
+              <div class="mt-2.5 flex items-center justify-between text-xs text-nanhu-ink-muted tabular-nums">
+                <span>续住 {{ occupancy?.stayovers ?? 0 }} 间</span>
+                <span>今日退房 {{ occupancy?.checked_out ?? 0 }} 间</span>
+                <span>VIP 迎宾 {{ pmsSummary?.vip_welcome_count ?? 0 }} 组</span>
+              </div>
+            </div>
+
+            <div class="space-y-2">
+              <div class="flex items-center justify-between text-xs font-medium text-nanhu-ink">
+                <span class="inline-flex items-center gap-1.5">
+                  <PackageCheck class="h-3.5 w-3.5 text-nanhu-jade" />
+                  耗材预测预警
+                </span>
+                <span class="text-nanhu-ink-muted tabular-nums">共 {{ replenishmentAlerts.length }} 项</span>
+              </div>
+
+              <div
+                v-if="replenishmentAlerts.length === 0"
+                class="flex items-center gap-2 rounded-xl border border-nanhu-border bg-emerald-50/40 px-3 py-2.5 text-xs text-emerald-800"
+              >
+                <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-600" />
+                未来 3 日客房耗材储备充足，暂无补货预警
+              </div>
+
+              <ul v-else class="space-y-1.5">
+                <li
+                  v-for="item in replenishmentAlerts.slice(0, 3)"
+                  :key="item.item"
+                  class="flex items-center justify-between rounded-lg border border-nanhu-border px-3 py-2 text-xs"
+                >
+                  <span class="inline-flex items-center gap-1.5 font-medium text-nanhu-ink">
+                    <AlertTriangle
+                      class="h-3.5 w-3.5 shrink-0"
+                      :class="item.level === 'urgent' ? 'text-nanhu-cinnabar' : 'text-amber-600'"
+                    />
+                    {{ item.item_label }}
+                  </span>
+                  <span class="text-nanhu-ink-muted tabular-nums">
+                    余 {{ item.stock }}{{ item.unit }} · 建议补 {{ item.suggested }}
+                  </span>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <RouterLink
+            to="/lobby"
+            class="mt-4 inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-nanhu-jade px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-nanhu-jade-mid"
+          >
+            进入房态与前台业务工作台
+            <ArrowUpRight class="h-4 w-4" />
+          </RouterLink>
+        </section>
+      </div>
+    </div>
+
+    <div
+      v-if="toastMsg"
+      class="fixed bottom-16 right-4 z-50 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-lg lg:bottom-5"
+      :class="
+        toastMsg.ok
+          ? 'border-nanhu-jade/30 bg-white text-nanhu-jade'
+          : 'border-nanhu-cinnabar/30 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
+      "
+    >
       {{ toastMsg.text }}
     </div>
-    <div v-if="unackedCount" role="alert" class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-nanhu-cinnabar-wash px-4 py-2.5 text-sm font-medium text-red-800">
-      <span class="inline-flex items-center gap-2"><ShieldAlert class="h-5 w-5" />{{ unackedCount }} 条告警待处理</span>
-      <button class="rounded-lg bg-nanhu-cinnabar px-3 py-2 text-white hover:bg-red-700" @click="alertDrawerOpen = true">查看并接手</button>
-    </div>
 
-    <div class="grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-12 xl:gap-5">
-      <RouterLink to="/security" class="relative isolate flex min-h-[122px] flex-col justify-between gap-3 overflow-hidden rounded-2xl bg-nanhu-jade px-5 py-4 text-white sm:p-6 lg:col-span-4">
-        <img :src="pagoda" alt="" class="pointer-events-none absolute bottom-0 right-0 -z-10 h-[84%] max-w-none opacity-90" />
-        <div class="absolute inset-0 -z-10 bg-gradient-to-r from-nanhu-jade via-nanhu-jade/60 to-transparent" />
-        <div class="flex items-center justify-between text-sm text-nanhu-gold-light">
-          <span class="inline-flex items-center gap-2"><Bot class="h-5 w-5" />A3-Ultra 礼宾机器人</span>
-          <ArrowUpRight class="h-[18px] w-[18px]" />
-        </div>
-        <div class="flex items-center gap-2.5 text-[23px] font-semibold leading-tight sm:text-[26px]">
-          <span class="h-2.5 w-2.5 rounded-full" :class="robot?.estop || robot?.active_mode === 'FAULT' ? 'bg-red-400' : robot?.online ? 'bg-emerald-300' : 'bg-amber-300'" />
-          {{ robotStatus }}
-        </div>
-        <div class="flex flex-wrap items-center gap-x-5 gap-y-1 text-[13px] text-white/95">
-          <span class="inline-flex items-center gap-1.5">
-            <component :is="robot?.charging ? BatteryCharging : Battery" class="h-5 w-5" :class="batteryPct != null && batteryPct < 20 ? 'text-red-300' : ''" />
-            {{ batteryPct != null ? `${robot?.charging ? '充电中' : '电量'} ${batteryPct.toFixed(0)}%` : '电量未知' }}
-          </span>
-          <span class="inline-flex items-center gap-1"><MapPin class="h-4 w-4" />{{ robot?.online && robot.localization_ok && robot.pose?.floor || '位置未知' }}</span>
-        </div>
-      </RouterLink>
-
-      <section aria-label="累计服务指标" class="nanhu-card grid grid-cols-3 items-center divide-x divide-nanhu-border py-5 lg:col-span-8">
-        <article v-for="metric in metrics" :key="metric.label" class="min-w-0 px-1 text-center sm:px-5 sm:text-left xl:px-8">
-          <h2 class="flex items-center justify-center gap-2 whitespace-nowrap text-xs font-medium text-nanhu-ink-muted sm:justify-start sm:text-sm">
-            <component :is="metric.icon" class="hidden h-[18px] w-[18px] text-nanhu-jade-soft sm:block" />
-            {{ metric.label }}
-          </h2>
-          <p class="my-2 whitespace-nowrap text-[clamp(1rem,5vw,1.5rem)] font-semibold leading-tight tabular-nums sm:text-[30px] xl:text-[34px]">
-            {{ metric.value ?? '—' }}<span v-if="metric.value != null" class="ml-0.5 text-[11px] font-medium text-nanhu-ink-muted sm:ml-1 sm:text-lg">{{ metric.unit }}</span>
-          </p>
-          <p class="text-[11px] text-nanhu-ink-muted sm:text-[13px]">{{ metric.note }}</p>
-        </article>
-      </section>
-
-      <TopDemandsChart class="lg:col-span-6" :items="activeSummary?.top_demands ?? []" />
-      <DialogueOtaChart class="lg:col-span-6" :stats="activeSummary?.dialogue_stats" />
-
-      <section class="nanhu-card px-4 py-5 sm:px-6 lg:col-span-8">
-        <div class="mb-2.5 flex items-center justify-between">
-          <h2 class="panel-heading">最近服务动态</h2>
-          <RouterLink to="/lobby#activity" class="panel-link">更多动态<ChevronRight class="h-4 w-4" /></RouterLink>
-        </div>
-        <p v-if="!mergedEvents.length" class="py-10 text-center text-sm text-nanhu-ink-muted">暂无服务记录</p>
-        <ul v-else class="divide-y divide-nanhu-border/75">
-          <li v-for="event in mergedEvents.slice(0,4)" :key="event.event_id" class="grid grid-cols-[1fr_auto_auto] items-center gap-3 py-2.5 text-[13px] sm:grid-cols-[1.1fr_1fr_6rem_5rem] sm:text-sm">
-            <span class="font-medium">{{ formatEventType(event.event_type) }}</span>
-            <span class="hidden text-nanhu-ink-muted sm:block">{{ formatSourceModule(event.source_module) }}</span>
-            <span class="justify-self-start rounded-md px-2 py-0.5 text-xs font-medium" :class="eventStatusClass(event.status || '')">
-              {{ formatEventStatus(event.status) || '已记录' }}
-            </span>
-            <time :datetime="event.timestamp" class="text-right text-xs tabular-nums text-nanhu-ink-muted sm:text-[13px]">{{ event.timestamp.slice(11, 19) }}</time>
-          </li>
-        </ul>
-      </section>
-
-      <section class="nanhu-card flex flex-col px-4 py-5 sm:px-6 lg:col-span-4">
-        <div class="flex items-center justify-between gap-2">
-          <h2 class="panel-heading">今日房态</h2>
-          <RouterLink to="/lobby" class="panel-link">房态详情<ChevronRight class="h-4 w-4" /></RouterLink>
-        </div>
-        <div class="my-5 flex items-baseline justify-between gap-2">
-          <span class="text-sm text-nanhu-ink-muted">入住率</span>
-          <strong class="text-[28px] font-semibold leading-none tabular-nums">{{ occupancy ? `${occupancy.occupancy_rate}%` : '—' }}</strong>
-        </div>
-        <div v-if="occupancy" class="h-2 overflow-hidden rounded-full bg-nanhu-mist">
-          <div class="h-full rounded-full bg-nanhu-jade-soft" :style="{ width: `${Math.min(100,Math.max(0,occupancy.occupancy_rate))}%` }" />
-        </div>
-        <p class="mt-3 text-[13px] text-nanhu-ink-muted">
-          {{ occupancy ? `已入住 ${occupancy.occupied} 间，共 ${occupancy.total} 间` : '尚未获取房态数据' }}
-          <span v-if="pms && !pms.bridge.online" class="text-amber-800"> · 房态系统离线</span>
-        </p>
-        <div class="mt-auto flex flex-wrap justify-between gap-2 pt-5 text-[13px] text-nanhu-ink-muted">
-          <span>VIP 迎宾 <strong class="ml-1 text-base text-nanhu-ink">{{ pms?.vip_welcome_count ?? '—' }}</strong> 单</span>
-          <span>耗材预警 <strong class="ml-1 text-base" :class="pms?.replenishment_alerts.length ? 'text-red-700' : 'text-nanhu-ink'">{{ pms?.replenishment_date ? pms.replenishment_alerts.length : '—' }}</strong> 项</span>
-        </div>
-      </section>
-    </div>
-
-    <AlertBellDrawer :open="alertDrawerOpen" :alerts="alerts" :acking-id="ackingId" @close="alertDrawerOpen = false" @acknowledge="handleAcknowledge" />
-    <EstopModal :open="estopModalOpen" :loading="estopLoading" @close="estopModalOpen = false" @confirm="handleEstopConfirm" />
+    <AlertBellDrawer
+      :open="alertDrawerOpen"
+      :alerts="alerts"
+      :acking-id="ackingId"
+      @close="alertDrawerOpen = false"
+      @acknowledge="handleAcknowledge"
+    />
+    <EstopModal
+      :open="estopModalOpen"
+      :loading="estopLoading"
+      @close="estopModalOpen = false"
+      @confirm="handleEstopConfirm"
+    />
   </AppShell>
 </template>

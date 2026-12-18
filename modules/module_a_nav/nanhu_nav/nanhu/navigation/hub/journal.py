@@ -71,8 +71,15 @@ class Journal:
 
     def sync(self, data):
         stored = self.policy()
-        if stored and timestamp(data["updated_at"]) <= timestamp(stored["updated_at"]):
-            return "STALE_WHITELIST"
+        if stored:
+            incoming, current = timestamp(data["updated_at"]), timestamp(stored["updated_at"])
+            if incoming < current:
+                return "STALE_WHITELIST"
+            if incoming == current:
+                # A lost receipt can cause the same policy to arrive with a new cmd_id.
+                if all(data[key] == stored[key] for key in ("guest_floors", "staff_floors")):
+                    return None
+                return "WHITELIST_CONFLICT"
         document = {key: data[key] for key in ("guest_floors", "staff_floors", "updated_at")}
         self.db.execute("INSERT OR REPLACE INTO policy VALUES (1,?)", (encode(document),))
         return None

@@ -5,8 +5,8 @@ Runs real unmodified Module B (HTTP server only, no receiver), real Hub+C (FastA
 SQLite), real Module D M2 HTTP server (HubBridge + OtaScreenServer), and real Module A
 (nanhu.navigation.hub Controller + Simulation + WSS client) through all 6 competition
 acceptance tracks:
-  Track 1: Base 1 (4-language dialogue <= 2s) + P3 (OTA prompt & /screen SHOW_OTA_QR)
-  Track 2: Base 2 (11 POIs + goto_poi + return origin) + BMS low-battery gate
+  Track 1: Base 1 (4 synthetic dialogue metrics) + P3 (OTA prompt & /screen SHOW_OTA_QR)
+  Track 2: Base 2 (11-POI catalog + simulated kiosk round trip) + BMS low-battery gate
   Track 3: Challenge 1 (B -> Hub claim/ack VIP welcome, desensitized) + P1 (replenishment)
   Track 4: Challenge 2 (Self check-in FSM retry escalation + DONE -> OTA)
   Track 5: Challenge 3 (Floor whitelist sync + A local WHITELIST_BLOCKED enforcement)
@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import socket
 import sys
 import tempfile
@@ -41,7 +40,8 @@ for path_item in (REPO_ROOT, MODULE_B_SRC, SDK_DIR, NANHU_NAV_ROOT):
 
 from hotel_b.app import create_app as create_b_app  # noqa: E402
 from hotel_b.tasks import now as b_now  # noqa: E402
-from hub.config import CONTRACTS_DIR, HubConfig, now_iso_ms  # noqa: E402
+from hub.config import CONTRACTS_DIR, HubConfig  # noqa: E402
+from hub.mutex_lock import TaskPriority  # noqa: E402
 from hub_bridge import HubBridge  # noqa: E402
 from metrics_logger import MetricsLogger  # noqa: E402
 from modules.module_c_dashboard.backend.main import create_app as create_hub_app  # noqa: E402
@@ -85,6 +85,48 @@ def _bound_demo_doc() -> dict:
     return nanhu_model.validate(doc)
 
 
+class RehearsalController(Controller):
+    """Observe commands and their actual A acknowledgements without changing execution."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.commands = []
+
+    def receive(self, frame):
+        ack = super().receive(frame)
+        if frame["type"].startswith("cmd."):
+            self.commands.append((frame["type"], frame["payload"], ack["payload"] if ack else {}))
+        return ack
+
+
+def _assert_receipts(commands, events, expected, *, aborted=None):
+    """Match each required command to a positive ACK and its own persisted terminal."""
+    actual = []
+    seen = set()
+    for kind, payload, ack in commands:
+        cid = payload["cmd_id"]
+        assert cid not in seen and ack.get("cmd_id") == cid, (kind, cid, "missing or duplicate ACK")
+        seen.add(cid)
+        assert ack.get("accepted") is True, (kind, cid, ack.get("reject_reason"))
+        actual.append((kind, payload.get("state", payload.get("item_index"))))
+        reports = [e["payload"] for e in reversed(events) if e["payload"].get("cmd_id") == cid]
+        if kind in {"cmd.check_clearance_2m", "cmd.play_dance"}:
+            scan, = [p for p in reports if p["phase"] == "CLEARANCE_RESULT"]
+            assert scan["program_id"] == payload["program_id"]
+            if kind == "cmd.play_dance":
+                assert scan["clearance_ok"] is True and scan["min_obstacle_m"] >= 2.0
+        if "item_index" not in payload and kind != "cmd.checkin_gesture":
+            continue
+        progress = [p for p in reports if p["phase"] == "ACTION_PROGRESS"]
+        terminal = "ABORTED" if cid == aborted else "COMPLETED"
+        assert [p["action_status"] for p in progress] == ["STARTED", terminal], (kind, cid, progress)
+        assert all(p["program_id"] == payload.get("program_id", payload.get("session_id"))
+                   and p["item_index"] == payload.get("item_index", 0) for p in progress)
+        if cid == aborted:
+            assert progress[-1]["error"] == "ESTOP"
+    assert actual == expected, (actual, expected)
+
+
 async def run_rehearsal() -> list[dict]:
     results: list[dict] = []
 
@@ -104,10 +146,12 @@ async def run_rehearsal() -> list[dict]:
         ws_base = f"ws://127.0.0.1:{hub_port}"
 
         # 3. Start Module D M2 HTTP server + HubBridge
+        ingest_token = uuid4().hex
         d_bridge = HubBridge(
             dialogue_push_url=f"{hub_url}/api/hub/events/dialogue",
             ota_webhook_url=f"{hub_url}/api/hub/events/ota-screen",
             nav_request_url=f"{hub_url}/api/hub/events/nav-request",
+            ingest_token=ingest_token,
             timeout_sec=5.0,
         )
         ota_mgr = OtaReviewManager(
@@ -135,6 +179,7 @@ async def run_rehearsal() -> list[dict]:
                 "PMS_POLL_INTERVAL_SEC": "0.25",
                 "PMS_SUMMARY_SYNC_SEC": "0.25",
                 "DIALOGUE_BASE_URL": d_url,
+                "HUB_INGEST_TOKEN": ingest_token,
                 "MOCK_ROBOT_ENABLED": "false",
             },
         )
@@ -146,7 +191,7 @@ async def run_rehearsal() -> list[dict]:
         clearance_m = [1.5]
         sim_clock = [100.0]
         backend = Simulation(_bound_demo_doc(), clock=lambda: sim_clock[0], measure=lambda: clearance_m[0])
-        ctrl = Controller(
+        ctrl = RehearsalController(
             hub_cfg.robot_device_id,
             tmp_dir / "a_sim.sqlite",
             backend,
@@ -162,15 +207,19 @@ async def run_rehearsal() -> list[dict]:
                 await asyncio.sleep(0.02)
 
         try:
-            while not b_server.started or not hub_server.started:
-                await asyncio.sleep(0.03)
+            await _wait_until(lambda: b_server.started and hub_server.started)
+            state = hub_app.state
+
+            def receipts():
+                return state.db.list_events(event_type="program_execution_event", source_module="module_a")
 
             ctrl_session_task = asyncio.create_task(
                 session(ctrl, ws_base, hub_cfg.robot_device_token)
             )
             ctrl_tick_task = asyncio.create_task(_a_tick())
             await _wait_until(
-                lambda: hub_app.state.robot_gateway.is_online and ctrl.server_time is not None,
+                lambda: state.robot_gateway.is_online and ctrl.server_time is not None
+                and state.whitelist_sync.get_whitelist()["synced_to_robot"],
                 timeout=8.0,
             )
 
@@ -214,18 +263,22 @@ async def run_rehearsal() -> list[dict]:
                     json={"event": "nav_arrived", "lang": "en", "session_id": "reh_dlg_en"},
                 )
                 assert sc_r.status_code == 200
-                d_bridge.flush(timeout=3.0)
+                assert await asyncio.to_thread(d_bridge.flush, timeout=3.0)
                 await _wait_until(
-                    lambda: len(hub_app.state.db.list_events(event_type="dialogue_turn_metrics")) >= 4
+                    lambda: len(state.db.list_events(event_type="dialogue_turn_metrics")) >= 4
+                    and state.screen_state["action"] == "SHOW_OTA_QR" and state.screen_state["lang"] == "en"
                 )
                 scr_cur = (await hub_client.get("/api/screen/state")).json()
                 assert scr_cur["action"] == "SHOW_OTA_QR" and scr_cur["lang"] == "en"
+                assert not any(kind == "cmd.goto_poi" for kind, _, _ in ctrl.commands)
+                assert d_bridge.failed_count == 0
                 results.append(
                     {"track": "Track 1 (Base 1 + P3)", "status": "PASS", "ms": round((time.monotonic() - t0) * 1000)}
                 )
 
                 # ── TRACK 3: Challenge 1 (B->Hub claim/ack) + P1 (Replenish) ─
                 t0 = time.monotonic()
+                mark = len(ctrl.commands)
                 assert (await b_client.post("/api/staff/login", json={"password": staff_pw})).status_code == 200
                 today = b_now().date()
                 order_r = await b_client.post(
@@ -266,13 +319,33 @@ async def run_rehearsal() -> list[dict]:
 
                 await _wait_until(
                     lambda: any(
-                        e["payload"].get("pms_status") == "acknowledged"
+                        e["payload"].get("pms_status") in {"completed", "failed", "cancelled"}
                         for e in hub_app.state.db.list_events(event_type="pms_task_event")
                     ),
-                    timeout=8.0,
+                    timeout=25.0,
                 )
                 pms_evts = hub_app.state.db.list_events(event_type="pms_task_event")
-                assert not any("13900008888" in json.dumps(e, ensure_ascii=False) for e in pms_evts)
+                assert [e["payload"]["pms_status"] for e in reversed(pms_evts)] == ["acknowledged", "completed"], pms_evts
+                pms_task = pms_evts[0]["task_id"]
+                assert pms_task and all(e["task_id"] == pms_task for e in pms_evts)
+                reception = ctrl.commands[mark:]
+                _assert_receipts(reception, receipts(), [("cmd.play_tts", 0), ("cmd.goto_poi", None)])
+                assert reception[0][1]["program_id"] == pms_task and "贵宾" in reception[0][1]["text"]
+                assert reception[1][1]["task_id"] == pms_task and reception[1][1]["poi_id"] == "front_desk"
+                exposed = json.dumps([pms_evts, reception], ensure_ascii=False)
+                assert all(secret not in exposed for secret in ("13900008888", "330402199202020022", "陈先生"))
+                def navigation(task_id):
+                    return [(e["payload"]["nav_status"], e["payload"]["poi_id"])
+                            for e in reversed(state.db.list_events(event_type="nav_task_event", source_module="module_a"))
+                            if e["task_id"] == task_id]
+
+                def round_trip(poi_id):
+                    return [("STARTED", poi_id), ("ARRIVED", poi_id),
+                            ("RETURNING_ORIGIN", "welcome_origin"), ("ARRIVED", "welcome_origin")]
+
+                assert navigation(pms_task) == round_trip("front_desk")
+                assert state.mutex_lock.is_idle
+                print("PMS: ACK, masked greeting COMPLETED, front desk and origin ARRIVED, one completed reception")
                 sum_pms = None
                 for _ in range(40):
                     candidate = (await hub_client.get("/api/dashboard/summary", headers=mgr_headers)).json()[
@@ -308,21 +381,24 @@ async def run_rehearsal() -> list[dict]:
                     "charging_station",
                 } == poi_ids
 
-                nav_ack = await hub_app.state.robot_gateway.goto_poi(
-                    "self_checkin",
-                    task_id="nav_reh_01",
-                    auto_return_origin=True,
-                    spoken_intro=None,
-                )
-                assert nav_ack["accepted"] is True
-                await _wait_until(
-                    lambda: any(
-                        e["payload"].get("nav_status") == "RETURNING_ORIGIN"
-                        for e in hub_app.state.db.list_events(event_type="nav_task_event")
+                await _wait_until(lambda: state.robot_gateway.state.active_mode == "IDLE"
+                                  and ctrl.nav is None and backend.ready() is None)
+                mark = len(ctrl.commands)
+                for _ in range(2):
+                    metrics.record(
+                        session_id="reh_guide", event_id="reh_guide_turn", route="rag_llm",
+                        user_text="请带我去自助入住机", normalized_text="请带我去自助入住机",
+                        assistant_text="请随我来。", elapsed_ms=2400.0,
                     )
-                    and ctrl.nav is None,
-                    timeout=10.0,
-                )
+                assert await asyncio.to_thread(d_bridge.flush, timeout=6.0)
+                assert d_bridge.failed_count == 0 and d_bridge.dropped_count == 0
+                _assert_receipts(ctrl.commands[mark:], receipts(), [("cmd.goto_poi", None)])
+                guide = ctrl.commands[mark][1]
+                assert guide["poi_id"] == "self_checkin" and guide["auto_return_origin"] is True
+                await _wait_until(lambda: state.mutex_lock.is_idle and ctrl.nav is None and backend.ready() is None
+                                  and ("ARRIVED", "welcome_origin") in navigation(guide["task_id"]), timeout=20.0)
+                assert navigation(guide["task_id"]) == round_trip("self_checkin")
+                print("Dialogue: authenticated duplicate requests, one kiosk round trip, missing first audio excluded")
                 # BMS low-battery lock check then restore
                 hub_app.state.mutex_lock.set_battery_state(15.0, False)
                 assert hub_app.state.mutex_lock.low_battery_blocked is True
@@ -335,6 +411,7 @@ async def run_rehearsal() -> list[dict]:
 
                 # ── TRACK 4: Challenge 2 (Checkin FSM retry escalation + DONE OTA) ─
                 t0 = time.monotonic()
+                mark = len(ctrl.commands)
                 s_fail_r = await hub_client.post(
                     "/api/checkin/sessions",
                     headers=mgr_headers,
@@ -344,7 +421,6 @@ async def run_rehearsal() -> list[dict]:
                 s_fail = s_fail_r.json()["session"]
                 assert s_fail["current_state"] == "ARRIVED"
                 for nxt in ("WAIT_ID", "ERR_RETRY", "WAIT_ID", "ERR_RETRY"):
-                    await _wait_until(lambda: ctrl.action is None, timeout=6.0)
                     res = await hub_client.post(
                         "/api/checkin/sessions/reh_chk_fail/transition",
                         headers=mgr_headers,
@@ -366,8 +442,12 @@ async def run_rehearsal() -> list[dict]:
                         json={"note": "前台已接手"},
                     )
                 ).status_code == 200
-                await _wait_until(lambda: ctrl.action is None, timeout=6.0)
+                _assert_receipts(ctrl.commands[mark:], receipts(), [
+                    ("cmd.checkin_gesture", step) for step in
+                    ("ARRIVED", "WAIT_ID", "ERR_RETRY", "WAIT_ID", "ERR_RETRY", "ERR_ESCALATE_HUMAN")
+                ])
 
+                mark = len(ctrl.commands)
                 s_ok_r = await hub_client.post(
                     "/api/checkin/sessions",
                     headers=mgr_headers,
@@ -377,7 +457,6 @@ async def run_rehearsal() -> list[dict]:
                 s_ok = s_ok_r.json()["session"]
                 assert s_ok["current_state"] == "ARRIVED"
                 for nxt in ("WAIT_ID", "WAIT_FACE", "ISSUE_CARD", "DONE"):
-                    await _wait_until(lambda: ctrl.action is None, timeout=6.0)
                     tr = await hub_client.post(
                         "/api/checkin/sessions/reh_chk_ok/transition",
                         headers=mgr_headers,
@@ -387,7 +466,11 @@ async def run_rehearsal() -> list[dict]:
                 assert tr.json()["session"]["ota_triggered"] is True
                 scr_ko = (await hub_client.get("/api/screen/state")).json()
                 assert scr_ko["action"] == "SHOW_OTA_QR" and scr_ko["lang"] == "ko"
-                await _wait_until(lambda: ctrl.action is None, timeout=6.0)
+                _assert_receipts(ctrl.commands[mark:], receipts(), [
+                    ("cmd.checkin_gesture", step) for step in ("ARRIVED", "WAIT_ID", "WAIT_FACE", "ISSUE_CARD", "DONE")
+                ])
+                assert state.mutex_lock.is_idle and backend.ready() is None
+                print("Check-in: 11/11 gestures accepted and completed, escalation and OTA confirmed")
                 results.append(
                     {"track": "Track 4 (Challenge 2)", "status": "PASS", "ms": round((time.monotonic() - t0) * 1000)}
                 )
@@ -400,6 +483,9 @@ async def run_rehearsal() -> list[dict]:
                     json={"guest_floors": [1, 2, 12], "staff_floors": [1, 2, 12, 18], "auto_sync": True},
                 )
                 assert wl_r.status_code == 200 and wl_r.json()["synced"] is True
+                policy = wl_r.json()["whitelist"]
+                assert policy["last_sync_cmd_id"] == wl_r.json()["cmd_id"]
+                assert ctrl.journal.policy() == {key: policy[key] for key in ("guest_floors", "staff_floors", "updated_at")}
                 # Unauthorized floor blocked locally on Module A
                 assert ctrl.elevator("elv_reh_block", "guest", 18, "CALLING_ELEVATOR") is False
                 # Authorized floor allowed and finishes
@@ -407,10 +493,8 @@ async def run_rehearsal() -> list[dict]:
                 assert ctrl.elevator("elv_reh_ok", "guest", 12, "ARRIVED_FLOOR") is True
                 assert ctrl.elevator("elv_reh_ok", "guest", 12, "EXITING_RETURNING") is True
                 await _wait_until(
-                    lambda: any(
-                        e["payload"].get("phase") == "WHITELIST_BLOCKED"
-                        for e in hub_app.state.db.list_events(event_type="elevator_task_event")
-                    )
+                    lambda: {("elv_reh_block", "WHITELIST_BLOCKED"), ("elv_reh_ok", "EXITING_RETURNING")}
+                    <= {(e["task_id"], e["payload"]["phase"]) for e in state.db.list_events(event_type="elevator_task_event")}
                 )
                 results.append(
                     {"track": "Track 5 (Challenge 3)", "status": "PASS", "ms": round((time.monotonic() - t0) * 1000)}
@@ -462,6 +546,8 @@ async def run_rehearsal() -> list[dict]:
                 assert create_prog_r.status_code == 200, create_prog_r.text
 
                 # Pass 1: obstacle at 1.5m blocks dance
+                mark = len(ctrl.commands)
+                intro = [("cmd.play_tts", 0), ("cmd.check_clearance_2m", None)]
                 clearance_m[0] = 1.5
                 r_blk = await hub_client.post(
                     "/api/programs/prog_reh_01/start",
@@ -473,9 +559,12 @@ async def run_rehearsal() -> list[dict]:
                     r_blk.json()["run"]["run_id"], timeout=12.0
                 )
                 assert run_blk is not None and run_blk["status"] == "CLEARANCE_BLOCKED"
-                await _wait_until(lambda: ctrl.action is None, timeout=6.0)
+                assert run_blk["min_obstacle_m"] == 1.5 and run_blk["clearance_ok"] is False
+                _assert_receipts(ctrl.commands[mark:], receipts(), intro)
+                assert state.mutex_lock.is_idle and not d_server.control_state.proactive_muted
 
                 # Pass 2: obstacle cleared to 2.5m -> completes & restores mutex/mute
+                mark = len(ctrl.commands)
                 clearance_m[0] = 2.5
                 r_ok = await hub_client.post(
                     "/api/programs/prog_reh_01/start",
@@ -483,25 +572,65 @@ async def run_rehearsal() -> list[dict]:
                     json={"trigger_source": "manual", "time_scale": 0.4},
                 )
                 assert r_ok.status_code == 200
+                assert d_server.control_state.proactive_muted and not state.mutex_lock.can_claim_pms_task()
                 run_ok = await hub_app.state.program_runner.wait_for_run(
                     r_ok.json()["run"]["run_id"], timeout=20.0
                 )
-                assert run_ok is not None and run_ok["status"] == "COMPLETED"
+                assert run_ok is not None and run_ok["status"] == "COMPLETED", run_ok
+                assert run_ok["clearance_ok"] is True and run_ok["min_obstacle_m"] == 2.5
+                _assert_receipts(ctrl.commands[mark:], receipts(), intro + [
+                    ("cmd.play_dance", 1), ("cmd.play_tts", 2), ("cmd.play_action", 2),
+                ])
+                assert ctrl.commands[-1][1]["action_id"] == "photo_pose"
+                countdown = [e["payload"]["countdown_sec"] for e in reversed(state.db.list_events(event_type="ui_screen_action"))
+                             if e["payload"]["action"] == "SHOW_COUNTDOWN"]
+                assert countdown == [3, 2, 1] and state.screen_state["action"] == "IDLE"
                 mute_resp = await d_client.get("/api/control/proactive-mute")
                 assert mute_resp.status_code == 200 and mute_resp.json()["proactive_muted"] is False
-                await _wait_until(lambda: ctrl.action is None, timeout=15.0)
+                assert state.mutex_lock.is_idle and backend.ready() is None
+                print("Program: 1.5m blocked before dance, 2.5m passed, 4/4 actions completed, countdown 3-2-1")
 
                 # Dashboard KPI verification + E-STOP endpoint
                 summary = (await hub_client.get("/api/dashboard/summary", headers=mgr_headers)).json()
-                assert summary["kpis"]["total_dialogue_turns"] >= 4
+                assert summary["kpis"]["total_dialogue_turns"] == 5
+                assert summary["kpis"]["avg_response_ms"] == 350.0
+                assert summary["kpis"]["nav_total_terminal"] == summary["kpis"]["nav_arrived_count"] == 2
+                assert summary["pms_summary"]["vip_welcome_count"] == 1
                 assert summary["kpis"]["nav_success_rate"] == 100.0
+                mark = len(ctrl.commands)
+                start_stop = await hub_client.post(
+                    "/api/programs/prog_reh_01/start", headers=mgr_headers,
+                    json={"trigger_source": "manual", "time_scale": 0.4},
+                )
+                assert start_stop.status_code == 200
+                await _wait_until(lambda: ctrl.action is not None and ctrl.action["item_index"] == 1)
+                interrupted = ctrl.action["cmd_id"]
                 estop_r = await hub_client.post(
                     "/api/robot/estop",
                     headers=mgr_headers,
                     json={"reason": "rehearsal_estop_check"},
                 )
                 assert estop_r.status_code == 200 and estop_r.json()["robot_notified"] is True
-                await _wait_until(lambda: ctrl.journal.stopped() is True)
+                assert estop_r.json()["program_stopped"] is True
+                stopped = await state.program_runner.wait_for_run(start_stop.json()["run"]["run_id"])
+                assert stopped["status"] == "STOPPED" and "estop_unconfirmed" not in (stopped["error"] or "")
+                await _wait_until(lambda: ctrl.journal.stopped() and state.robot_gateway.state.estop is True
+                                  and state.mutex_lock.current_lease() is not None
+                                  and state.mutex_lock.current_lease().priority == TaskPriority.ESTOP_FAULT
+                                  and any(e["payload"].get("cmd_id") == interrupted
+                                          and e["payload"].get("action_status") == "ABORTED" for e in receipts()))
+                commands = ctrl.commands[mark:]
+                stop_count = sum(kind == "cmd.estop" for kind, _, _ in commands)
+                assert stop_count == 1
+                await _wait_until(lambda: all(
+                    state.robot_gateway._cmd_records[payload["cmd_id"]].ack == ack
+                    for kind, payload, ack in commands if kind == "cmd.estop"
+                ))
+                _assert_receipts(commands, receipts(), intro + [
+                    ("cmd.play_dance", 1), ("cmd.estop", None),
+                ], aborted=interrupted)
+                assert backend.safe_pose and ctrl.action is None and not d_server.control_state.proactive_muted
+                print(f"E-STOP: {stop_count} accepted, dance ABORTED, P0 latched, D unmuted")
                 results.append(
                     {"track": "Track 6 (Challenge 4 + P2)", "status": "PASS", "ms": round((time.monotonic() - t0) * 1000)}
                 )
@@ -511,29 +640,24 @@ async def run_rehearsal() -> list[dict]:
                     task.cancel()
                     with suppress(asyncio.CancelledError):
                         await task
-            with suppress(Exception):
-                ctrl.__exit__(None, None, None)
-
-            with suppress(Exception):
-                ota_mgr.close()
-            with suppress(Exception):
-                d_bridge.stop()
-            with suppress(Exception):
-                d_server.stop()
-            b_server.should_exit = True
+            ctrl.__exit__(None, None, None)
+            # Keep B and the D hooks available until Hub's pollers and runner have joined.
             hub_server.should_exit = True
-            with suppress(Exception):
-                await asyncio.wait_for(
-                    asyncio.gather(b_task, hub_task, return_exceptions=True),
-                    timeout=6.0,
-                )
+            try:
+                await asyncio.wait_for(hub_task, timeout=10.0)
+            finally:
+                b_server.should_exit = True
+                await asyncio.to_thread(ota_mgr.close)
+                await asyncio.to_thread(d_bridge.stop)
+                await asyncio.to_thread(d_server.stop)
+                await asyncio.wait_for(b_task, timeout=6.0)
 
     return results
 
 
 def main() -> int:
     results = asyncio.run(run_rehearsal())
-    print("\n=== 嘉兴南湖雷迪森酒店赛题 · M7 全流程自动化彩排验收报告 ===")
+    print("\n=== 嘉兴南湖雷迪森酒店赛题 · M7 离线仿真彩排（四语时延为样例数据） ===")
     for row in results:
         print(f"  [{row['status']}] {row['track']} ({row['ms']} ms)")
     passed = all(r["status"] == "PASS" for r in results) and len(results) == 6

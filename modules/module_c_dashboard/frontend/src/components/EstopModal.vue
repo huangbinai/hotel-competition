@@ -59,17 +59,20 @@ function handleConfirm() {
         </div>
 
         <div class="mt-4 rounded-xl border border-nanhu-cinnabar/25 bg-nanhu-cinnabar-wash p-3.5 text-sm leading-relaxed text-nanhu-cinnabar">
-          确认后将立即中止正在进行的节目单表演、带路或入住引导任务，向智元 A3-Ultra 下发安全急停指令，并记录前台紧急告警。
+          确认后将锁定云端派发，向机器人请求软急停并记录告警。请现场确认机器人停稳，必要时立即使用本机急停。
         </div>
 
         <div class="mt-4">
           <label for="estop-reason" class="block text-sm font-medium text-nanhu-jade">急停原因（选填）</label>
-          <input
+          <select
             id="estop-reason" v-model="reason"
-            type="text"
             class="mt-1.5 w-full rounded-xl border border-nanhu-border bg-white px-3 py-2 text-sm text-nanhu-ink focus:border-nanhu-cinnabar focus:outline-none focus:ring-2 focus:ring-nanhu-cinnabar/20"
-            placeholder="例如：大堂客流密集 / 前台人工接管"
-          />
+          >
+            <option value="">未指定</option>
+            <option value="crowd_safety">大堂客流密集</option>
+            <option value="operator_takeover">前台人工接管</option>
+            <option value="abnormal_motion">机器人动作异常</option>
+          </select>
         </div>
 
         <div class="mt-6 flex flex-wrap items-center justify-end gap-3">

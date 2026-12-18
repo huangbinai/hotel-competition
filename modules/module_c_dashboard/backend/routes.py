@@ -4,20 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import re
 from contextlib import suppress
+from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
+import httpx
 import jsonschema
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from hub.a_ws_gateway import RobotOfflineError
 from hub.checkin_fsm import CheckinConflictError, CheckinFsmError
-from hub.config import get_poi_map, now_iso
+from hub.config import CONTRACTS_DIR, get_poi_map, now_iso, now_shanghai
 from hub.event_bus import make_event
 from hub.mutex_lock import TaskPriority
+from hub.navigation import GuideRejected, dispatch_guide
 from hub.program_runner import ProgramBusyError
 
 from .analytics import build_dashboard_summary
@@ -29,6 +35,9 @@ from .auth import (
 )
 
 router = APIRouter()
+_DIALOGUE_FIELDS = json.loads((CONTRACTS_DIR / "events.schema.json").read_text(encoding="utf-8"))[
+    "$defs"
+]["dialogue_turn_metrics"]["properties"]
 
 
 class LoginBody(BaseModel):
@@ -74,6 +83,16 @@ class RobotEstopBody(BaseModel):
     reason: str = "manager_estop"
 
 
+class GotoPoiBody(BaseModel):
+    poi_id: str = Field(min_length=1)
+    auto_return_origin: bool = True
+    spoken_intro: str = ""
+
+
+class CancelNavBody(BaseModel):
+    reason: str = "manager_cancel_nav"
+
+
 @router.post("/api/auth/login")
 async def login(body: LoginBody, request: Request) -> dict[str, Any]:
     cfg = request.app.state.config
@@ -105,33 +124,30 @@ async def ingest_dialogue_event(
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="invalid_event_body")
 
-    if body.get("event_type") == "dialogue_turn_metrics" and isinstance(body.get("payload"), dict):
-        event = body
-    else:
-        event = make_event(
-            "dialogue_turn_metrics",
-            "module_d",
-            {
-                "trigger_type": body.get("trigger_type", "asr2llm"),
-                "lang": body.get("lang", "zh"),
-                "wakeup_to_first_audio_ms": body.get(
-                    "wakeup_to_first_audio_ms",
-                    body.get("total_elapsed_ms", 0.0),
-                ),
-                "total_elapsed_ms": body.get("total_elapsed_ms", 0.0),
-                "route": body.get("route", "unknown"),
-                "demand_category": body.get("demand_category", "其他"),
-                "nav_poi_hint": body.get("nav_poi_hint"),
-                "ota_triggered": bool(body.get("ota_triggered", False)),
-                "resolved": bool(body.get("resolved", True)),
-                "escalated_to_human": bool(body.get("escalated_to_human", False)),
-            },
-            event_id=body.get("event_id"),
-            session_id=body.get("session_id"),
-            timestamp=body.get("timestamp"),
-            elapsed_ms=body.get("total_elapsed_ms"),
-            status="succeeded" if body.get("resolved", True) else "failed",
-        )
+    # Both legacy and enveloped events pass the same metadata allowlist.
+    data = body.get("payload", body)
+    if not isinstance(data, dict) or body.get("event_type", "dialogue_turn_metrics") != "dialogue_turn_metrics":
+        raise HTTPException(status_code=422, detail="invalid_dialogue_event")
+    payload = {key: data[key] for key in _DIALOGUE_FIELDS if key in data}
+    for key, default in (("lang", "zh"), ("trigger_type", "asr2llm"), ("demand_category", "其他")):
+        if payload.get(key) not in _DIALOGUE_FIELDS[key]["enum"]:
+            payload[key] = default
+    if not re.fullmatch(r"[a-z][a-z_]{0,47}", str(payload.get("route", ""))):
+        payload["route"] = "unknown"
+    if str(payload.get("nav_poi_hint")) not in get_poi_map():
+        payload["nav_poi_hint"] = None
+    for key in ("resolved", "ota_triggered", "escalated_to_human"):
+        payload[key] = payload.get(key, key == "resolved") is True
+    for key in ("wakeup_to_first_audio_ms", "total_elapsed_ms"):
+        value = payload.get(key)
+        if value is not None and (type(value) not in (int, float) or not 0 <= value < math.inf):
+            raise HTTPException(status_code=422, detail="invalid_dialogue_duration")
+    event = make_event(
+        "dialogue_turn_metrics", "module_d", payload, event_id=body.get("event_id"),
+        session_id=body.get("session_id"), timestamp=body.get("timestamp"),
+        elapsed_ms=payload.get("total_elapsed_ms"),
+        status="escalated" if payload["escalated_to_human"] else "succeeded" if payload["resolved"] else "failed",
+    )
 
     try:
         normalized, is_new = await request.app.state.event_bus.publish(event)
@@ -149,27 +165,25 @@ async def ingest_ota_screen_event(
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="invalid_event_body")
 
-    if body.get("event_type") == "ui_screen_action" and isinstance(body.get("payload"), dict):
-        event = body
-    else:
-        event = make_event(
-            "ui_screen_action",
-            "module_d",
-            {
-                "action": body.get("action", "SHOW_OTA_QR"),
-                "lang": body.get("lang", "zh"),
-                "duration_sec": int(body.get("duration_sec", 30)),
-                "title": body.get("title"),
-                "subtitle": body.get("subtitle"),
-                "countdown_sec": body.get("countdown_sec"),
-                "trigger_source": body.get("trigger_source", "ota_webhook"),
-                "spoken_text": body.get("spoken_text", ""),
-            },
-            event_id=body.get("event_id"),
-            session_id=body.get("session_id"),
-            timestamp=body.get("timestamp"),
-            status="in_progress",
-        )
+    data = body.get("payload", body)
+    if not isinstance(data, dict) or body.get("event_type", "ui_screen_action") != "ui_screen_action":
+        raise HTTPException(status_code=422, detail="invalid_ota_event")
+    action = data.get("action", "SHOW_OTA_QR")
+    lang = data.get("lang", "zh")
+    duration = data.get("duration_sec", 30)
+    if (action not in ("SHOW_OTA_QR", "IDLE") or lang not in _DIALOGUE_FIELDS["lang"]["enum"]
+            or type(duration) is not int or duration < 1):
+        raise HTTPException(status_code=422, detail="invalid_ota_action")
+    source = data.get("trigger_source")
+    if source not in ("manual_demo", "explicit_inquiry", "dialogue_end", "llm_invited",
+                      "checkin_done", "nav_arrived"):
+        source = "ota_webhook"
+    event = make_event(
+        "ui_screen_action", "module_d",
+        {"action": action, "lang": lang, "duration_sec": duration, "trigger_source": source},
+        event_id=body.get("event_id"), session_id=body.get("session_id"), timestamp=body.get("timestamp"),
+        status="in_progress" if action != "IDLE" else "succeeded",
+    )
 
     try:
         normalized, is_new = await request.app.state.event_bus.publish(event)
@@ -187,31 +201,57 @@ async def ingest_nav_request_event(
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="invalid_event_body")
 
-    if body.get("event_type") == "nav_task_event" and isinstance(body.get("payload"), dict):
-        event = body
+    state = request.app.state
+    data = body.get("payload", body)
+    if (not isinstance(data, dict) or body.get("event_type", "nav_task_event") != "nav_task_event"
+            or body.get("source_module", "module_d") != "module_d"
+            or data.get("nav_status", "STARTED") != "STARTED"
+            or body.get("status", "started") != "started"):
+        raise HTTPException(status_code=422, detail="invalid_nav_request")
+    poi_id = str(data.get("poi_id") or "")
+    poi = get_poi_map().get(poi_id)
+    if poi is None:
+        raise HTTPException(status_code=422, detail="unknown_poi_id")
+    requested = data.get("dispatch_requested") is True
+    event_id = body.get("event_id")
+    if requested and (not isinstance(event_id, str) or not event_id.strip()):
+        raise HTTPException(status_code=422, detail="missing_event_id")
+    skip_reason = None
+    if not requested:
+        skip_reason = "intent_only"
+    elif not state.config.hub_ingest_token.strip():
+        skip_reason = "dispatch_disabled"
     else:
-        poi_id = str(body.get("poi_id") or "")
-        poi_meta = get_poi_map().get(poi_id, {})
-        event = make_event(
-            "nav_task_event",
-            "module_d",
-            {
-                "poi_id": poi_id,
-                "poi_name": poi_meta.get("name_zh", poi_id),
-                "nav_status": "STARTED",
-                "reason": body.get("reason", "dialogue_nav_intent"),
-            },
-            event_id=body.get("event_id"),
-            session_id=body.get("session_id"),
-            task_id=body.get("task_id"),
-            status="started",
-        )
-
+        try:
+            age_sec = (now_shanghai() - datetime.fromisoformat(body.get("timestamp", ""))).total_seconds()
+            if abs(age_sec) > 10:
+                skip_reason = "stale_request"
+        except (ValueError, TypeError, OverflowError):
+            skip_reason = "invalid_timestamp"
+    task_id = None if skip_reason else f"nav_d_{uuid4().hex[:16]}"
+    event = make_event(
+        "nav_task_event", "module_d",
+        {"poi_id": poi_id, "poi_name": poi["name_zh"], "nav_status": "STARTED",
+         "dispatch_requested": requested, "reason": skip_reason or "dialogue_nav_intent"},
+        event_id=event_id, session_id=body.get("session_id"), task_id=task_id, status="started",
+    )
+    normalized, is_new = await state.event_bus.publish(event)
+    result = {"ok": True, "event_id": normalized["event_id"], "deduplicated": not is_new,
+              "task_id": task_id, "dispatched": False}
+    if not is_new:
+        original = state.db.get_event(normalized["event_id"])
+        return {**result, "task_id": original["task_id"], "reason": "duplicate"}
+    if task_id is None:
+        return {**result, "reason": skip_reason}
     try:
-        normalized, is_new = await request.app.state.event_bus.publish(event)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
-    return {"ok": True, "event_id": normalized["event_id"], "deduplicated": not is_new}
+        await dispatch_guide(state.robot_gateway, task_id=task_id, poi_id=poi_id)
+    except GuideRejected as exc:
+        await state.event_bus.publish(make_event(
+            "nav_task_event", "hub", {"poi_id": poi_id, "nav_status": "FAILED", "reason": str(exc)},
+            task_id=task_id, status="failed",
+        ))
+        return {**result, "reason": str(exc)}
+    return {**result, "dispatched": True}
 
 
 # --- Challenge 4 Dashboard & Alerts ---
@@ -504,30 +544,15 @@ async def trigger_robot_estop(
 ) -> dict[str, Any]:
     """Manager-initiated soft E-STOP halting active programs and notifying Module A."""
     reason = (body.reason if body is not None else "manager_estop") or "manager_estop"
-    program_stopped = False
-    if request.app.state.program_runner.is_running:
-        stop_res = await request.app.state.program_runner.stop_active_program(reason=reason)
-        program_stopped = bool(stop_res.get("stopped"))
-
-    await request.app.state.mutex_lock.acquire(
-        f"manual_estop_{uuid4().hex[:8]}",
-        TaskPriority.MANUAL_OVERRIDE,
-        "module_c",
-        "manual_estop",
-        atomic=False,
-        force=True,
-        metadata={"manager": manager, "reason": reason},
-    )
-
-    robot_notified = False
+    program_stopped, robot_notified = await request.app.state.program_runner.manager_estop(manager=manager)
     gw = request.app.state.robot_gateway
-    if gw.is_online:
-        with suppress(RobotOfflineError):
-            await gw.send_estop(reason=reason, wait_ack=False)
-            robot_notified = True
-
     alert_id = f"alt_{uuid4().hex[:12]}"
-    message = f"店长 {manager} 触发云端软急停（{reason}）"
+    message = ("店长发起软急停，机器人已受理，请现场确认停稳。" if robot_notified
+               else "店长发起软急停，机器人未确认受理，请立即现场检查并按需使用本机急停。")
+    category = {"crowd_safety": "大堂客流密集", "operator_takeover": "前台人工接管",
+                "abnormal_motion": "机器人动作异常"}.get(reason)
+    if category:
+        message = f"{category}。{message}"
     request.app.state.db.insert_alert(
         {
             "alert_id": alert_id,
@@ -548,9 +573,9 @@ async def trigger_robot_estop(
                 "online": gw.is_online,
                 "battery_pct": gw.state.battery_pct,
                 "charging": gw.state.charging,
-                "estop": True,
+                "estop": gw.state.estop,
                 "localization_ok": gw.state.localization_ok,
-                "active_mode": "ESTOP",
+                "active_mode": gw.state.active_mode,
                 "alerts": [{"code": "MANAGER_ESTOP", "severity": "critical", "message": message}],
             },
             status="failed",
@@ -563,6 +588,84 @@ async def trigger_robot_estop(
         "program_stopped": program_stopped,
         "robot_notified": robot_notified,
         "alert_id": alert_id,
+    }
+
+
+@router.post("/api/robot/goto-poi")
+async def dispatch_robot_goto_poi(
+    body: GotoPoiBody,
+    request: Request,
+    manager: str = Depends(require_manager),
+) -> dict[str, Any]:
+    """Manager-initiated lobby navigation dispatch to one of the 11 standard POIs."""
+    poi_id = body.poi_id.strip()
+    poi_map = get_poi_map()
+    if poi_id not in poi_map:
+        raise HTTPException(status_code=422, detail=f"unknown_poi_id:{poi_id}")
+
+    gw = request.app.state.robot_gateway
+    poi_meta = poi_map[poi_id]
+    poi_name = str(poi_meta.get("name_zh") or poi_id)
+    task_id = f"nav_mgr_{uuid4().hex[:10]}"
+    try:
+        ack = await dispatch_guide(
+            gw, task_id=task_id, poi_id=poi_id, auto_return_origin=body.auto_return_origin,
+            manager=manager, spoken_intro=body.spoken_intro,
+        )
+    except GuideRejected as exc:
+        raise HTTPException(status_code=409, detail=f"带路指令未获受理（{exc}）") from None
+
+    await request.app.state.event_bus.publish(
+        make_event(
+            "nav_task_event",
+            "module_c",
+            {
+                "poi_id": poi_id,
+                "poi_name": poi_name,
+                "nav_status": "STARTED",
+                "reason": "manager_dispatch",
+                "auto_return_origin": body.auto_return_origin,
+                "manager": manager,
+            },
+            task_id=task_id,
+            status="started",
+        )
+    )
+    return {
+        "ok": True,
+        "task_id": task_id,
+        "poi_id": poi_id,
+        "poi_name": poi_name,
+        "auto_return_origin": body.auto_return_origin,
+        "ack": ack,
+    }
+
+
+@router.post("/api/robot/cancel-nav")
+async def cancel_robot_nav(
+    request: Request,
+    body: CancelNavBody | None = None,
+    manager: str = Depends(require_manager),
+) -> dict[str, Any]:
+    """Only A's navigation terminal may confirm cancellation and free the lease."""
+    mutex_lock = request.app.state.mutex_lock
+    gw = request.app.state.robot_gateway
+
+    lease = mutex_lock.current_lease()
+    if (lease is None or lease.priority not in {TaskPriority.NAV_GOTO, TaskPriority.PMS_RECEPTION}
+            or not lease.metadata.get("nav_pending")):
+        raise HTTPException(status_code=409, detail="当前没有可取消的带路任务")
+    try:
+        ack = await gw.cancel_task(lease.task_id, reason="manager_cancel_nav", wait_ack=True)
+    except (RobotOfflineError, TimeoutError, OSError):
+        raise HTTPException(status_code=409, detail="未收到机器人取消回执，请现场确认") from None
+    if ack.get("accepted") is not True:
+        raise HTTPException(status_code=409, detail="机器人未受理取消请求，请检查当前任务")
+    return {
+        "ok": True,
+        "task_id": lease.task_id,
+        "robot_notified": True,
+        "lock_released": mutex_lock.current_lease() is not lease,
     }
 
 
@@ -653,3 +756,174 @@ async def dashboard_ws(websocket: WebSocket) -> None:
             with suppress(asyncio.CancelledError):
                 await forward_task
         event_bus.unsubscribe(queue)
+
+
+_PMS_EMBED_BRIDGE = """<script>
+(function(){
+  var params = new URLSearchParams(location.search);
+  var embedded = params.get("embed") === "1";
+  function normalizeTab(hash) {
+    if (hash === "#rooms" || hash === "#tasks" || hash === "#supplies") return hash.slice(1);
+    return "lobby";
+  }
+  function applyEmbedTab() {
+    if (!embedded) return;
+    document.documentElement.setAttribute("data-embed-tab", normalizeTab(location.hash));
+  }
+  if (embedded) {
+    applyEmbedTab();
+    var st = document.createElement("style");
+    st.textContent = [
+      "html, body { background: #f4f7f6 !important; }",
+      "#top, #lobby > .heading, #maintenance, footer { display: none !important; }",
+      "main.wrap { width: 100% !important; max-width: 1320px !important; margin: 0 auto !important; padding: 4px 12px 24px !important; }",
+      "@media (min-width: 640px) { main.wrap { padding-inline: 24px !important; } }",
+      "@media (min-width: 1280px) { main.wrap { padding-inline: 32px !important; } }",
+      "#rooms > .heading { padding: 4px 0 14px !important; }",
+      "#rooms > .heading h1 { font-size: 18px !important; font-weight: 600 !important; }",
+      'html[data-embed-tab="lobby"] #tasks, html[data-embed-tab="lobby"] #supplies { display: none !important; }',
+      'html[data-embed-tab="lobby"] #orders { height: auto !important; min-height: 300px !important; max-height: clamp(320px, calc(100vh - 340px), 560px) !important; }',
+      'html[data-embed-tab="tasks"] #lobby > .summary, html[data-embed-tab="tasks"] #lobby > .grid, html[data-embed-tab="tasks"] #supplies { display: none !important; }',
+      'html[data-embed-tab="tasks"] #tasks { margin-top: 0 !important; }',
+      'html[data-embed-tab="tasks"] #records { max-height: calc(100vh - 210px) !important; min-height: 260px !important; }',
+      'html[data-embed-tab="supplies"] #lobby > .summary, html[data-embed-tab="supplies"] #lobby > .grid, html[data-embed-tab="supplies"] #tasks { display: none !important; }',
+      'html[data-embed-tab="supplies"] #supplies { margin-top: 0 !important; }',
+      "::-webkit-scrollbar { width: 6px; height: 6px; }",
+      "::-webkit-scrollbar-thumb { background: rgba(22, 49, 42, 0.24); border-radius: 9999px; }",
+      "::-webkit-scrollbar-track { background: rgba(228, 221, 208, 0.3); }"
+    ].join("\\n");
+    document.head.appendChild(st);
+  }
+  var origFetch = window.fetch;
+  window.fetch = function(input, init) {
+    if (typeof input === "string") {
+      if (input.indexOf("/api/") === 0 || input.indexOf("/static/") === 0) {
+        input = "/pms" + input;
+      }
+    } else if (input && typeof input.url === "string") {
+      try {
+        var u = new URL(input.url, location.origin);
+        if (u.origin === location.origin && (u.pathname.indexOf("/api/") === 0 || u.pathname.indexOf("/static/") === 0)) {
+          input = new Request("/pms" + u.pathname + u.search, input);
+        }
+      } catch (e) {}
+    }
+    return origFetch.call(this, input, init);
+  };
+  function postStatus() {
+    if (window.parent === window) return;
+    var acc = document.getElementById("account");
+    var text = acc ? (acc.textContent || "").trim() : "";
+    var loggedIn = acc ? acc.classList.contains("active") || (text.indexOf("退出") !== -1) : false;
+    window.parent.postMessage({ type: "pms:status", text: text, loggedIn: loggedIn, hash: location.hash || "#lobby" }, "*");
+  }
+  window.addEventListener("message", function(ev) {
+    if (ev.origin !== location.origin || !ev.data || typeof ev.data !== "object") return;
+    if (ev.data.type === "pms:nav" && typeof ev.data.hash === "string") {
+      var target = ev.data.hash;
+      location.hash = target;
+      applyEmbedTab();
+      window.scrollTo({ top: 0, behavior: "auto" });
+      if (window.requestAnimationFrame) {
+        window.requestAnimationFrame(function() { window.scrollTo(0, 0); });
+      }
+      postStatus();
+    } else if (ev.data.type === "pms:click" && typeof ev.data.id === "string") {
+      var btn = document.getElementById(ev.data.id);
+      if (btn) btn.click();
+    }
+  });
+  window.addEventListener("hashchange", function() {
+    applyEmbedTab();
+    if (embedded) {
+      window.scrollTo(0, 0);
+    }
+    postStatus();
+  });
+  document.addEventListener("DOMContentLoaded", function() {
+    applyEmbedTab();
+    postStatus();
+    var acc = document.getElementById("account");
+    if (acc && window.MutationObserver) {
+      new MutationObserver(postStatus).observe(acc, { childList: true, characterData: true, subtree: true, attributes: true });
+    }
+  });
+})();
+</script>"""
+
+
+def _rewrite_pms_html(html: str) -> str:
+    rewritten = html.replace('href="/static/', 'href="/pms/static/').replace('src="/static/', 'src="/pms/static/')
+    if "</head>" in rewritten:
+        return rewritten.replace("</head>", f"{_PMS_EMBED_BRIDGE}\n</head>", 1)
+    return _PMS_EMBED_BRIDGE + rewritten
+
+
+@router.get("/pms", include_in_schema=False)
+async def redirect_pms_root(request: Request) -> RedirectResponse:
+    qs = f"?{request.url.query}" if request.url.query else ""
+    return RedirectResponse(url=f"/pms/{qs}", status_code=307)
+
+
+@router.api_route("/pms/", methods=["GET", "POST", "PUT", "DELETE", "PATCH"], include_in_schema=False)
+@router.api_route("/pms/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"], include_in_schema=False)
+async def proxy_module_b_pms(request: Request, subpath: str = "") -> Response:
+    """Transparently proxy Module B (Hotel-PMS) under /pms/ without modifying B source."""
+    bridge = request.app.state.pms_bridge
+    pms_base = str(request.app.state.config.pms_base_url).rstrip("/")
+    parsed = urlsplit(pms_base)
+    pms_origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else pms_base
+
+    target_path = "/" + subpath.lstrip("/")
+    if request.url.query:
+        target_path = f"{target_path}?{request.url.query}"
+
+    req_headers: dict[str, str] = {}
+    if parsed.netloc:
+        req_headers["Host"] = parsed.netloc
+    if pms_origin:
+        req_headers["Origin"] = pms_origin
+    for h_name in ("content-type", "cookie", "accept"):
+        val = request.headers.get(h_name)
+        if val:
+            req_headers[h_name] = val
+
+    body = await request.body()
+    client: httpx.AsyncClient = bridge._client
+    try:
+        upstream = await client.request(
+            request.method,
+            target_path,
+            content=body if body else None,
+            headers=req_headers,
+            follow_redirects=False,
+        )
+    except httpx.HTTPError:
+        if "text/html" in (request.headers.get("accept") or ""):
+            offline_html = (
+                "<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
+                "<body style='margin:0;background:#f4f7f6;color:#1a3335;font-family:sans-serif;display:grid;place-items:center;min-height:80vh'>"
+                "<div style='background:#fff;border:1px solid #e1e8e6;border-radius:16px;padding:28px 34px;text-align:center;max-width:420px'>"
+                "<h2 style='margin:0 0 8px;color:#08685c'>PMS 房态系统暂未连接</h2>"
+                "<p style='margin:0;font-size:13px;color:#617578'>请确认酒店业务系统服务已启动后点击刷新重试。</p>"
+                "</div></body></html>"
+            )
+            return Response(content=offline_html, status_code=502, media_type="text/html")
+        return Response(content='{"detail":"pms_offline"}', status_code=502, media_type="application/json")
+
+    ctype = upstream.headers.get("content-type", "")
+    content: bytes | str = upstream.content
+    if "text/html" in ctype.lower():
+        content = _rewrite_pms_html(upstream.text)
+
+    resp_headers: dict[str, str] = {}
+    if ctype:
+        resp_headers["Content-Type"] = ctype
+    if "cache-control" in upstream.headers:
+        resp_headers["Cache-Control"] = upstream.headers["cache-control"]
+
+    resp = Response(content=content, status_code=upstream.status_code, headers=resp_headers)
+    for raw_cookie in upstream.headers.get_list("set-cookie"):
+        rewritten_cookie = raw_cookie.replace("Path=/api", "Path=/pms/api")
+        resp.headers.append("set-cookie", rewritten_cookie)
+    return resp

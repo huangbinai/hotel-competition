@@ -8,6 +8,8 @@ from functools import lru_cache
 from typing import Any
 from uuid import uuid4
 
+from fastapi import WebSocketDisconnect
+
 from .a_ws_gateway import RobotOfflineError, RobotWSGateway
 from .config import CONTRACTS_DIR, HubConfig, now_iso
 from .d_dialogue_client import DDialogueClient
@@ -316,14 +318,20 @@ class CheckinFsmManager:
 
         if self.robot_gateway.is_online:
             try:
-                await self.robot_gateway.send_checkin_gesture(
+                receipt = await self.robot_gateway.send_checkin_gesture(
                     sid,
                     state,
                     str(spec["a_gesture"]),
-                    wait_ack=False,
+                    result_timeout_sec=5.0,
                 )
-            except RobotOfflineError:
-                logger.debug("Robot went offline during checkin gesture %s", state)
+                if receipt.get("accepted") is not True or receipt.get("status") != "COMPLETED":
+                    status = "failed"
+                    logger.warning("Check-in gesture %s not completed: %s", state,
+                                   receipt.get("reject_reason") or receipt.get("status"))
+            except (RobotOfflineError, WebSocketDisconnect, OSError, ValueError) as exc:
+                # A lost gesture must not prevent D or the front desk from helping.
+                status = "failed"
+                logger.warning("Check-in gesture %s not confirmed: %s", state, type(exc).__name__)
 
         if self.dialogue_client is not None:
             await self.dialogue_client.trigger_checkin_fsm(

@@ -44,6 +44,7 @@ export interface PmsSummary {
   }
   occupancy: PmsOccupancy | null
   replenishment_alerts: ReplenishmentAlertItem[]
+  replenishment_items?: ReplenishmentAlertItem[]
   replenishment_date: string | null
   vip_welcome_count: number
   public_view_url: string
@@ -117,7 +118,7 @@ export interface HubEventItem {
 export interface DashboardSummary {
   generated_at: string
   kpis: {
-    avg_response_ms: number
+    avg_response_ms: number | null
     nav_success_rate: number
     task_completion_rate: number
     total_dialogue_turns: number

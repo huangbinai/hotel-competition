@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from hub_bridge import DialogueControlState, HubBridge, build_ota_screen_event
+from hub_bridge import DialogueControlState, HubBridge, build_ota_screen_event, opaque_id
 from metrics_logger import detect_language
 
 logger = logging.getLogger(__name__)
@@ -319,7 +319,6 @@ class OtaReviewManager:
             trigger_source=trigger_source,
             session_id=session_id,
             duration_sec=self.default_duration_sec,
-            spoken_text=(emitted_reply + (suffix or "")).strip(),
         )
         return suffix, True
 
@@ -337,10 +336,13 @@ class OtaReviewManager:
         now_iso = datetime.now(CN_TZ).isoformat(timespec="seconds")
         expires = time.time() + dur
 
-        if not spoken_text and trigger_source in SERVICE_COMPLETE_SPEECH:
-            spoken_text = SERVICE_COMPLETE_SPEECH[trigger_source][norm_lang]
-        elif not spoken_text:
-            spoken_text = OTA_SPOKEN_SUFFIX[norm_lang]
+        # Only fixed, reviewed speech may reach the screen, SSE or Hub webhook.
+        # Keep the legacy spoken_text argument for callers without trusting it.
+        if trigger_source not in SERVICE_COMPLETE_SPEECH and trigger_source not in {
+            "manual_demo", "explicit_inquiry", "dialogue_end", "llm_invited",
+        }:
+            trigger_source = "manual_demo"
+        spoken_text = SERVICE_COMPLETE_SPEECH.get(trigger_source, OTA_SPOKEN_SUFFIX)[norm_lang]
 
         with self._lock:
             self._state.active = True
@@ -350,7 +352,7 @@ class OtaReviewManager:
             self._state.duration_sec = dur
             self._state.triggered_at = now_iso
             self._state.expires_at_epoch = expires
-            self._state.session_id = session_id
+            self._state.session_id = opaque_id("d_session", session_id)
             self._state.spoken_text = spoken_text
             self._state.total_triggers += 1
             self._state.triggers_by_lang[norm_lang] = (
@@ -366,11 +368,10 @@ class OtaReviewManager:
             self._auto_idle_timer = timer
 
         logger.info(
-            "ota_screen_triggered source=%s lang=%s duration=%ds session=%s total=%d",
+            "ota_screen_triggered source=%s lang=%s duration=%ds total=%d",
             trigger_source,
             norm_lang,
             dur,
-            session_id,
             snapshot["total_triggers"],
         )
         self._broadcast(snapshot)
@@ -463,13 +464,9 @@ class OtaReviewManager:
         )
         try:
             with urllib.request.urlopen(req, timeout=3.0) as resp:
-                logger.info(
-                    "ota_webhook_pushed url=%s status=%s",
-                    self.webhook_url,
-                    resp.status,
-                )
+                logger.info("ota_webhook_pushed status=%s", resp.status)
         except (urllib.error.URLError, TimeoutError) as exc:
-            logger.warning("ota_webhook_failed url=%s error=%s", self.webhook_url, exc)
+            logger.warning("ota_webhook_failed error_type=%s", type(exc).__name__)
 
 
 class OtaScreenServer:
@@ -498,7 +495,7 @@ class OtaScreenServer:
             protocol_version = "HTTP/1.1"
 
             def log_message(self, fmt: str, *args: Any) -> None:
-                logger.debug("ota_http " + fmt, *args)
+                return
 
             def _send_json(self, code: int, data: dict[str, Any]) -> None:
                 raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -534,13 +531,17 @@ class OtaScreenServer:
 
                 if path == "/api/health":
                     snap = manager.get_snapshot()
+                    last = control_state.get_last_checkin_event()
+                    if last is not None:
+                        last["session_id"] = opaque_id("d_session", last["session_id"])
+                        last["detail"] = None
                     self._send_json(
                         200,
                         {
                             "status": "ok",
                             "proactive_muted": control_state.proactive_muted,
                             "ota_total_triggers": snap["total_triggers"],
-                            "last_checkin_event": control_state.get_last_checkin_event(),
+                            "last_checkin_event": last,
                         },
                     )
                     return

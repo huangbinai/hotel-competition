@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+import asyncio
+from typing import Any, Callable
+from uuid import uuid4
+
+from fastapi import WebSocketDisconnect
 
 from .a_ws_gateway import RobotOfflineError, RobotWSGateway
 from .db import HubDatabase
@@ -21,6 +25,17 @@ class WhitelistSyncManager:
         self.db = db
         self.event_bus = event_bus
         self.robot_gateway = robot_gateway
+        robot_gateway.on_first_heartbeat = self._sync_pending
+
+    async def _sync_pending(self, still_connected: Callable[[], bool]) -> None:
+        """Retry only the current pending version, never an old connection's snapshot."""
+        while still_connected():
+            wl = self.get_whitelist()
+            if not wl["version"] or wl["synced_to_robot"]:
+                return
+            result = await self.sync_to_robot(expected_version=wl["version"])
+            if result.get("reason") != "whitelist_changed":
+                return
 
     def get_whitelist(self) -> dict[str, Any]:
         return self.db.get_floor_whitelist()
@@ -41,41 +56,50 @@ class WhitelistSyncManager:
                 raise ValueError(f"Floor out of valid range: {fl}")
         return self.db.update_floor_whitelist(norm_guest, norm_staff)
 
-    async def sync_to_robot(self, *, cmd_id: str | None = None) -> dict[str, Any]:
-        wl = self.db.get_floor_whitelist()
+    async def sync_to_robot(
+        self, *, cmd_id: str | None = None, expected_version: int | None = None
+    ) -> dict[str, Any]:
+        """Retry the stored policy with a fresh command, without advancing updated_at."""
+        wl = self.db.prepare_floor_whitelist_sync(expected_version=expected_version)
+        version = wl["version"]
+        if expected_version is not None and expected_version != version:
+            return {"synced": False, "reason": "whitelist_changed", "whitelist": wl}
+        if not version or not wl["updated_at"]:
+            return {"synced": False, "reason": "whitelist_missing", "whitelist": wl}
+
+        def failed(reason: str) -> dict[str, Any]:
+            # Never write on failure: a newer save or another ACK may have won.
+            current = self.get_whitelist()
+            if current["version"] != version:
+                reason = "whitelist_changed"
+            return {"synced": False, "reason": reason, "whitelist": current}
+
         if not self.robot_gateway.is_online:
-            return {
-                "synced": False,
-                "reason": "robot_offline",
-                "whitelist": wl,
-            }
+            return failed("robot_offline")
+
+        cmd_id = cmd_id or f"cmd_{uuid4().hex[:12]}"
         try:
             ack = await self.robot_gateway.sync_floor_whitelist(
                 wl["guest_floors"],
                 wl["staff_floors"],
-                updated_at=wl.get("updated_at"),
+                updated_at=wl["updated_at"],
                 cmd_id=cmd_id,
                 wait_ack=True,
             )
-        except RobotOfflineError:
-            return {
-                "synced": False,
-                "reason": "robot_offline",
-                "whitelist": wl,
-            }
+        except asyncio.TimeoutError:
+            return failed("ack_timeout")
+        except (RobotOfflineError, WebSocketDisconnect, OSError):
+            return failed("robot_offline")
 
-        if ack.get("accepted"):
-            updated_wl = self.db.mark_floor_whitelist_synced(str(ack["cmd_id"]))
-            return {
-                "synced": True,
-                "cmd_id": ack["cmd_id"],
-                "whitelist": updated_wl,
-            }
-        return {
-            "synced": False,
-            "reason": ack.get("reject_reason") or "command_rejected",
-            "whitelist": wl,
-        }
+        if ack.get("accepted") is not True:
+            return failed(ack.get("reject_reason") or "command_rejected")
+        # Gateway cache hits are keyed only by cmd_id, not by the policy sent.
+        if ack.get("cmd_id") != cmd_id or ack.get("deduplicated"):
+            return failed("ack_mismatch")
+        current = self.db.mark_floor_whitelist_synced(cmd_id, expected_version=version)
+        if current["version"] != version:
+            return {"synced": False, "reason": "whitelist_changed", "whitelist": current}
+        return {"synced": True, "cmd_id": cmd_id, "whitelist": current}
 
     async def update_and_sync(
         self,
@@ -87,7 +111,7 @@ class WhitelistSyncManager:
         wl = self.update_whitelist(guest_floors, staff_floors)
         if not auto_sync:
             return {"synced": False, "reason": "sync_skipped", "whitelist": wl}
-        return await self.sync_to_robot()
+        return await self.sync_to_robot(expected_version=wl["version"])
 
     def list_elevator_events(self, limit: int = 50) -> list[dict[str, Any]]:
         return self.db.list_events(event_type="elevator_task_event", limit=limit)

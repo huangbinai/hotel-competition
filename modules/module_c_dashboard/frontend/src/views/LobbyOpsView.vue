@@ -1,23 +1,34 @@
 <script setup lang="ts">
-import { Activity, MapPin, Radio } from 'lucide-vue-next'
-import { computed } from 'vue'
+import {
+  BedDouble,
+  ClipboardList,
+  ExternalLink,
+  PackageSearch,
+  RefreshCw,
+  SlidersHorizontal,
+  Store,
+  UserCheck,
+  WifiOff
+} from 'lucide-vue-next'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import AlertBellDrawer from '@/components/AlertBellDrawer.vue'
 import AppShell from '@/components/AppShell.vue'
 import EstopModal from '@/components/EstopModal.vue'
-import PmsSummaryCard from '@/components/PmsSummaryCard.vue'
 import { useHotelWorkspace } from '@/composables/useHotelWorkspace'
-import {
-  eventStatusClass,
-  formatEventStatus,
-  formatEventType,
-  formatSourceModule,
-  HOTEL_POIS
-} from '@/data/hotelCatalog'
+import { withBase } from '@/services/api'
+
+type PmsTabHash = '#lobby' | '#rooms' | '#tasks' | '#supplies'
+
+const PMS_TABS: Array<{ hash: PmsTabHash; label: string; icon: typeof Store }> = [
+  { hash: '#lobby', label: '前台与订单', icon: Store },
+  { hash: '#rooms', label: '房态管理', icon: BedDouble },
+  { hash: '#tasks', label: '派单记录', icon: ClipboardList },
+  { hash: '#supplies', label: '耗材补货', icon: PackageSearch }
+]
 
 const {
   activeSummary,
   alerts,
-  mergedEvents,
   unackedCount,
   wsConnected,
   lastUpdatedAt,
@@ -29,157 +40,222 @@ const {
   refreshBase,
   handleAcknowledge,
   handleEstopConfirm
-} = useHotelWorkspace({ eventLimit: 18 })
+} = useHotelWorkspace({ eventLimit: 8 })
 
-const recentVisitedPois = computed(() => {
-  const visited = new Set<string>()
-  for (const evt of mergedEvents.value) {
-    const p = evt.payload || {}
-    for (const key of ['poi_id', 'target_poi', 'location_poi', 'poi']) {
-      const val = p[key]
-      if (typeof val === 'string' && val) {
-        visited.add(val)
-      }
-    }
+const pmsFrame = ref<HTMLIFrameElement | null>(null)
+const activeTab = ref<PmsTabHash>('#lobby')
+const frameEpoch = ref(0)
+const frameLoaded = ref(false)
+const pmsAccountText = ref('前台账号')
+const pmsLoggedIn = ref(false)
+
+const pmsBridge = computed(() => activeSummary.value?.pms_summary.bridge)
+const pmsOnline = computed(() => pmsBridge.value?.online ?? true)
+const standalonePmsUrl = computed(() => withBase('/pms/'))
+const pmsEmbedUrl = computed(() => {
+  const base = withBase('/pms/')
+  const qs = frameEpoch.value > 0 ? `?embed=1&r=${frameEpoch.value}` : '?embed=1'
+  return `${base}${qs}${activeTab.value}`
+})
+const pmsAccountLabel = computed(() => {
+  const text = pmsAccountText.value.trim()
+  if (!pmsLoggedIn.value) {
+    if (!text || text === '前台登录' || text === '前台账号') return 'PMS 前台登录'
+    return text
   }
-  return visited
+  return text || '前台已登录'
 })
 
-const poiGroups = computed(() => {
-  const zones: Array<'礼宾接待' | '餐饮会宴' | '交通与运维'> = ['礼宾接待', '餐饮会宴', '交通与运维']
-  return zones.map((zone) => ({
-    zone,
-    items: HOTEL_POIS.filter((poi) => poi.zone === zone)
-  }))
+function postToPms(payload: Record<string, unknown>) {
+  const win = pmsFrame.value?.contentWindow
+  if (!win) return
+  win.postMessage(payload, window.location.origin)
+}
+
+function navigatePms(hash: PmsTabHash) {
+  activeTab.value = hash
+  postToPms({ type: 'pms:nav', hash })
+}
+
+function clickPmsControl(id: 'settings' | 'account' | 'nearby') {
+  postToPms({ type: 'pms:click', id })
+}
+
+function reloadIframe() {
+  frameLoaded.value = false
+  frameEpoch.value += 1
+  void refreshBase()
+}
+
+function onFrameLoad() {
+  frameLoaded.value = true
+  if (activeTab.value !== '#lobby') {
+    postToPms({ type: 'pms:nav', hash: activeTab.value })
+  }
+}
+
+function handleWindowMessage(ev: MessageEvent) {
+  if (ev.origin !== window.location.origin || !ev.data || typeof ev.data !== 'object') return
+  const msg = ev.data as { type?: unknown; text?: unknown; loggedIn?: unknown; hash?: unknown }
+  if (msg.type !== 'pms:status') return
+
+  if (typeof msg.text === 'string' && msg.text.trim()) {
+    pmsAccountText.value = msg.text.trim()
+  }
+  pmsLoggedIn.value = Boolean(msg.loggedIn)
+  if (
+    typeof msg.hash === 'string' &&
+    (msg.hash === '#lobby' || msg.hash === '#rooms' || msg.hash === '#tasks' || msg.hash === '#supplies')
+  ) {
+    activeTab.value = msg.hash
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('message', handleWindowMessage)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('message', handleWindowMessage)
 })
 </script>
 
 <template>
   <AppShell
+    bleed
+    full-height
     :ws-connected="wsConnected"
-    :robot-online="Boolean(activeSummary?.robot.online)"
+    :robot-online="activeSummary?.robot.online ?? false"
     :unacked-count="unackedCount"
-    :last-updated-at="activeSummary?.generated_at || lastUpdatedAt"
+    :last-updated-at="lastUpdatedAt"
     @open-alerts="alertDrawerOpen = true"
     @open-estop="estopModalOpen = true"
-    @refresh="refreshBase"
+    @refresh="reloadIframe"
   >
+    <div class="flex h-[calc(100dvh-125px)] flex-col overflow-hidden bg-nanhu-paper lg:h-full">
+      <div class="shrink-0">
+        <div class="shell-width flex flex-wrap items-center justify-between gap-3 pt-4 pb-3">
+          <nav
+            aria-label="PMS 业务分栏"
+            class="inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-[#dfe7e4] bg-white p-1 shadow-[0_1px_2px_rgba(12,65,62,0.04)]"
+          >
+            <button
+              v-for="tab in PMS_TABS"
+              :key="tab.hash"
+              type="button"
+              class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-[13px] transition"
+              :class="
+                activeTab === tab.hash
+                  ? 'bg-nanhu-jade font-semibold text-white shadow-xs'
+                  : 'font-medium text-[#556b69] hover:bg-[#f2f7f5] hover:text-nanhu-jade'
+              "
+              @click="navigatePms(tab.hash)"
+            >
+              <component :is="tab.icon" class="h-3.5 w-3.5 shrink-0" />
+              {{ tab.label }}
+            </button>
+          </nav>
+
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span
+              class="inline-flex items-center gap-1.5 px-2 py-1 font-medium"
+              :class="pmsOnline ? 'text-[#4a6661]' : 'text-nanhu-cinnabar'"
+            >
+              <span
+                class="h-2 w-2 rounded-full"
+                :class="pmsOnline ? 'bg-[#159871]' : 'bg-nanhu-cinnabar'"
+              />
+              {{ pmsOnline ? 'PMS 实时直连' : 'PMS 暂未连接' }}
+              <template v-if="pmsOnline && pmsBridge?.claimed_count">
+                · 接单 {{ pmsBridge.claimed_count }}
+              </template>
+            </span>
+
+            <button
+              type="button"
+              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#d9e2df] bg-white px-3 font-medium text-nanhu-ink transition hover:border-nanhu-jade/40 hover:text-nanhu-jade"
+              @click="clickPmsControl('settings')"
+            >
+              <SlidersHorizontal class="h-3.5 w-3.5 text-nanhu-jade" />
+              活动与节假日
+            </button>
+
+            <button
+              type="button"
+              class="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 font-medium transition"
+              :class="
+                pmsLoggedIn
+                  ? 'border-nanhu-jade/30 bg-nanhu-mist text-nanhu-jade'
+                  : 'border-[#d9e2df] bg-white text-nanhu-ink hover:border-nanhu-jade/40 hover:text-nanhu-jade'
+              "
+              @click="clickPmsControl('account')"
+            >
+              <UserCheck class="h-3.5 w-3.5" />
+              {{ pmsAccountLabel }}
+            </button>
+
+            <a
+              :href="standalonePmsUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="在新窗口打开独立 PMS 系统"
+              aria-label="在新窗口打开独立 PMS 系统"
+              class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#d9e2df] bg-white text-nanhu-ink-muted transition hover:border-nanhu-jade/40 hover:text-nanhu-jade"
+            >
+              <ExternalLink class="h-3.5 w-3.5" />
+            </a>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="activeSummary && !pmsOnline" class="shell-width shrink-0 pb-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-2.5 text-xs text-amber-900">
+          <span class="inline-flex items-center gap-2 font-medium">
+            <WifiOff class="h-4 w-4 text-amber-700" />
+            酒店 PMS 房态服务当前离线（{{ pmsBridge?.base_url }}），请确认 PMS 进程已启动。
+          </span>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-lg bg-nanhu-jade px-3 py-1 font-medium text-white hover:bg-nanhu-jade-mid"
+            @click="reloadIframe"
+          >
+            <RefreshCw class="h-3.5 w-3.5" />
+            重新连接
+          </button>
+        </div>
+      </div>
+
+      <div class="relative flex min-h-0 flex-1 flex-col">
+        <div
+          v-if="!frameLoaded"
+          class="pointer-events-none absolute inset-x-0 top-6 z-10 flex justify-center"
+        >
+          <span class="rounded-full border border-nanhu-border bg-white px-4 py-1.5 text-xs text-nanhu-ink-muted shadow-sm">
+            正在载入酒店前台与房态系统...
+          </span>
+        </div>
+
+        <iframe
+          ref="pmsFrame"
+          :src="pmsEmbedUrl"
+          title="嘉兴南湖雷迪森酒店 PMS 业务系统"
+          class="block h-full w-full flex-1 border-0 bg-nanhu-paper transition-opacity duration-150"
+          :class="frameLoaded ? 'opacity-100' : 'opacity-0'"
+          @load="onFrameLoad"
+        />
+      </div>
+    </div>
+
     <div
       v-if="toastMsg"
-      class="mb-3 rounded-xl border px-4 py-2 text-xs font-medium shadow-sm"
+      class="fixed bottom-16 right-4 z-50 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-lg lg:bottom-5"
       :class="
         toastMsg.ok
-          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          ? 'border-nanhu-jade/30 bg-white text-nanhu-jade'
           : 'border-nanhu-cinnabar/30 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
       "
     >
       {{ toastMsg.text }}
-    </div>
-
-    <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
-      <!-- Left 7 cols: PMS Summary + Lobby Live Event Feed -->
-      <div class="space-y-4 lg:col-span-7">
-        <PmsSummaryCard v-if="activeSummary" :pms="activeSummary.pms_summary" />
-        <div v-else class="nanhu-card grid h-80 place-items-center text-sm text-nanhu-ink-muted sm:h-60" role="status">
-          正在获取房态
-        </div>
-
-        <section id="activity" class="nanhu-card scroll-mt-20 p-4 sm:p-5">
-          <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700">
-                <Radio class="h-4 w-4" />
-              </span>
-              <h2 class="panel-heading">最近服务动态</h2>
-            </div>
-            <span class="rounded-full border border-nanhu-border bg-white px-2.5 py-0.5 text-xs text-nanhu-ink-subtle">
-              最近 {{ mergedEvents.length }} 条
-            </span>
-          </div>
-
-          <div
-            v-if="mergedEvents.length === 0"
-            class="mt-3 rounded-xl border border-dashed border-nanhu-border bg-white/60 py-8 text-center text-xs text-nanhu-ink-subtle"
-          >
-            暂无实时业务动态
-          </div>
-
-          <div v-else class="mt-3 max-h-96 divide-y divide-nanhu-border/70 overflow-y-auto pr-1">
-            <div
-              v-for="evt in mergedEvents"
-              :key="evt.event_id"
-              class="flex flex-wrap items-center justify-between gap-2 py-3 text-[13px]"
-            >
-              <div class="flex min-w-0 flex-wrap items-center gap-2">
-                <Activity class="h-3.5 w-3.5 shrink-0 text-nanhu-gold-dark" />
-                <span class="font-medium text-nanhu-ink">
-                  {{ formatEventType(evt.event_type) }}
-                </span>
-                <span class="text-xs text-nanhu-ink-muted">{{ formatSourceModule(evt.source_module) }}</span>
-                <span
-                  v-if="evt.status"
-                  class="rounded-md px-2 py-0.5 text-xs font-medium"
-                  :class="eventStatusClass(evt.status)"
-                >
-                  {{ formatEventStatus(evt.status) }}
-                </span>
-              </div>
-              <span class="tabular-nums text-xs text-nanhu-ink-subtle">
-                {{ evt.timestamp.replace('T', ' ').slice(0, 19) }}
-              </span>
-            </div>
-          </div>
-        </section>
-      </div>
-
-      <!-- Right 5 cols: 1F Lobby 11-Point Concierge Directory -->
-      <aside class="lg:col-span-5">
-        <section class="nanhu-card h-full p-4 sm:p-5">
-          <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-nanhu-gold-wash text-nanhu-gold-dark">
-                <MapPin class="h-4 w-4" />
-              </span>
-              <h2 class="panel-heading">大堂导览</h2>
-            </div>
-            <span class="text-xs text-nanhu-ink-subtle">{{ HOTEL_POIS.length }} 个服务点</span>
-          </div>
-
-          <div class="mt-4 space-y-3.5">
-            <div v-for="group in poiGroups" :key="group.zone">
-              <p class="mb-1.5 text-xs font-semibold tracking-wider text-nanhu-gold-dark">
-                {{ group.zone }}
-              </p>
-              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-2">
-                <div
-                  v-for="poi in group.items"
-                  :key="poi.poi_id"
-                  class="flex flex-col-reverse items-start justify-end gap-1.5 rounded-xl border px-3 py-3 text-[13px] transition xl:flex-row xl:justify-between"
-                  :class="
-                    recentVisitedPois.has(poi.poi_id)
-                      ? 'border-nanhu-gold bg-nanhu-gold-wash/65 shadow-sm'
-                      : 'border-nanhu-border bg-white/90'
-                  "
-                >
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-1.5">
-                      <span
-                        v-if="recentVisitedPois.has(poi.poi_id)"
-                        class="h-2 w-2 shrink-0 rounded-full bg-nanhu-gold-dark animate-pulse"
-                      />
-                      <p class="font-semibold leading-snug text-nanhu-jade">{{ poi.name_zh }}</p>
-                    </div>
-                    <p class="mt-0.5 text-xs leading-relaxed text-nanhu-ink-subtle">{{ poi.note }}</p>
-                  </div>
-                  <span class="shrink-0 rounded bg-nanhu-mist px-1.5 py-0.5 text-[11px] font-medium text-nanhu-jade-soft">
-                    {{ poi.floor }}
-                  </span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-      </aside>
     </div>
 
     <AlertBellDrawer
@@ -189,7 +265,6 @@ const poiGroups = computed(() => {
       @close="alertDrawerOpen = false"
       @acknowledge="handleAcknowledge"
     />
-
     <EstopModal
       :open="estopModalOpen"
       :loading="estopLoading"

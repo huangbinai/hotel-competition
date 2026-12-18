@@ -123,7 +123,7 @@ function severityBadge(sev: string) {
               <button
                 v-else
                 type="button"
-                class="inline-flex items-center gap-1.5 rounded-lg bg-nanhu-jade px-3 py-1.5 text-xs font-semibold text-nanhu-gold-light hover:bg-nanhu-jade-mid disabled:opacity-50"
+                class="inline-flex items-center gap-1.5 rounded-lg bg-nanhu-jade px-3 py-1.5 text-xs font-semibold text-white hover:bg-nanhu-jade-mid disabled:opacity-50"
                 :disabled="props.ackingId === alert.alert_id"
                 @click="emit('acknowledge', alert.alert_id)"
               >

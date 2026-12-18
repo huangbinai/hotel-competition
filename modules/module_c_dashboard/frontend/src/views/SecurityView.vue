@@ -153,7 +153,7 @@ onMounted(() => {
               <button
                 type="button"
                 class="rounded-md px-2 py-1 font-medium transition"
-                :class="alertFilter === 'all' ? 'bg-nanhu-jade text-nanhu-gold-light' : 'text-nanhu-ink-muted'"
+                :class="alertFilter === 'all' ? 'bg-nanhu-jade text-white' : 'text-nanhu-ink-muted'"
                 @click="alertFilter = 'all'"
               >
                 全部 ({{ alerts.length }})
@@ -217,7 +217,7 @@ onMounted(() => {
                 <button
                   v-else
                   type="button"
-                  class="inline-flex items-center gap-1 rounded-lg bg-nanhu-jade px-2.5 py-1 text-xs font-semibold text-nanhu-gold-light hover:bg-nanhu-jade-mid disabled:opacity-50"
+                  class="inline-flex items-center gap-1 rounded-lg bg-nanhu-jade px-2.5 py-1 text-xs font-semibold text-white hover:bg-nanhu-jade-mid disabled:opacity-50"
                   :disabled="ackingId === alert.alert_id"
                   @click="handleAcknowledge(alert.alert_id)"
                 >

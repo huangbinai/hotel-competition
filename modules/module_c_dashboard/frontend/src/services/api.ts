@@ -151,6 +151,36 @@ export const api = {
     })
   },
 
+  dispatchGotoPoi(poiId: string, autoReturnOrigin = true, spokenIntro = '') {
+    return requestJson<{
+      ok: boolean
+      task_id: string
+      poi_id: string
+      poi_name: string
+      auto_return_origin: boolean
+      ack: { cmd_id?: string; accepted?: boolean; reject_reason?: string | null }
+    }>('/api/robot/goto-poi', {
+      method: 'POST',
+      body: JSON.stringify({
+        poi_id: poiId,
+        auto_return_origin: autoReturnOrigin,
+        spoken_intro: spokenIntro
+      })
+    })
+  },
+
+  cancelRobotNav(reason = 'manager_cancel_nav') {
+    return requestJson<{
+      ok: boolean
+      task_id: string | null
+      robot_notified: boolean
+      lock_released: boolean
+    }>('/api/robot/cancel-nav', {
+      method: 'POST',
+      body: JSON.stringify({ reason })
+    })
+  },
+
   getPrograms() {
     return requestJson<{ items: ProgramRecord[]; count: number }>('/api/programs')
   },

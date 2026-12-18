@@ -17,7 +17,7 @@ from .mutex_lock import RobotMutexLock, TaskPriority
 
 logger = logging.getLogger(__name__)
 
-TaskClaimedCallback = Callable[[dict[str, Any], str | None], Awaitable[None] | None]
+TaskClaimedCallback = Callable[[dict[str, Any], str | None], Awaitable[str | None] | None]
 
 
 def sanitize_guest_salutation(
@@ -26,20 +26,13 @@ def sanitize_guest_salutation(
     is_vip: bool = False,
 ) -> str | None:
     """Ensure only masked surnames/titles leave Hub; never pass full guest names."""
-    raw = (guest_name or "").strip()
+    raw = guest_name.strip() if isinstance(guest_name, str) else ""
     if not raw:
         return "贵宾" if is_vip else None
-    if raw == "***":
+    # Even a supposedly masked upstream field may contain a full name or phone.
+    if not "\u4e00" <= raw[0] <= "\u9fff" or len(raw) == 1:
         return "贵宾" if is_vip else "客人"
-    if raw.endswith("**"):
-        family = raw[:-2].strip()
-        if not family:
-            return "贵宾" if is_vip else "客人"
-        return f"{family}贵宾" if is_vip else f"{family}**"
-    # Defensive fallback if an upstream payload ever contained an unmasked name.
-    first_token = raw.split()[0]
-    surname = first_token[0] if ord(first_token[0]) > 127 else first_token
-    return f"{surname}贵宾" if is_vip else f"{surname}**"
+    return f"{raw[0]}贵宾" if is_vip else f"{raw[0]}**"
 
 
 class BPmsBridge:
@@ -52,6 +45,7 @@ class BPmsBridge:
         mutex_lock: RobotMutexLock,
         *,
         http_client: httpx.AsyncClient | None = None,
+        can_receive: Callable[[], bool] | None = None,
         on_task_claimed: TaskClaimedCallback | None = None,
         auto_release_lock: bool = True,
     ) -> None:
@@ -63,8 +57,10 @@ class BPmsBridge:
             base_url=config.pms_base_url,
             timeout=httpx.Timeout(3.0),
         )
+        self._can_receive = can_receive
         self._on_task_claimed = on_task_claimed
         self.auto_release_lock = auto_release_lock
+        self._claim_lock = asyncio.Lock()
 
         self.b_online: bool = False
         self.last_sync_at: str | None = None
@@ -103,8 +99,8 @@ class BPmsBridge:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.last_error = str(exc)
-                logger.warning("PMS claim poll error: %s", exc)
+                self.last_error = type(exc).__name__
+                logger.warning("PMS claim poll error: %s", self.last_error)
             await asyncio.sleep(interval)
 
     async def _sync_summary_loop(self) -> None:
@@ -116,8 +112,8 @@ class BPmsBridge:
                 raise
             except Exception as exc:
                 self.b_online = False
-                self.last_error = str(exc)
-                logger.warning("PMS summary sync error: %s", exc)
+                self.last_error = type(exc).__name__
+                logger.warning("PMS summary sync error: %s", self.last_error)
             await asyncio.sleep(interval)
 
     async def sync_summary_once(self) -> dict[str, Any]:
@@ -133,7 +129,7 @@ class BPmsBridge:
             rep_resp.raise_for_status()
         except (httpx.HTTPError, ValueError) as exc:
             self.b_online = False
-            self.last_error = str(exc)
+            self.last_error = type(exc).__name__
             return {
                 "online": False,
                 "error": self.last_error,
@@ -162,9 +158,11 @@ class BPmsBridge:
             resp.raise_for_status()
             data = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("Failed to fetch masked order %s: %s", order_id, exc)
+            logger.warning("Failed to fetch masked order (%s)", type(exc).__name__)
             return None
 
+        if not isinstance(data, dict):
+            return None
         is_vip = bool(data.get("is_vip", False))
         return {
             "order_id": data.get("order_id", order_id),
@@ -193,9 +191,14 @@ class BPmsBridge:
 
     async def claim_once(self) -> dict[str, Any] | None:
         """Poll POST /api/tasks/claim for reception tasks and ack within 15s lease."""
-        if not self.mutex_lock.can_claim_pms_task():
+        if self._claim_lock.locked() or not self.mutex_lock.can_claim_pms_task():
             return None
+        if self._can_receive is not None and not self._can_receive():
+            return None
+        async with self._claim_lock:
+            return await self._claim_reception()
 
+    async def _claim_reception(self) -> dict[str, Any] | None:
         try:
             claim_resp = await self._client.post("/api/tasks/claim", json={"target": "reception"})
             if claim_resp.status_code != 200:
@@ -204,18 +207,27 @@ class BPmsBridge:
                 return None
             self.b_online = True
             self.last_error = None
-            task = claim_resp.json().get("task")
+            body = claim_resp.json()
+            if not isinstance(body, dict):
+                self.last_error = "invalid_reception_claim"
+                return None
+            task = body.get("task")
         except (httpx.HTTPError, ValueError) as exc:
             self.b_online = False
-            self.last_error = str(exc)
+            self.last_error = type(exc).__name__
             return None
 
         if not task:
             return None
 
+        if (not isinstance(task, dict) or task.get("target") != "reception"
+                or task.get("status") != "claimed"
+                or task.get("kind") not in ("vip_welcome", "guide_check_in")
+                or not task.get("task_id") or not task.get("claim_token")):
+            self.last_error = "invalid_reception_claim"
+            return None
         task_id = str(task["task_id"])
-        claim_token = str(task["claim_token"])
-        kind = str(task.get("kind") or "guide_check_in")
+        kind = task["kind"]
         lock_task_id = f"pms_{task_id}"
 
         acq = await self.mutex_lock.acquire(
@@ -226,79 +238,100 @@ class BPmsBridge:
             atomic=False,
             metadata={"pms_task_id": task_id},
         )
-        if not acq.acquired:
+        if not acq.acquired or acq.reason == "renewed":
             # Do not send success=False; let B's 15s claim lease expire and requeue naturally.
-            logger.info("Skipping ack for PMS task %s because lock failed (%s)", task_id, acq.reason)
+            logger.info("Skipping PMS ack because lock failed (%s)", acq.reason)
             return None
 
+        handoff = False
         try:
-            ack_resp = await self._post_ack_with_retry(task_id, claim_token)
+            result = await self._ack_and_execute(task, task_id, kind, lock_task_id)
+            handoff = result is not None and not self.auto_release_lock
+            return result
+        finally:
+            if not handoff and self.mutex_lock.current_lease() is acq.lease:
+                await self.mutex_lock.release(lock_task_id, reason="pms_finished")
+
+    async def _ack_and_execute(
+        self, task: dict[str, Any], task_id: str, kind: str, lock_task_id: str,
+    ) -> dict[str, Any] | None:
+        try:
+            ack_resp = await self._post_ack_with_retry(task_id, str(task["claim_token"]))
+            if ack_resp.status_code in {404, 409}:
+                await self.event_bus.publish(make_event(
+                    "pms_task_event", "module_b",
+                    {"pms_task_id": task_id, "kind": kind, "guest_salutation": None,
+                     "pms_status": "cancelled"},
+                    task_id=lock_task_id, status="cancelled",
+                ))
+                return None
+            ack_resp.raise_for_status()
+            ack_data = ack_resp.json()
+            if (not isinstance(ack_data, dict) or ack_data.get("task_id") != task_id
+                    or ack_data.get("status") != "acknowledged"):
+                self.last_error = "invalid_reception_ack"
+                return None
         except (httpx.HTTPError, ValueError) as exc:
             self.b_online = False
-            self.last_error = str(exc)
-            await self.mutex_lock.release(lock_task_id, reason="ack_transport_error")
+            self.last_error = type(exc).__name__
             return None
 
-        if ack_resp.status_code in {404, 409}:
-            await self.mutex_lock.release(lock_task_id, reason="ack_rejected")
-            await self.event_bus.publish(
-                make_event(
-                    "pms_task_event",
-                    "module_b",
-                    {
-                        "pms_task_id": task_id,
-                        "kind": kind,
-                        "guest_salutation": None,
-                        "pms_status": "cancelled",
-                    },
-                    task_id=lock_task_id,
-                    status="cancelled",
-                )
-            )
-            return None
-
-        ack_resp.raise_for_status()
-        ack_data = ack_resp.json()
-        self.claimed_count += 1
-
-        guest_salutation: str | None = None
-        if task.get("order_id"):
-            masked = await self.fetch_masked_order(str(task["order_id"]))
-            if masked is not None:
-                guest_salutation = masked["guest_salutation"]
-        if guest_salutation is None:
-            guest_salutation = sanitize_guest_salutation(
-                task.get("guest_name"),
-                is_vip=(kind == "vip_welcome"),
-            )
-
-        await self.event_bus.publish(
-            make_event(
-                "pms_task_event",
-                "module_b",
-                {
-                    "pms_task_id": task_id,
-                    "kind": kind,
-                    "guest_salutation": guest_salutation,
-                    "pms_status": "acknowledged",
-                },
-                task_id=lock_task_id,
-                status="in_progress",
-            )
-        )
-
-        if self._on_task_claimed is not None:
-            try:
-                res = self._on_task_claimed(task, guest_salutation)
-                if inspect.isawaitable(res):
-                    await res
-            except Exception:
-                logger.exception("on_task_claimed callback failed for PMS task %s", task_id)
-
-        if self.auto_release_lock:
-            await self.mutex_lock.release(lock_task_id, reason="acknowledged")
-
+        # The token and order never cross the bridge. A repeated receipt must
+        # not trigger a second physical action, even after a Hub restart.
+        salutation = sanitize_guest_salutation(task.get("guest_name"), is_vip=kind == "vip_welcome")
+        payload = {"pms_task_id": task_id, "kind": kind, "guest_salutation": salutation}
+        outcome = None
+        try:
+            if task.get("order_id"):
+                masked = await self.fetch_masked_order(str(task["order_id"]))
+                if (masked is not None and masked["guest_salutation"]
+                        and masked["is_vip"] == (kind == "vip_welcome")):
+                    salutation = masked["guest_salutation"]
+                    payload["guest_salutation"] = salutation
+            _, is_new = await self.event_bus.publish(make_event(
+                "pms_task_event", "module_b", {**payload, "pms_status": "acknowledged"},
+                event_id=f"{lock_task_id}:ack", task_id=lock_task_id, status="in_progress",
+            ))
+            if not is_new:
+                return ack_data
+            self.claimed_count += 1
+            if self._on_task_claimed is not None:
+                res = self._on_task_claimed({"task_id": task_id, "kind": kind}, salutation)
+                outcome = await res if inspect.isawaitable(res) else res
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except Exception as exc:
+            outcome = "failed"
+            logger.warning("PMS reception failed (%s)", type(exc).__name__)
+        finally:
+            if outcome is not None:
+                if outcome not in ("completed", "cancelled"):
+                    outcome = "failed"
+                _, inserted = await self.event_bus.publish(make_event(
+                    "pms_task_event", "hub", {**payload, "pms_status": outcome},
+                    event_id=f"{lock_task_id}:terminal", task_id=lock_task_id,
+                    status="succeeded" if outcome == "completed" else outcome,
+                ))
+                if inserted and outcome == "failed":
+                    await self._request_assistance(lock_task_id)
         return ack_data
+
+    async def _request_assistance(self, task_id: str) -> None:
+        """B has acknowledged the order and will not automatically reassign it."""
+        alert_id = f"{task_id}:assist"
+        message = "机器人未完成接待，请前台接手并确认机器人状态。"
+        if self.event_bus.db is not None:
+            self.event_bus.db.insert_alert({
+                "alert_id": alert_id, "source_module": "hub", "category": "front_desk_assist",
+                "code": "robot_fault", "severity": "warn", "message": message,
+            })
+        await self.event_bus.publish(make_event(
+            "front_desk_assist", "hub",
+            {"alert_id": alert_id, "reason": "robot_fault", "severity": "warn",
+             "message": message, "acknowledged": False},
+            event_id=alert_id, task_id=task_id, status="escalated",
+        ))
 
     def snapshot(self) -> dict[str, Any]:
         """Return PMS bridge health and cached read-only summary status."""

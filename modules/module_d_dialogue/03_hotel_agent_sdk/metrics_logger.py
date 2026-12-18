@@ -6,11 +6,15 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from hub_bridge import (
     HubBridge,
+    VALID_TRIGGER_TYPES,
     build_dialogue_metrics_event,
     build_nav_request_event,
+    measured_first_audio,
+    opaque_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -116,8 +120,25 @@ _NAV_INTENT_TRIGGERS: tuple[str, ...] = (
     "案内",
     "どこ",
     "길 안내",
+    "안내해",
     "어디",
 )
+
+# A POI hint covers questions as well as requests. Motion needs a full imperative
+# with one exact destination, never a substring of a conditional or a quotation.
+_GUIDE_PATTERNS = (
+    r"(?:(?:你好|您好|我叫[\u4e00-\u9fff]{2,4})[，,]\s*)?(?:请|麻烦你?)?带我[去到]\s*(.+?)",
+    r"(?:please\s+)?(?:take|guide)\s+me\s+to\s+(?:the\s+)?(.+?)",
+    r"(.+?)(?:まで|へ|に)案内してください",
+    r"(.+?)(?:으로|로)\s*안내해\s*주세요",
+)
+
+# Catalog triggers also include services ("退房") and activities ("上楼").
+# They remain useful as hints, but do not uniquely name a physical destination.
+_HINT_ONLY_TERMS = {
+    "办入住", "开发票", "退房", "人工办理", "上楼", "去客房", "乘梯", "存包", "放行李",
+    "寄行李", "喝咖啡", "下午茶", "吃早餐", "自助餐", "breakfast", "婚宴", "草坪",
+}
 
 
 def load_poi_catalog() -> list[dict[str, Any]]:
@@ -157,6 +178,21 @@ def _build_poi_rules() -> list[tuple[str, tuple[str, ...]]]:
 
 
 _POI_RULES: list[tuple[str, tuple[str, ...]]] = _build_poi_rules()
+
+
+def explicit_guide_target(text: str) -> str | None:
+    utterance = text.strip().lower().rstrip("。.!！").strip()
+    for pattern in _GUIDE_PATTERNS:
+        match = re.fullmatch(pattern, utterance)
+        if match is None:
+            continue
+        target = match.group(1).strip().replace("二楼会议室", "2楼会议室")
+        if target in _HINT_ONLY_TERMS:
+            return None
+        matches = [pid for pid, terms in _POI_RULES if target in terms]
+        if len(matches) == 1 and matches[0] not in {"charging_station", "welcome_origin"}:
+            return matches[0]
+    return None
 
 
 def detect_language(text: str) -> str:
@@ -236,17 +272,30 @@ class MetricsLogger:
         trigger_type: str = "asr2llm",
         escalated_to_human: bool = False,
         ota_triggered: bool | None = None,
+        reply_succeeded: bool = True,
     ) -> dict[str, Any]:
         lang = detect_language(normalized_text)
         total_ms = round(max(0.0, float(elapsed_ms)), 1)
-        first_audio_ms = (
-            total_ms
-            if wakeup_to_first_audio_ms is None
-            else round(max(0.0, float(wakeup_to_first_audio_ms)), 1)
-        )
+        first_audio_ms = measured_first_audio(wakeup_to_first_audio_ms)
         nav_poi_hint = detect_nav_poi(normalized_text)
         demand_category = detect_demand_category(normalized_text)
-        resolved = bool(assistant_text.strip())
+        resolved = bool(reply_succeeded and assistant_text.strip() and route != "timeout")
+        stable_turn = bool(session_id.strip() and event_id.strip())
+        session_key = opaque_id("d_session", session_id)
+        turn_id = event_id if stable_turn else uuid4().hex
+        turn_key = opaque_id("d_turn", session_id, turn_id)
+        dispatch_requested = (
+            stable_turn and resolved and not escalated_to_human
+            and trigger_type in VALID_TRIGGER_TYPES and trigger_type != "proactive_vision"
+            and route in {"business", "rag_llm"}
+            and nav_poi_hint is not None
+            and explicit_guide_target(user_text) == nav_poi_hint
+            and explicit_guide_target(normalized_text) == nav_poi_hint
+        )
+        if trigger_type not in VALID_TRIGGER_TYPES:
+            trigger_type = "asr2llm"
+        if not re.fullmatch(r"[a-z][a-z_]{0,47}", route):
+            route = "unknown"
         ota_flag = (
             bool(ota_triggered)
             if ota_triggered is not None
@@ -256,8 +305,8 @@ class MetricsLogger:
 
         payload: dict[str, Any] = {
             "event": "dialogue_turn_metrics",
-            "session_id": session_id,
-            "event_id": event_id,
+            "session_id": session_key,
+            "event_id": turn_key,
             "timestamp": ts,
             "trigger_type": trigger_type,
             "lang": lang,
@@ -269,20 +318,18 @@ class MetricsLogger:
             "ota_triggered": ota_flag,
             "resolved": resolved,
             "escalated_to_human": bool(escalated_to_human),
-            "user_text": user_text,
-            "normalized_text": normalized_text,
             "reply_chars": len(assistant_text),
         }
         try:
-            with self._path.open("a", encoding="utf-8") as f:
+            with self._path.open("a", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(payload, ensure_ascii=False) + "\n")
         except Exception:  # noqa: BLE001
             logger.exception("metrics_write_failed")
 
         if self._hub_bridge is not None:
             hub_event = build_dialogue_metrics_event(
-                event_id=event_id,
-                session_id=session_id,
+                event_id=turn_key,
+                session_id=session_key,
                 lang=lang,
                 route=route,
                 demand_category=demand_category,
@@ -302,7 +349,9 @@ class MetricsLogger:
                 nav_event = build_nav_request_event(
                     poi_id=nav_poi_hint,
                     poi_name=str(poi_meta.get("name_zh") or nav_poi_hint),
-                    session_id=session_id,
+                    session_id=session_key,
+                    event_id=opaque_id("navreq", session_id, turn_id),
+                    dispatch_requested=dispatch_requested,
                     lang=lang,
                     timestamp=ts,
                 )

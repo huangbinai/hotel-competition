@@ -6,12 +6,13 @@ import asyncio
 import hmac
 import json
 import logging
+import math
 import time
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -25,12 +26,6 @@ logger = logging.getLogger(__name__)
 
 _NAV_TERMINAL_STATUSES = frozenset({"ARRIVED", "CANCELLED", "FAILED"})
 _ELEVATOR_TERMINAL_PHASES = frozenset({"WHITELIST_BLOCKED", "EXITING_RETURNING", "FAILED"})
-_ACTION_STATUS_TO_PHASE = {
-    "STARTED": "ITEM_STARTED",
-    "COMPLETED": "COMPLETED",
-    "ABORTED": "STOPPED",
-    "FAILED": "FAILED",
-}
 _NAV_STATUS_TO_EVENT_STATUS = {
     "STARTED": "started",
     "AVOIDING_OBSTACLE": "in_progress",
@@ -43,6 +38,16 @@ _NAV_STATUS_TO_EVENT_STATUS = {
 
 class RobotOfflineError(RuntimeError):
     """Raised when dispatching a command while Module A is disconnected."""
+
+
+def clearance_distance(value: Any) -> float | None:
+    """Only finite, non-negative JSON numbers represent a sensor reading."""
+    if type(value) not in (int, float) or not 0 <= value < math.inf:
+        return None
+    try:
+        return float(value)
+    except OverflowError:
+        return None
 
 
 @dataclass(slots=True)
@@ -119,6 +124,10 @@ class RobotWSGateway:
         self._seen_msg_ids: OrderedDict[str, None] = OrderedDict()
         self._max_seen_msg_ids: int = 1024
         self._clearance_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._action_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self.on_program_interrupt: Callable[[str | RobotOfflineError], None] | None = None
+        self.on_reception_interrupt: Callable[[str | RobotOfflineError], None] | None = None
+        self.on_first_heartbeat: Callable[[Callable[[], bool]], Awaitable[None]] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
         self.wire_commands_sent: int = 0
 
@@ -192,25 +201,41 @@ class RobotWSGateway:
         self._timeout_alerted = False
         self.state.device_id = device_id
         self.state.online = True
-        self.state.active_mode = "IDLE"
+        # A socket handshake does not establish that the robot is idle.
+        self.state.active_mode = "OFFLINE"
+        self.state.last_heartbeat_at = None
+        self.state.current_task_id = None
         self.state.connected_at = now_iso()
 
         if previous_ws is not None and previous_ws is not websocket:
+            self._cancel_pending_futures(RobotOfflineError("Robot connection replaced"))
             with suppress(Exception):
                 await previous_ws.close(code=4000, reason="replaced")
 
         await self._publish_health_event(online=True, alerts=[])
 
+        sync_task: asyncio.Task[None] | None = None
         try:
-            while True:
+            while self._conn_id == conn_id:
                 raw_text = await websocket.receive_text()
+                if self._conn_id != conn_id or self._timeout_alerted:
+                    break
                 try:
                     frame = json.loads(raw_text)
                 except json.JSONDecodeError:
                     logger.warning("Ignoring invalid JSON frame from %s", device_id)
                     continue
-                if isinstance(frame, dict):
-                    await self._handle_incoming_frame(frame)
+                if not isinstance(frame, dict) or frame.get("device_id") != device_id:
+                    continue
+                if not isinstance(frame.get("payload"), dict):
+                    continue
+                if frame.get("type") == "robot.heartbeat" and not frame["payload"].get("active_mode"):
+                    continue
+                await self._handle_incoming_frame(frame)
+                if (sync_task is None and self.on_first_heartbeat is not None
+                        and frame.get("type") == "robot.heartbeat" and self._conn_id == conn_id):
+                    # This receive loop must stay free to deliver the policy ACK.
+                    sync_task = asyncio.create_task(self._sync_on_connect(conn_id), name="hub-a-whitelist")
         except WebSocketDisconnect:
             logger.info("Robot %s disconnected", device_id)
         except Exception:
@@ -219,6 +244,18 @@ class RobotWSGateway:
             if self._conn_id == conn_id:
                 self._mark_disconnected("ws_closed")
                 await self._publish_health_event(online=False, alerts=self.state.alerts)
+            if sync_task is not None:
+                sync_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await sync_task
+
+    async def _sync_on_connect(self, conn_id: str) -> None:
+        if self._conn_id != conn_id or self.on_first_heartbeat is None:
+            return
+        try:
+            await self.on_first_heartbeat(lambda: self._conn_id == conn_id and self.is_online)
+        except Exception:
+            logger.exception("Floor whitelist synchronization failed on connect")
 
     def _mark_disconnected(self, reason: str) -> None:
         self._websocket = None
@@ -228,14 +265,26 @@ class RobotWSGateway:
         self.state.active_mode = "OFFLINE"
         self._cancel_pending_futures(RobotOfflineError(f"Robot disconnected: {reason}"))
 
-    def _cancel_pending_futures(self, exc: Exception) -> None:
+    def _cancel_pending_futures(self, exc: RobotOfflineError) -> None:
+        # A disconnect also invalidates a show between commands or during mute.
+        if self.on_program_interrupt is not None:
+            self.on_program_interrupt(exc)
+        if self.on_reception_interrupt is not None:
+            self.on_reception_interrupt(exc)
+        pending = []
         for rec in self._cmd_records.values():
-            if rec.future is not None and not rec.future.done():
-                rec.future.set_exception(exc)
-        for fut in list(self._clearance_futures.values()):
+            if rec.future is not None:
+                pending.append(rec.future)
+                rec.future = None
+        for waiters in (self._clearance_futures, self._action_futures):
+            pending.extend(waiters.values())
+            waiters.clear()
+        for fut in pending:
             if not fut.done():
                 fut.set_exception(exc)
-        self._clearance_futures.clear()
+                # Fire-and-forget ACKs and results still waiting for their ACK may
+                # have no consumer. Awaiters still receive the original exception.
+                fut.exception()
 
     async def _watchdog_loop(self) -> None:
         timeout = max(0.2, float(self.config.robot_heartbeat_timeout_sec))
@@ -320,7 +369,7 @@ class RobotWSGateway:
         raw_charging = payload.get("charging")
         charging = None if raw_charging is None else bool(raw_charging)
         raw_estop = payload.get("estop")
-        estop = None if raw_estop is None else bool(raw_estop)
+        estop = raw_estop if isinstance(raw_estop, bool) else None
         if "pose" in payload:
             raw_pose = payload.get("pose")
             pose = dict(raw_pose) if isinstance(raw_pose, dict) else None
@@ -390,7 +439,7 @@ class RobotWSGateway:
                         }
                     )
             await self._publish_health_event(online=True, alerts=alerts)
-        elif not in_estop and self._estop_active:
+        elif estop is False and not in_estop and self._estop_active:
             self._estop_active = False
             await self.mutex_lock.release(estop_task_id, reason="estop_cleared")
             await self._publish_health_event(online=True, alerts=alerts)
@@ -408,14 +457,15 @@ class RobotWSGateway:
             return
         ack = {
             "cmd_id": cmd_id,
-            "accepted": bool(payload.get("accepted", False)),
+            "accepted": payload.get("accepted") is True,
             "reject_reason": payload.get("reject_reason"),
         }
         rec = self._cmd_records.get(cmd_id)
-        if rec is not None:
+        if rec is not None and rec.future is not None and rec.ack is None:
             rec.ack = ack
-            if rec.future is not None and not rec.future.done():
+            if not rec.future.done():
                 rec.future.set_result(ack)
+            rec.future = None
 
     async def _handle_nav_status(self, payload: dict[str, Any]) -> None:
         poi_id = str(payload.get("poi_id") or "")
@@ -423,6 +473,14 @@ class RobotWSGateway:
         task_id = payload.get("task_id")
         elapsed_ms = payload.get("elapsed_ms")
         poi_meta = get_poi_map().get(poi_id, {})
+        lease = self.mutex_lock.current_lease()
+        if lease is not None and lease.task_id != task_id:
+            lease = None
+        auto_return = bool(lease and lease.metadata.get("auto_return_origin"))
+        intermediate = nav_status == "ARRIVED" and poi_id != "welcome_origin" and auto_return
+        terminal = nav_status in _NAV_TERMINAL_STATUSES and not intermediate
+        if terminal and lease is not None:
+            lease.metadata["nav_pending"] = False
 
         event = make_event(
             "nav_task_event",
@@ -431,21 +489,25 @@ class RobotWSGateway:
                 "poi_id": poi_id,
                 "poi_name": poi_meta.get("name_zh", poi_id),
                 "nav_status": nav_status,
+                "auto_return_origin": auto_return,
                 "reason": payload.get("reason"),
             },
             task_id=task_id,
-            status=_NAV_STATUS_TO_EVENT_STATUS.get(nav_status, "in_progress"),
+            status="in_progress" if intermediate else _NAV_STATUS_TO_EVENT_STATUS.get(nav_status, "in_progress"),
             elapsed_ms=elapsed_ms,
         )
         await self.event_bus.publish(event)
 
-        if task_id and nav_status in _NAV_TERMINAL_STATUSES:
+        # A PMS reception retains P5 until both the ACK and the terminal are verified.
+        if terminal and lease is not None and lease.priority == TaskPriority.NAV_GOTO:
             await self.mutex_lock.release(str(task_id), reason=f"nav_{nav_status.lower()}")
 
     async def _handle_clearance_result(self, payload: dict[str, Any]) -> None:
         cmd_id = str(payload.get("cmd_id") or "")
-        clearance_ok = bool(payload.get("clearance_ok", False))
-        min_obstacle_m = payload.get("min_obstacle_m")
+        min_obstacle_m = clearance_distance(payload.get("min_obstacle_m"))
+        clearance_ok = (
+            payload.get("clearance_ok") is True and min_obstacle_m is not None and min_obstacle_m >= 2.0
+        )
         program_id = str(payload.get("program_id") or "")
         result = {
             "cmd_id": cmd_id,
@@ -455,18 +517,18 @@ class RobotWSGateway:
             "reason": payload.get("reason"),
         }
 
-        fut = self._clearance_futures.pop(cmd_id, None)
+        fut = self._clearance_futures.get(cmd_id)
         if fut is not None and not fut.done():
             fut.set_result(result)
 
-        phase = "CLEARANCE_CHECKED" if clearance_ok else "CLEARANCE_BLOCKED"
         event = make_event(
             "program_execution_event",
             "module_a",
             {
                 "program_id": program_id,
                 "program_name": program_id,
-                "phase": phase,
+                "phase": "CLEARANCE_RESULT",
+                "cmd_id": cmd_id,
                 "item_index": None,
                 "item_type": "clearance_2m",
                 "clearance_ok": clearance_ok,
@@ -477,8 +539,14 @@ class RobotWSGateway:
         await self.event_bus.publish(event)
 
     async def _handle_action_progress(self, payload: dict[str, Any]) -> None:
-        raw_status = str(payload.get("status") or "STARTED")
-        phase = _ACTION_STATUS_TO_PHASE.get(raw_status, "ITEM_STARTED")
+        raw_status = str(payload.get("status") or "")
+        cmd_id = str(payload.get("cmd_id") or "")
+        if not cmd_id or raw_status not in {"STARTED", "COMPLETED", "FAILED", "ABORTED"}:
+            return
+        if raw_status != "STARTED":
+            fut = self._action_futures.get(cmd_id)
+            if fut is not None and not fut.done():
+                fut.set_result(dict(payload))
         program_id = str(payload.get("program_id") or "")
         event_status = (
             "succeeded"
@@ -495,7 +563,9 @@ class RobotWSGateway:
             {
                 "program_id": program_id,
                 "program_name": program_id,
-                "phase": phase,
+                "phase": "ACTION_PROGRESS",
+                "cmd_id": cmd_id,
+                "action_status": raw_status,
                 "item_index": payload.get("item_index"),
                 "item_type": payload.get("item_type"),
                 "clearance_ok": None,
@@ -569,12 +639,23 @@ class RobotWSGateway:
         await self.event_bus.publish(event)
 
     async def _on_mutex_preempt(self, preempted: LockLease, new_lease: LockLease) -> None:
-        if not self.is_online:
+        if preempted.priority == TaskPriority.PROGRAM_PERFORMING and self.on_program_interrupt:
+            self.on_program_interrupt("preempted")
+        if preempted.priority == TaskPriority.PMS_RECEPTION and self.on_reception_interrupt:
+            self.on_reception_interrupt("preempted")
+        if not self.is_online or new_lease.metadata.get("explicit_estop"):
             return
         if new_lease.priority == TaskPriority.ESTOP_FAULT and new_lease.owner_module != "module_a":
             await self.send_estop(reason=f"preempted_by_{new_lease.task_id}", wait_ack=False)
         elif new_lease.priority == TaskPriority.MANUAL_OVERRIDE:
-            await self.cancel_task(preempted.task_id, reason="manual_override", wait_ack=False)
+            if preempted.priority == TaskPriority.PROGRAM_PERFORMING:
+                # A's cancel_task only addresses navigation and escort task IDs.
+                await self.send_estop(reason="manual_override", wait_ack=False)
+            else:
+                await self.cancel_task(preempted.task_id, reason="manual_override", wait_ack=False)
+        elif (new_lease.priority != TaskPriority.ESTOP_FAULT
+              and preempted.metadata.get("nav_pending")):
+            await self.cancel_task(preempted.task_id, reason="preempted", wait_ack=False)
 
     async def _send_frame(
         self,
@@ -595,10 +676,9 @@ class RobotWSGateway:
         }
         encoded = json.dumps(frame, ensure_ascii=False)
         async with self._send_lock:
-            current_ws = self._websocket
-            if current_ws is None:
-                raise RobotOfflineError("Robot WebSocket closed during send")
-            await current_ws.send_text(encoded)
+            if self._websocket is not ws or not self.state.online:
+                raise RobotOfflineError("Robot WebSocket closed or replaced during send")
+            await ws.send_text(encoded)
 
     async def send_command(
         self,
@@ -637,7 +717,7 @@ class RobotWSGateway:
         wire_payload["cmd_id"] = cid
         try:
             await self._send_frame(cmd_type, wire_payload)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             self._cmd_records.pop(cid, None)
             if not ack_future.done():
                 ack_future.cancel()
@@ -648,7 +728,11 @@ class RobotWSGateway:
         if not wait_ack:
             return {"cmd_id": cid, "accepted": True, "dispatched": True, "deduplicated": False}
 
-        ack = await asyncio.wait_for(asyncio.shield(ack_future), timeout=ack_timeout_sec)
+        try:
+            ack = await asyncio.wait_for(asyncio.shield(ack_future), timeout=ack_timeout_sec)
+        finally:
+            if cmd_id is None and cmd_type in {"cmd.goto_poi", "cmd.cancel_task"}:
+                self._discard_pending_ack(cid)
         return {**ack, "deduplicated": False}
 
     async def goto_poi(
@@ -664,6 +748,9 @@ class RobotWSGateway:
         """Dispatch cmd.goto_poi after verifying poi_id exists in contracts/poi_catalog.json."""
         if poi_id not in get_poi_map():
             raise ValueError(f"Unknown poi_id {poi_id!r}; must match contracts/poi_catalog.json")
+        lease = self.mutex_lock.current_lease()
+        if lease is not None and lease.task_id == task_id:
+            lease.metadata.update(poi_id=poi_id, auto_return_origin=bool(auto_return_origin), nav_pending=True)
         return await self.send_command(
             "cmd.goto_poi",
             {
@@ -698,12 +785,79 @@ class RobotWSGateway:
         cmd_id: str | None = None,
         wait_ack: bool = True,
     ) -> dict[str, Any]:
-        return await self.send_command(
-            "cmd.estop",
-            {"reason": reason},
-            cmd_id=cmd_id,
-            wait_ack=wait_ack,
-        )
+        cid = cmd_id or f"cmd_{uuid4().hex[:12]}"
+        try:
+            return await self.send_command(
+                "cmd.estop", {"reason": reason}, cmd_id=cid, wait_ack=wait_ack,
+            )
+        finally:
+            if wait_ack:
+                self._discard_pending_ack(cid)
+
+    def _discard_pending_ack(self, cmd_id: str) -> None:
+        record = self._cmd_records.get(cmd_id)
+        if record is not None and record.future is not None and not record.future.done():
+            record.future.cancel()
+            self._cmd_records.pop(cmd_id, None)
+
+    async def _send_with_result(
+        self,
+        cmd_type: str,
+        payload: dict[str, Any],
+        *,
+        cmd_id: str | None,
+        wait_ack: bool,
+        result_timeout_sec: float | None,
+        ack_timeout_sec: float = 3.0,
+    ) -> dict[str, Any]:
+        """Register before sending so a terminal frame can precede its ACK."""
+        if result_timeout_sec is None:
+            return await self.send_command(
+                cmd_type, payload, cmd_id=cmd_id, wait_ack=wait_ack, ack_timeout_sec=ack_timeout_sec,
+            )
+
+        cid = cmd_id or f"cmd_{uuid4().hex[:12]}"
+        clearance = cmd_type == "cmd.check_clearance_2m"
+        waiters = self._clearance_futures if clearance else self._action_futures
+        if cid in waiters:
+            raise ValueError(f"Already waiting for {cid}")
+        result = asyncio.get_running_loop().create_future()
+        waiters[cid] = result
+        try:
+            try:
+                async with asyncio.timeout(min(ack_timeout_sec, result_timeout_sec)):
+                    ack = await self.send_command(
+                        cmd_type, payload, cmd_id=cid, wait_ack=True, ack_timeout_sec=ack_timeout_sec,
+                    )
+            except TimeoutError as exc:
+                raise TimeoutError(f"{cmd_type} cmd.ack timeout ({cid})") from exc
+            if not ack["accepted"]:
+                if not clearance:
+                    return ack
+                return {
+                    "cmd_id": cid,
+                    "program_id": payload["program_id"],
+                    "clearance_ok": False,
+                    "min_obstacle_m": None,
+                    "reason": ack.get("reject_reason") or "command_rejected",
+                }
+            try:
+                terminal = await asyncio.wait_for(result, timeout=result_timeout_sec)
+            except TimeoutError as exc:
+                raise TimeoutError(f"{cmd_type} result timeout ({cid})") from exc
+            if terminal.get("program_id") != payload.get("program_id", payload.get("session_id")) or (
+                not clearance and (type(terminal.get("item_index")) is not int
+                                   or terminal["item_index"] != payload.get("item_index", 0))
+            ):
+                raise ValueError(f"{cmd_type} mismatched result ({cid})")
+            if clearance:
+                return terminal
+            return {**ack, "status": terminal["status"], "error": terminal.get("error")}
+        finally:
+            waiters.pop(cid, None)
+            if not result.done():
+                result.cancel()
+            self._discard_pending_ack(cid)
 
     async def check_clearance_2m(
         self,
@@ -715,37 +869,14 @@ class RobotWSGateway:
         timeout_sec: float = 5.0,
     ) -> dict[str, Any]:
         """Trigger cmd.check_clearance_2m and optionally await safety.clearance_2m_result."""
-        cid = cmd_id or f"cmd_clr_{uuid4().hex[:10]}"
-        result_future: asyncio.Future[dict[str, Any]] | None = None
-        if wait_result:
-            loop = asyncio.get_running_loop()
-            result_future = loop.create_future()
-            self._clearance_futures[cid] = result_future
-
-        try:
-            ack = await self.send_command(
-                "cmd.check_clearance_2m",
-                {"program_id": program_id, "radius_m": float(radius_m)},
-                cmd_id=cid,
-                wait_ack=True,
-                ack_timeout_sec=timeout_sec,
-            )
-        except Exception:
-            self._clearance_futures.pop(cid, None)
-            raise
-
-        if not wait_result or result_future is None:
-            return ack
-        if not ack.get("accepted", False):
-            self._clearance_futures.pop(cid, None)
-            return {
-                "cmd_id": cid,
-                "program_id": program_id,
-                "clearance_ok": False,
-                "min_obstacle_m": None,
-                "reason": ack.get("reject_reason") or "command_rejected",
-            }
-        return await asyncio.wait_for(result_future, timeout=timeout_sec)
+        return await self._send_with_result(
+            "cmd.check_clearance_2m",
+            {"program_id": program_id, "radius_m": float(radius_m)},
+            cmd_id=cmd_id or f"cmd_clr_{uuid4().hex[:10]}",
+            wait_ack=True,
+            ack_timeout_sec=timeout_sec,
+            result_timeout_sec=timeout_sec if wait_result else None,
+        )
 
     async def play_tts(
         self,
@@ -757,8 +888,9 @@ class RobotWSGateway:
         speed: float = 1.0,
         cmd_id: str | None = None,
         wait_ack: bool = True,
+        result_timeout_sec: float | None = None,
     ) -> dict[str, Any]:
-        return await self.send_command(
+        return await self._send_with_result(
             "cmd.play_tts",
             {
                 "program_id": program_id or "adhoc",
@@ -769,6 +901,7 @@ class RobotWSGateway:
             },
             cmd_id=cmd_id,
             wait_ack=wait_ack,
+            result_timeout_sec=result_timeout_sec,
         )
 
     async def set_expression(
@@ -780,8 +913,9 @@ class RobotWSGateway:
         duration_sec: float = 3.0,
         cmd_id: str | None = None,
         wait_ack: bool = True,
+        result_timeout_sec: float | None = None,
     ) -> dict[str, Any]:
-        return await self.send_command(
+        return await self._send_with_result(
             "cmd.set_expression",
             {
                 "program_id": program_id or "adhoc",
@@ -791,6 +925,7 @@ class RobotWSGateway:
             },
             cmd_id=cmd_id,
             wait_ack=wait_ack,
+            result_timeout_sec=result_timeout_sec,
         )
 
     async def play_action(
@@ -801,8 +936,9 @@ class RobotWSGateway:
         item_index: int = 0,
         cmd_id: str | None = None,
         wait_ack: bool = True,
+        result_timeout_sec: float | None = None,
     ) -> dict[str, Any]:
-        return await self.send_command(
+        return await self._send_with_result(
             "cmd.play_action",
             {
                 "program_id": program_id or "adhoc",
@@ -811,6 +947,7 @@ class RobotWSGateway:
             },
             cmd_id=cmd_id,
             wait_ack=wait_ack,
+            result_timeout_sec=result_timeout_sec,
         )
 
     async def play_dance(
@@ -822,17 +959,21 @@ class RobotWSGateway:
         require_clearance_2m: bool = True,
         cmd_id: str | None = None,
         wait_ack: bool = True,
+        result_timeout_sec: float | None = None,
     ) -> dict[str, Any]:
-        return await self.send_command(
+        if require_clearance_2m is not True:
+            raise ValueError("Dance requires A's local 2m clearance check")
+        return await self._send_with_result(
             "cmd.play_dance",
             {
                 "program_id": program_id or "adhoc",
                 "item_index": item_index,
                 "dance_id": dance_id,
-                "require_clearance_2m": bool(require_clearance_2m),
+                "require_clearance_2m": True,
             },
             cmd_id=cmd_id,
             wait_ack=wait_ack,
+            result_timeout_sec=result_timeout_sec,
         )
 
     async def send_checkin_gesture(
@@ -843,8 +984,9 @@ class RobotWSGateway:
         *,
         cmd_id: str | None = None,
         wait_ack: bool = True,
+        result_timeout_sec: float | None = None,
     ) -> dict[str, Any]:
-        return await self.send_command(
+        return await self._send_with_result(
             "cmd.checkin_gesture",
             {
                 "session_id": session_id,
@@ -853,6 +995,7 @@ class RobotWSGateway:
             },
             cmd_id=cmd_id,
             wait_ack=wait_ack,
+            result_timeout_sec=result_timeout_sec,
         )
 
     async def sync_floor_whitelist(
@@ -864,16 +1007,21 @@ class RobotWSGateway:
         cmd_id: str | None = None,
         wait_ack: bool = True,
     ) -> dict[str, Any]:
-        return await self.send_command(
-            "cmd.sync_floor_whitelist",
-            {
-                "guest_floors": [int(f) for f in guest_floors],
-                "staff_floors": [int(f) for f in staff_floors],
-                "updated_at": updated_at or now_iso(),
-            },
-            cmd_id=cmd_id,
-            wait_ack=wait_ack,
-        )
+        cid = cmd_id or f"cmd_{uuid4().hex[:12]}"
+        try:
+            return await self.send_command(
+                "cmd.sync_floor_whitelist",
+                {
+                    "guest_floors": [int(f) for f in guest_floors],
+                    "staff_floors": [int(f) for f in staff_floors],
+                    "updated_at": updated_at or now_shanghai().isoformat(timespec="microseconds"),
+                },
+                cmd_id=cid,
+                wait_ack=wait_ack,
+            )
+        finally:
+            if wait_ack:
+                self._discard_pending_ack(cid)
 
     def snapshot(self) -> dict[str, Any]:
         """Return current gateway and robot telemetry summary."""

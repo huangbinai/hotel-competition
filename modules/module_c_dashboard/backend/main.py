@@ -21,6 +21,7 @@ from hub.db import HubDatabase
 from hub.event_bus import EventBus
 from hub.mutex_lock import RobotMutexLock
 from hub.program_runner import ProgramRunner
+from hub.reception import ReceptionDispatcher
 from hub.whitelist_sync import WhitelistSyncManager
 from modules.module_a_nav.mock_robot import MockRobotClient
 
@@ -44,7 +45,14 @@ def mount_frontend_dist(app: FastAPI, dist_dir: Path | None = None) -> bool:
     @app.get("/{full_path:path}", include_in_schema=False)
     async def spa_fallback(full_path: str):
         clean = full_path.lstrip("/")
-        if clean == "api" or clean.startswith("api/") or clean == "ws" or clean.startswith("ws/"):
+        if (
+            clean == "api"
+            or clean.startswith("api/")
+            or clean == "ws"
+            or clean.startswith("ws/")
+            or clean == "pms"
+            or clean.startswith("pms/")
+        ):
             raise HTTPException(status_code=404, detail="not_found")
         if clean:
             candidate = (target / clean).resolve()
@@ -75,7 +83,11 @@ def create_app(
         event_bus = EventBus(db=db)
         mutex_lock = RobotMutexLock()
         robot_gateway = RobotWSGateway(cfg, event_bus, mutex_lock, db=db)
-        pms_bridge = BPmsBridge(cfg, event_bus, mutex_lock, http_client=pms_http_client)
+        reception = ReceptionDispatcher(robot_gateway, event_bus, mutex_lock)
+        pms_bridge = BPmsBridge(
+            cfg, event_bus, mutex_lock, http_client=pms_http_client,
+            can_receive=reception.can_receive, on_task_claimed=reception.execute,
+        )
         dialogue_client = DDialogueClient(cfg, http_client=dialogue_http_client)
         checkin_fsm = CheckinFsmManager(
             cfg,

@@ -67,7 +67,7 @@ const emit = defineEmits<{
           </button>
           <button
             type="button"
-            class="inline-flex items-center gap-2 rounded-xl bg-nanhu-jade px-4 py-2 text-sm font-semibold text-nanhu-gold-light hover:bg-nanhu-jade-mid disabled:opacity-60"
+            class="inline-flex items-center gap-2 rounded-xl bg-nanhu-jade px-4 py-2 text-sm font-semibold text-white hover:bg-nanhu-jade-mid disabled:opacity-60"
             :disabled="props.retrying"
             @click="emit('retry')"
           >

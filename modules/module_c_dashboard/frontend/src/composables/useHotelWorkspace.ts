@@ -104,11 +104,11 @@ export function useHotelWorkspace(options?: {
     try {
       const res = await api.triggerRobotEstop(reason)
       estopModalOpen.value = false
-      await refreshBase()
       showToast(
-        true,
-        res.robot_notified ? '已下发机器人软急停并锁定任务' : '云端已进入急停锁定状态（机器人当前离线）'
+        res.robot_notified,
+        res.robot_notified ? '机器人已受理软急停，请现场确认停稳' : '急停未获机器人确认，请立即现场检查并按需使用本机急停'
       )
+      await refreshBase()
     } catch (err) {
       showToast(false, (err as Error).message)
     } finally {

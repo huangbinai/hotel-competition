@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import threading
@@ -156,6 +158,20 @@ def now_iso() -> str:
     return datetime.now(CN_TZ).isoformat(timespec="seconds")
 
 
+def opaque_id(prefix: str, *parts: str) -> str:
+    """Keep identifiers stable for retries without exposing SDK identifiers."""
+    encoded = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return f"{prefix}_{hashlib.sha256(encoded).hexdigest()[:24]}"
+
+
+def measured_first_audio(value: float | None) -> float | None:
+    """Missing or invalid measurements must not appear as zero-latency samples."""
+    if value is None or isinstance(value, bool):
+        return None
+    ms = float(value)
+    return round(ms, 1) if math.isfinite(ms) and ms >= 0 else None
+
+
 def build_dialogue_metrics_event(
     *,
     event_id: str,
@@ -164,7 +180,7 @@ def build_dialogue_metrics_event(
     route: str,
     demand_category: str,
     resolved: bool,
-    wakeup_to_first_audio_ms: float,
+    wakeup_to_first_audio_ms: float | None = None,
     total_elapsed_ms: float,
     trigger_type: str = "asr2llm",
     nav_poi_hint: str | None = None,
@@ -175,7 +191,7 @@ def build_dialogue_metrics_event(
     """Build a contracts/events.schema.json-compliant dialogue_turn_metrics envelope."""
     norm_lang = lang if lang in VALID_LANGS else "zh"
     norm_trigger = trigger_type if trigger_type in VALID_TRIGGER_TYPES else "asr2llm"
-    first_audio_ms = max(0.0, round(float(wakeup_to_first_audio_ms), 1))
+    first_audio_ms = measured_first_audio(wakeup_to_first_audio_ms)
     total_ms = max(0.0, round(float(total_elapsed_ms), 1))
     status = "escalated" if escalated_to_human else ("succeeded" if resolved else "failed")
 
@@ -248,10 +264,11 @@ def build_nav_request_event(
     poi_name: str,
     session_id: str,
     lang: str = "zh",
+    dispatch_requested: bool = False,
     event_id: str | None = None,
     timestamp: str | None = None,
 ) -> dict[str, Any]:
-    """Build a nav_task_event envelope requesting Hub to guide the guest to poi_id."""
+    """Only an explicit request with a stable turn identifier may request motion."""
     return {
         "event_id": event_id or f"navreq_{uuid4().hex[:16]}",
         "event_type": "nav_task_event",
@@ -265,6 +282,7 @@ def build_nav_request_event(
             "poi_id": poi_id,
             "poi_name": poi_name,
             "nav_status": "STARTED",
+            "dispatch_requested": dispatch_requested is True and bool(event_id),
             "reason": f"dialogue_nav_intent:{lang}",
         },
     }
@@ -469,9 +487,9 @@ class HubBridge:
                     with self._lock:
                         self.sent_count += 1
                     return True
-                logger.warning("hub_push_non_2xx url=%s status=%s", url, status)
+                logger.warning("hub_push_non_2xx status=%s", status)
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
-            logger.warning("hub_push_failed url=%s error=%s", url, exc)
+            logger.warning("hub_push_failed error_type=%s", type(exc).__name__)
         with self._lock:
             self.failed_count += 1
         return False
@@ -484,8 +502,8 @@ class HubBridge:
                     return
                 url, payload = item
                 self._post_json(url, payload)
-            except Exception:  # noqa: BLE001
-                logger.exception("hub_bridge_worker_error")
+            except Exception as exc:  # noqa: BLE001
+                logger.error("hub_bridge_worker_error error_type=%s", type(exc).__name__)
             finally:
                 self._queue.task_done()
 

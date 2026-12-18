@@ -502,6 +502,10 @@ async def test_p2_program_clearance_gate_mutex_estop_and_scheduler(live_hub_fact
                 ),
                 timeout=4.0,
             )
+            scheduled, = app.state.program_runner.list_runs(program_id="prog_sched_01")
+            finished = await app.state.program_runner.wait_for_run(scheduled["run_id"])
+            assert finished["status"] == "COMPLETED"
+            assert not d_state.proactive_muted and app.state.mutex_lock.is_idle
     finally:
         await robot.stop()
         await b_client.aclose()

@@ -66,12 +66,13 @@
           "enum": ["zh", "en", "ja", "ko"]
         },
         "wakeup_to_first_audio_ms": {
-          "type": "number",
+          "type": ["number", "null"],
           "minimum": 0,
-          "description": "端到端响应耗时（兼容 D 旧字段 total_elapsed_ms）"
+          "description": "唤醒至首音的实测毫秒数，未测时省略或传 null。看板 avg_response_ms 仅统计实测样本，无样本时为 null。"
         },
         "total_elapsed_ms": {
           "type": "number",
+          "description": "整轮耗时，与首音指标独立。",
           "minimum": 0
         },
         "route": {
@@ -101,6 +102,14 @@
       "properties": {
         "poi_id": { "type": "string" },
         "poi_name": { "type": "string" },
+        "dispatch_requested": {
+          "type": "boolean",
+          "description": "D 仅在明确要求带路时传 true，并提供稳定的 event_id 及带时区的 timestamp。Hub 只派发已通过共享令牌校验且时间偏差不超过 10 秒的请求。缺省仅记录意图，STARTED 不代表机器人已接受。"
+        },
+        "auto_return_origin": {
+          "type": "boolean",
+          "description": "同一 task_id 只统计一次。自动返航时目的地 ARRIVED 是中间态，回到 welcome_origin 才算完成，任一阶段 FAILED 或 CANCELLED 均为终态。"
+        },
         "nav_status": {
           "type": "string",
           "enum": ["STARTED", "AVOIDING_OBSTACLE", "CANCELLED", "ARRIVED", "RETURNING_ORIGIN", "FAILED"]
@@ -123,6 +132,7 @@
         },
         "pms_status": {
           "type": "string",
+          "description": "acknowledged 仅表示 Hub 已接单。必需动作完成后才报 completed，拒绝或失联报 failed，中止报 cancelled。同一 pms_task_id 按最终结果计一次，关联导航共用 task_id=pms_<pms_task_id>。",
           "enum": ["claimed", "acknowledged", "completed", "failed", "cancelled"]
         }
       }
@@ -181,8 +191,10 @@
         "program_name": { "type": "string" },
         "phase": {
           "type": "string",
-          "enum": ["STARTED", "ITEM_STARTED", "CLEARANCE_CHECKED", "CLEARANCE_BLOCKED", "COMPLETED", "STOPPED", "FAILED"]
+          "enum": ["STARTED", "ITEM_STARTED", "ACTION_PROGRESS", "CLEARANCE_RESULT", "CLEARANCE_CHECKED", "CLEARANCE_BLOCKED", "COMPLETED", "STOPPED", "FAILED"]
         },
+        "cmd_id": { "type": "string" },
+        "action_status": { "type": "string", "enum": ["STARTED", "COMPLETED", "FAILED", "ABORTED"] },
         "item_index": { "type": ["integer", "null"] },
         "item_type": { "type": ["string", "null"] },
         "clearance_ok": { "type": ["boolean", "null"] },
@@ -231,6 +243,7 @@
     },
     "ui_screen_action": {
       "type": "object",
+      "description": "D 的 OTA 入口只接收 SHOW_OTA_QR 和 IDLE，按语言选择看板内置文案，不转存外部播报、标题、字幕或对话内容。节目横幅与倒计时由 C 编排器产生。",
       "required": ["action"],
       "properties": {
         "action": {

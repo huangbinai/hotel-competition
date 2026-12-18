@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import jsonschema
 
-from .a_ws_gateway import RobotOfflineError, RobotWSGateway
+from .a_ws_gateway import RobotOfflineError, RobotWSGateway, clearance_distance
 from .config import CONTRACTS_DIR, HubConfig, now_iso, now_shanghai
 from .d_dialogue_client import DDialogueClient
 from .db import HubDatabase
@@ -26,6 +26,31 @@ logger = logging.getLogger(__name__)
 
 class ProgramBusyError(RuntimeError):
     """Raised when a program cannot start because the robot or runner is busy."""
+
+
+class _ActionError(RuntimeError):
+    def __init__(self, status: str, reason: str) -> None:
+        super().__init__(reason)
+        self.status = status
+
+
+def _require_completed(result: dict[str, Any]) -> None:
+    if result.get("accepted") is not True:
+        raise _ActionError("FAILED", str(result.get("reject_reason") or "command_rejected"))
+    status = result.get("status")
+    if status != "COMPLETED":
+        # A can still deliver its watchdog terminal before the transport closes.
+        disconnected = result.get("error") == "HUB_DISCONNECTED"
+        raise _ActionError(
+            "STOPPED" if status == "ABORTED" and not disconnected else "FAILED",
+            str(result.get("error") or status or "missing_action_result"),
+        )
+
+
+def _result_timeout(duration_sec: float) -> float:
+    # A uses its own clock (including 12s simulated dances). time_scale only
+    # affects the presentation timeline, never the receipt deadline.
+    return max(30.0, duration_sec + 5.0)
 
 
 @lru_cache(maxsize=1)
@@ -105,7 +130,12 @@ class ProgramRunner:
         self._active_task: asyncio.Task[None] | None = None
         self._active_run_id: str | None = None
         self._active_program_id: str | None = None
-        self._stop_event = asyncio.Event()
+        self._start_lock = asyncio.Lock()
+        self._stop_reason: str | RobotOfflineError | None = None
+        self._manager_stop_ack: asyncio.Future[bool] | None = None
+        self._run_stop_ack: asyncio.Future[bool] | None = None
+        self._executing = False
+        self.robot_gateway.on_program_interrupt = self._request_stop
         self._scheduler_task: asyncio.Task[None] | None = None
         self._fired_keys: set[str] = set()
         self._run_tasks: dict[str, asyncio.Task[None]] = {}
@@ -148,8 +178,7 @@ class ProgramRunner:
             with suppress(asyncio.CancelledError):
                 await self._scheduler_task
             self._scheduler_task = None
-        if self.is_running:
-            await self.stop_active_program(reason="server_shutdown")
+        await self.stop_active_program(reason="server_shutdown")
 
     async def _scheduler_loop(self) -> None:
         while True:
@@ -217,12 +246,15 @@ class ProgramRunner:
         program = self.db.get_program(program_id)
         if program is None:
             raise KeyError(f"Unknown program: {program_id}")
-        if self.is_running:
-            raise ProgramBusyError(f"Another program ({self._active_program_id}) is already running")
-
-        mutex_policy = program.get("mutex_policy") or {}
-        lock_task_id = f"prog_{program_id}"
-        if mutex_policy.get("lock_robot", True):
+        scale = max(0.01, float(time_scale))
+        ready = asyncio.Event()
+        run_id = f"run_{uuid4().hex[:12]}"
+        lock_task_id = f"prog_{program_id}_{run_id}"
+        # Reserve the runner before the first await. A per-run lease also avoids
+        # treating concurrent starts of the same program as a lease renewal.
+        async with self._start_lock:
+            if self.is_running:
+                raise ProgramBusyError(f"Another program ({self._active_program_id}) is already running")
             acq = await self.mutex_lock.acquire(
                 lock_task_id,
                 TaskPriority.PROGRAM_PERFORMING,
@@ -234,39 +266,42 @@ class ProgramRunner:
             if not acq.acquired:
                 raise ProgramBusyError(f"Cannot start program {program_id}: {acq.reason}")
 
-        run_id = f"run_{uuid4().hex[:12]}"
-        run = self.db.insert_program_run(
-            {
-                "run_id": run_id,
-                "program_id": program_id,
-                "trigger_source": trigger_source,
-                "status": "RUNNING",
-                "started_at": now_iso(),
-            }
-        )
+            try:
+                run = self.db.insert_program_run(
+                    {
+                        "run_id": run_id,
+                        "program_id": program_id,
+                        "trigger_source": trigger_source,
+                        "status": "RUNNING",
+                        "started_at": now_iso(),
+                    }
+                )
+            except Exception:
+                await self.mutex_lock.release(lock_task_id, reason="start_failed")
+                raise
 
-        self._stop_event.clear()
-        self._active_run_id = run_id
-        self._active_program_id = program_id
-
-        if self.dialogue_client is not None and mutex_policy.get("pause_proactive_dialogue", True):
-            await self.dialogue_client.set_proactive_mute(
-                True,
-                reason="program_performing",
-                program_id=program_id,
+            self._stop_reason = None
+            self._run_stop_ack = None
+            self._active_run_id = run_id
+            self._active_program_id = program_id
+            task = asyncio.create_task(
+                self._execute_program(
+                    run_id=run_id, program=program, lock_task_id=lock_task_id,
+                    time_scale=scale, ready=ready,
+                ),
+                name=f"hub-prog-{program_id}",
             )
-
-        task = asyncio.create_task(
-            self._execute_program(
-                run_id=run_id,
-                program=program,
-                lock_task_id=lock_task_id,
-                time_scale=max(0.01, float(time_scale)),
-            ),
-            name=f"hub-prog-{program_id}",
-        )
-        self._active_task = task
-        self._run_tasks[run_id] = task
+            self._active_task = task
+            self._run_tasks[run_id] = task
+        try:
+            await ready.wait()
+        except asyncio.CancelledError:
+            if self._active_run_id == run_id:
+                await self.stop_active_program(reason="start_cancelled")
+            raise
+        if task.done():
+            await task
+            return await self.wait_for_run(run_id) or run
         return run
 
     async def wait_for_run(self, run_id: str, *, timeout: float = 10.0) -> dict[str, Any] | None:
@@ -279,33 +314,81 @@ class ProgramRunner:
 
     async def stop_active_program(self, *, reason: str = "manager_estop") -> dict[str, Any]:
         """Emergency-stop any running program, notify A, and release locks."""
-        if not self.is_running:
-            return {"stopped": False, "reason": "no_active_program"}
-
-        run_id = self._active_run_id
-        self._stop_event.set()
-
-        if self.robot_gateway.is_online:
-            with suppress(RobotOfflineError):
-                await self.robot_gateway.send_estop(reason=reason, wait_ack=False)
-
-        task = self._active_task
-        if task is not None:
-            with suppress(asyncio.CancelledError, Exception):
-                await asyncio.wait_for(task, timeout=3.0)
-
+        async with self._start_lock:
+            task = self._active_task
+            if task is None:
+                return {"stopped": False, "reason": "no_active_program"}
+            run_id = self._active_run_id
+            self._request_stop(reason)
+        await asyncio.shield(task)
         runs = [r for r in self.db.list_program_runs(limit=50) if r["run_id"] == run_id]
         return {"stopped": True, "run": runs[0] if runs else None}
 
-    async def _interruptible_sleep(self, seconds: float) -> bool:
-        """Sleep for seconds unless _stop_event is set. Returns True if stopped."""
-        if seconds <= 0:
-            return self._stop_event.is_set()
+    async def manager_estop(self, *, manager: str) -> tuple[bool, bool]:
+        """Reserve P1 before cancelling P2. Send once, independently of D cleanup."""
+        async with self._start_lock:
+            task = self._active_task
+            run_id = self._active_run_id
+            receipt = self._manager_stop_ack
+            owner = receipt is None or receipt.done()
+            if owner:
+                receipt = asyncio.get_running_loop().create_future()
+                self._manager_stop_ack = receipt
+                if task is not None:
+                    self._run_stop_ack = receipt
+                await self.mutex_lock.acquire(
+                    f"manual_estop_{uuid4().hex[:8]}", TaskPriority.MANUAL_OVERRIDE,
+                    "module_c", "manual_estop", atomic=False, force=True,
+                    metadata={"manager": manager, "explicit_estop": True},
+                )
+        if owner:
+            accepted = False
+            try:
+                accepted = await self._estop("manager_estop")
+            finally:
+                receipt.set_result(accepted)
+                if self._manager_stop_ack is receipt:
+                    self._manager_stop_ack = None
+        accepted = await asyncio.shield(receipt)
+        if task is None:
+            return False, accepted
+        await asyncio.shield(task)
+        run = await self.wait_for_run(run_id)
+        return bool(run and run["status"] == "STOPPED"), accepted
+
+    def _request_stop(self, reason: str | RobotOfflineError) -> None:
+        # A task cancelled before its first step cannot run its cleanup.
+        if self._active_task is not None and self._stop_reason is None:
+            self._stop_reason = reason
+            if self._executing:
+                self._active_task.cancel()
+
+    async def _estop(self, reason: str) -> bool:
+        if not self.robot_gateway.is_online:
+            return False
         try:
-            await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
-            return True
-        except asyncio.TimeoutError:
-            return self._stop_event.is_set()
+            ack = await asyncio.wait_for(self.robot_gateway.send_estop(reason=reason), timeout=1.0)
+            if ack.get("accepted") is True:
+                return True
+            logger.warning("Program stop rejected by A: %s", ack.get("reject_reason"))
+        except Exception as exc:
+            logger.warning("Program stop not confirmed by A: %r", exc)
+        return False
+
+    async def _set_mute(self, muted: bool, program_id: str) -> None:
+        client = self.dialogue_client
+        if client is None:
+            return
+        # An externally owned client may close before the runner is shut down.
+        if getattr(getattr(client, "_client", None), "is_closed", False):
+            raise RuntimeError("dialogue_client_closed")
+        async with asyncio.timeout(3.0):
+            result = await client.set_proactive_mute(
+                muted, reason="program_performing" if muted else "program_ended", program_id=program_id,
+            )
+        if (not isinstance(result, dict) or result.get("ok") is not True
+                or result.get("proactive_muted", muted) is not muted):
+            raise RuntimeError("dialogue_mute_failed" if muted else "dialogue_restore_failed")
 
     async def _execute_program(
         self,
@@ -314,15 +397,28 @@ class ProgramRunner:
         program: dict[str, Any],
         lock_task_id: str,
         time_scale: float,
+        ready: asyncio.Event,
     ) -> None:
         program_id = program["program_id"]
         program_name = program["name"]
         mutex_policy = program.get("mutex_policy") or {}
+        muting: asyncio.Task[None] | None = None
         started_mono = time.monotonic()
-        final_status = "COMPLETED"
+        final_status = "FAILED"
         final_error: str | None = None
+        stop_robot = False
 
         try:
+            self._executing = True
+            if self._stop_reason is not None:
+                raise asyncio.CancelledError
+            if self.dialogue_client is not None and mutex_policy.get("pause_proactive_dialogue", True):
+                # Stop must reach A immediately. Keep the original request alive
+                # and join it before unmuting so a late response cannot undo restore.
+                muting = asyncio.create_task(self._set_mute(True, program_id), name=f"hub-mute-{run_id}")
+                await asyncio.shield(muting)
+            ready.set()
+            started_mono = time.monotonic()
             await self.event_bus.publish(
                 make_event(
                     "program_execution_event",
@@ -363,20 +459,19 @@ class ProgramRunner:
             )
 
             for idx, item in enumerate(items):
-                if self._stop_event.is_set():
-                    final_status = "STOPPED"
-                    break
-
                 target_offset = float(item.get("offset_sec", 0.0)) * time_scale
                 elapsed_so_far = time.monotonic() - started_mono
                 if target_offset > elapsed_so_far:
-                    if await self._interruptible_sleep(target_offset - elapsed_so_far):
-                        final_status = "STOPPED"
-                        break
+                    await asyncio.sleep(target_offset - elapsed_so_far)
 
                 item_type = str(item["type"])
                 params = item.get("params") or {}
-                duration_sec = float(item.get("duration_sec", 1.0)) * time_scale
+                duration_sec = float(item["duration_sec"])
+                action = {
+                    "program_id": program_id,
+                    "item_index": idx,
+                    "result_timeout_sec": _result_timeout(duration_sec),
+                }
 
                 await self.event_bus.publish(
                     make_event(
@@ -417,106 +512,49 @@ class ProgramRunner:
                             status="in_progress",
                         )
                     )
-                    if self.robot_gateway.is_online and text:
-                        with suppress(RobotOfflineError):
-                            await self.robot_gateway.play_tts(
-                                text,
-                                program_id=program_id,
-                                item_index=idx,
-                                lang=lang,
-                                speed=speed,
-                                wait_ack=False,
-                            )
-                    if await self._interruptible_sleep(duration_sec):
-                        final_status = "STOPPED"
-                        break
+                    _require_completed(await self.robot_gateway.play_tts(text, lang=lang, speed=speed, **action))
 
                 elif item_type == "expression":
                     expr_id = str(params.get("expression_id") or "smile")
-                    if self.robot_gateway.is_online:
-                        with suppress(RobotOfflineError):
-                            await self.robot_gateway.set_expression(
-                                expr_id,
-                                program_id=program_id,
-                                item_index=idx,
-                                duration_sec=float(item.get("duration_sec", 3.0)),
-                                wait_ack=False,
-                            )
-                    if await self._interruptible_sleep(duration_sec):
-                        final_status = "STOPPED"
-                        break
+                    _require_completed(
+                        await self.robot_gateway.set_expression(expr_id, duration_sec=duration_sec, **action)
+                    )
 
                 elif item_type == "gesture":
                     action_id = str(params.get("action_id") or "wave_hands")
-                    if self.robot_gateway.is_online:
-                        with suppress(RobotOfflineError):
-                            await self.robot_gateway.play_action(
-                                action_id,
-                                program_id=program_id,
-                                item_index=idx,
-                                wait_ack=False,
-                            )
-                    if await self._interruptible_sleep(duration_sec):
-                        final_status = "STOPPED"
-                        break
+                    _require_completed(await self.robot_gateway.play_action(action_id, **action))
 
                 elif item_type == "dance":
-                    require_clr = bool(
-                        params.get("require_clearance_2m", self.config.dance_require_clearance_2m)
+                    clearance = await self._verify_dance_clearance(
+                        run_id=run_id,
+                        program_id=program_id,
+                        program_name=program_name,
+                        lock_task_id=lock_task_id,
+                        item_index=idx,
                     )
+                    if not clearance["ok"]:
+                        raise _ActionError("CLEARANCE_BLOCKED", clearance["reason"])
                     dance_id = str(params.get("dance_id") or "welcome_dance_01")
-                    if require_clr:
-                        clearance = await self._verify_dance_clearance(
-                            run_id=run_id,
-                            program_id=program_id,
-                            program_name=program_name,
-                            lock_task_id=lock_task_id,
-                            item_index=idx,
+                    result = await self.robot_gateway.play_dance(dance_id, require_clearance_2m=True, **action)
+                    reason = result.get("reject_reason") or result.get("error")
+                    if reason in ("CLEARANCE_BLOCKED", "CLEARANCE_UNAVAILABLE"):
+                        # The on-board second check supersedes the earlier scan.
+                        await self._report_clearance(
+                            run_id, program_id, program_name, lock_task_id, idx,
+                            {"clearance_ok": False, "reason": reason},
                         )
-                        if not clearance["ok"]:
-                            final_status = "CLEARANCE_BLOCKED"
-                            final_error = clearance["reason"]
-                            break
-
-                    if self.robot_gateway.is_online:
-                        ack = await self.robot_gateway.play_dance(
-                            dance_id,
-                            program_id=program_id,
-                            item_index=idx,
-                            require_clearance_2m=require_clr,
-                            wait_ack=True,
-                        )
-                        if not ack.get("accepted", False):
-                            final_status = "CLEARANCE_BLOCKED" if ack.get("reject_reason") == "CLEARANCE_BLOCKED" else "FAILED"
-                            final_error = str(ack.get("reject_reason") or "dance_rejected")
-                            break
-                    if await self._interruptible_sleep(duration_sec):
-                        final_status = "STOPPED"
-                        break
+                        raise _ActionError("CLEARANCE_BLOCKED", reason)
+                    _require_completed(result)
 
                 elif item_type == "countdown_photo":
                     countdown_sec = max(1, int(params.get("countdown_sec", 3)))
                     prompt_text = str(params.get("prompt_text") or "请大家看镜头，准备合影！")
                     pose_action = str(params.get("pose_action_id") or "photo_pose")
-                    if self.robot_gateway.is_online:
-                        with suppress(RobotOfflineError):
-                            await self.robot_gateway.play_tts(
-                                prompt_text,
-                                program_id=program_id,
-                                item_index=idx,
-                                wait_ack=False,
-                            )
-                            await self.robot_gateway.play_action(
-                                pose_action,
-                                program_id=program_id,
-                                item_index=idx,
-                                wait_ack=False,
-                            )
-                    step_sec = min(1.0, max(0.02, duration_sec / countdown_sec))
+                    # Both commands share an item index, but A has one action slot.
+                    _require_completed(await self.robot_gateway.play_tts(prompt_text, **action))
+                    _require_completed(await self.robot_gateway.play_action(pose_action, **action))
+                    step_sec = min(1.0, max(0.02, duration_sec * time_scale / countdown_sec))
                     for sec in range(countdown_sec, 0, -1):
-                        if self._stop_event.is_set():
-                            final_status = "STOPPED"
-                            break
                         await self.event_bus.publish(
                             make_event(
                                 "ui_screen_action",
@@ -533,90 +571,108 @@ class ProgramRunner:
                                 status="in_progress",
                             )
                         )
-                        if await self._interruptible_sleep(step_sec):
-                            final_status = "STOPPED"
-                            break
-                    if final_status == "STOPPED":
-                        break
+                        await asyncio.sleep(step_sec)
+            final_status = "COMPLETED"
 
         except asyncio.CancelledError:
-            final_status = "STOPPED"
-            final_error = "cancelled"
+            disconnected = isinstance(self._stop_reason, RobotOfflineError)
+            final_status = "FAILED" if disconnected else "STOPPED"
+            final_error = str(self._stop_reason or "cancelled")
+            stop_robot = not disconnected
+        except _ActionError as exc:
+            final_status = exc.status
+            final_error = str(exc)
+        except TimeoutError as exc:
+            final_error = str(exc) or ("action_timeout" if ready.is_set() else "dialogue_mute_timeout")
+            stop_robot = ready.is_set()
+        except RobotOfflineError as exc:
+            final_error = str(exc)
+        except ValueError as exc:
+            # A malformed/mismatched terminal cannot confirm that A stopped moving.
+            final_error = str(exc)
+            stop_robot = ready.is_set()
         except Exception as exc:
             logger.exception("Program %s execution failed", program_id)
-            final_status = "FAILED"
             final_error = str(exc)
         finally:
-            elapsed_ms = round((time.monotonic() - started_mono) * 1000.0, 1)
-            self.db.update_program_run(
-                run_id,
-                status=final_status,
-                finished_at=now_iso(),
-                duration_ms=elapsed_ms,
-                error=final_error,
-            )
-
-            if mutex_policy.get("lock_robot", True):
+            self._executing = False
+            try:
+                lease = self.mutex_lock.current_lease()
+                if stop_robot and lease is not None and lease.task_id == lock_task_id:
+                    if not await self._estop(final_error or "program_stopped"):
+                        final_error = f"{final_error} (estop_unconfirmed)"
+                elif stop_robot and self._run_stop_ack is not None:
+                    if not await asyncio.shield(self._run_stop_ack):
+                        final_error = f"{final_error} (estop_unconfirmed)"
+                if muting is not None:
+                    await asyncio.gather(muting, return_exceptions=True)
+                    try:
+                        await self._set_mute(False, program_id)
+                    except Exception as exc:
+                        logger.warning("D restore unconfirmed for %s: %s", program_id, type(exc).__name__)
+                        final_error = f"{final_error or ''} dialogue_restore_unconfirmed".strip()
+                        if final_status == "COMPLETED":
+                            final_status = "FAILED"
+                        self.db.insert_alert({
+                            "source_module": "hub", "category": "program_safety",
+                            "code": "D_RESTORE_UNCONFIRMED", "severity": "warn",
+                            "message": "节目结束后未确认恢复主动问候，请检查 D 静音状态。",
+                        })
+                elapsed_ms = round((time.monotonic() - started_mono) * 1000.0, 1)
+                self.db.update_program_run(
+                    run_id, status=final_status, finished_at=now_iso(), duration_ms=elapsed_ms, error=final_error,
+                )
+                if final_status != "CLEARANCE_BLOCKED":
+                    await self._publish_end(program_id, program_name, lock_task_id, final_status, elapsed_ms)
+            finally:
                 await self.mutex_lock.release(lock_task_id, reason=final_status.lower())
-
-            if self._active_run_id == run_id:
+                self._run_tasks.pop(run_id, None)
                 self._active_run_id = None
                 self._active_program_id = None
                 self._active_task = None
+                self._stop_reason = None
+                self._run_stop_ack = None
+                # A start that failed during mute must return its persisted outcome.
+                ready.set()
 
-            phase = (
-                "COMPLETED"
-                if final_status == "COMPLETED"
-                else "CLEARANCE_BLOCKED"
-                if final_status == "CLEARANCE_BLOCKED"
-                else "STOPPED"
-                if final_status == "STOPPED"
-                else "FAILED"
+    async def _publish_end(
+        self, program_id: str, program_name: str, lock_task_id: str, final_status: str, elapsed_ms: float,
+    ) -> None:
+        status = {"COMPLETED": "succeeded", "STOPPED": "cancelled"}.get(final_status, "failed")
+        await self.event_bus.publish(
+            make_event(
+                "program_execution_event",
+                "module_c",
+                {
+                    "program_id": program_id,
+                    "program_name": program_name,
+                    "phase": final_status,
+                    "item_index": None,
+                    "item_type": None,
+                    "clearance_ok": None,
+                    "min_obstacle_m": None,
+                },
+                task_id=lock_task_id,
+                status=status,
+                elapsed_ms=elapsed_ms,
             )
-            if final_status != "CLEARANCE_BLOCKED":
-                await self.event_bus.publish(
-                    make_event(
-                        "program_execution_event",
-                        "module_c",
-                        {
-                            "program_id": program_id,
-                            "program_name": program_name,
-                            "phase": phase,
-                            "item_index": None,
-                            "item_type": None,
-                            "clearance_ok": None,
-                            "min_obstacle_m": None,
-                        },
-                        task_id=lock_task_id,
-                        status="succeeded" if final_status == "COMPLETED" else "failed",
-                        elapsed_ms=elapsed_ms,
-                    )
-                )
-
-            if final_status != "CLEARANCE_BLOCKED":
-                await self.event_bus.publish(
-                    make_event(
-                        "ui_screen_action",
-                        "module_c",
-                        {
-                            "action": "IDLE",
-                            "lang": "zh",
-                            "duration_sec": 1,
-                            "title": None,
-                            "subtitle": None,
-                            "countdown_sec": None,
-                        },
-                        task_id=lock_task_id,
-                        status="succeeded",
-                    )
-                )
-
-            if self.dialogue_client is not None and mutex_policy.get("pause_proactive_dialogue", True):
-                await self.dialogue_client.set_proactive_mute(
-                    False,
-                    reason="program_ended",
-                    program_id=program_id,
-                )
+        )
+        await self.event_bus.publish(
+            make_event(
+                "ui_screen_action",
+                "module_c",
+                {
+                    "action": "IDLE",
+                    "lang": "zh",
+                    "duration_sec": 1,
+                    "title": None,
+                    "subtitle": None,
+                    "countdown_sec": None,
+                },
+                task_id=lock_task_id,
+                status="succeeded",
+            )
+        )
 
     async def _verify_dance_clearance(
         self,
@@ -684,15 +740,26 @@ class ProgramRunner:
         except Exception as exc:
             clr = {"clearance_ok": False, "min_obstacle_m": None, "reason": str(exc)}
 
-        min_m = clr.get("min_obstacle_m")
-        clearance_ok = bool(clr.get("clearance_ok")) and (min_m is None or float(min_m) >= 2.0)
+        return await self._report_clearance(run_id, program_id, program_name, lock_task_id, item_index, clr)
+
+    async def _report_clearance(
+        self,
+        run_id: str,
+        program_id: str,
+        program_name: str,
+        lock_task_id: str,
+        item_index: int,
+        clr: dict[str, Any],
+    ) -> dict[str, Any]:
+        min_m = clearance_distance(clr.get("min_obstacle_m"))
+        clearance_ok = clr.get("clearance_ok") is True and min_m is not None and min_m >= 2.0
         self.db.update_program_run(run_id, clearance_ok=clearance_ok, min_obstacle_m=min_m)
 
         if not clearance_ok:
             reason = str(clr.get("reason") or "CLEARANCE_BLOCKED")
             msg = (
                 f"节目《{program_name}》2 米安全净空不足"
-                + (f"（最近障碍物 {min_m:.2f}m < 2.0m）" if min_m is not None else "")
+                + (f"（最近障碍物 {min_m:.2f}m）" if min_m is not None else "（未取得有效净空读数）")
                 + "，已阻止起舞"
             )
             self.db.insert_alert(

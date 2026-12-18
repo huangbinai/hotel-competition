@@ -58,6 +58,9 @@ async def session(hub, base, token, *, on_open=lambda: None):
                     due += 1
                     heartbeat = hub.heartbeat() if hub.backend.simulation else await asyncio.to_thread(hub.heartbeat)
                     await send(heartbeat)
+                    # The tick worker may have queued a disconnect while send was suspended.
+                    if not hub.watchdog():
+                        break
                 event = hub.pending()
                 if event:
                     await send(event)

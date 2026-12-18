@@ -70,11 +70,13 @@ async def test_ws_auth_heartbeat_and_cmd_id_idempotency(live_hub_factory) -> Non
             assert body["robot"]["online"] is True
 
         gw = app.state.robot_gateway
+        await _wait_until(lambda: app.state.whitelist_sync.get_whitelist()["synced_to_robot"])
+        before_tts = gw.wire_commands_sent
         ack1 = await gw.play_tts("欢迎光临南湖雷迪森酒店", cmd_id="cmd_tts_dedup_1")
         ack2 = await gw.play_tts("欢迎光临南湖雷迪森酒店", cmd_id="cmd_tts_dedup_1")
         assert ack1["accepted"] is True and ack1["deduplicated"] is False
         assert ack2["accepted"] is True and ack2["deduplicated"] is True
-        assert gw.wire_commands_sent == 1
+        assert gw.wire_commands_sent == before_tts + 1
         assert len([c for c in robot.executed_commands if c["type"] == "cmd.play_tts"]) == 1
     finally:
         await robot.stop()
@@ -200,6 +202,12 @@ async def test_5s_heartbeat_timeout_watchdogs_on_hub_and_mock_a(live_hub_factory
         # Simulate Hub pong loss while socket remains open -> Mock A must abort dance locally
         robot2.accept_pongs = False
         await _wait_until(lambda: robot2.watchdog_aborts >= 1 and robot2.active_mode == "IDLE")
+        await _wait_until(lambda: any(
+            e["payload"].get("action_status") == "ABORTED"
+            and e["payload"]["cmd_id"] == dance_ack["cmd_id"]
+            and e["payload"]["error"] == "HUB_DISCONNECTED"
+            for e in app2.state.db.list_events(event_type="program_execution_event")
+        ))
 
         # Verify local RECHARGING is preserved across disconnect/timeout
         robot2.accept_pongs = True

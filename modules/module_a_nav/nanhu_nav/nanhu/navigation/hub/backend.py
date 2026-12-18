@@ -111,6 +111,24 @@ class Simulation:
             self.agent._begin("Hub 模拟引导", steps)
         return self.agent.run_id
 
+    def stop_remote_navigation(self):
+        """Retire the simulated route without releasing local safety interlocks."""
+        agent = self.agent
+        if agent.phase == "charging":
+            # Keep docking/charging. Drop only the Hub-requested home leg for this cycle.
+            if self.charge_policy is not None:
+                self.doc["energy"]["autoReturn"] = False
+        elif agent.phase in ("paused", "pausing", "resuming"):
+            # A late obstacle-clear callback must never restart the interrupted route.
+            agent._hold("避障期间 Hub 断连，导航已中止")
+        elif agent.phase in ("moving", "arrival", "waiting"):
+            if agent.pending and min(agent.batteries) > self.doc["energy"]["critical"]:
+                # Normal cancel clears a scheduled charge. Hand off as at route end.
+                agent._idle("Hub 断连，导航已中止，保留本机回充")
+                agent.command("charge")
+            else:
+                agent.command("cancel")
+
     def tick(self):
         self.agent.tick()
         if self.charge_policy is not None and self.agent.phase != "charging":

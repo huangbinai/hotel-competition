@@ -368,12 +368,25 @@ class HubDatabase:
         staff_floors: list[int],
     ) -> dict[str, Any]:
         """Persist updated guest/staff floor whitelist and bump version."""
+        from datetime import datetime, timedelta
+
+        from .config import now_shanghai
+
         norm_guest = sorted({int(f) for f in guest_floors})
         norm_staff = sorted({int(f) for f in staff_floors} | set(norm_guest))
-        updated_at = now_iso()
         with self.transaction(write=True) as conn:
-            row = conn.execute("SELECT version FROM floor_whitelist WHERE id=1").fetchone()
+            row = conn.execute("SELECT version, updated_at FROM floor_whitelist WHERE id=1").fetchone()
             next_version = (int(row["version"]) + 1) if row is not None else 1
+            # A orders policies by updated_at alone. Advance from the persisted
+            # instant even across restarts, legacy second precision or clock rollback.
+            current = now_shanghai()
+            if row is not None:
+                previous = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00"))
+                if previous.tzinfo is None:
+                    previous = previous.replace(tzinfo=current.tzinfo)
+                if current <= previous:
+                    current = previous.astimezone(current.tzinfo) + timedelta(microseconds=1)
+            updated_at = current.isoformat(timespec="microseconds")
             conn.execute(
                 """
                 INSERT INTO floor_whitelist (
@@ -385,25 +398,39 @@ class HubDatabase:
                     guest_floors_json=excluded.guest_floors_json,
                     staff_floors_json=excluded.staff_floors_json,
                     synced_to_robot=0,
+                    last_sync_cmd_id=NULL,
+                    last_synced_at=NULL,
                     updated_at=excluded.updated_at
                 """,
                 (next_version, json.dumps(norm_guest), json.dumps(norm_staff), updated_at),
             )
-        return self.get_floor_whitelist()
+            return self.get_floor_whitelist()
 
-    def mark_floor_whitelist_synced(self, cmd_id: str) -> dict[str, Any]:
-        """Mark the current floor_whitelist row as synced to Module A."""
-        synced_at = now_iso()
+    def prepare_floor_whitelist_sync(self, *, expected_version: int | None = None) -> dict[str, Any]:
+        """Take a pending snapshot without invalidating a newer version's receipt."""
+        with self.transaction(write=True) as conn:
+            conn.execute(
+                """
+                UPDATE floor_whitelist
+                SET synced_to_robot=0, last_sync_cmd_id=NULL, last_synced_at=NULL
+                WHERE id=1 AND version=COALESCE(?, version)
+                """,
+                (expected_version,),
+            )
+            return self.get_floor_whitelist()
+
+    def mark_floor_whitelist_synced(self, cmd_id: str, *, expected_version: int) -> dict[str, Any]:
+        """Confirm only the dispatched version and return the row in the same transaction."""
         with self.transaction(write=True) as conn:
             conn.execute(
                 """
                 UPDATE floor_whitelist
                 SET synced_to_robot=1, last_sync_cmd_id=?, last_synced_at=?
-                WHERE id=1
+                WHERE id=1 AND version=? AND synced_to_robot=0
                 """,
-                (cmd_id, synced_at),
+                (cmd_id, now_iso(), expected_version),
             )
-        return self.get_floor_whitelist()
+            return self.get_floor_whitelist()
 
     def acknowledge_alert(self, alert_id: str, acknowledged_by: str) -> dict[str, Any] | None:
         """Mark an alert as acknowledged and return the updated row."""
@@ -440,7 +467,7 @@ class HubDatabase:
         """Idempotently store a dialogue_turn_metrics event into dialogue_metrics."""
         payload = event.get("payload") or {}
         total_ms = payload.get("total_elapsed_ms", event.get("elapsed_ms"))
-        first_audio_ms = payload.get("wakeup_to_first_audio_ms", total_ms)
+        first_audio_ms = payload.get("wakeup_to_first_audio_ms")
         created_at = now_iso()
         with self.transaction(write=True) as conn:
             cursor = conn.execute(

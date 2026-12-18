@@ -146,6 +146,9 @@ class MockRobotClient:
         self._connected_event = asyncio.Event()
         self._runner_task: asyncio.Task[None] | None = None
         self._active_motion_task: asyncio.Task[None] | None = None
+        self._action_ref: dict[str, Any] | None = None
+        self._nav_ref: dict[str, Any] | None = None
+        self._pending_terminal: tuple[str, dict[str, Any]] | None = None
         self._seen_cmd_ids: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     async def start(self) -> None:
@@ -157,7 +160,7 @@ class MockRobotClient:
     async def stop(self) -> None:
         """Stop all background tasks and close the WebSocket cleanly."""
         self._stop_event.set()
-        self._cancel_active_motion()
+        await self._handle_disconnect_safety()
         if self._ws is not None:
             with suppress(Exception):
                 await self._ws.close()
@@ -199,22 +202,23 @@ class MockRobotClient:
 
                     # Protocol requires immediate full heartbeat on connect/reconnect
                     await self.send_heartbeat()
+                    if self._pending_terminal is not None:
+                        await self._send_frame(*self._pending_terminal)
+                        self._pending_terminal = None
 
                     hb_task = asyncio.create_task(self._heartbeat_loop(), name="mock-a-hb")
                     wd_task = asyncio.create_task(self._watchdog_loop(), name="mock-a-wd")
                     recv_task = asyncio.create_task(self._receive_loop(ws), name="mock-a-recv")
 
-                    done, pending = await asyncio.wait(
-                        {hb_task, wd_task, recv_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for task in pending:
-                        task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await task
-                    for task in done:
-                        with suppress(asyncio.CancelledError):
+                    workers = (hb_task, wd_task, recv_task)
+                    try:
+                        done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
+                        for task in done:
                             task.result()
+                    finally:
+                        for task in workers:
+                            task.cancel()
+                        await asyncio.gather(*workers, return_exceptions=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -231,12 +235,27 @@ class MockRobotClient:
             backoff = min(self.reconnect_max_sec, backoff * 2.0)
 
     async def _handle_disconnect_safety(self) -> None:
-        """On disconnect, abort remote performance only; preserve local charging/estop."""
-        if self.active_mode == "PROGRAM_PERFORMING":
-            self._cancel_active_motion()
+        """Stop the remote task locally and report its terminal on reconnect."""
+        if self._action_ref or self._nav_ref:
             self.watchdog_aborts += 1
-            self.active_mode = "IDLE"
-            self.current_task_id = None
+            await self._interrupt_motion("HUB_DISCONNECTED", defer=True)
+
+    async def _interrupt_motion(self, reason: str, *, defer: bool = False) -> None:
+        if self._action_ref:
+            terminal = ("action.progress", {**self._action_ref, "status": "ABORTED", "error": reason})
+        elif self._nav_ref:
+            terminal = ("nav.status", {**self._nav_ref, "elapsed_ms": 0, "reason": reason,
+                                       "status": "FAILED" if reason == "ESTOP" else "CANCELLED"})
+        else:
+            return
+        self._action_ref = self._nav_ref = None
+        self._cancel_active_motion()
+        self.active_mode = "ESTOP" if self.estop else "IDLE"
+        self.current_task_id = None
+        self._pending_terminal = terminal
+        if not defer:
+            await self._send_frame(*terminal)
+            self._pending_terminal = None
 
     async def _heartbeat_loop(self) -> None:
         while not self._stop_event.is_set() and self.connected:
@@ -251,23 +270,9 @@ class MockRobotClient:
             if self.last_pong_mono is None:
                 continue
             if time.monotonic() - self.last_pong_mono > self.heartbeat_timeout_sec:
-                if self.active_mode == "PROGRAM_PERFORMING":
-                    task_ref = self.current_task_id
-                    self._cancel_active_motion()
+                if self._action_ref or self._nav_ref:
                     self.watchdog_aborts += 1
-                    self.active_mode = "IDLE"
-                    self.current_task_id = None
-                    with suppress(Exception):
-                        await self._send_frame(
-                            "action.progress",
-                            {
-                                "cmd_id": task_ref,
-                                "program_id": task_ref,
-                                "item_index": 0,
-                                "status": "ABORTED",
-                                "error": "heartbeat_timeout",
-                            },
-                        )
+                    await self._interrupt_motion("HUB_DISCONNECTED")
 
     async def _receive_loop(self, ws: Any) -> None:
         try:
@@ -340,7 +345,7 @@ class MockRobotClient:
         """Engage or release local E-Stop and report immediately."""
         self.estop = bool(active)
         if self.estop:
-            self._cancel_active_motion()
+            await self._interrupt_motion("ESTOP")
             self.active_mode = "ESTOP"
             self.current_task_id = None
             self.alerts = [
@@ -402,32 +407,7 @@ class MockRobotClient:
             return
 
         if msg_type == "cmd.cancel_task":
-            target_task = payload.get("task_id")
-            self._cancel_active_motion()
-            if self.active_mode == "NAVIGATING":
-                await self._send_frame(
-                    "nav.status",
-                    {
-                        "task_id": target_task or self.current_task_id,
-                        "poi_id": "welcome_origin",
-                        "status": "CANCELLED",
-                        "elapsed_ms": 0,
-                        "reason": payload.get("reason", "cancelled_by_hub"),
-                    },
-                )
-            elif self.active_mode == "PROGRAM_PERFORMING":
-                await self._send_frame(
-                    "action.progress",
-                    {
-                        "cmd_id": cmd_id,
-                        "program_id": target_task or self.current_task_id,
-                        "item_index": 0,
-                        "status": "ABORTED",
-                        "error": payload.get("reason", "cancelled_by_hub"),
-                    },
-                )
-            self.active_mode = "IDLE" if not self.estop else "ESTOP"
-            self.current_task_id = None
+            await self._interrupt_motion(payload.get("reason") or "HUB_CANCELLED")
             await self._send_ack(cmd_id, True, None)
             return
 
@@ -455,13 +435,16 @@ class MockRobotClient:
             )
             return
 
+        if msg_type in {"cmd.goto_poi", "cmd.play_dance", "cmd.play_tts", "cmd.set_expression",
+                        "cmd.play_action", "cmd.checkin_gesture"}:
+            if self.estop or self._action_ref or self._nav_ref:
+                await self._send_ack(cmd_id, False, "estop_active" if self.estop else "BUSY")
+                return
+
         if msg_type == "cmd.goto_poi":
             poi_id = str(payload.get("poi_id") or "")
             if poi_id not in self.poi_coords:
                 await self._send_ack(cmd_id, False, f"unknown_poi:{poi_id}")
-                return
-            if self.estop:
-                await self._send_ack(cmd_id, False, "estop_active")
                 return
             if self.battery_pct < 20.0 and poi_id != "charging_station":
                 await self._send_ack(cmd_id, False, "low_battery")
@@ -469,7 +452,7 @@ class MockRobotClient:
             task_id = str(payload.get("task_id") or f"nav_{uuid4().hex[:8]}")
             auto_return = bool(payload.get("auto_return_origin", True))
             await self._send_ack(cmd_id, True, None)
-            self._cancel_active_motion()
+            self._nav_ref = {"task_id": task_id, "poi_id": poi_id}
             self._active_motion_task = asyncio.create_task(
                 self._run_goto_poi(task_id, poi_id, auto_return),
                 name=f"mock-a-goto-{poi_id}",
@@ -477,16 +460,12 @@ class MockRobotClient:
             return
 
         if msg_type == "cmd.play_dance":
-            if self.estop:
-                await self._send_ack(cmd_id, False, "estop_active")
-                return
             if self.battery_pct < 20.0:
                 await self._send_ack(cmd_id, False, "low_battery")
                 return
-            require_clearance = bool(payload.get("require_clearance_2m", True))
             program_id = payload.get("program_id")
             item_index = int(payload.get("item_index", 0))
-            if require_clearance and self.min_obstacle_m < 2.0:
+            if payload.get("require_clearance_2m") is not True or not 2.0 <= self.min_obstacle_m < float("inf"):
                 await self._send_ack(cmd_id, False, "CLEARANCE_BLOCKED")
                 await self._send_frame(
                     "safety.clearance_2m_result",
@@ -510,39 +489,16 @@ class MockRobotClient:
                 )
                 return
 
-            duration_sec = float(payload.get("duration_sec", self.step_delay_sec * 4))
-            await self._send_ack(cmd_id, True, None)
-            self._cancel_active_motion()
-            self._active_motion_task = asyncio.create_task(
-                self._run_dance(cmd_id, program_id, item_index, duration_sec),
-                name="mock-a-dance",
-            )
-            return
-
-        if msg_type in {"cmd.play_tts", "cmd.set_expression", "cmd.play_action", "cmd.checkin_gesture"}:
+        if msg_type in {"cmd.play_dance", "cmd.play_tts", "cmd.set_expression", "cmd.play_action", "cmd.checkin_gesture"}:
             await self._send_ack(cmd_id, True, None)
             program_id = payload.get("program_id") or payload.get("session_id")
             item_index = int(payload.get("item_index", 0))
-            await self._send_frame(
-                "action.progress",
-                {
-                    "cmd_id": cmd_id,
-                    "program_id": program_id,
-                    "item_index": item_index,
-                    "status": "STARTED",
-                    "error": None,
-                },
-            )
-            await asyncio.sleep(self.step_delay_sec)
-            await self._send_frame(
-                "action.progress",
-                {
-                    "cmd_id": cmd_id,
-                    "program_id": program_id,
-                    "item_index": item_index,
-                    "status": "COMPLETED",
-                    "error": None,
-                },
+            delay = self.step_delay_sec
+            if msg_type == "cmd.play_dance":
+                delay = float(payload.get("duration_sec", delay * 4))
+            self._action_ref = {"cmd_id": cmd_id, "program_id": program_id, "item_index": item_index}
+            self._active_motion_task = asyncio.create_task(
+                self._run_action(cmd_id, program_id, item_index, delay), name=f"mock-a-{msg_type}",
             )
             return
 
@@ -598,6 +554,7 @@ class MockRobotClient:
 
             if auto_return_origin and poi_id != "welcome_origin":
                 await asyncio.sleep(self.step_delay_sec)
+                self._nav_ref = {"task_id": task_id, "poi_id": "welcome_origin"}
                 await self._send_frame(
                     "nav.status",
                     {
@@ -615,15 +572,21 @@ class MockRobotClient:
                     "yaw": origin["yaw"],
                     "floor": origin["floor"],
                 }
+                await self._send_frame("nav.status", {
+                    "task_id": task_id, "poi_id": "welcome_origin", "status": "ARRIVED",
+                    "elapsed_ms": int((time.monotonic() - started) * 1000), "reason": None,
+                })
         except asyncio.CancelledError:
             raise
         finally:
+            if self._nav_ref and self._nav_ref["task_id"] == task_id:
+                self._nav_ref = None
             if self.current_task_id == task_id:
                 self.current_task_id = None
             if self.active_mode == "NAVIGATING":
                 self.active_mode = "IDLE"
 
-    async def _run_dance(
+    async def _run_action(
         self,
         cmd_id: str,
         program_id: str | None,
@@ -658,6 +621,8 @@ class MockRobotClient:
         except asyncio.CancelledError:
             raise
         finally:
+            if self._action_ref and self._action_ref["cmd_id"] == cmd_id:
+                self._action_ref = None
             if self.current_task_id == task_ref:
                 self.current_task_id = None
             if self.active_mode == "PROGRAM_PERFORMING":
