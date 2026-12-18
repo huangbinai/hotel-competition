@@ -116,6 +116,35 @@ export const HOTEL_FACILITY_HOURS = [
 
 export const QUICK_SELECT_FLOORS = [1, 2, 12, 13, 18]
 
+const ALERT_LABELS: Record<string, string> = {
+  CARD_EMPTY: '自助入住机缺卡',
+  CHECKIN_RETRY_EXCEEDED: '入住核验连续失败',
+  FOREIGN_PASSPORT_ASSIST: '护照入住需协助',
+  POLICY_BLOCK: '入住政策限制',
+  ELEVATOR_FAILED: '乘梯引导失败',
+  ROBOT_FAULT: '机器人故障',
+  HEARTBEAT_TIMEOUT: '机器人心跳超时',
+  ROBOT_OBSERVE_ONLY: '机器人仅上报状态',
+  ROBOT_ESTOP: '机器人急停',
+  MANAGER_ESTOP: '店长发起软急停',
+  D_RESTORE_UNCONFIRMED: '主动问候恢复未确认',
+  CLEARANCE_BLOCKED: '舞蹈净空校验未通过',
+  LOW_BATTERY: '机器人电量低'
+}
+
+export function formatAlertCode(code: string) {
+  return ALERT_LABELS[code.toUpperCase()] || code
+}
+
+export function formatAlertLocation(poiId: string) {
+  return HOTEL_POIS.find(poi => poi.poi_id === poiId)?.name_zh || poiId
+}
+
+export function formatSeverity(severity: string) {
+  const labels: Record<string, string> = { urgent: '紧急', critical: '严重', error: '异常', warn: '警告', info: '提醒' }
+  return labels[severity] || severity
+}
+
 export function getFloorLabel(floor: number): string {
   if (floor === 1) return '大堂·宴会'
   if (floor === 2) return '会议区'

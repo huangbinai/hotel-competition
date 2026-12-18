@@ -25,7 +25,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:items': [items: ProgramItem[]]
-  select: [index: number]
+  select: [index: number, openInspector?: boolean]
 }>()
 
 const dragSourceIdx = ref<number | null>(null)
@@ -125,7 +125,8 @@ function removeItem(idx: number) {
   list.splice(idx, 1)
   const next = reindexAndRecalcOffsets(list)
   emit('update:items', next)
-  emit('select', Math.min(props.selectedIndex, next.length - 1))
+  const selected = idx < props.selectedIndex ? props.selectedIndex - 1 : props.selectedIndex
+  emit('select', Math.min(selected, next.length - 1), false)
 }
 
 function moveItem(from: number, to: number) {
@@ -134,7 +135,7 @@ function moveItem(from: number, to: number) {
   const [moved] = list.splice(from, 1)
   list.splice(to, 0, moved)
   emit('update:items', reindexAndRecalcOffsets(list))
-  emit('select', to)
+  emit('select', to, false)
 }
 
 function onDragStart(idx: number) {

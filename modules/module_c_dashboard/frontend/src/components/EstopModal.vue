@@ -45,7 +45,7 @@ function handleConfirm() {
             </div>
             <div>
               <h3 id="estop-title" class="text-lg font-semibold text-nanhu-jade">确认触发机器人软急停？</h3>
-              <p class="text-xs text-nanhu-ink-muted">最高优先级安全中断保护</p>
+              <p class="text-xs text-nanhu-ink-muted">远程指令依赖机器人在线</p>
             </div>
           </div>
           <button
@@ -59,7 +59,7 @@ function handleConfirm() {
         </div>
 
         <div class="mt-4 rounded-xl border border-nanhu-cinnabar/25 bg-nanhu-cinnabar-wash p-3.5 text-sm leading-relaxed text-nanhu-cinnabar">
-          确认后将锁定云端派发，向机器人请求软急停并记录告警。请现场确认机器人停稳，必要时立即使用本机急停。
+          确认后将请求云端中止演出、锁定任务并向在线机器人发送急停指令并记录告警。请现场确认机器人已停稳，遇险立即使用本机急停。
         </div>
 
         <div class="mt-4">
@@ -91,7 +91,7 @@ function handleConfirm() {
             @click="handleConfirm"
           >
             <AlertOctagon class="h-4 w-4" />
-            <span>{{ props.loading ? '正在下发急停...' : '立即执行软急停' }}</span>
+            <span>{{ props.loading ? '正在发送…' : '发送软急停指令' }}</span>
           </button>
         </div>
       </div>

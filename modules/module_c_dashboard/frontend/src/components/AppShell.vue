@@ -12,6 +12,7 @@ const props = defineProps<{
   wsConnected: boolean
   robotOnline: boolean
   unackedCount: number
+  estopNotice: string
   lastUpdatedAt: string
   fullHeight?: boolean
   bleed?: boolean
@@ -115,6 +116,9 @@ function handleLogout() {
       </div>
     </header>
 
+    <div v-if="props.estopNotice" role="alert" class="sticky top-[65px] z-20 shrink-0 border-b border-red-200 bg-red-50 py-2 text-sm font-semibold text-red-900 lg:top-[71px]">
+      <p class="shell-width">{{ props.estopNotice }}</p>
+    </div>
     <main :class="props.bleed ? 'w-full min-w-0 flex-1' : 'shell-width min-w-0 flex-1'">
       <div v-if="!props.bleed" class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-4 sm:py-5">
         <h1 class="text-xl font-semibold tracking-wide text-nanhu-ink sm:text-[24px]">{{ pageTitle }}</h1>

@@ -13,30 +13,40 @@ import {
   XCircle,
   Zap
 } from 'lucide-vue-next'
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 import AlertBellDrawer from '@/components/AlertBellDrawer.vue'
 import AppShell from '@/components/AppShell.vue'
 import EstopModal from '@/components/EstopModal.vue'
 import FloorWhitelistPanel from '@/components/FloorWhitelistPanel.vue'
 import { useHotelWorkspace } from '@/composables/useHotelWorkspace'
-import { formatRobotMode, formatSourceModule, HOTEL_POIS } from '@/data/hotelCatalog'
+import { formatAlertCode, formatAlertLocation, formatRobotMode, formatSourceModule, HOTEL_POIS } from '@/data/hotelCatalog'
 import { api } from '@/services/api'
 import type { WhitelistResponse } from '@/types/api'
 
 const whitelistData = ref<WhitelistResponse | null>(null)
 const rightTab = ref<'whitelist' | 'alerts'>('whitelist')
-const alertFilter = ref<'pending' | 'all'>('all')
+const alertFilter = ref<'pending' | 'all'>('pending')
 const autoReturnOrigin = ref(true)
 const dispatchingPoiId = ref<string | null>(null)
 const cancellingNav = ref(false)
 
+let whitelistRequest = 0
 async function loadWhitelist() {
-  whitelistData.value = await api.getFloorWhitelist()
+  const request = ++whitelistRequest
+  try {
+    const data = await api.getFloorWhitelist()
+    if (request === whitelistRequest) whitelistData.value = data
+  } catch {
+    if (request === whitelistRequest) showToast(false, '楼层通行权限刷新失败，请检查连接并重试。')
+  }
 }
 
 const {
   activeSummary,
   alerts,
+  alertNotice,
+  estopNotice,
+  estopPending,
   mergedEvents,
   unackedCount,
   wsConnected,
@@ -52,7 +62,8 @@ const {
   handleAcknowledge,
   handleEstopConfirm
 } = useHotelWorkspace({
-  eventLimit: 12,
+  eventLimit: 18,
+  onRefresh: loadWhitelist,
   onEvent: (evt) => {
     if (evt.event_type === 'elevator_task_event') {
       void loadWhitelist()
@@ -62,7 +73,8 @@ const {
 
 const robot = computed(() => activeSummary.value?.robot)
 const isRobotReady = computed(
-  () => Boolean(robot.value?.online) && !robot.value?.estop && robot.value?.active_mode !== 'FAULT'
+  () => wsConnected.value && robot.value?.online && robot.value.estop === false && !estopPending.value
+    && robot.value.active_mode === 'IDLE' && robot.value.localization_ok && activeSummary.value?.mutex.idle
 )
 const isNavigating = computed(
   () =>
@@ -70,19 +82,25 @@ const isNavigating = computed(
     activeSummary.value?.mutex.current?.task_kind === 'nav_guide'
 )
 
-const recentVisitedPois = computed(() => {
-  const visited = new Set<string>()
-  for (const evt of mergedEvents.value) {
-    const p = evt.payload || {}
-    for (const key of ['poi_id', 'target_poi', 'location_poi', 'poi']) {
-      const val = p[key]
-      if (typeof val === 'string' && val) {
-        visited.add(val)
-      }
-    }
-  }
-  return visited
+const navigation = computed(() => mergedEvents.value.filter(evt =>
+  evt.event_type === 'nav_task_event' && evt.source_module === 'module_a'
+))
+const recentVisitedPois = computed(() => new Set(navigation.value
+  .filter(evt => evt.payload.nav_status === 'ARRIVED')
+  .map(evt => evt.payload.poi_id)
+))
+const destination = computed(() => {
+  const current = robot.value
+  if (!wsConnected.value || !current?.online || current.estop || current.active_mode !== 'NAVIGATING' || !current.current_task_id) return
+  const latest = navigation.value.find(evt => evt.task_id === current.current_task_id)?.payload
+  if (!latest) return
+  if (latest.nav_status === 'RETURNING_ORIGIN') return 'welcome_origin'
+  if (latest.nav_status === 'STARTED' || latest.nav_status === 'AVOIDING_OBSTACLE') return latest.poi_id
 })
+
+function poiName(id: unknown) {
+  return HOTEL_POIS.find(poi => poi.poi_id === id)?.name_zh
+}
 
 const poiGroups = computed(() => {
   const zones: Array<'礼宾接待' | '餐饮会宴' | '交通与运维'> = ['礼宾接待', '餐饮会宴', '交通与运维']
@@ -104,6 +122,7 @@ async function handleDispatchPoi(poiId: string, poiName: string) {
   try {
     const shouldReturn = poiId !== 'welcome_origin' && poiId !== 'charging_station' && autoReturnOrigin.value
     const res = await api.dispatchGotoPoi(poiId, shouldReturn)
+    if (!res.ok || res.ack?.accepted !== true) throw new Error('带路指令未获机器人受理')
     showToast(true, `已派发机器人前往「${res.poi_name || poiName}」`)
     requestRefresh()
   } catch (err) {
@@ -116,7 +135,8 @@ async function handleDispatchPoi(poiId: string, poiName: string) {
 async function handleCancelNav() {
   cancellingNav.value = true
   try {
-    await api.cancelRobotNav('manager_cancel_nav')
+    const result = await api.cancelRobotNav('manager_cancel_nav')
+    if (!result.ok || !result.robot_notified) throw new Error('取消请求未获机器人确认，请现场核实')
     showToast(true, '机器人已受理取消请求，请核对带路终态')
     await refreshBase()
   } catch (err) {
@@ -125,25 +145,18 @@ async function handleCancelNav() {
     cancellingNav.value = false
   }
 }
-
-async function refreshAll() {
-  await Promise.all([refreshBase(), loadWhitelist()])
-}
-
-onMounted(() => {
-  void loadWhitelist()
-})
 </script>
 
 <template>
   <AppShell
+    :estop-notice="estopNotice"
     :ws-connected="wsConnected"
     :robot-online="Boolean(activeSummary?.robot.online)"
     :unacked-count="unackedCount"
     :last-updated-at="activeSummary?.generated_at || lastUpdatedAt"
     @open-alerts="alertDrawerOpen = true"
     @open-estop="estopModalOpen = true"
-    @refresh="refreshAll"
+    @refresh="refreshBase"
   >
     <div
       v-if="toastMsg"
@@ -177,17 +190,17 @@ onMounted(() => {
                     :class="isRobotReady ? 'bg-emerald-500' : 'bg-nanhu-cinnabar'"
                   />
                   {{
-                    robot?.estop
+                    !wsConnected ? '等待实时状态' : robot?.estop
                       ? '安全急停中'
                       : robot?.online
                         ? formatRobotMode(robot.active_mode)
                         : '机器人离线'
                   }}
                 </span>
-                <span>· {{ robot?.pose?.floor || '1F' }}</span>
+                <span>· {{ wsConnected && robot?.online && robot.localization_ok && robot.pose?.floor || '楼层未知' }}</span>
                 <span class="inline-flex items-center gap-1 tabular-nums">
                   <BatteryCharging class="h-3.5 w-3.5 text-emerald-600" />
-                  {{ robot?.battery_pct != null ? `${robot.battery_pct.toFixed(0)}%` : '--' }}
+                  {{ wsConnected && robot?.online && robot.battery_pct != null ? `${robot.battery_pct.toFixed(0)}%` : '--' }}
                 </span>
               </div>
             </div>
@@ -232,6 +245,7 @@ onMounted(() => {
             </label>
           </div>
 
+          <p v-if="poiName(destination)" class="mt-3 text-sm font-medium text-nanhu-jade">正在前往 · {{ poiName(destination) }}</p>
           <!-- 3-Zone 11 POI Grid -->
           <div class="mt-4 space-y-4">
             <div v-for="group in poiGroups" :key="group.zone">
@@ -244,23 +258,22 @@ onMounted(() => {
                   :key="poi.poi_id"
                   class="flex items-center justify-between gap-3 rounded-xl border p-3 transition"
                   :class="
-                    recentVisitedPois.has(poi.poi_id)
+                    destination === poi.poi_id ? 'border-nanhu-jade bg-nanhu-mist'
+                      : recentVisitedPois.has(poi.poi_id)
                       ? 'border-nanhu-gold bg-nanhu-gold-wash/55'
                       : 'border-nanhu-border bg-nanhu-paper/45 hover:border-nanhu-gold/55'
                   "
                 >
                   <div class="min-w-0">
                     <div class="flex items-center gap-1.5">
-                      <span
-                        v-if="recentVisitedPois.has(poi.poi_id)"
-                        class="h-2 w-2 shrink-0 rounded-full bg-nanhu-gold-dark animate-pulse"
-                      />
                       <p class="font-semibold leading-snug text-nanhu-jade">{{ poi.name_zh }}</p>
                       <span class="rounded bg-nanhu-mist px-1.5 py-0.5 text-[10px] font-medium text-nanhu-jade-soft">
                         {{ poi.floor }}
                       </span>
                     </div>
                     <p class="mt-1 text-xs leading-snug text-nanhu-ink-muted">{{ poi.note }}</p>
+                    <p v-if="destination === poi.poi_id" class="mt-1 text-xs font-medium text-nanhu-jade">当前目的地</p>
+                    <p v-else-if="recentVisitedPois.has(poi.poi_id)" class="mt-1 text-xs font-medium text-nanhu-gold-dark">近期已到达</p>
                   </div>
 
                   <button
@@ -324,14 +337,14 @@ onMounted(() => {
 
         <!-- Tab 1: Elevator Floor Whitelist -->
         <FloorWhitelistPanel
-          v-if="rightTab === 'whitelist'"
+          v-show="rightTab === 'whitelist'"
           :whitelist="whitelistData?.whitelist ?? null"
           :elevator-events="whitelistData?.elevator_events ?? []"
           @updated="loadWhitelist"
         />
 
         <!-- Tab 2: Front Desk Alerts -->
-        <section v-else class="nanhu-card p-4">
+        <section v-if="rightTab === 'alerts'" class="nanhu-card p-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h2 class="panel-heading">前台接手与安全告警</h2>
             <div class="flex items-center gap-1 rounded-lg border border-nanhu-border bg-nanhu-paper p-0.5 text-[11px]">
@@ -341,7 +354,7 @@ onMounted(() => {
                 :class="alertFilter === 'all' ? 'bg-nanhu-jade text-white' : 'text-nanhu-ink-muted'"
                 @click="alertFilter = 'all'"
               >
-                全部 ({{ alerts.length }})
+                含近期记录 ({{ alerts.length }})
               </button>
               <button
                 type="button"
@@ -354,8 +367,9 @@ onMounted(() => {
             </div>
           </div>
 
+          <p v-if="alertNotice" role="status" class="mt-3 text-sm text-amber-900">{{ alertNotice }}</p>
           <div
-            v-if="filteredAlerts.length === 0"
+            v-if="!alertNotice && filteredAlerts.length === 0"
             class="mt-3 flex flex-col items-center justify-center rounded-xl border border-dashed border-nanhu-border bg-white/60 py-12 text-center"
           >
             <CheckCircle2 class="h-8 w-8 text-emerald-600" />
@@ -377,7 +391,7 @@ onMounted(() => {
               <div class="flex items-center justify-between gap-2">
                 <span class="inline-flex items-center gap-1 font-semibold text-nanhu-cinnabar">
                   <AlertTriangle class="h-3.5 w-3.5" />
-                  {{ alert.code }}
+                  {{ formatAlertCode(alert.code) }}
                 </span>
                 <span class="tabular-nums text-[10px] text-nanhu-ink-subtle">
                   {{ alert.created_at.replace('T', ' ').slice(0, 19) }}
@@ -389,7 +403,7 @@ onMounted(() => {
                   <span>{{ formatSourceModule(alert.source_module) }}</span>
                   <span v-if="alert.location_poi" class="inline-flex items-center gap-0.5">
                     <MapPin class="h-3 w-3 text-nanhu-gold-dark" />
-                    {{ alert.location_poi }}
+                    {{ formatAlertLocation(alert.location_poi) }}
                   </span>
                 </div>
                 <span
@@ -403,11 +417,11 @@ onMounted(() => {
                   v-else
                   type="button"
                   class="inline-flex items-center gap-1 rounded-lg bg-nanhu-jade px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-nanhu-jade-mid disabled:opacity-50"
-                  :disabled="ackingId === alert.alert_id"
+                  :disabled="ackingId !== null"
                   @click="handleAcknowledge(alert.alert_id)"
                 >
                   <CheckCircle2 class="h-3 w-3" />
-                  {{ ackingId === alert.alert_id ? '处理中...' : '已接手确认' }}
+                  {{ ackingId === alert.alert_id ? '处理中...' : '确认接手' }}
                 </button>
               </div>
             </article>
@@ -417,6 +431,8 @@ onMounted(() => {
     </div>
 
     <AlertBellDrawer
+      :notice="alertNotice"
+      :unacked-count="unackedCount"
       :open="alertDrawerOpen"
       :alerts="alerts"
       :acking-id="ackingId"

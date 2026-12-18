@@ -196,6 +196,7 @@ export interface ProgramRunRecord {
 }
 
 export interface ScreenState {
+  event_id?: string
   action: 'IDLE' | 'SHOW_OTA_QR' | 'SHOW_EVENT_BANNER' | 'SHOW_COUNTDOWN' | string
   lang: string
   duration_sec: number

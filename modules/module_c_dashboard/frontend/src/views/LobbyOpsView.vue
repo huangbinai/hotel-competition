@@ -29,6 +29,8 @@ const PMS_TABS: Array<{ hash: PmsTabHash; label: string; icon: typeof Store }> =
 const {
   activeSummary,
   alerts,
+  alertNotice,
+  estopNotice,
   unackedCount,
   wsConnected,
   lastUpdatedAt,
@@ -50,7 +52,7 @@ const pmsAccountText = ref('前台账号')
 const pmsLoggedIn = ref(false)
 
 const pmsBridge = computed(() => activeSummary.value?.pms_summary.bridge)
-const pmsOnline = computed(() => pmsBridge.value?.online ?? true)
+const pmsOnline = computed(() => pmsBridge.value?.online ?? false)
 const standalonePmsUrl = computed(() => withBase('/pms/'))
 const pmsEmbedUrl = computed(() => {
   const base = withBase('/pms/')
@@ -122,6 +124,7 @@ onUnmounted(() => {
 
 <template>
   <AppShell
+    :estop-notice="estopNotice"
     bleed
     full-height
     :ws-connected="wsConnected"
@@ -259,6 +262,8 @@ onUnmounted(() => {
     </div>
 
     <AlertBellDrawer
+      :notice="alertNotice"
+      :unacked-count="unackedCount"
       :open="alertDrawerOpen"
       :alerts="alerts"
       :acking-id="ackingId"

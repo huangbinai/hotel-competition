@@ -13,20 +13,29 @@ import AppShell from '@/components/AppShell.vue'
 import EstopModal from '@/components/EstopModal.vue'
 import FloorWhitelistPanel from '@/components/FloorWhitelistPanel.vue'
 import { useHotelWorkspace } from '@/composables/useHotelWorkspace'
-import { formatRobotMode, formatSourceModule } from '@/data/hotelCatalog'
+import { formatAlertCode, formatAlertLocation, formatRobotMode, formatSourceModule } from '@/data/hotelCatalog'
 import { api } from '@/services/api'
 import type { WhitelistResponse } from '@/types/api'
 
 const whitelistData = ref<WhitelistResponse | null>(null)
-const alertFilter = ref<'pending' | 'all'>('all')
+const alertFilter = ref<'pending' | 'all'>('pending')
 
+let whitelistRequest = 0
 async function loadWhitelist() {
-  whitelistData.value = await api.getFloorWhitelist()
+  const request = ++whitelistRequest
+  try {
+    const data = await api.getFloorWhitelist()
+    if (request === whitelistRequest) whitelistData.value = data
+  } catch {
+    if (request === whitelistRequest) showToast(false, '楼层通行权限刷新失败，请检查连接并重试。')
+  }
 }
 
 const {
   activeSummary,
   alerts,
+  alertNotice,
+  estopNotice,
   unackedCount,
   wsConnected,
   lastUpdatedAt,
@@ -35,6 +44,7 @@ const {
   estopLoading,
   ackingId,
   toastMsg,
+  showToast,
   refreshBase,
   handleAcknowledge,
   handleEstopConfirm
@@ -65,6 +75,7 @@ onMounted(() => {
 
 <template>
   <AppShell
+    :estop-notice="estopNotice"
     :ws-connected="wsConnected"
     :robot-online="Boolean(activeSummary?.robot.online)"
     :unacked-count="unackedCount"
@@ -121,7 +132,7 @@ onMounted(() => {
               <p class="text-xs text-nanhu-ink-muted">在线与执勤模式</p>
               <p class="mt-1 font-semibold text-nanhu-jade">
                 {{
-                  activeSummary?.robot.estop
+                  activeSummary?.robot.online && activeSummary.robot.estop
                     ? '安全急停中'
                     : activeSummary?.robot.online
                       ? formatRobotMode(activeSummary.robot.active_mode)
@@ -156,7 +167,7 @@ onMounted(() => {
                 :class="alertFilter === 'all' ? 'bg-nanhu-jade text-white' : 'text-nanhu-ink-muted'"
                 @click="alertFilter = 'all'"
               >
-                全部 ({{ alerts.length }})
+                含近期记录 ({{ alerts.length }})
               </button>
               <button
                 type="button"
@@ -169,8 +180,9 @@ onMounted(() => {
             </div>
           </div>
 
+          <p v-if="alertNotice" role="status" class="mt-3 text-sm text-amber-900">{{ alertNotice }}</p>
           <div
-            v-if="filteredAlerts.length === 0"
+            v-if="!alertNotice && filteredAlerts.length === 0"
             class="mt-3 flex flex-col items-center justify-center rounded-xl border border-dashed border-nanhu-border bg-white/60 py-10 text-center"
           >
             <CheckCircle2 class="h-8 w-8 text-emerald-600" />
@@ -192,7 +204,7 @@ onMounted(() => {
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <span class="inline-flex break-all items-center gap-1 font-semibold text-nanhu-cinnabar">
                   <AlertTriangle class="h-3.5 w-3.5" />
-                  {{ alert.code }}
+                  {{ formatAlertCode(alert.code) }}
                 </span>
                 <span class="tabular-nums text-xs text-nanhu-ink-subtle">
                   {{ alert.created_at.replace('T', ' ').slice(0, 19) }}
@@ -204,7 +216,7 @@ onMounted(() => {
                   <span>{{ formatSourceModule(alert.source_module) }}</span>
                   <span v-if="alert.location_poi" class="inline-flex items-center gap-0.5">
                     <MapPin class="h-3 w-3 text-nanhu-gold-dark" />
-                    {{ alert.location_poi }}
+                    {{ formatAlertLocation(alert.location_poi) }}
                   </span>
                 </div>
                 <span
@@ -218,11 +230,11 @@ onMounted(() => {
                   v-else
                   type="button"
                   class="inline-flex items-center gap-1 rounded-lg bg-nanhu-jade px-2.5 py-1 text-xs font-semibold text-white hover:bg-nanhu-jade-mid disabled:opacity-50"
-                  :disabled="ackingId === alert.alert_id"
+                  :disabled="ackingId !== null"
                   @click="handleAcknowledge(alert.alert_id)"
                 >
                   <CheckCircle2 class="h-3 w-3" />
-                  {{ ackingId === alert.alert_id ? '处理中...' : '已接手确认' }}
+                  {{ ackingId === alert.alert_id ? '处理中…' : '确认接手' }}
                 </button>
               </div>
             </article>
@@ -232,6 +244,8 @@ onMounted(() => {
     </div>
 
     <AlertBellDrawer
+      :notice="alertNotice"
+      :unacked-count="unackedCount"
       :open="alertDrawerOpen"
       :alerts="alerts"
       :acking-id="ackingId"
