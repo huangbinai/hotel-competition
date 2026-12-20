@@ -4,13 +4,27 @@
 
 ## 单人维护入口
 
-在仓库根目录使用装好项目依赖的 Python 运行以下命令。前端需已安装 `node_modules`。
+Windows 双击 [hotelctl.cmd](hotelctl.cmd)，先选 `1` 检查依赖，再选 `2` 启动本机仿真并打开看板。店长账号为 `manager`，本次临时口令文件位置由菜单 `3` 显示。选 `9` 停止并释放临时数据库，选 `0` 仅退出菜单。命令行也可以在仓库根目录执行以下命令。
 
 ```powershell
-D:/esp/python.exe deploy/scripts/verify_offline.py
+.\hotelctl.cmd doctor
+.\hotelctl.cmd start
+.\hotelctl.cmd status
+.\hotelctl.cmd stop
 ```
 
-该命令依次检查契约、全量测试、六条离线彩排主线、前端构建和 Git 空白差异。每次都会打印独立临时目录，内含日志和前端产物。彩排使用本机临时数据库、B 的 HTTP 服务、D 的本机 HTTP 钩子和 A 仿真，不启动 B receiver 或 LinkSoul。物理动作和声学表现按[现场清单](docs/05-REHEARSAL-CHECKLIST.md)另行签收。
+`start` 仅托管本机回环仿真，使用临时 PMS、内置模拟 A 和模拟 D。它不管理 Linux 服务或连接机器人。正式业务在 Linux 运行，Windows 经受保护的 HTTPS 看板操作。首次使用前准备项目 Python 依赖和前端 `node_modules`。详见[入口说明](deploy/scripts/README.md)。
+
+```powershell
+D:/esp/python.exe deploy/scripts/hotelctl.py test
+D:/esp/python.exe deploy/scripts/hotelctl.py robot
+D:/esp/python.exe deploy/scripts/hotelctl.py report
+D:/esp/python.exe deploy/scripts/hotelctl.py preflight --root "$env:HOTEL_STAGED_ROOT" --json
+```
+
+`test` 检查契约、Python 测试、六线彩排、前端单测、根路径和 `/hotel/` 两份独立构建、Git 空白差异及后台异常。日志与构建产物存入独立临时目录。彩排使用 B 的本机 HTTP 服务、D 的本机 HTTP 钩子和 A 仿真，不启动 B receiver 或 LinkSoul。`robot` 可用 `--series` 回放已有的 20 帧资料，`report` 分开记录原题提示、后续确认和 120 题人工评分。物理动作和声学表现按[现场清单](docs/05-REHEARSAL-CHECKLIST.md)另行签收。
+
+**保留公司共享站点的 `/hotel/` 入口。** 上例 `HOTEL_STAGED_ROOT` 由操作人指向本机独立部署副本，`preflight` 只读检查独立站模板。生产使用两层代理和用户级服务，先看[现网核查与双机方案](docs/09-CLOUD-AND-AI.md)。禁止用独立站模板覆盖共享代理。
 
 | 要处理的事 | 从哪里开始 |
 |---|---|
@@ -36,7 +50,8 @@ hotel-competition/
 ├── AGENTS.md                  # AI 协作规范、安全红线与工程纪律
 ├── .env.example               # 统一环境变量模板（公网 Nginx / 现场局域网切换）
 ├── contracts/                 # 唯一事实来源：POI、事件、WSS、节目单、入住状态机契约
-├── docs/                      # 架构、联调指南、部署运维 SOP、M0~M7 任务板
+├── docs/                      # 架构、联调指南、部署运维 SOP、M0~M8 任务板
+├── hotelctl.cmd               # Windows 单人运维入口
 ├── hub/                       # 联调中枢（运行期与 C 合并，代码层严格解耦）
 ├── modules/
 │   ├── module_a_nav/          # A 接入说明与 Mock A 仿真器
@@ -52,4 +67,6 @@ hotel-competition/
 - **跨组联调协议**：[docs/02-CONTRACTS-GUIDE.md](docs/02-CONTRACTS-GUIDE.md) · [contracts/robot_ws_protocol.md](contracts/robot_ws_protocol.md)
 - **部署与运维**：[docs/03-DEPLOYMENT-AND-OPS.md](docs/03-DEPLOYMENT-AND-OPS.md)
 - **开发里程碑**：[docs/04-TASK-BOARD.md](docs/04-TASK-BOARD.md)
+- **真机只读盘点**：[docs/07-ROBOT-READINESS.md](docs/07-ROBOT-READINESS.md)
+- **比赛评测与证据**：[docs/08-COMPETITION-REPORT.md](docs/08-COMPETITION-REPORT.md)
 - **原始赛题分工**：[docs/reference/团队任务分工方案.pdf](docs/reference/团队任务分工方案.pdf)

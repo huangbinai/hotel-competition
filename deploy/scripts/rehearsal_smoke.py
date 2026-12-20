@@ -24,6 +24,7 @@ import time
 from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -38,11 +39,11 @@ for path_item in (REPO_ROOT, MODULE_B_SRC, SDK_DIR, NANHU_NAV_ROOT):
     if str(path_item) not in sys.path:
         sys.path.insert(0, str(path_item))
 
-from hotel_b.app import create_app as create_b_app  # noqa: E402
+from deploy.scripts.offline_pms import create_offline_pms, loopback_only  # noqa: E402
 from hotel_b.tasks import now as b_now  # noqa: E402
 from hub.config import CONTRACTS_DIR, HubConfig  # noqa: E402
 from hub.mutex_lock import TaskPriority  # noqa: E402
-from hub_bridge import HubBridge  # noqa: E402
+from hub_bridge import HubBridge, opaque_id  # noqa: E402
 from metrics_logger import MetricsLogger  # noqa: E402
 from modules.module_c_dashboard.backend.main import create_app as create_hub_app  # noqa: E402
 from nanhu.navigation import model as nanhu_model  # noqa: E402
@@ -136,7 +137,7 @@ async def run_rehearsal() -> list[dict]:
         # 1. Start unmodified Module B server (HTTP server only, zero receiver)
         b_port = _free_port()
         b_db = tmp_dir / "hotel_b.sqlite3"
-        b_app = create_b_app(b_db)
+        b_app = create_offline_pms(b_db)
         b_server = uvicorn.Server(uvicorn.Config(b_app, host="127.0.0.1", port=b_port, log_level="warning"))
         b_task = asyncio.create_task(b_server.serve())
 
@@ -384,12 +385,34 @@ async def run_rehearsal() -> list[dict]:
                 await _wait_until(lambda: state.robot_gateway.state.active_mode == "IDLE"
                                   and ctrl.nav is None and backend.ready() is None)
                 mark = len(ctrl.commands)
-                for _ in range(2):
-                    metrics.record(
-                        session_id="reh_guide", event_id="reh_guide_turn", route="rag_llm",
-                        user_text="请带我去自助入住机", normalized_text="请带我去自助入住机",
-                        assistant_text="请随我来。", elapsed_ms=2400.0,
-                    )
+                kiosk_ack = "我会尝试申请带您去自助入住机，请等候确认。"
+                denied = [("", True), ("好的", True), ("抱歉，我无法带路。", True),
+                          ("我会尝试申请带您去前台，请等候确认。", True),
+                          (kiosk_ack + "但暂时无法带路。", True), (kiosk_ack, False)]
+                kiosk = dict(user_text="请带我去自助入住机", normalized_text="请带我去自助入住机")
+                for i, (body, completed) in enumerate(denied):
+                    args = dict(**kiosk, session_id="reh_not_dispatched", event_id=f"denied_{i}")
+                    metrics.record(**args, guide_turn=metrics.begin_guide(**args), route="business",
+                                   assistant_text=body, elapsed_ms=300, reply_succeeded=completed)
+                assert await asyncio.to_thread(d_bridge.flush, timeout=6.0)
+                assert d_bridge.failed_count == d_bridge.dropped_count == 0
+                hints = [e for e in state.db.list_events(event_type="nav_task_event", source_module="module_d")
+                         if e["session_id"] == opaque_id("d_session", "reh_not_dispatched")]
+                assert {e["event_id"] for e in hints} == {
+                    opaque_id("navreq", "reh_not_dispatched", f"denied_{i}") for i in range(len(denied))}
+                assert all(e["task_id"] is None and e["payload"]["reason"] == "intent_only"
+                           and e["payload"]["dispatch_requested"] is False for e in hints)
+                assert not ctrl.commands[mark:] and state.mutex_lock.is_idle
+                print("Guidance: 6/6 invalid replies remained hints, no navigation command")
+                args = dict(**kiosk, session_id="reh_guide", event_id="reh_guide_turn")
+                # Replay the very same authorized envelope over HTTP to test Hub idempotence.
+                with patch.object(d_bridge, "push_nav_request", wraps=d_bridge.push_nav_request) as sent:
+                    metrics.record(**args, guide_turn=metrics.begin_guide(**args), route="rag_llm",
+                                   assistant_text=kiosk_ack, elapsed_ms=2400.0)
+                    sent.assert_called_once()
+                    request = sent.call_args.args[0]
+                assert request["payload"]["dispatch_requested"] is True
+                assert d_bridge.push_nav_request(request)
                 assert await asyncio.to_thread(d_bridge.flush, timeout=6.0)
                 assert d_bridge.failed_count == 0 and d_bridge.dropped_count == 0
                 _assert_receipts(ctrl.commands[mark:], receipts(), [("cmd.goto_poi", None)])
@@ -399,6 +422,45 @@ async def run_rehearsal() -> list[dict]:
                                   and ("ARRIVED", "welcome_origin") in navigation(guide["task_id"]), timeout=20.0)
                 assert navigation(guide["task_id"]) == round_trip("self_checkin")
                 print("Dialogue: authenticated duplicate requests, one kiosk round trip, missing first audio excluded")
+                await _wait_until(lambda: state.robot_gateway.state.active_mode == "IDLE"
+                                  and state.mutex_lock.is_idle and backend.ready() is None)
+                mark = len(ctrl.commands)
+
+                async def say(number, text):
+                    turn_args = dict(session_id="reh_confirm", event_id=f"reh_confirm_{number}",
+                                     user_text=text, normalized_text=text)
+                    turn = metrics.begin_guide(**turn_args)
+                    metrics.record(**turn_args, route="business", guide_turn=turn,
+                                   assistant_text=turn.reply or "请重新说明。", elapsed_ms=100)
+                    assert await asyncio.to_thread(d_bridge.flush, timeout=6.0)
+                    assert d_bridge.failed_count == d_bridge.dropped_count == 0
+                    return turn.reply
+
+                assert "确认去前台" in await say(1, "带我去前台办入住吧。")
+                await say(2, "好的")
+                await say(3, "确认去前台")
+                assert "确认去前台" in await say(4, "带我去前台办入住吧。")
+                await say(5, "确认去洗手间")
+                assert "确认去前台" in await say(6, "带我去前台办入住吧。")
+                assert not ctrl.commands[mark:] and state.mutex_lock.is_idle
+                await say(7, "确认去前台")
+                await say(7, "确认去前台")
+                _assert_receipts(ctrl.commands[mark:], receipts(), [("cmd.goto_poi", None)])
+                confirmed = ctrl.commands[mark][1]
+                assert confirmed["poi_id"] == "front_desk" and confirmed["auto_return_origin"] is True
+                await _wait_until(lambda: state.mutex_lock.is_idle and ctrl.nav is None and backend.ready() is None
+                                  and ("ARRIVED", "welcome_origin") in navigation(confirmed["task_id"]), timeout=20.0)
+                assert navigation(confirmed["task_id"]) == round_trip("front_desk")
+                assert len(ctrl.commands) == mark + 1
+                confirm_events = [e for e in state.db.list_events(event_type="nav_task_event", source_module="module_d")
+                                  if e["session_id"] == opaque_id("d_session", "reh_confirm")]
+                assert len(confirm_events) == 4
+                assert {e["event_id"] for e in confirm_events if e["task_id"] is None
+                        and e["payload"]["reason"] == "intent_only" and not e["payload"]["dispatch_requested"]} == {
+                            opaque_id("navreq", "reh_confirm", f"reh_confirm_{n}") for n in (1, 4, 6)}
+                assert [e["event_id"] for e in confirm_events if e["task_id"] == confirmed["task_id"]
+                        and e["payload"]["dispatch_requested"]] == [opaque_id("navreq", "reh_confirm", "reh_confirm_7")]
+                print("Confirmation: generic, stale and wrong target blocked; once confirmed, one accepted front desk round trip")
                 # BMS low-battery lock check then restore
                 hub_app.state.mutex_lock.set_battery_state(15.0, False)
                 assert hub_app.state.mutex_lock.low_battery_blocked is True
@@ -545,6 +607,14 @@ async def run_rehearsal() -> list[dict]:
                 )
                 assert create_prog_r.status_code == 200, create_prog_r.text
 
+                async def check_dialogue(muted):
+                    response = await d_client.get("/api/control/proactive-mute")
+                    assert response.status_code == 200
+                    control = response.json()
+                    assert control["program_id"] == prog_payload["program_id"]
+                    assert control["proactive_muted"] is muted
+                    assert control["reason"] == ("program_performing" if muted else "program_ended")
+
                 # Pass 1: obstacle at 1.5m blocks dance
                 mark = len(ctrl.commands)
                 intro = [("cmd.play_tts", 0), ("cmd.check_clearance_2m", None)]
@@ -562,6 +632,8 @@ async def run_rehearsal() -> list[dict]:
                 assert run_blk["min_obstacle_m"] == 1.5 and run_blk["clearance_ok"] is False
                 _assert_receipts(ctrl.commands[mark:], receipts(), intro)
                 assert state.mutex_lock.is_idle and not d_server.control_state.proactive_muted
+                assert "dialogue_restore_unconfirmed" not in (run_blk["error"] or "")
+                await check_dialogue(False)
 
                 # Pass 2: obstacle cleared to 2.5m -> completes & restores mutex/mute
                 mark = len(ctrl.commands)
@@ -573,6 +645,7 @@ async def run_rehearsal() -> list[dict]:
                 )
                 assert r_ok.status_code == 200
                 assert d_server.control_state.proactive_muted and not state.mutex_lock.can_claim_pms_task()
+                await check_dialogue(True)
                 run_ok = await hub_app.state.program_runner.wait_for_run(
                     r_ok.json()["run"]["run_id"], timeout=20.0
                 )
@@ -585,16 +658,23 @@ async def run_rehearsal() -> list[dict]:
                 countdown = [e["payload"]["countdown_sec"] for e in reversed(state.db.list_events(event_type="ui_screen_action"))
                              if e["payload"]["action"] == "SHOW_COUNTDOWN"]
                 assert countdown == [3, 2, 1] and state.screen_state["action"] == "IDLE"
-                mute_resp = await d_client.get("/api/control/proactive-mute")
-                assert mute_resp.status_code == 200 and mute_resp.json()["proactive_muted"] is False
+                await check_dialogue(False)
                 assert state.mutex_lock.is_idle and backend.ready() is None
                 print("Program: 1.5m blocked before dance, 2.5m passed, 4/4 actions completed, countdown 3-2-1")
 
                 # Dashboard KPI verification + E-STOP endpoint
                 summary = (await hub_client.get("/api/dashboard/summary", headers=mgr_headers)).json()
-                assert summary["kpis"]["total_dialogue_turns"] == 5
+                # Invalid replies count as turns, never as extra trips or first-audio samples.
+                assert len(denied) == 6
+                assert summary["kpis"]["total_dialogue_turns"] == 4 + len(denied) + 1 + 7
+                assert summary["dialogue_stats"]["by_lang"] == {"zh": 9 + len(denied), "en": 1, "ja": 1, "ko": 1}
                 assert summary["kpis"]["avg_response_ms"] == 350.0
-                assert summary["kpis"]["nav_total_terminal"] == summary["kpis"]["nav_arrived_count"] == 2
+                wake = summary["dialogue_stats"]["first_audio"]
+                assert set(wake["by_lang"]) == {"zh", "en", "ja", "ko"}
+                for group in [wake["overall"], *wake["by_lang"].values()]:
+                    assert group["turns"] == group["samples"] == group["within_2s"] == 0
+                    assert group["mean_ms"] is group["p95_ms"] is group["within_2s_pct"] is None
+                assert summary["kpis"]["nav_total_terminal"] == summary["kpis"]["nav_arrived_count"] == 3
                 assert summary["pms_summary"]["vip_welcome_count"] == 1
                 assert summary["kpis"]["nav_success_rate"] == 100.0
                 mark = len(ctrl.commands)
@@ -630,6 +710,10 @@ async def run_rehearsal() -> list[dict]:
                     ("cmd.play_dance", 1), ("cmd.estop", None),
                 ], aborted=interrupted)
                 assert backend.safe_pose and ctrl.action is None and not d_server.control_state.proactive_muted
+                assert "dialogue_restore_unconfirmed" not in (stopped["error"] or "")
+                await check_dialogue(False)
+                assert not any(alert["code"] == "D_RESTORE_UNCONFIRMED" for alert in state.db.list_alerts())
+                print("D callbacks: matched program ID and mute state, restored after clearance block, completion and E-STOP")
                 print(f"E-STOP: {stop_count} accepted, dance ABORTED, P0 latched, D unmuted")
                 results.append(
                     {"track": "Track 6 (Challenge 4 + P2)", "status": "PASS", "ms": round((time.monotonic() - t0) * 1000)}
@@ -666,4 +750,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.addaudithook(loopback_only)
     raise SystemExit(main())

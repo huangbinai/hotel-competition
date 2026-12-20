@@ -50,6 +50,13 @@ class BusinessHandler(BaseHandler):
 
         try:
             messages = self.llm.build_messages(text, history=context.history)
+            if context.guide_ack and messages and messages[0].get("role") == "system":
+                # This optional wording comes from D's POI catalog, never from a guest or a retrieved document.
+                messages[0] = {**messages[0], "content": messages[0]["content"] + (
+                    "\n仅当本轮可以为客人申请带路时，完整回复以下原句，不加其他正文。"
+                    "这只表示尝试申请，不代表机器人已接受。拒绝或不确定时请正常说明，不要使用原句。\n"
+                    + context.guide_ack
+                )}
             if self.knowledge_retriever is not None:
                 knowledge_status, knowledge_context = self._retrieve_knowledge_context(
                     text,
@@ -70,6 +77,8 @@ class BusinessHandler(BaseHandler):
             context.response.on_vlm_done(context.event_id)
             return reply_text.strip()
         except TimeoutError as exc:
+            if context.on_reply_failure:
+                context.on_reply_failure()
             logger.exception(
                 "business_handler_timeout session_id=%s event_id=%s error=%s",
                 context.session_id,
@@ -81,6 +90,8 @@ class BusinessHandler(BaseHandler):
             context.response.on_vlm_done(context.event_id)
             return "".join(sent_chunks).strip()
         except Exception as exc:  # noqa: BLE001 - sample handler uses one fallback.
+            if context.on_reply_failure:
+                context.on_reply_failure()
             logger.exception(
                 "business_handler_failed session_id=%s event_id=%s error=%s",
                 context.session_id,

@@ -6,6 +6,7 @@ import {
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import HotelBrand from '@/components/HotelBrand.vue'
+import RuntimeStatus from '@/components/RuntimeStatus.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const props = defineProps<{
@@ -115,6 +116,7 @@ function handleLogout() {
         </div>
       </div>
     </header>
+    <RuntimeStatus :connected="props.wsConnected" />
 
     <div v-if="props.estopNotice" role="alert" class="sticky top-[65px] z-20 shrink-0 border-b border-red-200 bg-red-50 py-2 text-sm font-semibold text-red-900 lg:top-[71px]">
       <p class="shell-width">{{ props.estopNotice }}</p>

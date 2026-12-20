@@ -8,6 +8,7 @@ import math
 import re
 from contextlib import suppress
 from datetime import datetime
+from http.cookies import CookieError, SimpleCookie
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -760,11 +761,12 @@ async def dashboard_ws(websocket: WebSocket) -> None:
 
 _PMS_EMBED_BRIDGE = """<script>
 (function(){
+  var prefix = "__PMS_PREFIX__";
   var params = new URLSearchParams(location.search);
-  var embedded = params.get("embed") === "1";
+  var embedded = params.get("embed") === "1" && window.parent !== window;
+  var tabs = ["#lobby", "#rooms", "#tasks", "#supplies"];
   function normalizeTab(hash) {
-    if (hash === "#rooms" || hash === "#tasks" || hash === "#supplies") return hash.slice(1);
-    return "lobby";
+    return tabs.includes(hash) ? hash.slice(1) : "lobby";
   }
   function applyEmbedTab() {
     if (!embedded) return;
@@ -798,28 +800,28 @@ _PMS_EMBED_BRIDGE = """<script>
   window.fetch = function(input, init) {
     if (typeof input === "string") {
       if (input.indexOf("/api/") === 0 || input.indexOf("/static/") === 0) {
-        input = "/pms" + input;
+        input = prefix + input;
       }
     } else if (input && typeof input.url === "string") {
       try {
         var u = new URL(input.url, location.origin);
         if (u.origin === location.origin && (u.pathname.indexOf("/api/") === 0 || u.pathname.indexOf("/static/") === 0)) {
-          input = new Request("/pms" + u.pathname + u.search, input);
+          input = new Request(prefix + u.pathname + u.search, input);
         }
       } catch (e) {}
     }
     return origFetch.call(this, input, init);
   };
+  if (!embedded) return;
   function postStatus() {
-    if (window.parent === window) return;
     var acc = document.getElementById("account");
     var text = acc ? (acc.textContent || "").trim() : "";
     var loggedIn = acc ? acc.classList.contains("active") || (text.indexOf("退出") !== -1) : false;
-    window.parent.postMessage({ type: "pms:status", text: text, loggedIn: loggedIn, hash: location.hash || "#lobby" }, "*");
+    window.parent.postMessage({ type: "pms:status", loggedIn: loggedIn, hash: "#" + normalizeTab(location.hash) }, location.origin);
   }
   window.addEventListener("message", function(ev) {
-    if (ev.origin !== location.origin || !ev.data || typeof ev.data !== "object") return;
-    if (ev.data.type === "pms:nav" && typeof ev.data.hash === "string") {
+    if (ev.source !== window.parent || ev.origin !== location.origin || !ev.data || typeof ev.data !== "object") return;
+    if (ev.data.type === "pms:nav" && tabs.includes(ev.data.hash)) {
       var target = ev.data.hash;
       location.hash = target;
       applyEmbedTab();
@@ -828,7 +830,7 @@ _PMS_EMBED_BRIDGE = """<script>
         window.requestAnimationFrame(function() { window.scrollTo(0, 0); });
       }
       postStatus();
-    } else if (ev.data.type === "pms:click" && typeof ev.data.id === "string") {
+    } else if (ev.data.type === "pms:click" && ["settings", "account", "nearby"].includes(ev.data.id)) {
       var btn = document.getElementById(ev.data.id);
       if (btn) btn.click();
     }
@@ -852,17 +854,27 @@ _PMS_EMBED_BRIDGE = """<script>
 </script>"""
 
 
-def _rewrite_pms_html(html: str) -> str:
-    rewritten = html.replace('href="/static/', 'href="/pms/static/').replace('src="/static/', 'src="/pms/static/')
+def _pms_prefix(request: Request) -> str:
+    public = urlsplit(request.app.state.config.pms_public_view_url)
+    if public.path.rstrip("/") not in ("/pms", "/hotel/pms") or public.query or public.fragment:
+        raise HTTPException(status_code=503, detail="invalid_pms_public_path")
+    return public.path.rstrip("/")
+
+
+def _rewrite_pms_html(html: str, prefix: str = "/pms") -> str:
+    if prefix not in ("/pms", "/hotel/pms"):
+        raise ValueError("Unsupported public PMS prefix")
+    rewritten = html.replace('href="/static/', f'href="{prefix}/static/').replace('src="/static/', f'src="{prefix}/static/')
+    script = _PMS_EMBED_BRIDGE.replace("__PMS_PREFIX__", prefix)
     if "</head>" in rewritten:
-        return rewritten.replace("</head>", f"{_PMS_EMBED_BRIDGE}\n</head>", 1)
-    return _PMS_EMBED_BRIDGE + rewritten
+        return rewritten.replace("</head>", f"{script}\n</head>", 1)
+    return script + rewritten
 
 
 @router.get("/pms", include_in_schema=False)
 async def redirect_pms_root(request: Request) -> RedirectResponse:
     qs = f"?{request.url.query}" if request.url.query else ""
-    return RedirectResponse(url=f"/pms/{qs}", status_code=307)
+    return RedirectResponse(url=f"{_pms_prefix(request)}/{qs}", status_code=307)
 
 
 @router.api_route("/pms/", methods=["GET", "POST", "PUT", "DELETE", "PATCH"], include_in_schema=False)
@@ -870,33 +882,23 @@ async def redirect_pms_root(request: Request) -> RedirectResponse:
 async def proxy_module_b_pms(request: Request, subpath: str = "") -> Response:
     """Transparently proxy Module B (Hotel-PMS) under /pms/ without modifying B source."""
     bridge = request.app.state.pms_bridge
-    pms_base = str(request.app.state.config.pms_base_url).rstrip("/")
-    parsed = urlsplit(pms_base)
-    pms_origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else pms_base
-
-    target_path = "/" + subpath.lstrip("/")
-    if request.url.query:
-        target_path = f"{target_path}?{request.url.query}"
-
-    req_headers: dict[str, str] = {}
-    if parsed.netloc:
-        req_headers["Host"] = parsed.netloc
-    if pms_origin:
-        req_headers["Origin"] = pms_origin
-    for h_name in ("content-type", "cookie", "accept"):
-        val = request.headers.get(h_name)
-        if val:
-            req_headers[h_name] = val
-
-    body = await request.body()
-    client: httpx.AsyncClient = bridge._client
+    prefix = _pms_prefix(request)
+    public = urlsplit(request.app.state.config.pms_public_view_url)
+    origin = request.headers.get("origin")
+    if (request.headers.get("sec-fetch-site") == "cross-site"
+            or (origin is not None and origin != f"{public.scheme}://{public.netloc}")):
+        raise HTTPException(status_code=403, detail="invalid_origin")
+    if any(part in (".", "..") for part in subpath.split("/")) or "\\" in subpath:
+        raise HTTPException(status_code=400, detail="invalid_pms_path")
+    # The front desk must never compete with Hub for claim/ack.
+    if request.method != "GET" and not subpath.startswith(("api/staff/", "api/sandbox/")):
+        raise HTTPException(status_code=403, detail="not_frontdesk_operation")
+    staff = request.cookies.get("hotel_b_staff", "")
     try:
-        upstream = await client.request(
-            request.method,
-            target_path,
-            content=body if body else None,
-            headers=req_headers,
-            follow_redirects=False,
+        upstream = await bridge.request_frontdesk(
+            request.method, subpath, request.scope["query_string"], body=await request.body(),
+            content_type=request.headers.get("content-type"), accept=request.headers.get("accept"),
+            staff_session=staff if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", staff) else None,
         )
     except httpx.HTTPError:
         if "text/html" in (request.headers.get("accept") or ""):
@@ -914,7 +916,7 @@ async def proxy_module_b_pms(request: Request, subpath: str = "") -> Response:
     ctype = upstream.headers.get("content-type", "")
     content: bytes | str = upstream.content
     if "text/html" in ctype.lower():
-        content = _rewrite_pms_html(upstream.text)
+        content = _rewrite_pms_html(upstream.text, prefix)
 
     resp_headers: dict[str, str] = {}
     if ctype:
@@ -924,6 +926,18 @@ async def proxy_module_b_pms(request: Request, subpath: str = "") -> Response:
 
     resp = Response(content=content, status_code=upstream.status_code, headers=resp_headers)
     for raw_cookie in upstream.headers.get_list("set-cookie"):
-        rewritten_cookie = raw_cookie.replace("Path=/api", "Path=/pms/api")
-        resp.headers.append("set-cookie", rewritten_cookie)
+        cookie = SimpleCookie()
+        try:
+            cookie.load(raw_cookie)
+        except CookieError:
+            continue
+        session = cookie.get("hotel_b_staff")
+        if session is None or session["path"] != "/api" or session["domain"]:
+            continue
+        session["path"] = f"{prefix}/api"
+        session["httponly"] = True
+        session["samesite"] = "Strict"
+        if public.scheme == "https" or request.url.scheme == "https":
+            session["secure"] = True
+        resp.headers.append("set-cookie", session.OutputString())
     return resp

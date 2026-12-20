@@ -8,6 +8,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from linksoul_agentsdk import (
     AgentAuthCallback,
@@ -29,15 +30,16 @@ from base_handler import HandlerContext
 from conversation_manager import ConversationManager
 from hotel_extensions import AsrCorrector, UnifiedResponseAdapter
 from hub_bridge import DialogueControlState, HubBridge
-from metrics_logger import MetricsLogger
+from metrics_logger import MetricsLogger, direct_guide_reply
 from multilingual_asr import SenseVoiceAsr, extract_sample_rate
 from ota_manager import OtaReviewManager, OtaScreenServer
 from route_dispatcher import build_route_dispatcher
 from scope_router import ScopeRoute, ScopeRouter, route_name
-from skill_handler import SkillHandler
+from skill_handler import SkillHandler, skill_isolation_enabled
 
 
 logger = logging.getLogger(__name__)
+COMPETITION_AGENT_CODE = "AI_AGENT_4d183159"
 
 _DIALOGUE_LOGGERS = {
     "hotel_extensions", "multilingual_asr", "scope_router", "skill_handler",
@@ -201,15 +203,21 @@ class HotelDialogueEngine:
         trigger_type: str = "asr2llm",
     ) -> None:
         if not raw_text or not raw_text.strip():
+            self.metrics.clear_guide()
             logger.info("asr_text_empty")
             return
 
         if trigger_type == "proactive_vision" and self.control_state.proactive_muted:
+            self.metrics.clear_guide()
             logger.info("proactive_dialogue_muted")
             return
 
         started_at = time.perf_counter()
         text = self.asr_corrector.normalize(raw_text.strip())
+        guide = self.metrics.begin_guide(
+            session_id=agent_id, event_id=event_id, user_text=raw_text, normalized_text=text,
+            trigger_type=trigger_type, mute=self.control_state.guide_mute_state,
+        )
         self.ota_manager.note_user_turn(agent_id)
         history = self.conversation.get_history(agent_id)
 
@@ -248,6 +256,7 @@ class HotelDialogueEngine:
                 assistant_text=timeout_reply,
                 elapsed_ms=elapsed_ms,
                 reply_succeeded=False,
+                guide_turn=guide,
                 trigger_type=trigger_type,
             )
             return
@@ -276,7 +285,11 @@ class HotelDialogueEngine:
                 response=response,
                 item_id=item_id,
             )
-            if skill_result.history_text:
+            if not skill_result.skill_sent:
+                self.conversation.add_failed_turn(
+                    agent_id, user_text=text, assistant_text=skill_result.assistant_text,
+                )
+            elif skill_result.history_text:
                 self.conversation.add_turn(agent_id, user_text=text, assistant_text=skill_result.history_text)
             elapsed_ms = (time.perf_counter() - started_at) * 1000
             log_conversation(
@@ -295,11 +308,27 @@ class HotelDialogueEngine:
                 route=current_route,
                 assistant_text=skill_result.assistant_text,
                 elapsed_ms=elapsed_ms,
+                reply_succeeded=skill_result.skill_sent and bool(response.completed_body(event_id, item_id)),
+                guide_turn=guide,
                 trigger_type=trigger_type,
             )
             return
 
         response.on_interrupt(event_id, "chat", None)
+        if guide.reply and current_route in {"business", "rag_llm"}:
+            response.on_vlm_item_delta(event_id, item_id, guide.reply)
+            response.on_vlm_item_done(event_id, item_id)
+            response.on_vlm_done(event_id)
+            body = response.completed_body(event_id, item_id)
+            if body:
+                self.conversation.add_turn(agent_id, user_text=text, assistant_text=body)
+            self.metrics.record(
+                session_id=agent_id, event_id=event_id, user_text=raw_text, normalized_text=text,
+                route=current_route, assistant_text=body, elapsed_ms=(time.perf_counter() - started_at) * 1000,
+                reply_succeeded=bool(body),
+                trigger_type=trigger_type, guide_turn=guide, mute=self.control_state.guide_mute_state,
+            )
+            return
         llm_waiting_reply = build_llm_waiting_reply(
             get_llm_waiting_replies(self.llm_waiting_replies, current_route)
         )
@@ -308,15 +337,25 @@ class HotelDialogueEngine:
             response.on_vlm_item_done(event_id, item_id)
 
         item_id = IdGenerator.generate_item_id()
-        if hasattr(response, "set_before_done_hook"):
-            response.set_before_done_hook(
-                lambda emitted_text: self.ota_manager.evaluate_and_trigger(
-                    session_id=agent_id,
-                    user_text=text,
-                    emitted_reply=emitted_text,
-                    route=current_route,
-                )[0]
+        response.begin_reply(event_id, item_id)
+        # A fallback sentence or a partial stream is not a successful guide reply.
+        reply_failed = False
+        ota_triggered = False
+
+        def note_failure() -> None:
+            nonlocal reply_failed
+            reply_failed = True
+
+        def before_done(body: str) -> str | None:
+            nonlocal ota_triggered
+            if reply_failed:
+                return None
+            suffix, ota_triggered = self.ota_manager.evaluate_and_trigger(
+                session_id=agent_id, user_text=text, emitted_reply=body, route=current_route,
             )
+            return suffix
+
+        response.set_before_done_hook(before_done)
         reply_text = self.route_dispatcher.dispatch(
             route_result.route,
             HandlerContext(
@@ -327,29 +366,33 @@ class HotelDialogueEngine:
                 response=response,
                 item_id=item_id,
                 history=history,
+                on_reply_failure=note_failure,
+                guide_ack=(
+                    direct_guide_reply(raw_text, text)
+                    if guide.direct_allowed and current_route in {"business", "rag_llm"} else ""
+                ),
             ),
         )
-        if reply_text:
-            extra_suffix = getattr(response, "appended_suffix", "") or ""
-            full_reply = (reply_text + extra_suffix).strip()
-            self.conversation.add_turn(agent_id, user_text=text, assistant_text=full_reply)
-            assistant_text = full_reply
-        else:
-            timeout_reply = self.llm_timeout_replies[current_route]
-            response.on_vlm_item_delta(event_id, item_id, timeout_reply)
+        if not (reply_text and reply_text.strip()):
+            note_failure()
+        send_fallback = reply_failed and response.can_send_fallback
+        if send_fallback:
+            response.on_vlm_item_delta(event_id, item_id, self.llm_timeout_replies[current_route])
             response.on_vlm_item_done(event_id, item_id)
             response.on_vlm_done(event_id)
-            self.conversation.add_failed_turn(agent_id, user_text=text, assistant_text=timeout_reply)
-            assistant_text = timeout_reply
 
-        spoken_text = "\n".join(part for part in (llm_waiting_reply, assistant_text) if part)
+        body = response.completed_body(event_id, item_id)
+        if body and not reply_failed:
+            self.conversation.add_turn(agent_id, user_text=text, assistant_text=body)
+        elif body and send_fallback:
+            self.conversation.add_failed_turn(agent_id, user_text=text, assistant_text=body)
         elapsed_ms = (time.perf_counter() - started_at) * 1000
         log_conversation(
             agent_id=agent_id,
             event_id=event_id,
             user_text=text,
             intent=current_route,
-            assistant_text=spoken_text,
+            assistant_text=body,
             elapsed_ms=elapsed_ms,
         )
         self.metrics.record(
@@ -358,9 +401,11 @@ class HotelDialogueEngine:
             user_text=raw_text,
             normalized_text=text,
             route=current_route,
-            assistant_text=spoken_text,
+            assistant_text=body if not reply_failed else "",
             elapsed_ms=elapsed_ms,
-            reply_succeeded=bool(reply_text),
+            ota_triggered=bool(ota_triggered),
+            reply_succeeded=bool(body) and not reply_failed,
+            guide_turn=guide, mute=self.control_state.guide_mute_state,
             trigger_type=trigger_type,
         )
 
@@ -424,27 +469,34 @@ class HotelAudio2LlmCallback(Audio2LlmCallback):
         if flag == 2:
             with self._lock:
                 entry = self._buffers.pop(event_id, None)
-            if entry is None:
-                audio_bytes = bytes(buf) if buf else b""
-                sr = extract_sample_rate(param, default=16000)
-            else:
-                _, sr, ba = entry
-                if buf:
-                    ba.extend(buf)
-                audio_bytes = bytes(ba)
+            try:
+                if entry is None:
+                    audio_bytes = bytes(buf) if buf else b""
+                    sr = extract_sample_rate(param, default=16000)
+                else:
+                    _, sr, ba = entry
+                    if buf:
+                        ba.extend(buf)
+                    audio_bytes = bytes(ba)
 
-            logger.info(
-                "audio_request_commit sr=%d total_bytes=%d",
-                sr,
-                len(audio_bytes),
-            )
-            raw_text, lang, _ = self._asr.transcribe_pcm(audio_bytes, sample_rate=sr)
-            if not raw_text:
-                logger.info("audio_asr_empty")
-                return
-
-            normalized = self._engine.asr_corrector.normalize(raw_text)
-            response.on_asr_final(event_id, normalized)
+                logger.info(
+                    "audio_request_commit sr=%d total_bytes=%d",
+                    sr,
+                    len(audio_bytes),
+                )
+                raw_text, _, _ = self._asr.transcribe_pcm(audio_bytes, sample_rate=sr)
+                if not raw_text or not raw_text.strip():
+                    self._engine.metrics.clear_guide()
+                    logger.info("audio_asr_empty")
+                    return
+                normalized = self._engine.asr_corrector.normalize(raw_text)
+                if response.on_asr_final(event_id, normalized) is False:
+                    self._engine.metrics.clear_guide()
+                    return
+            except Exception:
+                # A committed but lost user turn still interrupts a pending confirmation.
+                self._engine.metrics.clear_guide()
+                raise
             self._engine.handle_text_request(
                 agent_id=agent_id,
                 event_id=event_id,
@@ -514,11 +566,11 @@ class HotelAsrVideo2VlmCallback(AsrVideo2VlmCallback):
         param: AgentParam,
         response: AsrVideo2VlmResponse,
     ) -> None:
-        if flag == 3 and text:
+        if flag == 3:
             self._engine.handle_text_request(
                 agent_id=agent_id,
                 event_id=event_id,
-                raw_text=text,
+                raw_text=text or "",
                 param=param,
                 response=UnifiedResponseAdapter(response, mode="vlm"),
             )
@@ -533,6 +585,34 @@ class HotelAsrVideo2VlmCallback(AsrVideo2VlmCallback):
         self._engine.handle_state(agent_id, event_id, state_name, state_value)
 
 
+def _validate_competition_config(agent_code: str) -> None:
+    """Reject legacy application settings before starting any listeners or SDK client."""
+    if agent_code != COMPETITION_AGENT_CODE:
+        raise ValueError("AGIBOT_AGENT_CODE must match the dedicated hotel agent")
+    if os.getenv("OTA_SCREEN_HOST", "").strip() not in ("", "127.0.0.1"):
+        raise ValueError("OTA_SCREEN_HOST must be 127.0.0.1")
+    if os.getenv("HOTEL_KB_PROVIDER", "").strip().lower() != "ragflow_local":
+        raise ValueError("HOTEL_KB_PROVIDER must be ragflow_local")
+    if not any(
+        item.strip()
+        for key in ("RAGFLOW_FAQ_DATASET_IDS", "RAGFLOW_DOC_DATASET_IDS")
+        for item in os.getenv(key, "").split(",")
+    ):
+        raise ValueError("Configure the dedicated hotel RAGFlow datasets before startup")
+    for key in ("RAGFLOW_API_KEY", "SCOPE_ROUTER_LLM_API_KEY", "GENERAL_CHAT_LLM_API_KEY", "BUSINESS_LLM_API_KEY"):
+        if not os.getenv(key, "").strip():
+            raise ValueError(f"{key} is required for the local hotel AI services")
+    for key in ("HOTEL_LLM_BASE_URL", "RAGFLOW_BASE_URL", "RERANK_BASE_URL"):
+        try:
+            url = urlsplit(os.getenv(key, "").strip())
+            local = (url.scheme == "http" and url.hostname == "127.0.0.1" and url.port
+                     and url.username is None and not url.query and not url.fragment)
+        except ValueError:
+            local = False
+        if not local:
+            raise ValueError(f"{key} must use a local HTTP endpoint on 127.0.0.1 with an explicit port")
+
+
 def main() -> None:
     _load_dotenv_if_present()
     logging.basicConfig(
@@ -542,6 +622,10 @@ def main() -> None:
     _install_dialogue_log_filters()
 
     agent_config = load_agent_config("config.json")
+    _validate_competition_config(agent_config.agent_code)
+    # The cloud Hub is not on this host. Never inherit the legacy localhost:8080 defaults.
+    for key in ("DIALOGUE_METRICS_PUSH_URL", "HUB_NAV_REQUEST_URL", "OTA_SCREEN_WEBHOOK_URL"):
+        os.environ.setdefault(key, "")
     hub_bridge = HubBridge.from_env()
     control_state = DialogueControlState()
     ota_manager = OtaReviewManager.from_env(hub_bridge=hub_bridge)
@@ -572,16 +656,14 @@ def main() -> None:
         app_secret=agent_config.app_secret,
     )
     sdk.register_auth(MyAuth())
-    # Support audio2llm (multilingual ZH/EN/JA/KO SenseVoice ASR) + asr2llm + asr_video2vlm.
+    # LinkSoul v1.5.0 supports one passive callback per client.
     sdk.register_audio2_llm(HotelAudio2LlmCallback(sdk, engine, asr))
-    sdk.register_asr2_llm(HotelAsr2LlmCallback(sdk, engine))
-    sdk.register_asr_video2_vlm(HotelAsrVideo2VlmCallback(sdk, engine))
 
     try:
         sdk.initialize()
         logger.info(
-            "application_initialized agent_code=%s modes=audio2llm,asr2llm,asr_video2vlm",
-            agent_config.agent_code,
+            "application_initialized agent_code=%s mode=audio2llm skill_isolation=%s",
+            agent_config.agent_code, skill_isolation_enabled(),
         )
         while True:
             time.sleep(3)

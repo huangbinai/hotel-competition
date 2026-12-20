@@ -28,7 +28,7 @@ def main() -> int:
     env = os.environ.copy()
     for name in ("PYTEST_ADDOPTS", "PYTHONOPTIMIZE", "DEPLOY_MODE", "HUB_HOST", "HUB_PORT",
                  "HUB_DB_PATH", "PUBLIC_BASE_URL", "PUBLIC_WS_URL", "MOCK_ROBOT_ENABLED",
-                 "DEFAULT_FLOOR_WHITELIST", "HUB_INGEST_TOKEN"):
+                 "DEFAULT_FLOOR_WHITELIST", "HUB_INGEST_TOKEN", "VITE_BASE_PATH"):
         env.pop(name, None)
     env.update(
         PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1",
@@ -43,8 +43,14 @@ def main() -> int:
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     checks = [
         ("pytest", ROOT, [sys.executable, "-m", "pytest", "-v", "tests/"]),
+        ("dialogue", ROOT, [sys.executable, "-B", "deploy/scripts/dialogue_rehearsal.py", "--json"]),
+        ("callbacks", ROOT, [sys.executable, "-B", "deploy/scripts/bridge_rehearsal.py", "--json"]),
         ("rehearsal", ROOT, [sys.executable, "deploy/scripts/rehearsal_smoke.py"]),
+        ("frontend-tests", FRONTEND, [npm or "npm", "test"]),
         ("frontend", FRONTEND, [npm or "npm", "run", "build", "--", "--outDir", str(out / "dist")]),
+        ("frontend-hotel", FRONTEND, [npm or "npm", "run", "build", "--", "--outDir", str(out / "hotel")]),
+        ("frontend-observation", FRONTEND, [npm or "npm", "run", "build", "--", "--config",
+                                           "vite.observation.config.ts", "--outDir", str(out / "observation")]),
         ("diff", ROOT, ["git", "diff", "--check"]),
     ]
     failed = []
@@ -53,7 +59,8 @@ def main() -> int:
         log = out / f"{name}.log"
         try:
             with log.open("wb") as stream:
-                result = subprocess.run(cmd, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT)
+                check_env = dict(env, VITE_BASE_PATH="/hotel/") if name == "frontend-hotel" else env
+                result = subprocess.run(cmd, cwd=cwd, env=check_env, stdout=stream, stderr=subprocess.STDOUT)
         except OSError as exc:
             failed.append(name)
             print(f"[FAIL] {name} 无法启动，{exc}")
@@ -63,6 +70,17 @@ def main() -> int:
         if result.returncode or issues:
             failed.append(name)
             print(f"[FAIL] {name} 退出码 {result.returncode}，后台异常标记 {len(issues)}，详见 {log}")
+        elif name == "frontend-hotel":
+            if __package__:
+                from .deploy_preflight import check_hotel_build
+            else:
+                from deploy_preflight import check_hotel_build
+            try:
+                count = check_hotel_build(out / "hotel")
+                print(f"[PASS] {name} · /hotel/ 入口静态资源 {count} 项")
+            except ValueError as exc:
+                failed.append(name)
+                print(f"[FAIL] {name} {exc}")
         else:
             print(f"[PASS] {name}")
         print("\n".join(text.splitlines()[-(35 if name in failed else 15):]), flush=True)

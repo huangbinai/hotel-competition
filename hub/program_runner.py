@@ -375,10 +375,8 @@ class ProgramRunner:
             logger.warning("Program stop not confirmed by A: %r", exc)
         return False
 
-    async def _set_mute(self, muted: bool, program_id: str) -> None:
-        client = self.dialogue_client
-        if client is None:
-            return
+    @staticmethod
+    async def _set_mute(client: DDialogueClient, muted: bool, program_id: str) -> None:
         # An externally owned client may close before the runner is shut down.
         if getattr(getattr(client, "_client", None), "is_closed", False):
             raise RuntimeError("dialogue_client_closed")
@@ -386,9 +384,11 @@ class ProgramRunner:
             result = await client.set_proactive_mute(
                 muted, reason="program_performing" if muted else "program_ended", program_id=program_id,
             )
+        # Both directions need an explicit acknowledgement for this exact program.
         if (not isinstance(result, dict) or result.get("ok") is not True
-                or result.get("proactive_muted", muted) is not muted):
-            raise RuntimeError("dialogue_mute_failed" if muted else "dialogue_restore_failed")
+                or result.get("proactive_muted") is not muted
+                or result.get("program_id") != program_id):
+            raise _ActionError("FAILED", "dialogue_mute_failed" if muted else "dialogue_restore_failed")
 
     async def _execute_program(
         self,
@@ -402,6 +402,8 @@ class ProgramRunner:
         program_id = program["program_id"]
         program_name = program["name"]
         mutex_policy = program.get("mutex_policy") or {}
+        # Restore through the same client that received the mute request.
+        dialogue = self.dialogue_client
         muting: asyncio.Task[None] | None = None
         started_mono = time.monotonic()
         final_status = "FAILED"
@@ -412,10 +414,12 @@ class ProgramRunner:
             self._executing = True
             if self._stop_reason is not None:
                 raise asyncio.CancelledError
-            if self.dialogue_client is not None and mutex_policy.get("pause_proactive_dialogue", True):
+            if mutex_policy.get("pause_proactive_dialogue", True):
+                if dialogue is None:
+                    raise _ActionError("FAILED", "dialogue_client_missing")
                 # Stop must reach A immediately. Keep the original request alive
                 # and join it before unmuting so a late response cannot undo restore.
-                muting = asyncio.create_task(self._set_mute(True, program_id), name=f"hub-mute-{run_id}")
+                muting = asyncio.create_task(self._set_mute(dialogue, True, program_id), name=f"hub-mute-{run_id}")
                 await asyncio.shield(muting)
             ready.set()
             started_mono = time.monotonic()
@@ -604,10 +608,10 @@ class ProgramRunner:
                 elif stop_robot and self._run_stop_ack is not None:
                     if not await asyncio.shield(self._run_stop_ack):
                         final_error = f"{final_error} (estop_unconfirmed)"
-                if muting is not None:
+                if muting is not None and dialogue is not None:
                     await asyncio.gather(muting, return_exceptions=True)
                     try:
-                        await self._set_mute(False, program_id)
+                        await self._set_mute(dialogue, False, program_id)
                     except Exception as exc:
                         logger.warning("D restore unconfirmed for %s: %s", program_id, type(exc).__name__)
                         final_error = f"{final_error or ''} dialogue_restore_unconfirmed".strip()

@@ -10,7 +10,8 @@ import {
   UserCheck,
   WifiOff
 } from 'lucide-vue-next'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import AlertBellDrawer from '@/components/AlertBellDrawer.vue'
 import AppShell from '@/components/AppShell.vue'
 import EstopModal from '@/components/EstopModal.vue'
@@ -18,6 +19,7 @@ import { useHotelWorkspace } from '@/composables/useHotelWorkspace'
 import { withBase } from '@/services/api'
 
 type PmsTabHash = '#lobby' | '#rooms' | '#tasks' | '#supplies'
+type PmsControl = 'settings' | 'account' | 'nearby'
 
 const PMS_TABS: Array<{ hash: PmsTabHash; label: string; icon: typeof Store }> = [
   { hash: '#lobby', label: '前台与订单', icon: Store },
@@ -25,6 +27,10 @@ const PMS_TABS: Array<{ hash: PmsTabHash; label: string; icon: typeof Store }> =
   { hash: '#tasks', label: '派单记录', icon: ClipboardList },
   { hash: '#supplies', label: '耗材补货', icon: PackageSearch }
 ]
+
+function isPmsTab(hash: unknown): hash is PmsTabHash {
+  return PMS_TABS.some(tab => tab.hash === hash)
+}
 
 const {
   activeSummary,
@@ -44,11 +50,14 @@ const {
   handleEstopConfirm
 } = useHotelWorkspace({ eventLimit: 8 })
 
+const route = useRoute()
+const router = useRouter()
 const pmsFrame = ref<HTMLIFrameElement | null>(null)
-const activeTab = ref<PmsTabHash>('#lobby')
+const activeTab = ref<PmsTabHash>(isPmsTab(route.hash) ? route.hash : '#lobby')
+const frameTab = ref(activeTab.value)
+let pendingTab: PmsTabHash | null = isPmsTab(route.hash) ? route.hash : null
 const frameEpoch = ref(0)
 const frameLoaded = ref(false)
-const pmsAccountText = ref('前台账号')
 const pmsLoggedIn = ref(false)
 
 const pmsBridge = computed(() => activeSummary.value?.pms_summary.bridge)
@@ -57,59 +66,72 @@ const standalonePmsUrl = computed(() => withBase('/pms/'))
 const pmsEmbedUrl = computed(() => {
   const base = withBase('/pms/')
   const qs = frameEpoch.value > 0 ? `?embed=1&r=${frameEpoch.value}` : '?embed=1'
-  return `${base}${qs}${activeTab.value}`
-})
-const pmsAccountLabel = computed(() => {
-  const text = pmsAccountText.value.trim()
-  if (!pmsLoggedIn.value) {
-    if (!text || text === '前台登录' || text === '前台账号') return 'PMS 前台登录'
-    return text
-  }
-  return text || '前台已登录'
+  return `${base}${qs}${frameTab.value}`
 })
 
-function postToPms(payload: Record<string, unknown>) {
+function postToPms(payload: { type: 'pms:nav'; hash: PmsTabHash } | { type: 'pms:click'; id: PmsControl }) {
   const win = pmsFrame.value?.contentWindow
   if (!win) return
   win.postMessage(payload, window.location.origin)
 }
 
-function navigatePms(hash: PmsTabHash) {
+function requestTab(hash: PmsTabHash) {
+  pendingTab = hash
   activeTab.value = hash
-  postToPms({ type: 'pms:nav', hash })
+  // After load the child owns its hash. Assigning src as well races the
+  // navigation message and can replace the document holding the PMS form.
+  if (frameLoaded.value) postToPms({ type: 'pms:nav', hash })
+  else frameTab.value = hash
 }
 
-function clickPmsControl(id: 'settings' | 'account' | 'nearby') {
+function rememberTab(hash: PmsTabHash) {
+  void router.replace({ path: route.path, query: route.query, hash })
+}
+
+function navigatePms(hash: PmsTabHash) {
+  requestTab(hash)
+  rememberTab(hash)
+}
+
+watch(() => route.hash, hash => {
+  if (route.path !== '/lobby') return
+  const target = isPmsTab(hash) ? hash : '#lobby'
+  if (target !== activeTab.value) requestTab(target)
+})
+
+function clickPmsControl(id: PmsControl) {
   postToPms({ type: 'pms:click', id })
 }
 
 function reloadIframe() {
   frameLoaded.value = false
+  pmsLoggedIn.value = false
+  pendingTab = frameTab.value = activeTab.value
   frameEpoch.value += 1
   void refreshBase()
 }
 
-function onFrameLoad() {
+function onFrameLoad(event: Event) {
+  if (event.target !== pmsFrame.value) return
   frameLoaded.value = true
-  if (activeTab.value !== '#lobby') {
-    postToPms({ type: 'pms:nav', hash: activeTab.value })
-  }
+  postToPms({ type: 'pms:nav', hash: activeTab.value })
 }
 
 function handleWindowMessage(ev: MessageEvent) {
-  if (ev.origin !== window.location.origin || !ev.data || typeof ev.data !== 'object') return
-  const msg = ev.data as { type?: unknown; text?: unknown; loggedIn?: unknown; hash?: unknown }
-  if (msg.type !== 'pms:status') return
+  const child = pmsFrame.value?.contentWindow
+  if (!child || ev.source !== child || ev.origin !== window.location.origin) return
+  const msg = ev.data
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg) || Object.keys(msg).length !== 3 ||
+      !Object.hasOwn(msg, 'type') || !Object.hasOwn(msg, 'hash') || !Object.hasOwn(msg, 'loggedIn') ||
+      msg.type !== 'pms:status' || !isPmsTab(msg.hash) || typeof msg.loggedIn !== 'boolean') return
 
-  if (typeof msg.text === 'string' && msg.text.trim()) {
-    pmsAccountText.value = msg.text.trim()
-  }
-  pmsLoggedIn.value = Boolean(msg.loggedIn)
-  if (
-    typeof msg.hash === 'string' &&
-    (msg.hash === '#lobby' || msg.hash === '#rooms' || msg.hash === '#tasks' || msg.hash === '#supplies')
-  ) {
+  // A previous tab can still send its status while the latest request is in flight.
+  if (pendingTab !== null && pendingTab !== msg.hash) return
+  pendingTab = null
+  pmsLoggedIn.value = msg.loggedIn
+  if (activeTab.value !== msg.hash) {
     activeTab.value = msg.hash
+    rememberTab(msg.hash)
   }
 }
 
@@ -146,6 +168,7 @@ onUnmounted(() => {
               v-for="tab in PMS_TABS"
               :key="tab.hash"
               type="button"
+              :aria-current="activeTab === tab.hash ? 'page' : undefined"
               class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-[13px] transition"
               :class="
                 activeTab === tab.hash
@@ -176,6 +199,7 @@ onUnmounted(() => {
 
             <button
               type="button"
+              :disabled="!frameLoaded"
               class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#d9e2df] bg-white px-3 font-medium text-nanhu-ink transition hover:border-nanhu-jade/40 hover:text-nanhu-jade"
               @click="clickPmsControl('settings')"
             >
@@ -185,6 +209,7 @@ onUnmounted(() => {
 
             <button
               type="button"
+              :disabled="!frameLoaded"
               class="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 font-medium transition"
               :class="
                 pmsLoggedIn
@@ -194,7 +219,7 @@ onUnmounted(() => {
               @click="clickPmsControl('account')"
             >
               <UserCheck class="h-3.5 w-3.5" />
-              {{ pmsAccountLabel }}
+              {{ pmsLoggedIn ? '前台已登录' : 'PMS 前台登录' }}
             </button>
 
             <a
@@ -239,6 +264,7 @@ onUnmounted(() => {
         </div>
 
         <iframe
+          :key="frameEpoch"
           ref="pmsFrame"
           :src="pmsEmbedUrl"
           title="嘉兴南湖雷迪森酒店 PMS 业务系统"

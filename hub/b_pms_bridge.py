@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 from contextlib import suppress
+from http.cookiejar import DefaultCookiePolicy
 from typing import Any, Awaitable, Callable
 from urllib.parse import quote
 
@@ -18,6 +19,16 @@ from .mutex_lock import RobotMutexLock, TaskPriority
 logger = logging.getLogger(__name__)
 
 TaskClaimedCallback = Callable[[dict[str, Any], str | None], Awaitable[str | None] | None]
+
+
+class _StatelessPmsPolicy(DefaultCookiePolicy):
+    """A pooled bridge must never store a browser's staff session, even during concurrent polls."""
+
+    def set_ok(self, cookie, request):
+        return False
+
+    def return_ok(self, cookie, request):
+        return False
 
 
 def sanitize_guest_salutation(
@@ -56,7 +67,11 @@ class BPmsBridge:
         self._client = http_client or httpx.AsyncClient(
             base_url=config.pms_base_url,
             timeout=httpx.Timeout(3.0),
+            trust_env=False,
         )
+        # Injected clients are dedicated to the bridge too. Clearing a shared jar
+        # after a response would leave a window for another request to inherit it.
+        self._client.cookies.jar.set_policy(_StatelessPmsPolicy())
         self._can_receive = can_receive
         self._on_task_claimed = on_task_claimed
         self.auto_release_lock = auto_release_lock
@@ -71,6 +86,25 @@ class BPmsBridge:
 
         self._poll_task: asyncio.Task[None] | None = None
         self._summary_task: asyncio.Task[None] | None = None
+
+    async def request_frontdesk(
+        self, method: str, subpath: str, query: bytes, *, body: bytes,
+        content_type: str | None, accept: str | None, staff_session: str | None,
+    ) -> httpx.Response:
+        """Relay only this browser's session, keeping the destination fixed to B."""
+        base = self._client.base_url
+        path = "/" + quote(subpath.lstrip("/"), safe="/")
+        url = base.copy_with(raw_path=path.encode("ascii") + (b"?" + query if query else b""))
+        headers = {"Origin": str(base.copy_with(path="", query=None, fragment=None)).rstrip("/")}
+        if content_type:
+            headers["Content-Type"] = content_type
+        if accept:
+            headers["Accept"] = accept
+        if staff_session and path.startswith("/api/"):
+            headers["Cookie"] = f"hotel_b_staff={staff_session}"
+        return await self._client.request(
+            method, url, content=body, headers=headers, follow_redirects=False,
+        )
 
     async def start(self) -> None:
         """Start background claim polling and summary sync loops."""

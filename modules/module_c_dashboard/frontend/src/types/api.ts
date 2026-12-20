@@ -3,12 +3,30 @@ export interface TopDemandItem {
   count: number
 }
 
+export interface FirstAudioGroup {
+  turns: number
+  samples: number
+  missing_or_invalid: number
+  coverage_pct: number | null
+  mean_ms: number | null
+  p95_ms: number | null
+  within_2s: number
+  within_2s_pct: number | null
+  within_2s_all_turns_pct: number | null
+}
+
+export interface FirstAudioStats {
+  overall: FirstAudioGroup
+  by_lang: Record<'zh' | 'en' | 'ja' | 'ko', FirstAudioGroup>
+}
+
 export interface DialogueStats {
   total_turns: number
   resolved_turns: number
   ota_triggered_count: number
   escalated_count: number
   by_lang: Record<string, number>
+  first_audio?: FirstAudioStats
 }
 
 export interface PmsOccupancy {

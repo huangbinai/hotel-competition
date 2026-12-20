@@ -176,7 +176,7 @@ def create_app(
         lifespan=lifespan,
     )
 
-    allow_origins = ["*"] if cfg.deploy_mode == "lan_fallback" else list(cfg.hub_cors_origins)
+    allow_origins = [origin for origin in cfg.hub_cors_origins if origin not in {"*", "null"}]
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allow_origins,
@@ -191,6 +191,7 @@ def create_app(
         return {
             "status": "ok" if db_ok else "degraded",
             "deploy_mode": cfg.deploy_mode,
+            "mock_robot_enabled": cfg.mock_robot_enabled,
             "timestamp": now_iso(),
             "db_ok": db_ok,
             "robot": app.state.robot_gateway.snapshot(),

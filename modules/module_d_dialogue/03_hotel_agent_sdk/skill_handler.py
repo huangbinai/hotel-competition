@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ from linksoul_agentsdk import AgentParam
 
 from app_config import DEFAULT_CONFIG_PATH, LanguageConfig, load_project_config
 from llm_client import LlmClient
+from metrics_logger import detect_language
 from skill_config import (
     SkillActionConfig,
     SkillHandlerConfig,
@@ -19,11 +21,24 @@ from skill_config import (
 
 logger = logging.getLogger(__name__)
 
+_ISOLATED_REPLIES = {
+    "zh": "目前只能语音交流，暂时无法执行动作。",
+    "en": "I can talk with you, but I can't perform actions right now.",
+    "ja": "現在は音声でのご案内のみで、動作はできません。",
+    "ko": "지금은 음성 안내만 가능하며 동작을 수행할 수 없습니다.",
+}
+
+
+def skill_isolation_enabled() -> bool:
+    """Keep every direct SDK skill blocked unless explicitly released."""
+    return os.getenv("HOTEL_SKILL_ISOLATION", "").strip().lower() != "false"
+
 
 @dataclass(frozen=True)
 class SkillHandleResult:
     history_text: str
     assistant_text: str
+    skill_sent: bool = False
 
 
 class SkillHandler:
@@ -53,6 +68,11 @@ class SkillHandler:
         response: Any,
         item_id: str,
     ) -> SkillHandleResult:
+        if skill_isolation_enabled():
+            reply = _ISOLATED_REPLIES[detect_language(user_text)]
+            _send_text(response, event_id, item_id, reply)
+            return SkillHandleResult(history_text="", assistant_text=reply)
+
         try:
             action, skill_params = self._select_action(user_text, history=history)
         except Exception as exc:  # noqa: BLE001 - skill selection has a spoken fallback.
@@ -128,6 +148,7 @@ class SkillHandler:
         return SkillHandleResult(
             history_text=action.reply_text or action.description,
             assistant_text=action.reply_text,
+            skill_sent=True,
         )
 
     def _select_action(

@@ -298,11 +298,18 @@ class DialogueControlState:
     ) -> None:
         self._lock = threading.Lock()
         self._proactive_muted: bool = False
+        self._mute_epoch = 0
         self._mute_reason: str = ""
         self._program_id: str | None = None
         self._updated_at: str = now_iso()
         self._last_checkin_event: dict[str, Any] | None = None
         self._on_checkin_fsm = on_checkin_fsm
+
+    @property
+    def guide_mute_state(self) -> tuple[bool, int]:
+        """Local generation also catches a mute/unmute cycle between two turns."""
+        with self._lock:
+            return self._proactive_muted, self._mute_epoch
 
     @property
     def proactive_muted(self) -> bool:
@@ -317,6 +324,8 @@ class DialogueControlState:
         program_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            if self._proactive_muted != bool(muted):
+                self._mute_epoch += 1
             self._proactive_muted = bool(muted)
             self._mute_reason = str(reason or "")
             self._program_id = program_id

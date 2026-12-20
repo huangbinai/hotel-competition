@@ -27,7 +27,10 @@ def _record(metrics, text, **kwargs):
         "session_id": "test_session", "event_id": "turn_1", "user_text": text,
         "normalized_text": text, "route": "business", "assistant_text": "好的", "elapsed_ms": 428.5,
     }
-    return metrics.record(**{**args, **kwargs})
+    args.update(kwargs)
+    inputs = {key: args[key] for key in ("session_id", "event_id", "user_text", "normalized_text",
+                                         "trigger_type", "mute") if key in args}
+    return metrics.record(**args, guide_turn=metrics.begin_guide(**inputs))
 
 
 def test_turn_metadata_only_in_jsonl_and_both_hub_events(tmp_path):
@@ -61,21 +64,24 @@ def test_only_valid_first_audio_samples_are_reported(tmp_path, value, expected):
     assert bridge.push_dialogue_metrics.call_args.args[0]["payload"]["wakeup_to_first_audio_ms"] == expected
 
 
-@pytest.mark.parametrize(("text", "poi"), [
-    ("请带我去自助入住机", "self_checkin"),
-    ("我叫张三，带我去二楼会议室", "meeting_stairs"),
-    ("Please guide me to the front desk.", "front_desk"),
-    ("フロントまで案内してください。", "front_desk"),
-    ("프런트로 안내해 주세요", "front_desk"),
+@pytest.mark.parametrize(("text", "poi", "reply"), [
+    ("请带我去自助入住机", "self_checkin", "我会尝试申请带您去自助入住机，请等候确认。"),
+    ("您好，带我去二楼会议室", "meeting_stairs", "我会尝试申请带您去二楼会议区指引口，请等候确认。"),
+    ("Please guide me to the front desk.", "front_desk",
+     "I will request guidance to the Front Desk. Please wait for confirmation."),
+    ("フロントまで案内してください。", "front_desk", "フロントまでのご案内を申請します。確認をお待ちください。"),
+    ("프런트로 안내해 주세요", "front_desk", "프런트 안내를 요청하겠습니다. 확인을 기다려 주세요."),
 ])
-def test_explicit_guidance_is_idempotent_per_turn(tmp_path, text, poi):
+def test_explicit_guidance_is_idempotent_per_turn(tmp_path, text, poi, reply):
     bridge = Mock(spec=HubBridge)
     metrics = MetricsLogger(tmp_path / "turns.jsonl", hub_bridge=bridge)
     for turn in ("turn_1", "turn_1", "turn_2"):
-        _record(metrics, text, event_id=turn)
+        _record(metrics, text, event_id=turn, assistant_text=reply)
     first, retry, next_turn = [call.args[0] for call in bridge.push_nav_request.call_args_list]
     assert first["event_id"] == retry["event_id"] != next_turn["event_id"]
     assert first["payload"]["dispatch_requested"] is True
+    assert retry["payload"]["dispatch_requested"] is False
+    assert next_turn["payload"]["dispatch_requested"] is True
     assert first["payload"]["poi_id"] == poi
 
 
@@ -88,11 +94,13 @@ def test_explicit_guidance_is_idempotent_per_turn(tmp_path, text, poi):
     ("带我去前台", {"trigger_type": "proactive_vision"}), ("带我去前台", {"event_id": ""}),
     ("带我去前台", {"route": "timeout"}), ("带我去前台", {"reply_succeeded": False}),
     ("带我去前台", {"escalated_to_human": True}), ("带我去前台", {"normalized_text": "带我去电梯"}),
+    ("我叫你不要，带我去前台", {}), ("我叫你别再，带我去前台", {}), ("我叫张三，带我去前台", {}),
+    ("Take me to 前台", {}), ("带我去front desk", {}), ("带我去前台", {"reply_succeeded": "yes"}),
 ])
 def test_location_hints_never_authorize_motion(tmp_path, text, overrides):
     bridge = Mock(spec=HubBridge)
     metrics = MetricsLogger(tmp_path / "turns.jsonl", hub_bridge=bridge)
-    _record(metrics, text, **overrides)
+    _record(metrics, text, assistant_text="我会尝试申请带您去前台，请等候确认。", **overrides)
     assert bridge.push_nav_request.call_args.args[0]["payload"]["dispatch_requested"] is False
 
 

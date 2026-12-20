@@ -39,8 +39,12 @@ B 模块源码保持 **零修改**，由 `hub` 主动对接 B 暴露的现有 HT
 
 1. [metrics_logger.py](../modules/module_d_dialogue/03_hotel_agent_sdk/metrics_logger.py) 只将脱敏元数据写入本地 JSONL 并异步上报到 `DIALOGUE_METRICS_PUSH_URL`。未测得的首音耗时留空，`total_elapsed_ms` 单独记录。看板缺少实测样本时显示 `--`。
 2. D 可识别 11 个点位。问路只记录提示。明确请求去单一对客点位时，D 才向 `HUB_NAV_REQUEST_URL` 提交 `dispatch_requested=true`。D 和 Hub 必须设置相同的非空 `HUB_INGEST_TOKEN`，两端时钟偏差与排队耗时合计应控制在 10 秒内。Hub 仅在机器人空闲时派发，按 `event_id` 去重。回原点和充电由运维端控制。
+   - 一句话带路须有当前轮次，原句与纠错后的独立指令均指向同一对客点位。D 会在模型提示中给出同语种、同点位的固定申请话术。模型须正常结束，SDK 文本回调须完整成功，清理后的正文字句须匹配。中文前台话术为“我会尝试申请带您去前台，请等候确认。”中英点位名使用目录中的对应名称，日、韩取该语种首个地点别名。缺少名称时只提示。混语指令、夹杂自报姓名等前缀、泛化应答、拒绝、附带其他正文或输出中断均不申请。见[四语复测](15-DIALOGUE-REHEARSAL.md)。
+   - `resolved` 表示本轮回复完成。明确拒绝可以是一次完整答复，仍然不能派单。等待语、模型思考、引用、OTA 附言、失败兜底与中断片段不能拼成成功正文。`dispatch_requested=true` 只表示向 Hub 申请。
+   - 中文复合带路首轮仅提示，例如“洗手间在哪？能带我过去吗？”。D 提示后 20 秒内，同一会话紧邻的下一轮须明确说“确认去洗手间”。D 仅用该轮独立的事件 ID 申请一次。省略地点、改口、过期、取消、空识别、静音或会话变化均不沿用先前提示。
+   - 提示仅保存在 D 进程内。`agent_id` 可能由多位来宾共用，不能证明说话人身份。现场仍需核验声学串扰和身份隔离。`STARTED` 表示申请，受理和到达须分别检查 A 的回执和导航事件。
 3. `OTA_SCREEN_WEBHOOK_URL` 只控制二维码和待机切换。C 的 `/screen` 使用内置四语文案，节目字幕由编排器管理。
-4. 演出前后确认 D 暂停及恢复主动问候。入住状态变化则走本机状态机和服务完成钩子。恢复失败时检查 `D_RESTORE_UNCONFIRMED` 告警。
+4. 演出默认暂停主动问候，收尾时再恢复。按[节目回执约定](../contracts/robot_ws_protocol.md)，D 的 `POST /api/control/proactive-mute` 须返回 HTTP 2xx、布尔 `ok=true`、与请求 `muted` 对应的布尔 `proactive_muted` 和原样 `program_id`。只回 `ok`、状态缺失、节目编号不符都不能确认。静音失败不派发动作，恢复失败检查 `D_RESTORE_UNCONFIRMED`。检查 `run.status` 和 `run.error`，启动接口的 `ok` 只表示返回了运行记录。入住状态变化走本机状态机和服务完成钩子。
 
 ---
 

@@ -13,7 +13,7 @@ import DispatchView from '@/views/DispatchView.vue'
 vi.mock('@/services/api', () => ({
   withBase: (path: string) => path,
   api: {
-    getDashboardSummary: vi.fn(), getEvents: vi.fn(), getFloorWhitelist: vi.fn(),
+    getDashboardSummary: vi.fn(), getHealth: vi.fn(), getEvents: vi.fn(), getFloorWhitelist: vi.fn(),
     dispatchGotoPoi: vi.fn(), cancelRobotNav: vi.fn(), updateFloorWhitelist: vi.fn(),
     getAlerts: vi.fn(), acknowledgeAlert: vi.fn(), triggerRobotEstop: vi.fn(),
     getPrograms: vi.fn(), getProgramRuns: vi.fn(), stopActiveProgram: vi.fn(),
@@ -78,6 +78,10 @@ beforeEach(() => {
   sessionStorage.clear()
   useAuthStore().setSession('local-test', 'test-manager')
   mocks.getDashboardSummary.mockResolvedValue(summary)
+  mocks.getHealth.mockResolvedValue({
+    deploy_mode: 'lan_fallback', mock_robot_enabled: true, db_ok: true, pms: { online: true },
+    robot: { online: true, alerts: [] }
+  })
   mocks.getAlerts.mockImplementation(async onlyPending => ({ items: onlyPending ? [pending] : history }))
   mocks.getEvents.mockResolvedValue({ items: [] })
   mocks.getPrograms.mockResolvedValue({ items: [program] })
@@ -88,6 +92,46 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.resetAllMocks()
   vi.unstubAllGlobals()
+})
+
+it('labels the embedded simulator separately from a real connection', async () => {
+  const { page } = await open('/')
+  const status = page.get('[aria-label="运行环境"]')
+  expect(status.text()).toContain('内置仿真已配置')
+  expect(status.text()).toContain('数据库正常')
+  expect(status.text()).toContain('PMS 在线')
+  mocks.getHealth.mockRejectedValueOnce(new Error('offline'))
+  DashboardSocket.current.onopen()
+  await flushPromises()
+  expect(status.text()).toContain('运行环境未确认')
+  expect(status.text()).not.toContain('数据库正常')
+})
+
+it('keeps an observer locked even if it reports IDLE', async () => {
+  const robot = { online: true, active_mode: 'IDLE', localization_ok: true, estop: false,
+    alerts: [{ code: 'OBSERVE_ONLY' }] }
+  mocks.getHealth.mockResolvedValue({ deploy_mode: 'cloud_nginx', db_ok: true, pms: { online: false }, robot })
+  mocks.getDashboardSummary.mockResolvedValue({ ...summary, robot, mutex: { idle: true, current: null } })
+  const { page, button } = await open('/dispatch')
+  DashboardSocket.current.onopen()
+  await flushPromises()
+  expect(page.get('[aria-label="运行环境"]').text()).toContain('只读联调 · 禁止派单')
+  const controls = page.findAll('button').filter(b => b.text() === '派往')
+  expect(controls).toHaveLength(11)
+  for (const control of [...controls, button('回迎宾原点'), button('去充电桩')]) {
+    expect(control.element.disabled).toBe(true)
+    await control.trigger('click')
+  }
+  expect(mocks.dispatchGotoPoi).not.toHaveBeenCalled()
+})
+
+it('blocks manual show starts while the robot is observe-only', async () => {
+  const robot = { online: true, active_mode: 'IDLE', estop: false, alerts: [{ code: 'OBSERVE_ONLY' }] }
+  mocks.getDashboardSummary.mockResolvedValue({ ...summary, robot })
+  const { button } = await open('/programs')
+  expect(button('开始演出').element.disabled).toBe(true)
+  await button('开始演出').trigger('click')
+  expect(mocks.startProgram).not.toHaveBeenCalled()
 })
 
 it('finds an older pending alert behind 40 handled alerts and clears it after acknowledgement', async () => {
@@ -339,6 +383,64 @@ it('preserves zero first-audio latency and leaves unmeasured samples blank', asy
     ...summary, kpis: { ...summary.kpis, avg_response_ms: 0 }
   } })
   expect(metrics.text()).toMatch(/对话首响时间\s*0\s*ms/)
+})
+
+const noAudio = {
+  turns: 0, samples: 0, missing_or_invalid: 0, coverage_pct: null,
+  mean_ms: null, p95_ms: null, within_2s: 0, within_2s_pct: null, within_2s_all_turns_pct: null
+}
+const missingAudio = {
+  ...noAudio, turns: 1, missing_or_invalid: 1, coverage_pct: 0, within_2s_all_turns_pct: 0
+}
+const zeroAudio = {
+  turns: 1, samples: 1, missing_or_invalid: 0, coverage_pct: 100, mean_ms: 0, p95_ms: 0,
+  within_2s: 1, within_2s_pct: 100, within_2s_all_turns_pct: 100
+}
+
+it('distinguishes unavailable wake statistics from zero turns and unmeasured turns', async () => {
+  const { page } = await open('/')
+  const panel = page.get('[aria-label="唤醒词到首音"]')
+  expect(panel.text()).toContain('明细暂不可用')
+  expect(panel.text()).not.toContain('0%')
+  await DashboardSocket.current.send({ type: 'dashboard.snapshot', data: {
+    ...summary, dialogue_stats: { first_audio: { overall: missingAudio, by_lang: { zh: missingAudio } } }
+  } })
+  expect(panel.text()).toContain('明细暂不可用')
+  for (const overall of [noAudio, missingAudio]) {
+    await DashboardSocket.current.send({ type: 'dashboard.snapshot', data: {
+      ...summary, dialogue_stats: { first_audio: {
+        overall, by_lang: { zh: overall, en: noAudio, ja: noAudio, ko: noAudio }
+      } }
+    } })
+    if (!overall.turns) {
+      expect(panel.text()).toContain('暂无唤醒词上报')
+      expect(panel.find('table').exists()).toBe(false)
+    } else {
+      expect(panel.text()).toContain('已上报 1 轮唤醒，暂无有效首音样本')
+      expect(panel.get('tbody tr').findAll('td').map(cell => cell.text()))
+        .toEqual(['0 / 1', '1', '0.00%', '—', '—', '0 轮', '—', '0.00%'])
+    }
+  }
+})
+
+it('shows four language rows, both wake denominators and an unverified source independently of all triggers', async () => {
+  mocks.getDashboardSummary.mockResolvedValue({
+    ...summary, kpis: { ...summary.kpis, avg_response_ms: 320 }, dialogue_stats: { first_audio: {
+      overall: { ...zeroAudio, turns: 2, missing_or_invalid: 1, coverage_pct: 50, within_2s_all_turns_pct: 50 },
+      by_lang: { ko: missingAudio, ja: noAudio, zh: zeroAudio, en: noAudio }
+    } }
+  })
+  const { page } = await open('/')
+  expect(page.get('[aria-label="核心运行指标"]').text()).toMatch(/对话首响时间\s*320\s*ms/)
+  const panel = page.get('[aria-label="唤醒词到首音"]')
+  expect(panel.text()).toContain('D 累计上报 · 可能含演练数据 · 未经现场声学核验')
+  expect(panel.findAll('tbody th').map(cell => cell.text())).toEqual(['总计', '中文', '英语', '日语', '韩语'])
+  const rows = panel.findAll('tbody tr')
+  expect(rows[0].findAll('td').map(cell => cell.text()))
+    .toEqual(['1 / 2', '1', '50.00%', '0.00 ms', '0.00 ms', '1 轮', '100.00%', '50.00%'])
+  expect(rows[1].text()).toContain('0.00 ms')
+  expect(rows[2].text()).not.toContain('%')
+  expect(rows[4].text()).toContain('0 / 1')
 })
 
 it('does not report a rejected required action as a running show', async () => {

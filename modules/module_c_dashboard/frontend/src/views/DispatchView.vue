@@ -72,8 +72,9 @@ const {
 })
 
 const robot = computed(() => activeSummary.value?.robot)
+const observing = computed(() => robot.value?.alerts?.some(item => item.code === 'OBSERVE_ONLY'))
 const isRobotReady = computed(
-  () => wsConnected.value && robot.value?.online && robot.value.estop === false && !estopPending.value
+  () => wsConnected.value && robot.value?.online && robot.value.estop === false && !estopPending.value && !observing.value
     && robot.value.active_mode === 'IDLE' && robot.value.localization_ok && activeSummary.value?.mutex.idle
 )
 const isNavigating = computed(
@@ -118,6 +119,7 @@ const filteredAlerts = computed(() => {
 })
 
 async function handleDispatchPoi(poiId: string, poiName: string) {
+  if (!isRobotReady.value || dispatchingPoiId.value !== null) return
   dispatchingPoiId.value = poiId
   try {
     const shouldReturn = poiId !== 'welcome_origin' && poiId !== 'charging_station' && autoReturnOrigin.value
@@ -193,7 +195,7 @@ async function handleCancelNav() {
                     !wsConnected ? '等待实时状态' : robot?.estop
                       ? '安全急停中'
                       : robot?.online
-                        ? formatRobotMode(robot.active_mode)
+                          ? (observing ? '只读联调' : formatRobotMode(robot.active_mode))
                         : '机器人离线'
                   }}
                 </span>

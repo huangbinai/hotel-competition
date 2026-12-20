@@ -1,19 +1,26 @@
 # /etc/systemd/system/hotel-dialogue-d.service
-# 关键提醒：全网同一 AGIBOT_APP_ID 仅允许运行 1 个实例，上线前关闭开发机上的测试进程
+# 4090 独立比赛应用。核对全网单实例，保留公司原服务。仅使用 D 自己的环境。
 [Unit]
-Description=Hotel Competition Module D (LinkSoul AgentSDK & Multilingual ASR)
-After=network-online.target hotel-hub-c.service
-Wants=network-online.target hotel-hub-c.service
+Description=Hotel Competition Module D (LinkSoul audio2llm)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
 Type=simple
-User=hotel
+User=hotel-dialogue
 WorkingDirectory=/opt/hotel-competition/modules/module_d_dialogue/03_hotel_agent_sdk
 Environment=PYTHONUNBUFFERED=1
-EnvironmentFile=-/opt/hotel-competition/modules/module_d_dialogue/03_hotel_agent_sdk/.env
+EnvironmentFile=/opt/hotel-competition/modules/module_d_dialogue/03_hotel_agent_sdk/.env
 ExecStart=/opt/hotel-competition/modules/module_d_dialogue/03_hotel_agent_sdk/.venv/bin/python -u main.py
-Restart=always
-RestartSec=5
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+Restart=on-failure
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target

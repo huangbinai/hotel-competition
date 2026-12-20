@@ -20,6 +20,7 @@ import AlertBellDrawer from '@/components/AlertBellDrawer.vue'
 import AppShell from '@/components/AppShell.vue'
 import DialogueOtaChart from '@/components/DialogueOtaChart.vue'
 import EstopModal from '@/components/EstopModal.vue'
+import FirstAudioPanel from '@/components/FirstAudioPanel.vue'
 import TopDemandsChart from '@/components/TopDemandsChart.vue'
 import { useDialogueTrend } from '@/composables/useDialogueTrend'
 import { useHotelWorkspace } from '@/composables/useHotelWorkspace'
@@ -69,6 +70,7 @@ const robotStatus = computed(() => {
   if (!robot.value) return '连接中'
   if (robot.value.estop) return '急停锁定'
   if (!robot.value.online) return '当前离线'
+  if (robot.value.alerts?.some(item => item.code === 'OBSERVE_ONLY')) return '只读联调'
   return formatRobotMode(robot.value.active_mode)
 })
 
@@ -183,7 +185,7 @@ function summarizeEvent(evt: HubEventItem): string {
           <div class="flex flex-col justify-between gap-2 lg:px-6">
             <div class="flex items-center gap-1.5 text-[13px] text-white/80">
               <Clock class="h-4 w-4 text-white/75" />
-              对话首响时间
+              平均对话首响时间
             </div>
             <div class="flex items-baseline gap-1.5 text-[26px] font-semibold leading-tight tabular-nums sm:text-[28px]">
               <span>{{ firstResponseText }}</span>
@@ -265,6 +267,7 @@ function summarizeEvent(evt: HubEventItem): string {
 
         <TopDemandsChart class="lg:col-span-6" :items="activeSummary?.top_demands ?? []" />
         <DialogueOtaChart class="lg:col-span-6" :stats="activeSummary?.dialogue_stats" />
+        <FirstAudioPanel class="lg:col-span-12" :stats="activeSummary?.dialogue_stats?.first_audio" />
       </div>
 
       <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">

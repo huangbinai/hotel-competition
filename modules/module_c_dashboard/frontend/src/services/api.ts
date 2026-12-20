@@ -89,6 +89,16 @@ export const api = {
     return requestJson<{ username: string; role: string }>('/api/auth/me')
   },
 
+  getHealth(signal?: AbortSignal) {
+    return requestJson<{
+      deploy_mode: string
+      mock_robot_enabled?: boolean
+      db_ok: boolean
+      pms: { online: boolean }
+      robot: { online: boolean; alerts: Array<{ code: string }> }
+    }>('/api/health', { signal, cache: 'no-store' }, false)
+  },
+
   getDashboardSummary() {
     return requestJson<DashboardSummary>('/api/dashboard/summary')
   },

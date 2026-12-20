@@ -9,6 +9,7 @@
 
 - **生产连接 URL**：`wss://<PUBLIC_DOMAIN>/ws/robot?device_id=<ROBOT_DEVICE_ID>`
 - **本地/局域网调试 URL**：`ws://127.0.0.1:8080/ws/robot?device_id=a3u-nanhu-01`
+- **部署与状态识别**：跨机使用经 Nginx 鉴权的 `wss://`。明文 `ws://` 仅限 `127.0.0.1` 回环或受控转发的本地端。看板通过 `GET /api/health` 的 `mock_robot_enabled` 布尔值识别 Hub 内置模拟器。`true` 表示已配置内置模拟器，在线情况另看 `robot.online` 和心跳。`false` 或字段缺失不能证明连接真机。`robot.alerts` 含 `OBSERVE_ONLY` 时明确标记只读。该接口不授予运动权限。
 - **鉴权方式**（二选一，推荐 Header）：
   1. HTTP Header：`Authorization: Bearer <ROBOT_DEVICE_TOKEN>`
   2. Query 兜底（仅无法自定义 WS Header 的 SDK 使用）：`?device_id=...&token=<ROBOT_DEVICE_TOKEN>`
@@ -43,7 +44,9 @@
 - A 收到任何 `cmd.*` 后应立即返回一条 `cmd.ack`，并在执行结束时回报对应状态事件。
 - 节目必需动作须同时取得 `accepted=true` 与相同 `cmd_id`、`program_id`、`item_index` 的 `COMPLETED`，允许终态先到。自助入住手势沿用 `program_id=session_id`、`item_index=0`。净空检测还须取得同一指令和节目的有效读数，距离有限且至少 2 米，起舞时 A 再次校验。
 - `program_execution_event` 中，A 的原始回执使用 `ACTION_PROGRESS`（携带 `cmd_id`、`action_status`）或 `CLEARANCE_RESULT`（携带 `cmd_id`）。整场状态由编排器 `module_c` 发布。断线使运行中的整场失败，人工停止或本机急停中止整场，迟到的单项回执不能改写整场结果。软件停止未获 A 确认时标记 `estop_unconfirmed`，不得据此认定本体已停稳。
-- 启用主动问候互斥时，编排器在释放节目锁前等待 D 恢复确认。恢复未确认时记录 `dialogue_restore_unconfirmed` 并告警，不发布整场成功。已中止、净空被拦截等结果保留原有原因。
+- 节目默认启用主动问候互斥。只有明确配置 `mutex_policy.pause_proactive_dialogue=false` 时跳过 D 静音与恢复。该 HTTP 回调由 Hub 调用，不经过 A 的 WSS。
+- Hub 向 D 的 `POST /api/control/proactive-mute` 发送当前节目非空字符串 `program_id`、布尔值 `muted` 及 `reason`。开场发送 `true` 和 `program_performing`，收尾发送 `false` 和 `program_ended`。两次均需 HTTP 2xx 且 JSON 对象同时满足 `ok` 为布尔 `true`、`proactive_muted` 是与该次 `muted` 相同的布尔值、`program_id` 与本次请求的节目 ID 逐字相同。允许额外字段。缺项、`null`、数字或字符串代替布尔值、错属节目和超时均不构成确认。不得用请求值补全回执。
+- 启用互斥但没有 D 客户端或未确认静音时，节目失败且不派发节目动作。已尝试静音的请求即便失败也要尝试恢复。急停优先通知 A，收尾等待在途静音结束再恢复，释放节目锁前检查恢复回执。恢复未确认时记录 `dialogue_restore_unconfirmed` 和 `D_RESTORE_UNCONFIRMED` 告警，不发布整场成功。已失败、已中止、净空被拦截等结果保留原有状态和原因。回执只确认主动问候控制，不证明扬声器静音或真实播报。
 
 ---
 
@@ -185,3 +188,19 @@
 - `expression_id`：`smile`（微笑）、`welcome`（热情迎宾）、`happy`（开心庆祝）、`apology`（安抚致歉）、`neutral`（默认待机）
 - `action_id`：`wave_hands`（挥手）、`bow_welcome`（轻躬身礼）、`hand_heart`（比心）、`point_left` / `point_right` / `point_front`（手势引导）、`photo_pose`（合影比耶/挥手定格）
 - `dance_id`：`welcome_dance_01`、`wedding_celebration_01`、`festival_dance_01`
+
+## 6. 本机真机观测摘要（M8.22）
+
+`hotelctl observe --dashboard` 只运行一次短时观测。它与业务 WebSocket 和 `/api/health` 隔离，不产生 `robot.heartbeat`，不登记在线机器人，不参加任务、重连、白名单或急停状态机。C 的临时回环入口通过一次性票据打开页面，仅提供经 Bearer 鉴权的 `GET /api/observation`。任何 HTTP 请求均不能触发设备采集、续期或下行命令。结束后仅可回看脱敏历史。
+
+| 字段 | 语义 |
+|---|---|
+| `source`、`phase` | 固定 `hdu_readonly`。`waiting` 等待首帧，`collecting` 正在接收本轮增量，`ended` 窗口已结束，`failed` 中断或未通过校验。连续 1500 ms 无新帧后停止显示采集中，终态不可逆。浏览器另行识别断线，不能用重复查询延长时效。 |
+| `updated_at`、`age_ms` | 本机最近一次接收有效选样的带时区时间、距该次接收的单调时钟毫秒数，无样本均为 `null`。仅描述本次接收，不能据此宣称设备当前在线。 |
+| `report.before`、`report.after` | 前后各一次 `passive_running` 与 `alerts` 数量，未知或未采到不能显示为零，不能作为持续运控状态。 |
+| `report.samples`、`report.capture_complete`、`report.issues` | 0 至 20 对双路新消息。仅校验完整窗口和收尾回执后可标为完整。低电、矛盾、置位和收尾异常需保留。完整性与安全性分别判断。 |
+| `report.slots` | 两个数组下标 `index`，电量 `charge_pct` 和电流 `current_ma` 为本窗口最小最大值或 `null`。`current_samples` 只计可读的非零电流。`plug_samples`、`charging_samples` 分别计充电器已接及连接、充电状态与正电流一致的次数。`direction` 为 `unknown`、`charging` 或 `discharging`，仅完整 20 对可判方向，不推断实体位置。 |
+| `report.tf` | `base_link`、`pelvis_link` 分列相对 `map` 的 `valid` 次数与 `age_ms` 范围或 `null`。校验父子坐标系、时间严格递增、来源年龄 0–500 ms、有限平面值和单位四元数。缺失或无效不计数，不更换坐标系，不代表同图、静止或导航已签收。 |
+| `report.estop_observed`、`report.alarm_or_reason_observed`、电池 `abnormal_observed` | 仅 `true` 或 `null`。`estop_clear_confirmed`、`motion_authorized`、`field_accepted` 恒为 `false`。 |
+
+只传选样及脱敏统计。原始报文、设备或地图标识、坐标与轨迹不得出机。SSH 失败、来源变化、缺帧、回执不符均不得沿用为新窗口。浏览器和报告只读 Hub 的白名单摘要，不包含机密或持久化访问票据。

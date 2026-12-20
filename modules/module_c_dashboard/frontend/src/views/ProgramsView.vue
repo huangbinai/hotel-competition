@@ -157,6 +157,7 @@ function handleHubEvent(evt: HubEventItem) {
 const isProgramRunning = computed(() => Boolean(activeProgramId.value) || summary.value?.mutex.current?.task_kind === 'program_performing')
 const editingDisabled = computed(() => !libraryReady.value || saving.value || !!startingId.value || stopping.value || isProgramRunning.value)
 const startBlocked = computed(() => estopLoading.value || estopModalOpen.value || estopPending.value || summary.value?.robot.estop
+  || summary.value?.robot.alerts?.some(item => item.code === 'OBSERVE_ONLY')
   || summary.value?.mutex.current?.task_kind === 'manual_estop')
 
 onBeforeUnmount(() => { startAttempt++ })

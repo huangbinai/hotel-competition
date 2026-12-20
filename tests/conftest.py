@@ -193,7 +193,7 @@ def create_fake_d_app(state: FakeDState | None = None) -> tuple[FastAPI, FakeDSt
     def proactive_mute(body: dict[str, Any]) -> dict[str, Any]:
         d_state.proactive_muted = bool(body.get("muted", False))
         d_state.mute_history.append(dict(body))
-        return {"ok": True, "proactive_muted": d_state.proactive_muted}
+        return {"ok": True, "proactive_muted": d_state.proactive_muted, "program_id": body["program_id"]}
 
     @app.post("/api/event/checkin_fsm")
     def checkin_fsm(body: dict[str, Any]) -> dict[str, Any]:

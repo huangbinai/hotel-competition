@@ -264,7 +264,15 @@ class LlmClient:
 
         if not completion.choices:
             raise RuntimeError("OpenAI-compatible chat API returned no choices")
-        return _message_to_dict(completion.choices[0].message)
+        if tools:
+            # Routing and skill selection return tool calls, not guest-facing text.
+            return _message_to_dict(completion.choices[0].message)
+        choice = _text_choice(completion)
+        if getattr(choice, "finish_reason", None) != "stop":
+            raise RuntimeError("Model reply did not finish normally")
+        message = _message_to_dict(choice.message)
+        _text_content(message)
+        return message
 
     def _run_with_business_timeout(
         self,
@@ -309,7 +317,6 @@ class LlmClient:
         events = _StreamEvents()
 
         def worker() -> None:
-            stream = None
             try:
                 request: dict[str, Any] = {
                     "model": self.model,
@@ -321,24 +328,15 @@ class LlmClient:
                 if self.extra_body is not None:
                     request["extra_body"] = self.extra_body
                 stream = client.chat.completions.create(**request)
-
-                for chunk in stream:
-                    if events.is_stopped:
-                        break
-                    if not getattr(chunk, "choices", None):
-                        continue
-                    delta = chunk.choices[0].delta
-                    content = getattr(delta, "content", None)
-                    if isinstance(content, str) and content:
-                        events.put("content", content)
-                events.put("done", None)
-            except Exception as exc:  # noqa: BLE001 - propagate from worker thread.
-                events.put("error", exc)
-            finally:
-                if stream is not None:
+                try:
+                    _read_text_stream(stream, events)
+                finally:
                     close = getattr(stream, "close", None)
                     if callable(close):
                         close()
+                events.put("done", None)
+            except Exception as exc:  # noqa: BLE001 - propagate from worker thread.
+                events.put("error", exc)
 
         thread = threading.Thread(
             target=worker,
@@ -475,6 +473,62 @@ class _StreamEvents:
         if self.is_stopped:
             return
         self.queue.put((kind, payload))
+
+
+def _text_choice(response: Any) -> Any:
+    choices = getattr(response, "choices", None)
+    if (getattr(response, "error", None) is not None
+            or not isinstance(choices, (list, tuple)) or len(choices) != 1):
+        raise RuntimeError("Expected a single model reply")
+    choice = choices[0]
+    index = getattr(choice, "index", None)
+    if type(index) is not int or index != 0:
+        raise RuntimeError("Unexpected model reply index")
+    return choice
+
+
+def _text_content(part: Any) -> str | None:
+    if not isinstance(part, dict) and not hasattr(part, "content"):
+        raise RuntimeError("Invalid model reply shape")
+
+    def field_value(name: str) -> Any:
+        return part.get(name) if isinstance(part, dict) else getattr(part, name, None)
+
+    if (field_value("role") not in (None, "assistant") or field_value("refusal")
+            or field_value("tool_calls") or field_value("function_call")):
+        raise RuntimeError("Expected a text-only assistant reply")
+    content = field_value("content")
+    if content is not None and not isinstance(content, str):
+        raise RuntimeError("Invalid model reply content")
+    return content
+
+
+def _read_text_stream(stream: Any, events: _StreamEvents) -> None:
+    # Exhaust the iterator even after stop. A trailing error or another choice
+    # invalidates the turn even if its first chunks already match the guide text.
+    finished = False
+    reply_id = None
+    for chunk in stream:
+        if events.is_stopped:
+            return
+        if (getattr(chunk, "choices", None) == [] and getattr(chunk, "usage", None) is not None
+                and getattr(chunk, "error", None) is None):
+            continue
+        choice = _text_choice(chunk)
+        chunk_id = getattr(chunk, "id", None)
+        if chunk_id is not None:
+            if reply_id is not None and chunk_id != reply_id:
+                raise RuntimeError("Model stream changed reply ID")
+            reply_id = chunk_id
+        reason = getattr(choice, "finish_reason", None)
+        if finished or reason not in (None, "stop"):
+            raise RuntimeError("Unexpected model stream completion")
+        finished = reason == "stop"
+        content = _text_content(choice.delta)
+        if content:
+            events.put("content", content)
+    if not finished:
+        raise RuntimeError("Model reply ended without a completion marker")
 
 
 def _message_to_dict(message: Any) -> dict[str, Any]:

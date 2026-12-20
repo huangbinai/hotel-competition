@@ -42,6 +42,8 @@ class GeneralChatHandler(BaseHandler):
             context.response.on_vlm_done(context.event_id)
             return reply_text.strip()
         except TimeoutError as exc:
+            if context.on_reply_failure:
+                context.on_reply_failure()
             logger.exception(
                 "general_chat_handler_timeout session_id=%s event_id=%s error=%s",
                 context.session_id,
@@ -53,6 +55,8 @@ class GeneralChatHandler(BaseHandler):
             context.response.on_vlm_done(context.event_id)
             return "".join(sent_chunks).strip()
         except Exception as exc:  # noqa: BLE001 - sample handler returns unified fallback.
+            if context.on_reply_failure:
+                context.on_reply_failure()
             logger.exception(
                 "general_chat_handler_failed session_id=%s event_id=%s error=%s",
                 context.session_id,

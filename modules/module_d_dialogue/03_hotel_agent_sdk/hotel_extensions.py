@@ -63,10 +63,35 @@ class UnifiedResponseAdapter:
     def __init__(self, raw_response: Any, mode: str) -> None:
         self._raw = raw_response
         self._mode = mode  # "llm" or "vlm"
+        self._item: tuple[str, str] | None = None
+        self._item_done = False
+        self._done = False
+        self._failed = False
         self._emitted_chunks: list[str] = []
         self._appended_suffix: str = ""
         self._on_before_done: Callable[[str], str | None] | None = None
         self._sanitizer = _StreamingSpeechSanitizer()
+
+    def begin_reply(self, event_id: str, item_id: str) -> None:
+        """Separate the answer from a closed waiting item, even with a reused ID."""
+        if self._done or (self._item and (not self._item_done or self._item[0] != event_id)):
+            self._failed = True
+            return
+        self._item = (event_id, item_id)
+        self._item_done = False
+        self._emitted_chunks.clear()
+        self._appended_suffix = ""
+        self._sanitizer = _StreamingSpeechSanitizer()
+
+    def completed_body(self, event_id: str, item_id: str) -> str:
+        """Only successful SDK text callbacks count. They do not prove audio playback."""
+        if self._failed or not self._done or not self._item_done or self._item != (event_id, item_id):
+            return ""
+        return "".join(self._emitted_chunks).strip()
+
+    @property
+    def can_send_fallback(self) -> bool:
+        return not (self._failed or self._item_done or self._done or self._emitted_chunks)
 
     @property
     def appended_suffix(self) -> str:
@@ -76,7 +101,8 @@ class UnifiedResponseAdapter:
         self._on_before_done = hook
 
     def on_interrupt(self, event_id: str, interrupt_type: str, interrupt_tips: str | None) -> None:
-        self._raw.on_interrupt(event_id, interrupt_type, interrupt_tips)
+        if self._raw.on_interrupt(event_id, interrupt_type, interrupt_tips) is False:
+            self._failed = True
 
     def on_skill(
         self,
@@ -89,46 +115,72 @@ class UnifiedResponseAdapter:
         self._raw.on_skill(event_id, item_id, skill_type, skill_name, skill_param)
 
     def on_vlm_item_delta(self, event_id: str, item_id: str, text_delta: str) -> None:
+        if self._failed:
+            return
+        if self._item is None or (self._item_done and self._item != (event_id, item_id)):
+            self.begin_reply(event_id, item_id)
+        if self._done or self._item_done or self._item != (event_id, item_id):
+            self._failed = True
+            return
         clean = self._sanitizer.feed(text_delta)
         if not clean:
             return
-        self._emit_delta(event_id, item_id, clean)
+        self._emit_body(event_id, item_id, clean)
 
-    def _emit_delta(self, event_id: str, item_id: str, clean: str) -> None:
-        self._emitted_chunks.append(clean)
-        if self._mode == "llm":
-            self._raw.on_llm_item_delta(event_id, item_id, clean)
-        else:
-            self._raw.on_vlm_item_delta(event_id, item_id, clean)
+    def _send(self, method: str, *args: str) -> None:
+        try:
+            if getattr(self._raw, f"on_{self._mode}_{method}")(*args) is False:
+                self._failed = True
+        except Exception:
+            # A handler may catch the SDK exception and try to finish the stream again.
+            self._failed = True
+            raise
+
+    def _emit_body(self, event_id: str, item_id: str, clean: str) -> None:
+        self._send("item_delta", event_id, item_id, clean)
+        if not self._failed:
+            self._emitted_chunks.append(clean)
 
     def on_vlm_item_done(self, event_id: str, item_id: str) -> None:
-        tail = self._sanitizer.flush()
-        if tail:
-            self._emit_delta(event_id, item_id, tail)
+        if self._item is None:
+            self.begin_reply(event_id, item_id)
+        if self._item != (event_id, item_id):
+            self._failed = True
+            return
+        if self._item_done or self._done:
+            return
+        if not self._sanitizer.finish():
+            self._failed = True
         hook = self._on_before_done
         self._on_before_done = None
-        if hook is not None:
+        body = "".join(self._emitted_chunks).strip()
+        if hook is not None and body and not self._failed:
             try:
-                suffix = hook("".join(self._emitted_chunks))
+                suffix = hook(body)
             except Exception:  # noqa: BLE001
+                self._failed = True
                 logger.exception("on_before_done_hook_failed")
                 suffix = None
             if suffix:
                 clean_suffix = _sanitize_speech_text(suffix)
                 if clean_suffix:
-                    self._appended_suffix = clean_suffix
-                    self._emit_delta(event_id, item_id, clean_suffix)
+                    self._send("item_delta", event_id, item_id, clean_suffix)
+                    if not self._failed:
+                        self._appended_suffix = clean_suffix
 
-        if self._mode == "llm":
-            self._raw.on_llm_item_done(event_id, item_id)
-        else:
-            self._raw.on_vlm_item_done(event_id, item_id)
+        self._item_done = True
+        self._send("item_done", event_id, item_id)
 
     def on_vlm_done(self, event_id: str) -> None:
-        if self._mode == "llm":
-            self._raw.on_llm_done(event_id)
-        else:
-            self._raw.on_vlm_done(event_id)
+        if self._done:
+            return
+        if not self._item_done or self._item is None or self._item[0] != event_id:
+            self._failed = True
+            return
+        try:
+            self._send("done", event_id)
+        finally:
+            self._done = True
 
 
 _THINK_OPEN = "<think>"
@@ -187,16 +239,13 @@ class _StreamingSpeechSanitizer:
 
         return "".join(output)
 
-    def flush(self) -> str:
-        if self._in_think:
-            self._buffer = ""
-            self._in_think = False
-            return ""
-        if not self._buffer:
-            return ""
-        rest = _sanitize_speech_text(self._buffer)
+    def finish(self) -> bool:
+        # feed() holds only an unfinished control marker or a hidden thought.
+        # A truncated marker must not be read aloud or validate an earlier fragment.
+        complete = not self._in_think and not self._buffer
         self._buffer = ""
-        return rest
+        self._in_think = False
+        return complete
 
 
 def _partial_tag_suffix_len(text: str, tag: str) -> int:

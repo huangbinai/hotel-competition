@@ -68,7 +68,7 @@ class Dialogue:
         if muted:
             self.muting.set()
             await self.allow_mute.wait()
-        return {"ok": True, "proactive_muted": muted}
+        return {"ok": True, "proactive_muted": muted, "program_id": kwargs["program_id"]}
 
 
 @pytest_asyncio.fixture
@@ -329,7 +329,7 @@ async def test_mute_and_restore_are_guarded_until_shutdown_finishes(stage, monke
         if not muted:
             restoring.set()
             await resume.wait()
-        return {"ok": True}
+        return {"ok": True, "proactive_muted": muted, "program_id": kwargs["program_id"]}
 
     monkeypatch.setattr(runner.dialogue_client, "set_proactive_mute", mute)
     await start(runner, "gesture")
@@ -355,7 +355,8 @@ async def test_closed_external_dialogue_client_is_not_called(stage, monkeypatch)
     requests = []
 
     def answer(request):
-        return httpx.Response(200, json={"ok": True})
+        body = json.loads(request.content)
+        return httpx.Response(200, json={"ok": True, "proactive_muted": body["muted"], "program_id": body["program_id"]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://127.0.0.1") as client:
         runner.dialogue_client = DDialogueClient(runner.config, http_client=client)
@@ -493,7 +494,7 @@ async def test_estop_does_not_wait_for_mute_but_restore_does(stage, monkeypatch)
             started.set()
             await release.wait()
         history.append(muted)
-        return {"ok": True}
+        return {"ok": True, "proactive_muted": muted, "program_id": kwargs["program_id"]}
 
     monkeypatch.setattr(runner.dialogue_client, "set_proactive_mute", mute)
     starting = asyncio.create_task(start(runner, "gesture"))
@@ -535,12 +536,13 @@ async def test_missing_estop_ack_is_recorded_and_does_not_leak(stage, monkeypatc
     assert_drained(runner)
 
 
-@pytest.mark.parametrize("reply", [{"ok": False}, {"ok": True, "proactive_muted": True}])
+@pytest.mark.parametrize("reply", [{"ok": False, "proactive_muted": False, "program_id": "show"},
+                                   {"ok": True, "proactive_muted": True, "program_id": "show"}])
 async def test_unconfirmed_restore_cannot_publish_success(stage, monkeypatch, reply):
     runner, wire = stage
 
     async def mute(muted, **kwargs):
-        return {"ok": True, "proactive_muted": True} if muted else reply
+        return {"ok": True, "proactive_muted": True, "program_id": kwargs["program_id"]} if muted else reply
 
     monkeypatch.setattr(runner.dialogue_client, "set_proactive_mute", mute)
     run_id = await start(runner, "gesture")
@@ -588,12 +590,75 @@ async def test_failed_mute_returns_failure_without_sending_a_command(stage, monk
     save(runner, "gesture")
 
     async def mute(muted, **kwargs):
-        return {"ok": True, "proactive_muted": False}
+        return {"ok": True, "proactive_muted": False, "program_id": kwargs["program_id"]}
 
     monkeypatch.setattr(runner.dialogue_client, "set_proactive_mute", mute)
     run = await runner.start_program("show")
     assert run["status"] == "FAILED" and run["error"] == "dialogue_mute_failed"
     assert not wire.frames and runner.mutex_lock.is_idle
+    assert_drained(runner)
+
+
+async def test_missing_dialogue_client_blocks_default_mute_but_explicit_opt_out_remains(stage):
+    runner, wire = stage
+    runner.dialogue_client = None
+    save(runner, "gesture")
+    failed = await runner.start_program("show")
+    assert failed["status"] == "FAILED" and failed["error"] == "dialogue_client_missing"
+    assert not wire.frames and runner.mutex_lock.is_idle and not runner.db.list_alerts()
+    program = runner.get_program("show")
+    program["mutex_policy"] = {"pause_proactive_dialogue": False}
+    runner.save_program(program)
+    run = await runner.start_program("show")
+    cmd = await wire.next("cmd.play_action")
+    await wire.ack(cmd)
+    await wire.progress(cmd)
+    assert (await runner.wait_for_run(run["run_id"]))["status"] == "COMPLETED"
+    assert_drained(runner)
+
+
+@pytest.mark.parametrize(("interrupt", "expected"), [
+    ("disconnect", "FAILED"), ("estop", "STOPPED"), ("clearance", "CLEARANCE_BLOCKED"), ("reject", "FAILED")
+])
+async def test_wrong_program_restore_keeps_original_terminal_and_safety_lock(stage, monkeypatch, interrupt, expected):
+    runner, wire = stage
+    calls = []
+
+    async def reply(muted, *, program_id, **kwargs):
+        calls.append((muted, program_id))
+        return {"ok": True, "proactive_muted": muted, "program_id": program_id if muted else "unrelated"}
+
+    monkeypatch.setattr(runner.dialogue_client, "set_proactive_mute", reply)
+    run_id = await start(runner, "dance" if interrupt == "clearance" else "gesture")
+    if interrupt == "clearance":
+        cmd = await wire.next("cmd.check_clearance_2m")
+        await wire.ack(cmd)
+        await wire.receive("safety.clearance_2m_result", cmd_id=cmd["cmd_id"], program_id="show",
+                           clearance_ok=False, min_obstacle_m=1.5)
+    else:
+        cmd = await wire.next("cmd.play_action")
+        await wire.ack(cmd, "BUSY" if interrupt == "reject" else None)
+        if interrupt == "disconnect":
+            wire.gateway._mark_disconnected("ws_closed")
+        elif interrupt == "estop":
+            await wire.receive("robot.heartbeat", estop=True, active_mode="ESTOP")
+            await wire.next("hub.pong")
+    run = await runner.wait_for_run(run_id, timeout=1)
+    assert run["status"] == expected
+    original, extra = run["error"].rsplit(" ", 1)
+    assert original and extra == "dialogue_restore_unconfirmed"
+    if interrupt == "reject":
+        assert original == "BUSY"
+    if interrupt == "disconnect":
+        assert "ws_closed" in original
+    if interrupt == "estop":
+        assert runner.mutex_lock.current_lease().priority == TaskPriority.ESTOP_FAULT
+    else:
+        assert runner.mutex_lock.is_idle
+    assert calls == [(True, "show"), (False, "show")] and wire.outbound.empty()
+    assert [a["code"] for a in runner.db.list_alerts()].count("D_RESTORE_UNCONFIRMED") == 1
+    phases = [e["payload"]["phase"] for e in runner.db.list_events(event_type="program_execution_event")]
+    assert "COMPLETED" not in phases and expected in phases
     assert_drained(runner)
 
 

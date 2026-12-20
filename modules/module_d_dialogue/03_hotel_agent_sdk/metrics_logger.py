@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from guide_confirmation import GuideConfirmation, GuideTurn, turn_key as guide_key
 from hub_bridge import (
     HubBridge,
     VALID_TRIGGER_TYPES,
@@ -126,12 +127,12 @@ _NAV_INTENT_TRIGGERS: tuple[str, ...] = (
 
 # A POI hint covers questions as well as requests. Motion needs a full imperative
 # with one exact destination, never a substring of a conditional or a quotation.
-_GUIDE_PATTERNS = (
-    r"(?:(?:你好|您好|我叫[\u4e00-\u9fff]{2,4})[，,]\s*)?(?:请|麻烦你?)?带我[去到]\s*(.+?)",
-    r"(?:please\s+)?(?:take|guide)\s+me\s+to\s+(?:the\s+)?(.+?)",
-    r"(.+?)(?:まで|へ|に)案内してください",
-    r"(.+?)(?:으로|로)\s*안내해\s*주세요",
-)
+_GUIDE_PATTERNS = {
+    "zh": r"(?:(?:你好|您好)[，,]\s*)?(?:请|麻烦你?)?带我[去到]\s*(.+?)",
+    "en": r"(?:please\s+)?(?:take|guide)\s+me\s+to\s+(?:the\s+)?(.+?)",
+    "ja": r"(.+?)(?:まで|へ|に)案内してください",
+    "ko": r"(.+?)(?:으로|로)\s*안내해\s*주세요",
+}
 
 # Catalog triggers also include services ("退房") and activities ("上楼").
 # They remain useful as hints, but do not uniquely name a physical destination.
@@ -159,8 +160,7 @@ def get_poi_catalog_map() -> dict[str, dict[str, Any]]:
     return {str(poi["poi_id"]): poi for poi in load_poi_catalog() if "poi_id" in poi}
 
 
-def _build_poi_rules() -> list[tuple[str, tuple[str, ...]]]:
-    catalog = get_poi_catalog_map()
+def _build_poi_rules(catalog) -> list[tuple[str, tuple[str, ...]]]:
     ordered_ids = [pid for pid in _POI_MATCH_ORDER if pid in catalog]
     for pid in catalog:
         if pid not in ordered_ids:
@@ -177,21 +177,22 @@ def _build_poi_rules() -> list[tuple[str, tuple[str, ...]]]:
     return rules
 
 
-_POI_RULES: list[tuple[str, tuple[str, ...]]] = _build_poi_rules()
+_CATALOG = get_poi_catalog_map()
+_POI_RULES: list[tuple[str, tuple[str, ...]]] = _build_poi_rules(_CATALOG)
 
 
 def explicit_guide_target(text: str) -> str | None:
     utterance = text.strip().lower().rstrip("。.!！").strip()
-    for pattern in _GUIDE_PATTERNS:
-        match = re.fullmatch(pattern, utterance)
-        if match is None:
-            continue
-        target = match.group(1).strip().replace("二楼会议室", "2楼会议室")
-        if target in _HINT_ONLY_TERMS:
-            return None
-        matches = [pid for pid, terms in _POI_RULES if target in terms]
-        if len(matches) == 1 and matches[0] not in {"charging_station", "welcome_origin"}:
-            return matches[0]
+    lang = detect_language(utterance)
+    match = re.fullmatch(_GUIDE_PATTERNS[lang], utterance)
+    if not match:
+        return None
+    target = match.group(1).strip().replace("二楼会议室", "2楼会议室")
+    if target in _HINT_ONLY_TERMS or detect_language(target) != lang:
+        return None
+    matches = [pid for pid, terms in _POI_RULES if target in terms]
+    if len(matches) == 1 and matches[0] not in {"charging_station", "welcome_origin"}:
+        return matches[0]
     return None
 
 
@@ -238,6 +239,31 @@ def detect_nav_poi(text: str) -> str | None:
     return None
 
 
+def direct_guide_reply(raw: str, normalized: str) -> str:
+    """Use only catalog names. Neither free text nor a generic acknowledgement can grant a request."""
+    poi = explicit_guide_target(normalized)
+    if not poi or explicit_guide_target(raw) != poi or detect_nav_poi(normalized) != poi:
+        return ""
+    lang = detect_language(normalized)
+    if detect_language(raw) != lang:
+        return ""
+    entry = _CATALOG[poi]
+    if lang == "zh":
+        name = entry.get("name_zh")
+        return f"我会尝试申请带您去{name}，请等候确认。" if name else ""
+    if lang == "en":
+        name = entry.get("name_en")
+        return f"I will request guidance to the {name}. Please wait for confirmation." if name else ""
+    # For Japanese and Korean, use the first localized label in the POI contract.
+    script = r"[\u3040-\u30ff]" if lang == "ja" else r"[\uac00-\ud7af]"
+    name = next((s for s in entry["voice_triggers"] if re.search(script, s)), None)
+    if not name:
+        return ""
+    if lang == "ja":
+        return f"{name}までのご案内を申請します。確認をお待ちください。"
+    return f"{name} 안내를 요청하겠습니다. 확인을 기다려 주세요."
+
+
 class MetricsLogger:
     """Append structured JSONL turn metrics and asynchronously push to Hub."""
 
@@ -249,6 +275,7 @@ class MetricsLogger:
         auto_hub_bridge: bool = True,
     ) -> None:
         self._path = Path(log_path)
+        self._guide = GuideConfirmation(get_poi_catalog_map())
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._hub_bridge = hub_bridge if hub_bridge is not None else (
             HubBridge.from_env() if auto_hub_bridge else None
@@ -257,6 +284,14 @@ class MetricsLogger:
     @property
     def hub_bridge(self) -> HubBridge | None:
         return self._hub_bridge
+
+    def begin_guide(self, *, session_id, event_id, user_text, normalized_text,
+                    trigger_type="asr2llm", mute=(False, 0)) -> GuideTurn:
+        return self._guide.begin(session_id, event_id, user_text, normalized_text, trigger_type,
+                                 detect_nav_poi(normalized_text), mute)
+
+    def clear_guide(self):
+        self._guide.clear()
 
     def record(
         self,
@@ -273,25 +308,37 @@ class MetricsLogger:
         escalated_to_human: bool = False,
         ota_triggered: bool | None = None,
         reply_succeeded: bool = True,
+        guide_turn: GuideTurn | None = None,
+        mute: tuple[bool, int] = (False, 0),
     ) -> dict[str, Any]:
         lang = detect_language(normalized_text)
         total_ms = round(max(0.0, float(elapsed_ms)), 1)
         first_audio_ms = measured_first_audio(wakeup_to_first_audio_ms)
         nav_poi_hint = detect_nav_poi(normalized_text)
         demand_category = detect_demand_category(normalized_text)
-        resolved = bool(reply_succeeded and assistant_text.strip() and route != "timeout")
+        resolved = bool(reply_succeeded is True and assistant_text.strip() and route != "timeout")
         stable_turn = bool(session_id.strip() and event_id.strip())
         session_key = opaque_id("d_session", session_id)
         turn_id = event_id if stable_turn else uuid4().hex
         turn_key = opaque_id("d_turn", session_id, turn_id)
-        dispatch_requested = (
+        eligible = (
             stable_turn and resolved and not escalated_to_human
             and trigger_type in VALID_TRIGGER_TYPES and trigger_type != "proactive_vision"
-            and route in {"business", "rag_llm"}
-            and nav_poi_hint is not None
-            and explicit_guide_target(user_text) == nav_poi_hint
-            and explicit_guide_target(normalized_text) == nav_poi_hint
+            and route in {"business", "rag_llm"} and not mute[0]
         )
+        direct, confirmed = False, None
+        if guide_turn is not None:
+            direct, confirmed = self._guide.finish(
+                guide_turn, guide_key(session_id, event_id, user_text, normalized_text, trigger_type),
+                eligible, assistant_text, mute,
+            )
+        else:
+            self.clear_guide()
+        if confirmed:
+            nav_poi_hint, demand_category = confirmed, "大堂带路"
+        expected_reply = (direct_guide_reply(user_text, normalized_text)
+                          if eligible and direct and nav_poi_hint else "")
+        dispatch_requested = confirmed is not None or bool(expected_reply and assistant_text.strip() == expected_reply)
         if trigger_type not in VALID_TRIGGER_TYPES:
             trigger_type = "asr2llm"
         if not re.fullmatch(r"[a-z][a-z_]{0,47}", route):

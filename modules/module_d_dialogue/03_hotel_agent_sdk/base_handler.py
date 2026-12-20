@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from app_config import ReplyRouteConfig
 from llm_client import LlmClient
@@ -18,6 +18,8 @@ class HandlerContext:
     response: Any
     item_id: str
     history: list[dict[str, str]]
+    on_reply_failure: Callable[[], None] | None = None
+    guide_ack: str = ""
 
 
 class ReplyHandler(Protocol):

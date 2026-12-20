@@ -22,7 +22,7 @@ for p in (REPO_ROOT, MODULE_B_SRC, SDK_DIR):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from hotel_b.app import create_app as create_b_app
+from deploy.scripts.offline_pms import create_offline_pms
 from hotel_b.tasks import now as b_now
 from hub.config import HubConfig
 from hub_bridge import HubBridge
@@ -52,7 +52,7 @@ async def test_real_b_server_hub_claim_ack_and_dashboard_sync(tmp_path: Path) ->
     # 1. Start unmodified Module B HTTP Server ONLY (no receiver)
     b_port = _get_free_port()
     b_db = tmp_path / "hotel_b.sqlite3"
-    b_app = create_b_app(b_db)
+    b_app = create_offline_pms(b_db)
     b_server = uvicorn.Server(uvicorn.Config(b_app, host="127.0.0.1", port=b_port, log_level="warning"))
     b_task = asyncio.create_task(b_server.serve())
 
@@ -292,19 +292,25 @@ def test_deploy_templates_and_mode_switch_configs(tmp_path: Path) -> None:
         "location /api/screen/stream",
         "proxy_buffering off;",
         "location /pms/",
-        "proxy_set_header Host 127.0.0.1:8082;",
-        "proxy_set_header Origin http://127.0.0.1:8082;",
-        "proxy_cookie_path /api /pms/api;",
+        "location ^~ /api/hub/events/",
         "location /assets/",
     ):
         assert required in nginx_conf, f"Missing Nginx directive: {required}"
+    # Preserve the /pms/ prefix for C's HTML, Origin, and cookie adapter.
+    pms_location = nginx_conf.split("location /pms/ {", 1)[1].split("}", 1)[0]
+    assert "proxy_pass http://127.0.0.1:8080;" in pms_location and "rewrite " not in pms_location
+    assert "deny all;" in pms_location and "deny all;" in nginx_conf.split("location /ws/robot")[0]
 
     pms_svc = (REPO_ROOT / "deploy" / "systemd" / "hotel-pms-server.service.example").read_text(encoding="utf-8")
     assert "hotel_b" in pms_svc and "receiver" not in pms_svc.split("ExecStart=")[1]
     hub_svc = (REPO_ROOT / "deploy" / "systemd" / "hotel-hub-c.service.example").read_text(encoding="utf-8")
     assert "hotel-pms-server.service" in hub_svc and "uvicorn modules.module_c_dashboard.backend.main:app" in hub_svc
     d_svc = (REPO_ROOT / "deploy" / "systemd" / "hotel-dialogue-d.service.example").read_text(encoding="utf-8")
-    assert "hotel-hub-c.service" in d_svc and "main.py" in d_svc
+    d_home = "/opt/hotel-competition/modules/module_d_dialogue/03_hotel_agent_sdk"
+    assert all(unit not in d_svc for unit in ("hotel-hub-c.service", "a3u-linksoul", "a3u-rag"))
+    assert f"WorkingDirectory={d_home}\n" in d_svc and f"EnvironmentFile={d_home}/.env\n" in d_svc
+    assert f"ExecStart={d_home}/.venv/bin/python -u main.py\n" in d_svc
+    assert "User=hotel-dialogue\n" in d_svc and "UMask=0077\n" in d_svc
 
     # Verify cloud_nginx and lan_fallback configs both parse cleanly
     cloud_env = tmp_path / ".env.cloud"
