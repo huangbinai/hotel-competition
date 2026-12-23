@@ -1,0 +1,33 @@
+{
+  "expressions": {
+    "smile": 3,
+    "welcome": 11,
+    "happy": 12,
+    "apology": null,
+    "neutral": 3
+  },
+  "actions": {
+    "wave_hands": 5,
+    "bow_welcome": 3,
+    "hand_heart": 29,
+    "point_left": 116,
+    "point_right": 119,
+    "point_front": 114,
+    "photo_pose": 11
+  },
+  "dances": {
+    "welcome_dance_01": "放克派对",
+    "wedding_celebration_01": "babyshark6_finetune",
+    "festival_dance_01": "灵创-太极"
+  },
+  "gestures": {
+    "kiosk_screen": 14,
+    "id_reader": 114,
+    "camera": 14,
+    "card_slot": 114,
+    "step_back_privacy": null,
+    "wave_hands": 5,
+    "apology": 3,
+    "point_front_desk": 114
+  }
+}

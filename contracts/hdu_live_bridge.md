@@ -24,13 +24,13 @@
 | Service | Host:Port | Notes |
 | --- | --- | --- |
 | TTS / AgentControl | `10.42.10.10:59301` | `TTSService/{PlayTTS,PlayMediaFile,GetAudioStatus,StopTTSTraceId}`, `AgentControlService/GetVoiceEnable` |
-| ResourceService | `10.42.10.10:51049` | `ResourceService/GetResourceList` (W1 probe confirms exact types & IDs) |
+| ResourceService | `10.42.10.10:51049` | `ResourceService/GetResourceList` (`Codex-1` `hdu_probe` confirms exact types & IDs) |
 | Mapping / Localization | `10.42.10.11:50807` | `MappingService/*`, `LocalizationService/*` |
 | PNC Navigation | `10.42.10.11:53176` | `PlanningNaviToGoal`, `PlanningNaviToPose2D`, `ActionGetState`, `ActionPause`, `ActionResume`, `ActionCancel` |
 | MotionControlAction | `10.42.10.12:56322` | `MotionControlActionService/GetAction` |
 | HDS Alerts | `10.42.10.12:50587` | `HDSService/GetAlertList` |
 
-> Expression, action, dance, and gesture execution RPC paths and resource IDs are to be verified read-only by W1 (`m10/hdu-probe`) before wiring live hardware execution. Until verified, unmapped actions must fail explicitly (`RESOURCE_UNMAPPED`).
+> Expression, action, dance, and gesture execution RPC paths and resource IDs are to be verified read-only by `Codex-1` (`hdu_probe`) before wiring live hardware execution. Until verified, unmapped actions must fail explicitly (`RESOURCE_UNMAPPED`).
 
 ---
 
@@ -72,6 +72,7 @@
      }
      ```
    - Never fabricate a safe distance or silently bypass clearance checks.
+   - If `Codex-1` (`hdu_probe`) confirms an existing `LaserScan` or `PointCloud2` topic on HDU, Wave 2 configures and enables it for `GET /api/v1/clearance` (unblocking `dance`); otherwise the endpoint remains fail-closed returning `CLEARANCE_UNAVAILABLE`.
 5. **Hard Estop Latch**:
    - `POST /api/v1/estop` immediately cancels active PNC, stops active TTS/actions, and latches `estop_latched = true`.
    - There is **no** remote unlock endpoint; recovery requires physical/operator reset on HDU and restarting the bridge after stationary verification.
@@ -104,14 +105,14 @@ All request and response bodies are UTF-8 JSON objects (`application/json`).
 
 ---
 
-## 4. Python Integration Boundary (W3 ↔ W4)
+## 4. Python Integration Boundary (`Codex-2` ↔ `Codex-3`)
 
 Shared stdlib-only types and protocols live in [`modules/module_a_nav/live/interfaces.py`](../modules/module_a_nav/live/interfaces.py):
 
 - `ClearanceReport`: normalized result from `GET /api/v1/clearance`.
 - `ActionState`: lifecycle state for `action.progress` reporting (`STARTED`, `COMPLETED`, `FAILED`, `ABORTED`).
-- `BridgeClientProtocol`: implemented by W3 (`bridge_client.py`), consumed by both W3 (`nav_executor.py`, `controller.py`) and W4 (`aimdk_actions.py`).
-- `ActionDriverProtocol`: implemented by W4 (`aimdk_actions.py`), injected into W3 (`LiveController`). Until W4 merges, W3 uses a safe default no-op driver returning `UNSUPPORTED`.
+- `BridgeClientProtocol`: implemented by `Codex-3` (`bridge_client.py`), consumed by `nav_executor.py`, `controller.py`, and `aimdk_actions.py`.
+- `ActionDriverProtocol`: implemented by `Codex-3` (`aimdk_actions.py`), injected into `LiveController`. Until resource IDs are verified in Wave 2, unmapped actions fail explicitly (`RESOURCE_UNMAPPED`).
 
 ---
 

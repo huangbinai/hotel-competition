@@ -1,4 +1,4 @@
-"""Frozen stdlib-only contracts shared across M10 parallel tracks (W2/W3/W4)."""
+"""Frozen stdlib-only contracts shared across M10 parallel sessions (Codex-2/Codex-3)."""
 
 from __future__ import annotations
 
