@@ -32,11 +32,10 @@ from dotenv.parser import parse_stream
 from hub.config import HubConfig
 
 LOOPBACK = "127.0.0.1"
-UNITS = {"module_b": "hotel-pms-server", "hub_c": "hotel-hub-c", "module_d": "hotel-dialogue-d"}
+UNITS = {"module_b": "hotel-pms-server", "hub_c": "hotel-hub-c"}
 DIRECTORIES = {
     "module_b": Path("modules/module_b_pms/src"),
     "hub_c": Path("."),
-    "module_d": Path("modules/module_d_dialogue/03_hotel_agent_sdk"),
 }
 PROC = Path("/proc")
 
@@ -57,21 +56,14 @@ def parse_cli(argv):
     start.add_argument("--skip-b", action="store_true")
     start.add_argument("--build-frontend", action="store_true")
     start.add_argument("--with-mock-a", action="store_true", help="Use the Hub's embedded simulator")
-    group = start.add_mutually_exclusive_group()
-    group.add_argument("--skip-d", action="store_true", help="Default. Do not launch LinkSoul")
-    group.add_argument("--with-d", action="store_true")
-    start.add_argument("--confirm-d-unique", action="store_true",
-                       help="Confirm every OTHER instance for this AGIBOT_APP_ID is stopped")
     actions.add_parser("stop")
-    actions.add_parser("health").add_argument("--require-d", action="store_true")
+    actions.add_parser("health")
     check = actions.add_parser("preflight", allow_abbrev=False, help="Read staged files only, offline")
     check.add_argument("--root", type=Path, default=ROOT, help="Local deployment snapshot")
     check.add_argument("--nginx", type=Path, help="Prepared local site file")
     check.add_argument("--shared-entry", type=Path, metavar="DIST",
                        help="Only check /hotel/ entry settings and the local Vite build")
     check.add_argument("--cert", type=Path, help="Optional local public PEM certificate, leaf first")
-    check.add_argument("--with-d", action="store_true", help="Also verify the staged D configuration")
-    check.add_argument("--confirm-d-unique", action="store_true", help="Operator attests no other D instance")
     check.add_argument("--json", action="store_true")
     switch = actions.add_parser("switch", allow_abbrev=False)
     switch.add_argument("mode", choices=("cloud_nginx", "lan_fallback"))
@@ -80,12 +72,8 @@ def parse_cli(argv):
     hosts.add_argument("--ip")
     switch.add_argument("--port", type=int, help="TLS listener (443), or local Hub port for 127.0.0.1")
     args = parser.parse_args(argv)
-    if args.action == "start" and args.with_d != args.confirm_d_unique:
-        parser.error("D requires both --with-d and --confirm-d-unique")
-    if args.action == "preflight" and args.confirm_d_unique and not args.with_d:
-        parser.error("--confirm-d-unique requires --with-d")
-    if args.action == "preflight" and args.shared_entry and (args.nginx or args.cert or args.with_d):
-        parser.error("--shared-entry checks entry settings and assets only. Omit --nginx, --cert and --with-d")
+    if args.action == "preflight" and args.shared_entry and (args.nginx or args.cert):
+        parser.error("--shared-entry checks entry settings and assets only. Omit --nginx and --cert")
     return args
 
 
@@ -145,8 +133,7 @@ def read_config(path):
             "Hub and D must bind to 127.0.0.1")
     require(1 <= cfg.hub_port <= 65535 and 1 <= d_port <= 65535 and len({cfg.hub_port, d_port, 8082}) == 3,
             "Invalid or overlapping service ports")
-    require(cfg.pms_base_url == "http://127.0.0.1:8082" and cfg.dialogue_base_url == f"http://127.0.0.1:{d_port}",
-            "PMS and D must use their local endpoints")
+    require(cfg.pms_base_url == "http://127.0.0.1:8082", "PMS must use its local endpoint")
     base = urlsplit(cfg.public_base_url)
     local = cfg.deploy_mode == "lan_fallback" and base.hostname == LOOPBACK and base.port == cfg.hub_port
     require(base.hostname and base.username is None and not base.path and not base.query and not base.fragment
@@ -198,17 +185,12 @@ def switch_mode(root, args):
 
 
 def processes():
-    """Only inspect command names and working directories. Never read process environments."""
+    """Only inspect command names. Never read process environments."""
     for proc in PROC.glob("[0-9]*"):
         try:
             argv = os.fsdecode((proc / "cmdline").read_bytes()).rstrip("\0").split("\0")
             if "hotel_b.receiver" in argv or any(arg.endswith("hotel_b/receiver.py") for arg in argv):
                 yield "receiver", int(proc.name)
-            elif any(arg.endswith("03_hotel_agent_sdk/main.py") for arg in argv) or (
-                any(arg in {"main.py", "./main.py"} for arg in argv)
-                and (proc / "cwd").resolve(strict=True).name == "03_hotel_agent_sdk"
-            ):
-                yield "module_d", int(proc.name)
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
 
@@ -296,30 +278,25 @@ def service_command(root, name, port, marker, mock=False):
     command = [str(venv if venv.is_file() else sys.executable), "-X", f"hotel_{name}={marker}", "-u"]
     if name == "module_b":
         command += ["-m", "hotel_b"]
-    elif name == "hub_c":
+    else:
         if mock:
             command += ["-X", "hotel_mock_a"]
         command += ["-m", "uvicorn", "modules.module_c_dashboard.backend.main:app",
                     "--host", LOOPBACK, "--port", str(port), "--proxy-headers", "--no-access-log"]
-    else:
-        command += ["main.py"]
     return cwd, command
 
 
 def service_environment(name, cfg, port, mock):
+    del cfg, port
     env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL", "TZ") if key in os.environ}
     env.update(NO_PROXY="127.0.0.1,localhost", PYTHONUNBUFFERED="1")
     if name == "hub_c":
         env["MOCK_ROBOT_ENABLED"] = "true" if mock else "false"
-    elif name == "module_d":
-        hook = f"http://127.0.0.1:{cfg.hub_port}/api/hub/events"
-        env.update(OTA_SCREEN_HOST=LOOPBACK, OTA_SCREEN_PORT=str(port), OTA_SCREEN_ENABLED="true",
-                   HUB_INGEST_TOKEN=cfg.hub_ingest_token, DIALOGUE_METRICS_PUSH_URL=hook + "/dialogue",
-                   OTA_SCREEN_WEBHOOK_URL=hook + "/ota-screen", HUB_NAV_REQUEST_URL=hook + "/nav-request")
     return env
 
 
 def start(root, pid_dir, args, cfg, d_port):
+    del d_port
     for secret in (cfg.admin_password, cfg.jwt_secret, cfg.robot_device_token):
         require(secret.strip() and not secret.startswith("CHANGE_ME"), "Replace placeholder credentials in .env")
     require(not cfg.mock_robot_enabled or args.with_mock_a, "Explicit --with-mock-a required for configured Mock A")
@@ -331,8 +308,6 @@ def start(root, pid_dir, args, cfg, d_port):
                 "B server must use 127.0.0.1:8082")
         services["module_b"] = 8082
     services["hub_c"] = cfg.hub_port
-    if args.with_d:
-        services["module_d"] = d_port
     running = list(processes())
     require(not any(role == "receiver" for role, _ in running), "Prohibited B receiver detected")
     pending = {}
@@ -345,14 +320,9 @@ def start(root, pid_dir, args, cfg, d_port):
                 if name == "hub_c":
                     require(managed["mock"] == args.with_mock_a,
                             "Running A mode differs. Stop the managed Hub before switching modes")
-                if name == "module_d":
-                    require(all(pid == managed["pid"] for role, pid in running if role == name),
-                            "Another D instance is present")
                 ready(name, port, name == "hub_c" and args.with_mock_a)
                 print("[SKIP]", name, "already managed")
                 continue
-        if name == "module_d":
-            require(not any(role == name for role, _ in running), "D instance already present")
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind((LOOPBACK, port))
@@ -369,9 +339,6 @@ def start(root, pid_dir, args, cfg, d_port):
             marker = uuid4().hex
             cwd, command = service_command(root, name, port, marker, args.with_mock_a)
             env = service_environment(name, cfg, port, args.with_mock_a)
-            if name == "module_d":
-                require(not unit_active(name) and not any(role == name for role, _ in processes()),
-                        "D became active during startup")
             with (logs / f"{name}.log").open("ab") as log:
                 child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log,
                                          stderr=subprocess.STDOUT, start_new_session=True)
@@ -403,7 +370,8 @@ def start(root, pid_dir, args, cfg, d_port):
         raise
 
 
-def health(cfg, d_port, require_d):
+def health(cfg, d_port):
+    del d_port
     require(not any(role == "receiver" for role, _ in processes()), "Prohibited B receiver detected")
     ready("module_b", 8082)
     hub = ready("hub_c", cfg.hub_port)
@@ -414,12 +382,6 @@ def health(cfg, d_port, require_d):
         db.execute("SELECT COUNT(*) FROM events").fetchone()
     print("[OK] B, Hub+C, dashboard, SQLite. robot_online=%s mutex_idle=%s" %
           (hub["robot"].get("online") is True, hub["mutex"].get("idle") is True))
-    try:
-        ready("module_d", d_port)
-        print("[OK] D HTTP hook available. LinkSoul connectivity is unverified")
-    except (OSError, GuardError, ValueError, HTTPException):
-        require(not require_d, "D HTTP hook unavailable")
-        print("[SKIP] Optional D HTTP hook unavailable")
 
 
 @contextmanager
@@ -443,7 +405,7 @@ def main(argv=None):
         return
     require(sys.platform == "linux", "Service management requires Linux")
     if args.action == "health":
-        health(*read_config(ROOT / ".env"), args.require_d)
+        health(*read_config(ROOT / ".env"))
         return
     require(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"), "Linux pidfd support required")
     os.close(os.pidfd_open(os.getpid()))
@@ -453,7 +415,7 @@ def main(argv=None):
             start(ROOT, pid_dir, args, *read_config(ROOT / ".env"))
         else:
             failed = False
-            for name in ("mock_a", "module_d", "hub_c", "module_b"):
+            for name in ("mock_a", "hub_c", "module_b"):
                 try:
                     stop_one(pid_dir, name)
                 except (GuardError, OSError, ValueError) as exc:

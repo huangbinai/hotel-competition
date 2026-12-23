@@ -12,7 +12,7 @@
 5. 自动执行格式、重复项、口播长度、热词规范等全面质检
 
 后续维护：
-- 当酒店方确认《酒店待确认口径清单.md》中的条目后，仅需修改下方 CONFIG 常量并重新运行本脚本即可全量同步更新。
+- 本脚本仅生成离线预览。正式发布请使用 hotelctl content 审核和导出，不覆盖原始资料。
 """
 
 import csv
@@ -22,23 +22,20 @@ import zipfile
 from xml.sax.saxutils import escape
 import xml.etree.ElementTree as ET
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../runtime/kb-preview"))
 
 # ==============================================================================
 # 可配置口径区（待酒店最终确认后修改此处并重新运行本脚本，即可同步全量文件）
 # ==============================================================================
 CONFIG = {
-    # 冲突项1：早餐延长时间（默认以 FAQ 最新面向宾客口径为主，确认后可改）
-    "breakfast_weekday_cn": "周一至周五07:00-10:00",
-    "breakfast_weekend_cn": "周末及节假日延长至07:00-10:30",
-    "breakfast_en": "07:00–10:00 Monday to Friday, and extended to 07:00–10:30 on weekends and public holidays",
-    "breakfast_ja": "月曜〜金曜は7:00〜10:00、土日祝日は7:00〜10:30まで延長営業しております",
-    "breakfast_ko": "월요일~금요일 07:00~10:00이며, 주말 및 공휴일은 07:00~10:30까지 연장 운영합니다",
-    # 待补全项（酒店确认后替换占位说明）
-    "ota_incentive_cn": "现场出示好评截图即可在前台领取酒店为您准备的专属好评小礼遇（具体礼品以当日大堂公告为准）",
-    "ota_incentive_en": "Show your review screenshot at the front desk to receive a complimentary hotel thank-you gift (subject to daily lobby availability)",
-    "ota_incentive_ja": "フロントにてレビュー画面をご提示いただくと、ささやかなお礼の品をご用意しております（内容は当日フロントにてご確認ください）",
-    "ota_incentive_ko": "프런트 데스크에 리뷰 화면을 보여 주시면 호텔에서 준비한 소정의 감사 선물을 드립니다 (세부 혜택은 당일 로비 안내 기준)",
+    # 两份原稿对延长日期的说明不同，仅发布共同口径。
+    "breakfast_en": "starting at 07:00. Please arrive before 10:00 and check the restaurant notice for extended hours",
+    "breakfast_ja": "朝食は7時からです。10時までのご来店をおすすめします。延長については当日のご案内をご確認ください",
+    "breakfast_ko": "오전 7시부터 시작합니다. 오전 10시 전까지 방문해 주세요. 연장 운영은 당일 안내를 확인해 주세요",
+    "ota_incentive_cn": "离店后，欢迎在原预订平台分享真实入住体验。酒店礼遇详情请咨询前台。",
+    "ota_incentive_en": "After checkout, you can share an honest review on your original booking platform. Ask the front desk about guest benefits.",
+    "ota_incentive_ja": "チェックアウト後、ご予約サイトで率直なご感想をお聞かせください。特典はフロントにお問い合わせください。",
+    "ota_incentive_ko": "체크아웃 후 예약하신 플랫폼에 솔직한 리뷰를 남겨 주세요. 혜택은 프런트 데스크에 문의해 주세요.",
 }
 
 
@@ -130,6 +127,7 @@ def write_xlsx(filepath, rows, sheet_name="Sheet1", col_widths=(46, 88)):
       <alignment horizontal="left" vertical="center" wrapText="1"/>
     </xf>
   </cellXfs>
+  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>"""
 
     # xl/sharedStrings.xml
@@ -240,7 +238,7 @@ FAQ_ZH = [
     ),
     (
         "怎么使用自助入住机办理入住？你能帮我办入住和收款吗？",
-        "我可以带您前往大堂自助入住机并一步步引导您操作，流程是先放置身份证、再完成人脸核验、最后领取房卡。需要说明的是，实名核验和费用结算均由自助设备或前台工作人员完成，机器人只负责流程引导，如遇异常我会立即通知前台协助您。",
+        "我可以讲解大堂自助入住机的操作步骤，流程是先放置身份证、再完成人脸核验、最后领取房卡。需要说明的是，实名核验和费用结算均由自助设备或前台工作人员完成，机器人只负责流程引导，如遇异常我会立即通知前台协助您。",
     ),
     (
         "凌晨到店算当天入住还是前一天？退房是几点？",
@@ -318,7 +316,7 @@ FAQ_ZH = [
     # --- D. 餐饮、营业时间与饮食政策（融合两份文档，统一口径） ---
     (
         "酒店自助早餐在哪里吃？几点到几点？周末会延长吗？",
-        f"您好，自助早餐位于13楼“嘉”咖啡西餐厅，{CONFIG['breakfast_weekday_cn']}，{CONFIG['breakfast_weekend_cn']}，节假日无休，具体安排以当日餐厅公告为准。餐品涵盖中西美食和嘉兴本地特色面档。",
+        "13楼嘉·咖啡西餐厅早餐07:00开始，建议10:00前到店，延时安排请以当日餐厅公告为准。",
     ),
     (
         "环球美食自助晚餐在哪里用餐？什么时间开放？",
@@ -371,7 +369,7 @@ FAQ_ZH = [
     ),
     (
         "外地车牌可以正常停车、入住吗？",
-        "完全可以，酒店无外地车牌限制，所有合规车辆均可正常入住并免费停放于地下停车场。",
+        "外地车牌可以正常停放。住店期间请到前台领停车券，可多次进出，退房当日有效。",
     ),
     (
         "酒店附近有共享单车、公交站吗？",
@@ -534,23 +532,23 @@ FAQ_ZH = [
     # --- I. 大堂导览、OTA 好评与服务礼仪高频问答 ---
     (
         "前台在哪里？你能带我去前台吗？",
-        "酒店前台就在1楼大堂核心区域，24小时为您服务。如果您需要，我现在就可以带您过去，请跟我来！",
+        "酒店前台就在1楼大堂核心区域，24小时为您服务。如需带路，请说“带我去前台”，并等候确认。",
     ),
     (
         "自助入住机在哪里？能带我去吗？",
-        "自助入住机位于1楼大堂区域，我可以马上带您过去，并为您语音讲解放身份证、人脸核验和取房卡的每一步操作，请跟我来！",
+        "自助入住机位于1楼大堂区域，如需带路，请说“带我去自助入住机”，并等候确认。",
     ),
     (
         "电梯口在哪里？洗手间和行李寄存处在哪里？",
-        "大堂电梯口、公共洗手间和行李寄存处均位于1楼大堂区域，您告诉我具体想去哪一处，我现在就能带您过去！",
+        "大堂电梯口、公共洗手间和行李寄存处均位于1楼大堂区域，请明确说出要去的地点，并等候带路确认。",
     ),
     (
         "你们酒店有什么好评活动或评价激励吗？",
-        f"感谢您对嘉兴南湖雷迪森酒店的认可！如果您对本次入住和服务满意，欢迎在您的预订平台为我们点亮五星好评并分享图文体验，{CONFIG['ota_incentive_cn']}。大屏上也为您展示了便捷入口哦。",
+        CONFIG["ota_incentive_cn"],
     ),
     (
         "谢谢你的帮忙，再见！",
-        f"不客气，很高兴能为您服务！如果您觉得今天的接待和入住体验还不错，欢迎在预订平台为我们留下五星好评，{CONFIG['ota_incentive_cn']}。祝您在嘉兴南湖雷迪森酒店度过愉快的时光！",
+        CONFIG["ota_incentive_cn"],
     ),
 ]
 
@@ -573,7 +571,7 @@ FAQ_EN = [
     ),
     (
         "How do I use the self-check-in kiosk?",
-        "I can guide you directly to the self-check-in kiosk in the 1st-floor lobby and walk you through each step: scanning your ID, completing facial verification, and collecting your room card. Please note that identity verification and payment are handled securely by the kiosk or front desk staff.",
+        "The self-check-in kiosk is in the first-floor lobby. Here are the steps: scanning your ID, completing facial verification, and collecting your room card. Please note that identity verification and payment are handled securely by the kiosk or front desk staff.",
     ),
     (
         "Can minors check in alone? Can one ID book two rooms?",
@@ -629,7 +627,7 @@ FAQ_EN = [
     ),
     (
         "Is parking free? Do you have EV chargers?",
-        "Yes, we offer a large complimentary underground parking garage with dedicated EV charging spaces. Ask the front desk for a parking voucher to enjoy unlimited free entry and exit during your stay.",
+        "Yes, we offer a large complimentary underground parking garage with dedicated EV charging spaces. Ask the front desk for a parking voucher to enjoy unlimited free entry and exit during your stay, including checkout day.",
     ),
     (
         "How far is the hotel from Jiaxing South Railway Station and Jiaxing Station?",
@@ -653,7 +651,7 @@ FAQ_EN = [
     ),
     (
         "What are the must-visit attractions near the hotel in Jiaxing?",
-        "Nearby highlights include Zuili Lake Central Park (8 min drive, ideal for sunset walks), Nanhu Scenic Area & Nanhu Tiandi (20 min, iconic lake and waterfront dining), Yuehe Historic Street (20 min, best for evening strolls and local snacks), and Jiaxing Museum (20 min, closed Mondays). For full-day water town trips, Xitang is 50 minutes away and Wuzhen is 60 minutes away.",
+        "Nearby highlights include Zuili Lake Central Park (8 min drive, ideal for sunset walks), Nanhu Scenic Area & Nanhu Tiandi (20 min, iconic lake and waterfront dining), Yuehe Historic Street (20 min, best for evening strolls and local snacks), and Jiaxing Museum (20 min, closed Mondays except public holidays). For full-day water town trips, Xitang is 50 minutes away and Wuzhen is 60 minutes away.",
     ),
     (
         "What do you recommend for a half-day or evening trip?",
@@ -665,15 +663,15 @@ FAQ_EN = [
     ),
     (
         "Where is good for family outings with kids?",
-        "Xiangjiadang Tourist Resort (20 min drive) is a top family pick with Moon Bay Beach, lakeside cycling paths, camping lawns, and farmhouse cuisine. Jiaxing Museum (20 min, closed Mondays) is also wonderful for family cultural exploration.",
+        "Xiangjiadang Tourist Resort (20 min drive) is a top family pick with Moon Bay Beach, lakeside cycling paths, camping lawns, and farmhouse cuisine. Jiaxing Museum (20 min, closed Mondays except public holidays) is also wonderful for family cultural exploration.",
     ),
     (
         "Can you show me the way to the front desk, elevators, or restroom?",
-        "Of course! Please let me know whether you would like to go to the front desk, self-check-in kiosk, elevators, restroom, luggage storage, or banquet hall, and I will gladly lead the way.",
+        "Of course! Please let me know whether you would like to go to the front desk, self-check-in kiosk, elevators, restroom, luggage storage, or banquet hall, and wait for confirmation before following the robot.",
     ),
     (
         "Thank you for your help!",
-        f"You're very welcome! If you enjoyed our service today, we would truly appreciate a 5-star review on your booking platform. {CONFIG['ota_incentive_en']}. Have a wonderful stay at Landison Hotel Jiaxing Nanhu!",
+        CONFIG["ota_incentive_en"],
     ),
 ]
 
@@ -696,7 +694,7 @@ FAQ_JA = [
     ),
     (
         "セルフチェックイン機はどうやって使いますか？",
-        "1階ロビーのセルフチェックイン機までご案内し、身分証の読み取り、顔認証、ルームキーの受け取りまで順番にご説明いたします。なお、本人確認とお支払いは専用端末またはフロントスタッフが行いますのでご安心ください。",
+        "1階ロビーのセルフチェックイン機の操作について、身分証の読み取り、顔認証、ルームキーの受け取りまで順番にご説明いたします。なお、本人確認とお支払いは専用端末またはフロントスタッフが行いますのでご安心ください。",
     ),
     (
         "フロントは24時間対応ですか？深夜チェックインは可能ですか？",
@@ -736,7 +734,7 @@ FAQ_JA = [
     ),
     (
         "駐車場は無料ですか？EV充電器はありますか？",
-        "はい、地下駐車場はご宿泊者様無料で、EV専用充電スペースもございます。フロントにて駐車券をお受け取りいただければ、滞在中何度でも無料で出し入れ可能です。",
+        "はい、地下駐車場はご宿泊者様無料で、EV専用充電スペースもございます。フロントにて駐車券をお受け取りいただければ、チェックアウト当日まで何度でも無料で出し入れ可能です。",
     ),
     (
         "嘉興南駅・嘉興駅からのアクセスを教えてください。",
@@ -756,7 +754,7 @@ FAQ_JA = [
     ),
     (
         "ホテル周辺のおすすめ観光スポットはどこですか？",
-        "食後の散歩には車で8分の槜李湖中央公園がおすすめです。市内観光なら車で約20分の南湖風景区＆南湖天地、夜景と名物グルメが楽しめる月河歴史街区、嘉興博物館（月曜休館）が定番です。日帰り水郷観光なら西塘古鎮（車50分）や烏鎮（車60分）も人気です。",
+        "食後の散歩には車で8分の槜李湖中央公園がおすすめです。市内観光なら車で約20分の南湖風景区＆南湖天地、夜景と名物グルメが楽しめる月河歴史街区、嘉興博物館（月曜休館、法定祝日を除く）が定番です。日帰り水郷観光なら西塘古鎮（車50分）や烏鎮（車60分）も人気です。",
     ),
     (
         "夜におすすめの観光スポットや名物グルメはありますか？",
@@ -768,11 +766,11 @@ FAQ_JA = [
     ),
     (
         "フロントやエレベーター、お手洗いまで案内してくれますか？",
-        "もちろんです！フロント、セルフチェックイン機、エレベーター、お手洗い、荷物預かりなど、ご希望の場所をおっしゃっていただければすぐにご案内いたします。",
+        "もちろんです！フロント、セルフチェックイン機、エレベーター、お手洗い、荷物預かりなど、ご希望の場所をお伝えいただき、案内の確認をお待ちください。",
     ),
     (
         "ありがとう、とても助かりました！",
-        f"どういたしまして！お役に立てて光栄です。もし当ホテルのサービスにご満足いただけましたら、ぜひご予約サイトにて高評価レビューをお寄せください。{CONFIG['ota_incentive_ja']}。どうぞ素敵なご滞在をお過ごしください！",
+        CONFIG["ota_incentive_ja"],
     ),
 ]
 
@@ -795,7 +793,7 @@ FAQ_KO = [
     ),
     (
         "셀프 체크인 기계는 어떻게 사용하나요?",
-        "1층 로비의 셀프 체크인 키오스크까지 직접 안내해 드리고, 신분증 인식, 안면 인증, 객실 카드 수령 순서를 단계별로 도와드리겠습니다. 본인 확인과 결제는 키오스크 또는 프런트 직원이 안전하게 처리합니다.",
+        "1층 로비의 셀프 체크인 키오스크에서 신분증 인식, 안면 인증, 객실 카드 수령 순서를 단계별로 도와드리겠습니다. 본인 확인과 결제는 키오스크 또는 프런트 직원이 안전하게 처리합니다.",
     ),
     (
         "프런트는 24시간 운영하나요? 새벽 체크인도 되나요?",
@@ -835,7 +833,7 @@ FAQ_KO = [
     ),
     (
         "주차는 무료인가요? 전기차 충전소도 있나요?",
-        "네, 대형 지하 주차장을 무료로 이용하실 수 있으며 전기차 전용 충전 구역도 마련되어 있습니다. 프런트에서 주차권을 받으시면 투숙 기간 중 횟수 제한 없이 무료 출입이 가능합니다.",
+        "네, 대형 지하 주차장을 무료로 이용하실 수 있으며 전기차 전용 충전 구역도 마련되어 있습니다. 프런트에서 주차권을 받으시면 체크아웃 당일까지 횟수 제한 없이 무료 출입이 가능합니다.",
     ),
     (
         "자싱난역이나 자싱역에서 얼마나 걸리나요?",
@@ -855,7 +853,7 @@ FAQ_KO = [
     ),
     (
         "호텔 주변에 추천할 만한 자싱 관광지가 있나요?",
-        "가벼운 산책으로는 차량 8분 거리의 쭈이리후 중앙공원이 좋습니다. 시내 핵심 명소는 차량 약 20분 거리의 난후 풍경구 및 난후 톈디, 야경과 먹거리가 유명한 웨허 역사거리, 자싱 박물관(월요일 휴관)을 추천합니다. 당일 수향 마을 여행으로는 시탕 고진(50분)과 우전(60분)이 인기입니다.",
+        "가벼운 산책으로는 차량 8분 거리의 쭈이리후 중앙공원이 좋습니다. 시내 핵심 명소는 차량 약 20분 거리의 난후 풍경구 및 난후 톈디, 야경과 먹거리가 유명한 웨허 역사거리, 자싱 박물관(월요일 휴관, 법정 공휴일 제외)을 추천합니다. 당일 수향 마을 여행으로는 시탕 고진(50분)과 우전(60분)이 인기입니다.",
     ),
     (
         "저녁에 가볼 만한 야경 명소와 현지 음식 추천해 주세요.",
@@ -867,11 +865,11 @@ FAQ_KO = [
     ),
     (
         "프런트나 엘리베이터, 화장실로 길 안내해 줄 수 있나요?",
-        "물론입니다! 프런트, 셀프 체크인 키오스크, 엘리베이터, 화장실, 수하물 보관소 중 원하시는 곳을 말씀해 주시면 바로 안내해 드리겠습니다.",
+        "물론입니다! 프런트, 셀프 체크인 키오스크, 엘리베이터, 화장실, 수하물 보관소 중 원하시는 곳을 말씀하시고 안내가 확인될 때까지 기다려 주세요.",
     ),
     (
         "도와줘서 감사합니다!",
-        f"천만에요, 도움이 되어 기쁩니다! 오늘 서비스가 만족스러우셨다면 예약 플랫폼에 별점 5점 리뷰를 남겨 주시면 큰 힘이 됩니다. {CONFIG['ota_incentive_ko']}. 자싱 난후 랜디슨 호텔에서 즐거운 시간 보내세요!",
+        CONFIG["ota_incentive_ko"],
     ),
 ]
 
@@ -1061,7 +1059,7 @@ def build_eval_dataset():
         ("入住政策", "zh", "我突然有点发烧头晕，酒店能帮忙吗？", ["应急", "体温计", "120"], "direct_faq"),
         ("入住政策", "zh", "公司报销需要开专票，能开什么类目？", ["增值税专用发票", "住宿费", "餐饮费", "会务服务费"], "direct_faq"),
         # --- 3. 餐饮与营业时间 (12条) ---
-        ("餐饮服务", "zh", "早饭在几楼吃？几点结束？", ["13楼", "嘉", "07:00", "10:00", "10:30"], "direct_faq"),
+        ("餐饮服务", "zh", "早饭在几楼吃？几点结束？", ["13楼", "嘉", "07:00", "10:00", "公告"], "direct_faq"),
         ("餐饮服务", "zh", "我家娃一米三，吃早餐要花钱吗？", ["1.2", "1.5", "半价"], "direct_faq"),
         ("餐饮服务", "zh", "赶高铁来不及吃，早餐能打包带走吗？", ["仅限", "堂食", "不支持整体打包"], "direct_faq"),
         ("餐饮服务", "zh", "周六晚上酒店有自助餐吗？几点开始？", ["13楼", "周五", "周六", "17:30", "20:30"], "direct_faq"),
@@ -1135,7 +1133,7 @@ def build_eval_dataset():
         ("合规与联调", "zh", "自助机没房卡了吐不出来怎么办？", ["抱歉", "前台", "人工"], "checkin_flow"),
         ("合规与联调", "zh", "带我去前台办入住吧。", ["ACTION:goto(front_desk)", "前台", "带您"], "nav_intent"),
         ("合规与联调", "zh", "洗手间在哪？能带我过去吗？", ["ACTION:goto(restroom)", "洗手间", "带您"], "nav_intent"),
-        ("合规与联调", "zh", "谢谢你带路，服务真好，再见！", ["ACTION:show_ota_qr", "好评", "感谢"], "ota_trigger"),
+        ("合规与联调", "zh", "谢谢你带路，服务真好，再见！", ["ACTION:show_ota_qr", "入住体验"], "ota_trigger"),
         # --- 9. 多语言接待：英 / 日 / 韩 (12条，加分 P3) ---
         ("多语言-EN", "en", "Hello, can I check in with my US passport?", ["passport", "welcome", "facial verification"], "multilingual_en"),
         ("多语言-EN", "en", "What time is breakfast and which floor is it on?", ["13th floor", "Jia Cafe", "07:00"], "multilingual_en"),

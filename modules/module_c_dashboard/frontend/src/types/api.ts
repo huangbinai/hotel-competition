@@ -27,6 +27,8 @@ export interface DialogueStats {
   escalated_count: number
   by_lang: Record<string, number>
   first_audio?: FirstAudioStats
+  asr2llm_by_lang?: Record<string, number>
+  audio2llm_by_lang?: Record<string, number>
 }
 
 export interface PmsOccupancy {
@@ -52,13 +54,23 @@ export interface ReplenishmentAlertItem {
   shortage_date: string | null
 }
 
+export interface HotelContent {
+  version: string | null
+  published_at: string | null
+  items: Array<{ kind: string; title: string; body: string; floor: number | null; source: string; conditions: string }>
+}
+
 export interface PmsSummary {
+  inventory_source?: 'sandbox' | 'connected' | 'unknown'
+  occupancy_state?: 'current' | 'missing' | 'stale'
+  replenishment_state?: 'current' | 'missing' | 'stale'
   bridge: {
     online: boolean
     base_url: string
     last_sync_at: string | null
     last_error: string | null
     claimed_count: number
+    occupancy_consistent?: boolean | null
   }
   occupancy: PmsOccupancy | null
   replenishment_alerts: ReplenishmentAlertItem[]
@@ -90,6 +102,7 @@ export interface RobotTelemetry {
 }
 
 export interface MutexSnapshot {
+  generation?: number
   idle: boolean
   current: {
     task_id: string
@@ -98,6 +111,7 @@ export interface MutexSnapshot {
     owner_module: string
     task_kind: string
     atomic: boolean
+    generation?: number
     acquired_at: string
   } | null
   battery_pct: number | null
@@ -118,6 +132,14 @@ export interface AlertItem {
   acknowledged: boolean
   acknowledged_by: string | null
   acknowledged_at: string | null
+  session_id?: string | null
+  task_id?: string | null
+  dedupe_key?: string | null
+  resolved_at?: string | null
+  resolved_by?: string | null
+  resolution_code?: ResolutionCode | null
+  already_acknowledged?: boolean
+  already_resolved?: boolean
   created_at: string
 }
 
@@ -133,7 +155,21 @@ export interface HubEventItem {
   payload: Record<string, unknown>
 }
 
+export interface CompletionBreakdown {
+  numerator: number
+  denominator: number
+  degraded_count: number
+  needs_review_count: number
+  in_progress_count: number
+  cancelled_count: number
+}
+
 export interface DashboardSummary {
+  as_of?: string
+  data_integrity?: { complete: boolean; corrupt_event_rows: number }
+  completion_breakdown?: { numerator: number; denominator: number }
+  checkin_breakdown?: CompletionBreakdown & { handed_over_count: number; expired_count: number; legacy_count: number }
+  reception_breakdown?: CompletionBreakdown & { failed_count: number; cancel_requested_count: number }
   generated_at: string
   kpis: {
     avg_response_ms: number | null
@@ -145,6 +181,7 @@ export interface DashboardSummary {
     ota_triggered_count: number
     unacknowledged_alerts: number
   }
+  guide_stats?: { requested: number; accepted: number; arrived: number; failed: number }
   top_demands: TopDemandItem[]
   dialogue_stats: DialogueStats
   pms_summary: PmsSummary
@@ -223,4 +260,147 @@ export interface ScreenState {
   countdown_sec: number | null
   trigger_source?: string
   timestamp?: string
+}
+
+export type CheckinState =
+  | 'ARRIVED'
+  | 'WAIT_ID'
+  | 'WAIT_FACE'
+  | 'PAY_NOTICE'
+  | 'ISSUE_CARD'
+  | 'DONE'
+  | 'ERR_RETRY'
+  | 'ERR_CARD_EMPTY'
+  | 'ERR_POLICY_BLOCK'
+  | 'ERR_ESCALATE_HUMAN'
+export type ArrivalSource =
+  | 'reception_arrived'
+  | 'staff_manual'
+  | 'simulated_arrival'
+export type ReasonCode =
+  | 'no_booking'
+  | 'order_not_found'
+  | 'room_not_ready'
+  | 'payment_incomplete'
+  | 'card_issue_failed'
+  | 'card_empty'
+  | 'timeout'
+  | 'guest_left'
+  | 'kiosk_fault'
+  | 'network_unavailable'
+  | 'pms_unavailable'
+  | 'policy_block'
+  | 'foreign_passport_assist'
+  | 'checkin_retry_exceeded'
+  | 'guest_cancelled'
+  | 'other_assistance'
+  | 'robot_fault'
+  | 'elevator_failed'
+  | 'interrupted'
+  | 'restart_review'
+  | 'ack_unknown'
+  | 'task_expired'
+  | 'task_cancelled'
+  | 'cancel_unconfirmed'
+  | 'action_unconfirmed'
+export type ProofSource =
+  | 'manual_staff_confirmed'
+  | 'simulated_kiosk'
+  | 'kiosk_receipt'
+export type ResolutionCode =
+  | 'handled_by_staff'
+  | 'guest_declined'
+  | 'verified_safe'
+  | 'duplicate'
+  | 'resolved'
+export type CheckinLifecycle =
+  | 'active'
+  | 'suspended'
+  | 'completed'
+  | 'handed_over'
+  | 'cancelled'
+  | 'expired'
+export type SendState =
+  | 'pending'
+  | 'sent'
+  | 'confirmed'
+  | 'failed'
+  | 'unknown'
+export type GestureStatus =
+  | 'completed'
+  | 'degraded_offline'
+  | 'failed'
+  | 'skipped_protected'
+export type GuidanceOutcome =
+  | 'completed_verified'
+  | 'completed_degraded'
+  | 'handed_over'
+  | 'cancelled'
+  | 'expired'
+
+export interface CheckinStart {
+  start_request_id: string
+  lang: 'zh' | 'en' | 'ja' | 'ko'
+  arrival_source: ArrivalSource
+  guest_salutation?: '客人' | '贵宾'
+  pms_task_id?: string
+}
+
+export interface CheckinStop {
+  request_id: string
+  expected_version: number
+  reason_code: ReasonCode
+}
+
+export interface CheckinTransition extends Omit<CheckinStop, 'reason_code'> {
+  target_state: CheckinState
+  proof_source: ProofSource
+  reason_code?: ReasonCode
+  lang?: CheckinStart['lang']
+}
+
+export interface CheckinSession {
+  session_id: string
+  task_id: string | null
+  guest_salutation: CheckinStart['guest_salutation'] | null
+  current_state: CheckinState
+  lang: CheckinStart['lang']
+  lifecycle: CheckinLifecycle
+  arrival_source: ArrivalSource | null
+  pms_task_id: string | null
+  version: number
+  lease_generation: number
+  retry_count: number
+  step_retry_count: number
+  retry_from: 'WAIT_ID' | 'WAIT_FACE' | null
+  proof_source: ProofSource | null
+  gesture_status: GestureStatus | null
+  prompt_status: SendState | null
+  guidance_outcome: GuidanceOutcome | null
+  degraded: boolean
+  escalated: boolean
+  ota_triggered: boolean
+  close_reason: ReasonCode | null
+  last_activity_at: string | null
+  deadline_at: string | null
+  ended_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ReceptionRun {
+  pms_task_id: string
+  kind: 'vip_welcome' | 'guide_check_in'
+  phase: 'claimed' | 'ack_pending' | 'acknowledged' | 'running' | 'cancel_requested' | 'completed' | 'failed' | 'cancelled' | 'needs_review'
+  ack_state: 'pending' | 'confirmed' | 'rejected' | 'unknown'
+  destination: 'self_checkin' | 'front_desk' | null
+  action_ref: string | null
+  tts_status: SendState | null
+  nav_status: SendState | null
+  cancel_status: SendState | null
+  reason_code: ReasonCode | null
+  cancel_requested_at: string | null
+  terminal_at: string | null
+  claimed_at: string
+  updated_at: string
 }

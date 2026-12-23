@@ -8,6 +8,7 @@ import hmac
 import json
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 
@@ -78,12 +79,25 @@ def decode_access_token(token: str, config: HubConfig) -> dict[str, Any]:
     return payload
 
 
+def shared_hotel(config: HubConfig) -> bool:
+    return urlsplit(config.public_base_url).path.rstrip("/") == "/hotel"
+
+
+def manager_claims(token: str, config: HubConfig) -> dict[str, Any]:
+    claims = decode_access_token(token, config)
+    if claims.get("role") != "manager" or claims["sub"] != config.admin_username:
+        raise ValueError("Invalid manager identity")
+    return claims
+
+
 def extract_bearer_token(request: Request) -> str | None:
     auth_header = request.headers.get("authorization")
     if auth_header:
         parts = auth_header.strip().split(None, 1)
         if len(parts) == 2 and parts[0].lower() == "bearer":
             return parts[1].strip()
+    if shared_hotel(request.app.state.config):
+        return None
     query_token = request.query_params.get("token")
     if query_token:
         return query_token.strip()
@@ -97,10 +111,15 @@ async def require_manager(request: Request) -> str:
         raise HTTPException(status_code=401, detail="missing_auth_token")
     config: HubConfig = request.app.state.config
     try:
-        claims = decode_access_token(token, config)
+        claims = manager_claims(token, config)
     except Exception:
         raise HTTPException(status_code=401, detail="invalid_or_expired_token") from None
     return str(claims["sub"])
+
+
+async def require_shared_manager(request: Request) -> None:
+    if shared_hotel(request.app.state.config):
+        await require_manager(request)
 
 
 async def require_hub_ingest_token(request: Request) -> None:

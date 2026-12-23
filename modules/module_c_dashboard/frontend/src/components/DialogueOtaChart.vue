@@ -51,12 +51,13 @@ const chartEl = useDashboardChart(() => ({
     <div v-else class="chart-empty"><MessagesSquare class="h-7 w-7 text-nanhu-jade-soft" />暂无对话记录</div>
     <dl class="grid grid-cols-3 border-t border-nanhu-border pt-3 text-center text-xs text-nanhu-ink-muted sm:text-[13px]">
       <div>
-        <dt>对话解决率</dt>
+        <dt>有效回复率</dt>
         <dd>{{ stats && total ? `${((stats.resolved_turns / total) * 100).toFixed(1)}%` : '—' }}</dd>
       </div>
       <div><dt>OTA 评价引导</dt><dd>{{ stats?.ota_triggered_count ?? '—' }} <span>次</span></dd></div>
       <div><dt>转人工</dt><dd>{{ stats?.escalated_count ?? '—' }} <span>次</span></dd></div>
     </dl>
+    <p class="mt-2 text-center text-xs text-nanhu-ink-muted">有效回复指成功输出正文，答案正确率需人工核验。</p>
   </section>
 </template>
 

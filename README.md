@@ -4,6 +4,10 @@
 
 ## 单人维护入口
 
+项目由用户本人独立负责开发、运维与验收。A/B/C/D 表示功能边界。统一从 `hotelctl.cmd` 管理仿真、回归和[酒店资料](docs/20-HOTEL-CONTENT.md)。`/screen` 仅用于可选的活动与评价演示。
+
+当前按 [M9 真机语音与酒店知识库任务板](docs/04-TASK-BOARD.md)推进。模块 D 运行于本机 Windows 独立 `.venv`（`.\hotelctl.cmd local-d`），采用**灵心原始音频 → `audio2llm` → 火山 2.0 SAUC → 专名纠错 → 纯云端 CAG（`inline_context` + `config/hotel_knowledge_full.md` + 火山方舟）**。详情见[本机模块 D 与云端共享站](docs/09-CLOUD-AND-AI.md)及[真机记录与四语验收](docs/22-PLATFORM-ASR.md)。
+
 Windows 双击 [hotelctl.cmd](hotelctl.cmd)，先选 `1` 检查依赖，再选 `2` 启动本机仿真并打开看板。店长账号为 `manager`，本次临时口令文件位置由菜单 `3` 显示。选 `9` 停止并释放临时数据库，选 `0` 仅退出菜单。命令行也可以在仓库根目录执行以下命令。
 
 ```powershell
@@ -28,20 +32,23 @@ D:/esp/python.exe deploy/scripts/hotelctl.py preflight --root "$env:HOTEL_STAGED
 
 | 要处理的事 | 从哪里开始 |
 |---|---|
+| 查酒店资料或修订问答 | 店长登录后打开「房态与业务 → 酒店速查」。菜单 `19` 查看资料版本，按[资料维护流程](docs/20-HOTEL-CONTENT.md)更新和回退 |
+| 启停或检查本机模块 D | 使用 `.\hotelctl.cmd local-d check/start/status/stop`（默认维护云端共享站双向 SSH 隧道）。详见[本机运行环境](docs/21-DIALOGUE-PACKAGE.md) |
+| 核对纯云端 CAG 知识与 120 题评测 | `.\hotelctl.cmd ai` 校验全量知识与四语回环钩子；`.\hotelctl.cmd qa` / `qa-window` 管理 120 题评测与评分 |
 | 看服务状态、处理告警、派发带路和编排节目 | C 看板与 `/api/health`。C 和 Hub 由同一 FastAPI 应用装配 |
 | 排查接待单 | 从 `pms_task_id` 查接单与执行终态，再用 `pms_<pms_task_id>` 查播报和往返。对接逻辑在 `hub/` |
 | 排查对话带路 | 查看 D 的意图事件、Hub 的派发回执和 A 的 `nav.status`。两端配置相同的 `HUB_INGEST_TOKEN` 后才允许自动派发 |
 | 修改跨模块行为 | 先改 `contracts/` 和 `.env.example`。A 保留本机安全保护，B 只开 server，D 同一应用只开一个实例 |
 | 启停部署服务 | 见[部署脚本说明](deploy/scripts/README.md)。生产启停与离线验证分开执行 |
 
-## 模块分工与服务端口
+## 模块职责与服务端口
 
 | 模块 | 职责 | 技术栈 | 默认本机绑定端口 | 代码位置 |
 |---|---|---|---|---|
 | **A** | 导航定位、AimDK 动作/舞蹈、2m 净空、梯控/限权、BMS | ROS2 / AimDK + Outbound WSS | 机器人端出站连云端 `/ws/robot` | [modules/module_a_nav](modules/module_a_nav/README.md) |
 | **B** | Hotel-PMS 房态、订单、派单、耗材预测补货 | FastAPI + SQLite（零入侵独立运行） | `127.0.0.1:8082` | [modules/module_b_pms](modules/module_b_pms/README.md) |
-| **Hub + C** | 跨模块联调中枢 + 店长看板（挑4）+ 节目编排（P2）+ `/screen` 大屏 | FastAPI + SQLite + Vue 3 / ECharts | `127.0.0.1:8080` | [hub](hub/README.md) · [module_c](modules/module_c_dashboard/README.md) |
-| **D** | LinkSoul 四语对话、知识库 RAG、OTA 评价引导 | Python + LinkSoul SDK + SenseVoice | `127.0.0.1:8765` | [modules/module_d_dialogue](modules/module_d_dialogue/00_团队交付与部署手册.md) |
+| **Hub + C** | 业务编排、店长看板、酒店速查、节目单和可选活动展示 | FastAPI + SQLite + Vue 3 / ECharts | `127.0.0.1:8080` | [hub](hub/README.md) · [module_c](modules/module_c_dashboard/README.md) |
+| **D** | LinkSoul 四语对话、纯云端 CAG 知识、OTA 评价引导 | Python + LinkSoul SDK + 火山 2.0 SAUC / 方舟 | 本机 Windows 回环 `127.0.0.1:8765` | [当前语音路线](docs/09-CLOUD-AND-AI.md) |
 
 ## 目录结构
 
@@ -50,7 +57,7 @@ hotel-competition/
 ├── AGENTS.md                  # AI 协作规范、安全红线与工程纪律
 ├── .env.example               # 统一环境变量模板（公网 Nginx / 现场局域网切换）
 ├── contracts/                 # 唯一事实来源：POI、事件、WSS、节目单、入住状态机契约
-├── docs/                      # 架构、联调指南、部署运维 SOP、M0~M8 任务板
+├── docs/                      # 架构、联调指南、部署运维 SOP、M0~M9 任务板
 ├── hotelctl.cmd               # Windows 单人运维入口
 ├── hub/                       # 联调中枢（运行期与 C 合并，代码层严格解耦）
 ├── modules/
@@ -63,10 +70,15 @@ hotel-competition/
 
 ## 文档导航
 
+- **协作规范与 5 条硬红线**：[AGENTS.md](AGENTS.md)
 - **架构设计**：[docs/01-ARCHITECTURE.md](docs/01-ARCHITECTURE.md)
-- **跨组联调协议**：[docs/02-CONTRACTS-GUIDE.md](docs/02-CONTRACTS-GUIDE.md) · [contracts/robot_ws_protocol.md](contracts/robot_ws_protocol.md)
+- **模块接口**：[docs/02-CONTRACTS-GUIDE.md](docs/02-CONTRACTS-GUIDE.md) · [contracts/robot_ws_protocol.md](contracts/robot_ws_protocol.md)
 - **部署与运维**：[docs/03-DEPLOYMENT-AND-OPS.md](docs/03-DEPLOYMENT-AND-OPS.md)
-- **开发里程碑**：[docs/04-TASK-BOARD.md](docs/04-TASK-BOARD.md)
-- **真机只读盘点**：[docs/07-ROBOT-READINESS.md](docs/07-ROBOT-READINESS.md)
-- **比赛评测与证据**：[docs/08-COMPETITION-REPORT.md](docs/08-COMPETITION-REPORT.md)
-- **原始赛题分工**：[docs/reference/团队任务分工方案.pdf](docs/reference/团队任务分工方案.pdf)
+- **当前任务板（M9）**：[docs/04-TASK-BOARD.md](docs/04-TASK-BOARD.md)
+- **彩排与现场签收**：[docs/05-REHEARSAL-CHECKLIST.md](docs/05-REHEARSAL-CHECKLIST.md)
+- **本机模块 D 与云端共享站**：[docs/09-CLOUD-AND-AI.md](docs/09-CLOUD-AND-AI.md)
+- **酒店资料维护**：[docs/20-HOTEL-CONTENT.md](docs/20-HOTEL-CONTENT.md)
+- **本机模块 D 运行环境与自检**：[docs/21-DIALOGUE-PACKAGE.md](docs/21-DIALOGUE-PACKAGE.md)
+- **灵心平台与真机语音验收**：[docs/22-PLATFORM-ASR.md](docs/22-PLATFORM-ASR.md)
+- **M0–M8 历史归档**：[docs/archive/README.md](docs/archive/README.md)
+- **历史内部任务分工（只读）**：[docs/reference/团队任务分工方案.pdf](docs/reference/团队任务分工方案.pdf)

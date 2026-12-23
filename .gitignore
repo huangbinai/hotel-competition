@@ -6,6 +6,7 @@
 *secrets*
 
 # Runtime databases, passwords, and logs
+/knowledge/
 runtime/
 .local/
 *.sqlite

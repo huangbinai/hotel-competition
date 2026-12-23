@@ -1,9 +1,11 @@
 """Offline dashboard KPI checks with no running services or persistent data."""
 
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 
+from hub.config import now_shanghai
 from hub.db import HubDatabase
 from hub.event_bus import make_event
 from modules.module_c_dashboard.backend.analytics import build_dashboard_summary
@@ -58,6 +60,76 @@ def test_average_uses_only_measured_first_audio(dashboard):
     kpis = build_dashboard_summary(dashboard)["kpis"]
     assert kpis["avg_response_ms"] == 175.3
     assert kpis["total_dialogue_turns"] == 4
+
+
+def test_audio_dialogues_do_not_create_wake_samples_or_inflate_correctness(dashboard):
+    for lang in ("zh", "en", "ja", "ko"):
+        dashboard.db.insert_dialogue_metric(make_event(
+            "dialogue_turn_metrics", "module_d",
+            {"lang": lang, "trigger_type": "asr2llm", "resolved": True, "total_elapsed_ms": 2200},
+        ))
+    dashboard.db.insert_dialogue_metric(make_event(
+        "dialogue_turn_metrics", "module_d", {"lang": "zh", "trigger_type": "audio2llm", "resolved": False},
+    ))
+    summary = build_dashboard_summary(dashboard)
+    stats = summary["dialogue_stats"]
+    assert stats["asr2llm_by_lang"] == dict.fromkeys(("zh", "en", "ja", "ko"), 1)
+    assert stats["audio2llm_by_lang"] == {"zh": 1, "en": 0, "ja": 0, "ko": 0}
+    assert stats["first_audio"]["overall"]["turns"] == 0
+    assert stats["first_audio"]["overall"]["within_2s_pct"] is None
+    assert summary["kpis"]["avg_response_ms"] is None
+
+
+def test_pms_uses_actual_denominator_and_tomorrow_forecast_only_while_fresh(dashboard, monkeypatch):
+    now = now_shanghai()
+    monkeypatch.setattr("modules.module_c_dashboard.backend.analytics.now_shanghai", lambda: now)
+    bridge = dashboard.pms_bridge
+    dashboard.config.pms_inventory_source = "sandbox"
+    snapshot = dict(online=True, has_occupancy_cache=True, has_replenishment_cache=True,
+                    summary_sync_ok=True, last_sync_at=now.isoformat())
+    bridge.snapshot = lambda: snapshot
+
+    def get():
+        return build_dashboard_summary(dashboard)["pms_summary"]
+
+    assert get()["occupancy_state"] == get()["replenishment_state"] == "missing"
+    bridge.occupancy_cache = dict(date=now.date().isoformat(), total=30, occupied=20, occupancy_rate=2)
+    row = dict(item="water", item_label="水", unit="瓶", level="watch", stock=15, suggested=0)
+    bridge.replenishment_cache = dict(date=(now.date() + timedelta(days=1)).isoformat(), items=[row])
+    result = get()
+    assert result["inventory_source"] == "sandbox"
+    assert result["occupancy"]["occupancy_rate"] == 66.7
+    assert result["occupancy_state"] == result["replenishment_state"] == "current"
+    assert result["replenishment_alerts"] == [row] and row["suggested"] == 0
+    for change in ({"online": False}, {"summary_sync_ok": False}, {"last_sync_at": (now - timedelta(minutes=2)).isoformat()}):
+        before = snapshot.copy()
+        snapshot.update(change)
+        assert get()["occupancy_state"] == get()["replenishment_state"] == "stale"
+        snapshot.update(before)
+    bridge.replenishment_cache["date"] = now.date().isoformat()
+    assert get()["replenishment_state"] == "stale"
+    bridge.occupancy_cache["total"] = 0
+    bridge.replenishment_cache["items"] = [{}]
+    assert get()["occupancy_state"] == get()["replenishment_state"] == "missing"
+
+
+def test_guidance_funnel_deduplicates_by_task_and_requires_matching_destination(dashboard):
+    def push(task, module, **kwargs):
+        dashboard.db.insert_event(make_event("nav_task_event", module,
+            {"nav_status": "STARTED", "poi_id": "front_desk", **kwargs}, task_id=task))
+
+    push(None, "module_d", dispatch_requested=False, reason="intent_only")
+    for task in ("good", "rejected", "wrong"):
+        push(task, "module_d", dispatch_requested=True)
+    for task in ("good", "wrong"):
+        push(task, "hub", reason="guide_accepted")
+    push("rejected", "hub", nav_status="FAILED")
+    push("good", "hub", reason="guide_accepted")
+    _nav(dashboard, "good", "ARRIVED")
+    _nav(dashboard, "good", "ARRIVED")
+    _nav(dashboard, "wrong", "ARRIVED", "restroom")
+    _nav(dashboard, "manual", "ARRIVED")
+    assert build_dashboard_summary(dashboard)["guide_stats"] == dict(requested=3, accepted=2, arrived=1, failed=1)
 
 
 def test_return_leg_and_duplicate_receipts_count_as_one_task(dashboard):

@@ -18,7 +18,9 @@ async def dispatch_guide(
     gateway: RobotWSGateway, *, task_id: str, poi_id: str, auto_return_origin: bool = True,
     manager: str | None = None, spoken_intro: str = "",
 ) -> dict[str, Any]:
-    poi_name = get_poi_map()[poi_id]["name_zh"]
+    poi = get_poi_map()[poi_id]
+    poi_name = poi["name_zh"]
+    guide_name = poi.get("guide_name_zh") or poi_name
     mutex = gateway.mutex_lock
     if not gateway.is_online:
         raise GuideRejected("robot_offline")
@@ -41,7 +43,7 @@ async def dispatch_guide(
     try:
         ack = await gateway.goto_poi(
             poi_id, task_id=task_id, auto_return_origin=auto_return_origin,
-            spoken_intro=spoken_intro.strip() or f"请随我前往{poi_name}", wait_ack=True,
+            spoken_intro=spoken_intro.strip() or f"请随我前往{guide_name}", wait_ack=True,
         )
     except (TimeoutError, asyncio.CancelledError) as exc:
         # The command may be running even without an ACK. Cancel by the exact

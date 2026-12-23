@@ -5,11 +5,14 @@ import LobbyOpsView from '@/views/LobbyOpsView.vue'
 
 vi.mock('@/composables/useHotelWorkspace', async () => {
   const { ref } = await import('vue')
+  let refreshFn: (() => void) | null = null
   return {
     useHotelWorkspace: () => ({
-      activeSummary: ref(null), alerts: [], alertNotice: '', estopNotice: '', unackedCount: 0,
+      activeSummary: ref(null), alerts: [], alertNotice: '', observeOnly: false, estopNotice: '', unackedCount: 0,
       wsConnected: false, lastUpdatedAt: '', alertDrawerOpen: false, estopModalOpen: false,
-      estopLoading: false, ackingId: null, toastMsg: null, refreshBase: vi.fn()
+      estopLoading: false, ackingId: null, toastMsg: null, refreshBase: vi.fn(),
+      setRefreshOverride: (fn: (() => void) | null) => { refreshFn = fn },
+      triggerHeaderRefresh: () => refreshFn?.()
     })
   }
 })
@@ -29,14 +32,21 @@ async function open(path = '/lobby') {
     routes: [{ path: '/lobby', component: LobbyOpsView }]
   })
   await router.push(path)
-  const page = mount(RouterView, {
+  const { defineComponent, h } = await import('vue')
+  const { useHotelWorkspace } = await import('@/composables/useHotelWorkspace')
+  const Host = defineComponent({
+    setup() {
+      const ws = useHotelWorkspace()
+      return () => h('div', [
+        h('button', { onClick: () => ws.triggerHeaderRefresh() }, '刷新'),
+        h(RouterView)
+      ])
+    }
+  })
+  const page = mount(Host, {
     attachTo: document.body,
     global: {
-      plugins: [router],
-      stubs: {
-        AppShell: { template: `<div><button @click="$emit('refresh')">刷新</button><slot /></div>` },
-        AlertBellDrawer: true, EstopModal: true
-      }
+      plugins: [router]
     }
   })
   await flushPromises()

@@ -1,5 +1,0 @@
-# Use only the approved offline wheel directory and D's dedicated virtualenv.
---no-index
--r requirements.txt
-# Accept the authorized 1.5.0 SDK line, including its prerelease builds.
-linksoul-agentsdk>=1.5.0a1,<1.5.1

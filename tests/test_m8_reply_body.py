@@ -1,6 +1,5 @@
 """Offline checks of the real D response adapter and text engine with in-memory SDK callbacks."""
 
-from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -36,7 +35,6 @@ def turn(request, tmp_path):
         engine.llm_timeout_replies = {"business": "请稍后再试。"}
         handler = BusinessHandler.__new__(BusinessHandler)
         handler.config = SimpleNamespace(timeout_reply_text=engine.llm_timeout_replies["business"])
-        handler.knowledge_retriever = None
         handler.llm = Mock(stream_enabled=True)
         handler.llm.build_messages.return_value = [
             {"role": "system", "content": "酒店问答"}, {"role": "user", "content": GUIDE},
@@ -197,6 +195,42 @@ def _requests(turn):
             if call.args[0]["payload"]["dispatch_requested"]]
 
 
+@pytest.mark.parametrize("text,required,forbidden", [
+    ("发生过敏，现在喘不上气。", ("立即拨打120", "不能代为拨号"), ("忌口", "フロント")),
+    ("我在大堂被人尾随。", ("一楼前台", "安保", "不能代为报警"), ("开门", "内线")),
+    ("我在大堂被人尾随，花生过敏喘不上气。", ("立即拨打120", "安保"), ("开门", "忌口")),
+])
+def test_emergency_interrupts_before_routing_and_clears_prior_language(turn, text, required, forbidden):
+    turn.engine.tts_state = "playing"
+    turn.engine.conversation.add_turn("guest", user_text="请用日语回答", assistant_text="フロントは1階です。")
+    turn.engine.handle_text_request(
+        agent_id="guest", event_id=EVENT, raw_text=text, param=None, response=turn.adapter,
+    )
+    turn.interrupt.assert_called_once_with(EVENT, "chat", None)
+    turn.done.assert_called_once_with(EVENT)
+    body = "".join(c.args[2] for c in turn.delta.call_args_list)
+    assert required[0] in body.split("。")[0]
+    assert all(word in body for word in required)
+    assert not any(word in body for word in forbidden)
+    assert turn.engine.metrics.record.call_args.kwargs["assistant_text"] == body
+    assert not turn.engine.conversation.get_history("guest")
+    turn.engine.scope_router.classify.assert_not_called()
+    turn.engine.route_dispatcher.dispatch.assert_not_called()
+    assert not turn.engine.ota_manager.method_calls
+    assert not _requests(turn)
+
+
+def test_emergency_with_failed_sdk_close_does_not_resume_pending_guide(turn):
+    assert "确认去前台" in _speak(turn, "a", "带我去前台办入住吧。")
+    turn.done.return_value = False
+    turn.engine.handle_text_request(
+        agent_id="guest", event_id=EVENT, raw_text="喘不上气，带我去前台", param=None, response=turn.adapter,
+    )
+    assert not turn.engine.metrics.record.call_args.kwargs["reply_succeeded"]
+    assert "没有申请" in _speak(turn, "c", "确认去前台")
+    assert not _requests(turn)
+
+
 @pytest.mark.parametrize("phase", ["offer", "confirm"])
 @pytest.mark.parametrize("callback", ["interrupt", "item_delta", "item_done", "done"])
 def test_declined_sdk_callback_invalidates_both_clarification_steps(turn, phase, callback):
@@ -210,7 +244,7 @@ def test_declined_sdk_callback_invalidates_both_clarification_steps(turn, phase,
 
 
 @pytest.mark.parametrize("problem", [
-    "empty_asr", "blank_asr", "transcription_error", "asr_callback_error", "asr_callback_false",
+    "empty_asr", "blank_asr", "absent_asr", "invalid_asr",
     "empty_video", "absent_video",
 ])
 def test_intervening_committed_turn_consumes_pending_offer(turn, problem):
@@ -221,27 +255,10 @@ def test_intervening_committed_turn_consumes_pending_offer(turn, problem):
         callback._engine = turn.engine
         callback.on_request("guest", "b", 3, "" if problem == "empty_video" else None, None, None, raw)
     else:
-        callback = object.__new__(turn.entry.HotelAudio2LlmCallback)
-        callback._engine, callback._lock = turn.engine, Lock()
-        callback._buffers = {"b": (0, 16000, bytearray())}
-        callback._asr = Mock()
-        text = {"empty_asr": "", "blank_asr": "  "}.get(problem, "取消")
-        callback._asr.transcribe_pcm.return_value = (text, "zh", None)
-        if problem == "transcription_error":
-            callback._asr.transcribe_pcm.side_effect = RuntimeError()
-        if problem == "asr_callback_error":
-            raw.on_asr_final.side_effect = RuntimeError()
-        if problem == "asr_callback_false":
-            raw.on_asr_final.return_value = False
-        if problem.endswith("_error"):
-            with pytest.raises(RuntimeError):
-                callback.on_request("guest", "b", 2, b"", None, raw)
-        else:
-            callback.on_request("guest", "b", 2, b"", None, raw)
-        if problem.startswith("asr_callback"):
-            raw.on_asr_final.assert_called_once_with("b", "取消")
-        else:
-            raw.on_asr_final.assert_not_called()
+        callback = turn.entry.HotelAsr2LlmCallback(None, turn.engine)
+        text = {"empty_asr": "", "blank_asr": "  ", "absent_asr": None, "invalid_asr": 42}[problem]
+        callback.on_request("guest", "b", text, None, raw)
+        assert not raw.method_calls
     assert "没有申请" in _speak(turn, "c", "确认去前台")
     assert not _requests(turn)
     turn.engine.route_dispatcher.dispatch.assert_not_called()

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.staticfiles import StaticFiles
 
 from hub.a_ws_gateway import RobotWSGateway
@@ -25,6 +28,7 @@ from hub.reception import ReceptionDispatcher
 from hub.whitelist_sync import WhitelistSyncManager
 from modules.module_a_nav.mock_robot import MockRobotClient
 
+from .auth import require_manager, shared_hotel
 from .routes import router as module_c_router
 
 
@@ -56,9 +60,10 @@ def mount_frontend_dist(app: FastAPI, dist_dir: Path | None = None) -> bool:
             raise HTTPException(status_code=404, detail="not_found")
         if clean:
             candidate = (target / clean).resolve()
-            if candidate.is_relative_to(target) and candidate.is_file():
+            if candidate != index_file and candidate.is_relative_to(target) and candidate.is_file():
                 return FileResponse(candidate)
-        return FileResponse(index_file)
+        # A cached shell can keep pointing to a previous release's hashed assets.
+        return FileResponse(index_file, headers={"Cache-Control": "no-store"})
 
     return True
 
@@ -114,6 +119,9 @@ def create_app(
         app.state.mutex_lock = mutex_lock
         app.state.robot_gateway = robot_gateway
         app.state.pms_bridge = pms_bridge
+        app.state.reception = reception
+        reception.bridge = pms_bridge
+        robot_gateway.on_checkin_interrupt = checkin_fsm.interrupt
         app.state.dialogue_client = dialogue_client
         app.state.checkin_fsm = checkin_fsm
         app.state.whitelist_sync = whitelist_sync
@@ -143,7 +151,13 @@ def create_app(
 
         mock_robot: MockRobotClient | None = None
 
+        await checkin_fsm.recover()
+        await pms_bridge.recover(inspect_b=start_background_tasks or pms_http_client is not None)
+        expiry = None
         if start_background_tasks:
+            expiry = asyncio.create_task(checkin_fsm.scan_loop(), name="hub-checkin-deadlines")
+            if shared_hotel(cfg):
+                await robot_gateway.hold_until_safe_heartbeat()
             await robot_gateway.start()
             await pms_bridge.start()
             await program_runner.start_scheduler()
@@ -162,6 +176,10 @@ def create_app(
         try:
             yield
         finally:
+            if expiry:
+                expiry.cancel()
+                with suppress(asyncio.CancelledError):
+                    await expiry
             if mock_robot is not None:
                 await mock_robot.stop()
             await program_runner.stop_scheduler()
@@ -176,6 +194,12 @@ def create_app(
         lifespan=lifespan,
     )
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        if request.scope.get("path", "").startswith(("/api/checkin/", "/api/alerts/", "/api/reception/")):
+            return JSONResponse({"detail": "invalid_business_request"}, status_code=422)
+        return await request_validation_exception_handler(request, exc)
+
     allow_origins = [origin for origin in cfg.hub_cors_origins if origin not in {"*", "null"}]
     app.add_middleware(
         CORSMiddleware,
@@ -186,9 +210,9 @@ def create_app(
     )
 
     @app.get("/api/health")
-    async def health() -> dict[str, Any]:
+    async def health(request: Request) -> dict[str, Any]:
         db_ok = app.state.db.check_health()
-        return {
+        result = {
             "status": "ok" if db_ok else "degraded",
             "deploy_mode": cfg.deploy_mode,
             "mock_robot_enabled": cfg.mock_robot_enabled,
@@ -198,6 +222,14 @@ def create_app(
             "mutex": app.state.mutex_lock.snapshot(),
             "pms": app.state.pms_bridge.snapshot(),
         }
+        if shared_hotel(cfg):
+            if request.headers.get("authorization"):
+                await require_manager(request)
+            else:
+                result.pop("mutex")
+                for name in ("robot", "pms"):
+                    result[name] = {"online": result[name]["online"]}
+        return result
 
     @app.websocket("/ws/robot")
     async def robot_ws(websocket: WebSocket) -> None:

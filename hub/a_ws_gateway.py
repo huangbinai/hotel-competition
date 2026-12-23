@@ -117,6 +117,7 @@ class RobotWSGateway:
         self._last_heartbeat_mono: float | None = None
         self._timeout_alerted: bool = False
         self._estop_active: bool = False
+        self._startup_hold = False
         self._last_alert_signature: str | None = None
         self._last_pong_dt: datetime | None = None
 
@@ -126,6 +127,12 @@ class RobotWSGateway:
         self._clearance_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._action_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.on_program_interrupt: Callable[[str | RobotOfflineError], None] | None = None
+        self.on_checkin_interrupt: Callable[[LockLease], Awaitable[None]] | None = None
+        self._interrupts: set[asyncio.Task] = set()
+        self._checkin_waiters: dict[str, str] = {}
+        self._business_hold = True
+        self.pending_reception_stop: str | None = None
+        self._stop_unconfirmed = False
         self.on_reception_interrupt: Callable[[str | RobotOfflineError], None] | None = None
         self.on_first_heartbeat: Callable[[Callable[[], bool]], Awaitable[None]] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
@@ -136,6 +143,82 @@ class RobotWSGateway:
     @property
     def is_online(self) -> bool:
         return self._websocket is not None and self.state.online
+
+    def _clear_alerts(self, alerts: Any) -> bool:
+        # A marks every frame of the local simulator, even when healthy.
+        return alerts == [] or (self.config.deploy_mode == "lan_fallback"
+            and self.config.pms_inventory_source == "sandbox" and isinstance(alerts, list) and len(alerts) == 1
+            and isinstance(alerts[0], dict) and alerts[0].get("code") == "SIMULATION"
+            and alerts[0].get("severity") == "warn")
+
+    def require_safe_heartbeat(self) -> None:
+        self._business_hold = self._stop_unconfirmed = True
+
+    def business_ready(self, task_id: str | None = None) -> bool:
+        state = self.state
+        if (not self.is_online or self._business_hold or self._estop_active or self._startup_hold
+                or self.pending_reception_stop or self.mutex_lock.low_battery_blocked
+                or state.estop is not False or state.charging is not False or not state.localization_ok
+                or not self._clear_alerts(state.alerts) or state.battery_pct is None
+                or not self.mutex_lock.low_battery_threshold_pct <= state.battery_pct <= 100
+                or self._last_heartbeat_mono is None
+                or time.monotonic() - self._last_heartbeat_mono >= self.config.robot_heartbeat_timeout_sec):
+            return False
+        if state.active_mode == "IDLE":
+            return state.current_task_id is None
+        # The A adapter reports action mode without a navigation task ID.
+        if task_id and state.active_mode in ("PROGRAM_PERFORMING", "CHECKIN_GUIDE"):
+            return state.current_task_id in (None, task_id, task_id.removeprefix("task_"))
+        return bool(task_id and task_id.startswith("pms_") and state.active_mode == "NAVIGATING"
+                    and state.current_task_id == task_id)
+
+    def abandon_checkin(self, sid: str) -> None:
+        """Resolve only this guidance's waiters. No network or database access on the stop path."""
+        cid = self._checkin_waiters.pop(sid, None)
+        if not cid:
+            return
+        rec = self._cmd_records.get(cid)
+        for future in (rec.future if rec else None, self._action_futures.get(cid)):
+            if future and not future.done():
+                future.set_exception(RobotOfflineError("checkin_interrupted"))
+                future.exception()
+
+    def _invalidate_checkin(self, lease: LockLease | None) -> None:
+        if (lease is None or lease.priority != TaskPriority.CHECKIN_OR_ELEVATOR
+                or lease.metadata.get("invalidated") or not lease.metadata.get("session_id")):
+            return
+        lease.metadata["invalidated"] = True
+        self.abandon_checkin(lease.metadata["session_id"])
+        if self.on_checkin_interrupt:
+            worker = asyncio.create_task(self.on_checkin_interrupt(lease), name="hub-checkin-interrupt")
+            self._interrupts.add(worker)
+            worker.add_done_callback(self._interrupt_finished)
+
+    def _interrupt_finished(self, worker: asyncio.Task) -> None:
+        self._interrupts.discard(worker)
+        if not worker.cancelled() and worker.exception():
+            logger.error("Check-in interruption requires reconciliation")
+
+    async def hold_until_safe_heartbeat(self) -> None:
+        """Preserve the shared site's read-only state before any workers start."""
+        self.mutex_lock.set_battery_state(None, None)
+        result = await self.mutex_lock.acquire(
+            f"estop_{self.state.device_id}", TaskPriority.ESTOP_FAULT, "module_a", "observe_only",
+            atomic=True, metadata={"observe_only": True, "awaiting_safe_heartbeat": True},
+        )
+        if not result.acquired:
+            raise RuntimeError("Startup safety hold unavailable")
+        self._startup_hold = True
+
+    def _safe_after_startup(self, payload: dict[str, Any]) -> bool:
+        battery = payload.get("battery_pct")
+        return (
+            payload.get("active_mode") == "IDLE" and payload.get("estop") is False
+            and payload.get("charging") is False and payload.get("localization_ok") is True
+            and "current_task_id" in payload and payload["current_task_id"] is None
+            and self._clear_alerts(payload.get("alerts")) and type(battery) in (int, float)
+            and self.mutex_lock.low_battery_threshold_pct <= battery <= 100
+        )
 
     async def start(self) -> None:
         """Start the 5-second heartbeat timeout watchdog loop."""
@@ -155,6 +238,8 @@ class RobotWSGateway:
             with suppress(Exception):
                 await ws.close(code=1001, reason="server_shutdown")
         self._mark_disconnected("server_shutdown")
+        if self._interrupts:
+            await asyncio.gather(*self._interrupts, return_exceptions=True)
 
     def _extract_token(self, websocket: WebSocket) -> str | None:
         auth_header = websocket.headers.get("authorization")
@@ -195,6 +280,7 @@ class RobotWSGateway:
 
         previous_ws = self._websocket
         conn_id = uuid4().hex
+        self._business_hold = True
         self._websocket = websocket
         self._conn_id = conn_id
         self._last_heartbeat_mono = time.monotonic()
@@ -266,6 +352,8 @@ class RobotWSGateway:
         self._cancel_pending_futures(RobotOfflineError(f"Robot disconnected: {reason}"))
 
     def _cancel_pending_futures(self, exc: RobotOfflineError) -> None:
+        self._business_hold = True
+        self._invalidate_checkin(self.mutex_lock.current_lease())
         # A disconnect also invalidates a show between commands or during mute.
         if self.on_program_interrupt is not None:
             self.on_program_interrupt(exc)
@@ -365,7 +453,7 @@ class RobotWSGateway:
 
         device_id = str(frame.get("device_id") or self.state.device_id)
         raw_battery = payload.get("battery_pct")
-        battery_pct = float(raw_battery) if raw_battery is not None else None
+        battery_pct = float(raw_battery) if type(raw_battery) in (int, float) and 0 <= raw_battery <= 100 else None
         raw_charging = payload.get("charging")
         charging = None if raw_charging is None else bool(raw_charging)
         raw_estop = payload.get("estop")
@@ -393,6 +481,20 @@ class RobotWSGateway:
         self.state.last_heartbeat_at = now_iso()
 
         self.mutex_lock.set_battery_state(battery_pct, charging)
+
+        lease = self.mutex_lock.current_lease()
+        if self._safe_after_startup(payload):
+            self._business_hold = self._stop_unconfirmed = False
+        elif (estop is not False or raw_charging is not False or battery_pct is None
+              or self.mutex_lock.low_battery_blocked or payload.get("localization_ok") is not True
+              or "current_task_id" not in payload or not payload.get("active_mode")
+              or not self._clear_alerts(payload.get("alerts")) or active_mode in {"ESTOP", "FAULT", "RECHARGING"}):
+            self._business_hold = True
+        if lease and not self.business_ready(lease.task_id):
+            self._invalidate_checkin(lease)
+            if (lease.priority == TaskPriority.PMS_RECEPTION and self.on_reception_interrupt
+                    and (self._business_hold or not self.pending_reception_stop)):
+                self.on_reception_interrupt("protected")
 
         # Reply hub.pong within < 0.5s with strictly increasing timestamp
         await self._send_frame(
@@ -439,7 +541,10 @@ class RobotWSGateway:
                         }
                     )
             await self._publish_health_event(online=True, alerts=alerts)
-        elif estop is False and not in_estop and self._estop_active:
+        elif (estop is False and not in_estop and not observe_only
+              and (self._estop_active or self._startup_hold)
+              and self._safe_after_startup(payload)):
+            self._startup_hold = False
             self._estop_active = False
             await self.mutex_lock.release(estop_task_id, reason="estop_cleared")
             await self._publish_health_event(online=True, alerts=alerts)
@@ -471,6 +576,12 @@ class RobotWSGateway:
         poi_id = str(payload.get("poi_id") or "")
         nav_status = str(payload.get("status") or "STARTED")
         task_id = payload.get("task_id")
+        if self.db and isinstance(task_id, str) and task_id.startswith("pms_"):
+            run = self.db.get_reception_run(task_id[4:])
+            if run and (run["phase"] not in ("running", "cancel_requested") or run["nav_status"] != "sent"
+                        or (run["phase"] == "cancel_requested" or self.pending_reception_stop == task_id)
+                        and nav_status not in ("FAILED", "CANCELLED")):
+                return
         elapsed_ms = payload.get("elapsed_ms")
         poi_meta = get_poi_map().get(poi_id, {})
         lease = self.mutex_lock.current_lease()
@@ -543,6 +654,15 @@ class RobotWSGateway:
         cmd_id = str(payload.get("cmd_id") or "")
         if not cmd_id or raw_status not in {"STARTED", "COMPLETED", "FAILED", "ABORTED"}:
             return
+        ref = str(payload.get("program_id") or "")
+        if ref.startswith(("chk_", "pms_")):
+            if ref.startswith("chk_") and self._checkin_waiters.get(ref) != cmd_id:
+                return
+            tid = f"task_{ref}" if ref.startswith("chk_") else ref
+            lease = self.mutex_lock.current_lease()
+            if (cmd_id not in self._action_futures or not lease or lease.task_id != tid
+                    or lease.metadata.get("invalidated") or not self.business_ready(tid)):
+                return
         if raw_status != "STARTED":
             fut = self._action_futures.get(cmd_id)
             if fut is not None and not fut.done():
@@ -639,16 +759,20 @@ class RobotWSGateway:
         await self.event_bus.publish(event)
 
     async def _on_mutex_preempt(self, preempted: LockLease, new_lease: LockLease) -> None:
+        self._invalidate_checkin(preempted)
         if preempted.priority == TaskPriority.PROGRAM_PERFORMING and self.on_program_interrupt:
             self.on_program_interrupt("preempted")
         if preempted.priority == TaskPriority.PMS_RECEPTION and self.on_reception_interrupt:
-            self.on_reception_interrupt("preempted")
+            self.on_reception_interrupt("protected" if new_lease.priority == TaskPriority.ESTOP_FAULT
+                                         or new_lease.metadata.get("explicit_estop") else "preempted")
         if not self.is_online or new_lease.metadata.get("explicit_estop"):
             return
         if new_lease.priority == TaskPriority.ESTOP_FAULT and new_lease.owner_module != "module_a":
             await self.send_estop(reason=f"preempted_by_{new_lease.task_id}", wait_ack=False)
+        elif preempted.priority == TaskPriority.PMS_RECEPTION and self.on_reception_interrupt:
+            return  # Dispatcher owns the one cancel and waits for the matching terminal.
         elif new_lease.priority == TaskPriority.MANUAL_OVERRIDE:
-            if preempted.priority == TaskPriority.PROGRAM_PERFORMING:
+            if preempted.priority in (TaskPriority.PROGRAM_PERFORMING, TaskPriority.CHECKIN_OR_ELEVATOR):
                 # A's cancel_task only addresses navigation and escort task IDs.
                 await self.send_estop(reason="manual_override", wait_ack=False)
             else:
@@ -675,9 +799,34 @@ class RobotWSGateway:
             "payload": payload,
         }
         encoded = json.dumps(frame, ensure_ascii=False)
+        lease = self.mutex_lock.current_lease()
         async with self._send_lock:
             if self._websocket is not ws or not self.state.online:
                 raise RobotOfflineError("Robot WebSocket closed or replaced during send")
+            # The send lock may have queued this behind another frame. Revalidate here.
+            if msg_type in {"cmd.goto_poi", "cmd.play_tts", "cmd.checkin_gesture", "cmd.play_action", "cmd.play_dance"}:
+                current = self.mutex_lock.current_lease()
+                if (self.pending_reception_stop or self._stop_unconfirmed or self._startup_hold or self._estop_active
+                        or self.state.estop is True or self.mutex_lock.low_battery_blocked
+                        or current and current.priority in (TaskPriority.ESTOP_FAULT, TaskPriority.MANUAL_OVERRIDE)):
+                    raise RobotOfflineError("robot_protected")
+                ref = str(payload.get("session_id") or payload.get("program_id") or payload.get("task_id") or "")
+                if ref.startswith(("chk_", "pms_")):
+                    tid = f"task_{ref}" if ref.startswith("chk_") else ref
+                    if (not lease or not self.mutex_lock.owns_lease(tid, lease.generation)
+                            or not self.business_ready(tid)):
+                        raise RobotOfflineError("business_lease_invalid")
+                    if self.db and ref.startswith("pms_"):
+                        run = self.db.get_reception_run(ref[4:])
+                        if not run or run["phase"] != "running":
+                            raise RobotOfflineError("reception_inactive")
+                    elif self.db:
+                        session = self.db.get_checkin_session(ref)
+                        if (not session or session["lifecycle"] != "active"
+                                or self._checkin_waiters.get(ref) != payload.get("cmd_id")
+                                or session["lease_generation"] != lease.generation
+                                or not session["deadline_at"] or now_shanghai() >= datetime.fromisoformat(session["deadline_at"])):
+                            raise RobotOfflineError("checkin_inactive")
             await ws.send_text(encoded)
 
     async def send_command(
@@ -986,17 +1135,19 @@ class RobotWSGateway:
         wait_ack: bool = True,
         result_timeout_sec: float | None = None,
     ) -> dict[str, Any]:
-        return await self._send_with_result(
-            "cmd.checkin_gesture",
-            {
-                "session_id": session_id,
-                "state": state,
-                "gesture_target": gesture_target,
-            },
-            cmd_id=cmd_id,
-            wait_ack=wait_ack,
-            result_timeout_sec=result_timeout_sec,
-        )
+        cid = cmd_id or f"cmd_{uuid4().hex[:12]}"
+        if session_id in self._checkin_waiters:
+            raise ValueError("gesture_pending")
+        self._checkin_waiters[session_id] = cid
+        try:
+            return await self._send_with_result(
+                "cmd.checkin_gesture",
+                {"session_id": session_id, "state": state, "gesture_target": gesture_target},
+                cmd_id=cid, wait_ack=wait_ack, result_timeout_sec=result_timeout_sec,
+            )
+        finally:
+            if self._checkin_waiters.get(session_id) == cid:
+                self._checkin_waiters.pop(session_id, None)
 
     async def sync_floor_whitelist(
         self,

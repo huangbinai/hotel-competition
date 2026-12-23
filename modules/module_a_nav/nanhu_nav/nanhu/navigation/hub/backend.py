@@ -142,7 +142,8 @@ class Simulation:
         elif kind == "set_expression":
             seconds = data["duration_sec"]
         self.ends_at = self.clock() + seconds
-        self.safe_pose = False
+        # Payment privacy is a stationary hold. Never translate it into a navigation step.
+        self.safe_pose = kind == "checkin_gesture" and data["gesture_target"] == "step_back_privacy"
 
     def stop_performance(self):
         self.safe_pose = True

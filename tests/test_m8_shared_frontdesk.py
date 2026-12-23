@@ -102,6 +102,8 @@ async def test_only_frontdesk_session_and_upstream_origin_reach_b(tmp_path):
         return httpx.Response(200, json={}, headers={"Set-Cookie": "unrelated=x; Path=/api"})
 
     async with hosted(tmp_path, httpx.MockTransport(record)) as (_, client, _, _):
+        assert [r.url.path for r in requests] == ["/api/tasks"]
+        requests.clear()
         path = "/hotel/pms/api/staff/session"
         for headers in ({"Origin": "https://another.example.test"}, {"Origin": "null"},
                         {"Sec-Fetch-Site": "cross-site"}):
@@ -124,7 +126,7 @@ async def test_only_frontdesk_session_and_upstream_origin_reach_b(tmp_path):
 
 @pytest.mark.asyncio
 async def test_unknown_public_prefix_stops_before_contacting_b(tmp_path):
-    async with hosted(tmp_path, httpx.MockTransport(lambda _: pytest.fail("unexpected request")),
+    async with hosted(tmp_path, httpx.MockTransport(lambda r: httpx.Response(200, json=[]) if r.url.path == "/api/tasks" else pytest.fail("unexpected request")),
                       public_path="/wrong/pms/") as (_, client, _, _):
         for path in ("/hotel/pms", "/hotel/pms/", "/hotel/pms/api/staff/session"):
             assert (await client.get(path)).status_code == 503

@@ -49,9 +49,9 @@
 
 ### 3.1 基础 1 + 加分 P3：四语迎宾、周边问答 `<= 2s` 与 OTA 评价亮码
 - [x] `metrics_logger` 与 `hub_bridge` 支持中英日韩四语异步上报至 `/api/hub/events/dialogue`，本地记录脱敏指标。彩排的 4 个时延由脚本预置，仅验证统计和上报，不计为现场首音成绩。
-- [x] [本机四语问答演练](15-DIALOGUE-REHEARSAL.md)通过 32 项合成场景。受控肯定回复须匹配语种、地点和当前轮次。空回复、拒绝、附带条件和重复事件不产生新的带路申请。
+- [x] [本机四语问答演练](archive/15-DIALOGUE-REHEARSAL.md)通过 32 项合成场景。受控肯定回复须匹配语种、地点和当前轮次。空回复、拒绝、附带条件和重复事件不产生新的带路申请。
 - [x] D 端 `POST /api/event/service_completed`（`nav_arrived` / `checkin_done`）驱动 Hub `/api/screen/state` & `/api/screen/stream` 切换至 `SHOW_OTA_QR`（含 4 语切换与 30s 倒计时条）
-- [ ] 酒店大堂四语听测前确认唯一受管实例、设备绑定和语音状态。按[首音记录说明](16-AUDIO-EVIDENCE.md)预登记轮数，同一时钟测唤醒至声学首音 `<= 2000ms`。缺测也保留在分母内。另验实机口播与 `/screen` 四语二维码同步展示，留存脱敏证据。
+- [ ] 酒店大堂四语听测前确认唯一受管实例、设备绑定和语音状态。按[首音记录说明](archive/16-AUDIO-EVIDENCE.md)预登记轮数，同一时钟测唤醒至声学首音 `<= 2000ms`。缺测也保留在分母内。另验实机口播与 `/screen` 四语二维码同步展示，留存脱敏证据。
 - [ ] 单独核验四语一句话带路。先在无运动输出条件下验证同点位申请、明确拒绝和中断。只出现提示的轮次不能下发导航命令。实际 A 受理、到达和返航另行签收。
 
 ### 3.2 基础 2 + 稳态运维：11 点位 `goto(poi)`、避障、取消返航与 BMS 保护
@@ -92,7 +92,7 @@
      bash deploy/scripts/health_check.sh
      ```
    需要 D 时，先确认相同 `AGIBOT_APP_ID` 全网没有其他实例，再执行 `bash deploy/scripts/start_all.sh --with-d --confirm-d-unique` 和 `bash deploy/scripts/health_check.sh --require-d`。后者只查 HTTP 钩子。
-2. Windows 控制机按[本轮只读盘点](07-ROBOT-READINESS.md)确认整机版本、只读来源、遥测完整性、现场授权与安全监护。未经确认保持只读，不启动试行或运动。已授权的 A 客户端通过 WSS 出站，密钥留在授权端。
+2. Windows 控制机按[机器人只读记录](archive/07-ROBOT-READINESS.md)确认整机版本、遥测完整性与现场监护，运动动作时需有人看守并随时可硬件急停。已授权的 A 客户端通过 WSS 出站，密钥留在授权端。
 3. **打开演示终端界面**：
    - 大堂大屏浏览器全屏打开 `https://<PUBLIC_DOMAIN>/screen`（无须登录，SSE 自动重连）；
    - 店长手机/PC 打开 `https://<PUBLIC_DOMAIN>/` 登录看板与 `/programs` 节目编排页。

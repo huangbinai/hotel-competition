@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
-from .config import now_iso
+from .config import checkin_contract, now_iso
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS events (
@@ -121,6 +122,72 @@ CREATE TABLE IF NOT EXISTS checkin_sessions (
 );
 """
 
+# Keep the release probe's original schema literal stable. Apply extensions atomically.
+_P0_DDL = (
+    """CREATE TABLE IF NOT EXISTS checkin_operations (
+    session_id TEXT NOT NULL REFERENCES checkin_sessions(session_id),
+    request_id TEXT NOT NULL, op_kind TEXT NOT NULL, from_version INTEGER NOT NULL,
+    target_state TEXT NOT NULL, reason_code TEXT, proof_source TEXT, request_lang TEXT,
+    result_version INTEGER, outcome TEXT, gesture_status TEXT, prompt_status TEXT,
+    send_state TEXT NOT NULL DEFAULT 'pending', ota_status TEXT, result_json TEXT,
+    created_at TEXT NOT NULL, ota_ref TEXT, PRIMARY KEY(session_id, request_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS reception_runs (
+    pms_task_id TEXT PRIMARY KEY, kind TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('claimed','ack_pending','acknowledged','running',
+        'cancel_requested','completed','failed','cancelled','needs_review')),
+    ack_state TEXT NOT NULL CHECK(ack_state IN ('pending','confirmed','rejected','unknown')),
+    destination TEXT, action_ref TEXT, cancel_requested_at TEXT, terminal_at TEXT, reason_code TEXT,
+    claimed_at TEXT NOT NULL, updated_at TEXT NOT NULL, tts_status TEXT, nav_status TEXT, cancel_status TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_reception_phase ON reception_runs(phase,updated_at)",
+)
+
+_SESSION_COLUMNS = {
+    "lifecycle": "TEXT NOT NULL DEFAULT 'active'", "version": "INTEGER NOT NULL DEFAULT 1",
+    "step_retry_count": "INTEGER NOT NULL DEFAULT 0", "retry_from": "TEXT", "last_activity_at": "TEXT",
+    "deadline_at": "TEXT", "ended_at": "TEXT", "close_reason": "TEXT", "proof_source": "TEXT",
+    "lease_generation": "INTEGER NOT NULL DEFAULT 0", "gesture_status": "TEXT", "prompt_status": "TEXT",
+    "guidance_outcome": "TEXT", "start_request_id": "TEXT", "pms_task_id": "TEXT", "arrival_source": "TEXT",
+    "degraded": "INTEGER NOT NULL DEFAULT 0",
+}
+_ALERT_COLUMNS = ("task_id", "session_id", "dedupe_key", "resolved_at", "resolved_by", "resolution_code")
+RUN_TERMINALS = frozenset({"completed", "failed", "cancelled", "needs_review"})
+
+
+class StaleWrite(RuntimeError):
+    """A conditional state update did not own the expected version."""
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    for statement in _P0_DDL:
+        conn.execute(statement)
+    legacy = not any(r[1] == "lifecycle" for r in conn.execute("PRAGMA table_info(checkin_sessions)"))
+    for table, columns in (("alerts", dict.fromkeys(_ALERT_COLUMNS, "TEXT")),
+                           ("checkin_sessions", _SESSION_COLUMNS)):
+        existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, declaration in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ota_ref ON checkin_operations(ota_ref)")
+    # A legacy DONE remains historical evidence, not a verified device receipt.
+    if legacy:
+        conn.execute("""UPDATE checkin_sessions SET last_activity_at=updated_at,
+            lifecycle=CASE WHEN current_state='DONE' THEN 'completed'
+                WHEN escalated=1 OR current_state='ERR_ESCALATE_HUMAN' THEN 'handed_over' ELSE 'suspended' END,
+            ended_at=CASE WHEN current_state IN ('DONE','ERR_ESCALATE_HUMAN') OR escalated=1 THEN updated_at END,
+            close_reason=CASE WHEN current_state NOT IN ('DONE','ERR_ESCALATE_HUMAN') AND escalated=0
+                THEN 'restart_review' END""")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_checkin_active ON checkin_sessions(1) WHERE lifecycle='active'")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_checkin_start ON checkin_sessions(start_request_id)")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_checkin_arrival ON checkin_sessions(pms_task_id)")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_assist_once ON alerts(dedupe_key) WHERE dedupe_key IS NOT NULL")
+    conn.execute("DROP TRIGGER IF EXISTS checkin_immutable")
+    conn.execute("""CREATE TRIGGER checkin_immutable BEFORE UPDATE ON checkin_sessions
+        WHEN OLD.lifecycle IN ('suspended','completed','handed_over','cancelled','expired')
+        BEGIN SELECT RAISE(ABORT, 'terminal check-in'); END""")
+
+
 
 class HubDatabase:
     """Thread-safe SQLite database wrapper for Hub core tables."""
@@ -154,22 +221,22 @@ class HubDatabase:
         """Acquire connection lock and run an explicit SQLite transaction when writing."""
         with self._lock:
             conn = self._ensure_connection()
-            if write:
+            # Nested synchronous helpers join the outer short unit of work.
+            # No network, await or callback runs while the writer is open.
+            if write and not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     yield conn
-                except Exception:
+                    conn.execute("COMMIT")
+                except BaseException:
                     if conn.in_transaction:
                         conn.execute("ROLLBACK")
                     raise
-                else:
-                    if conn.in_transaction:
-                        conn.execute("COMMIT")
             else:
                 yield conn
 
     def initialize(self, default_guest_floors: list[int] | None = None) -> None:
-        """Create all 7 core tables and seed initial floor_whitelist if absent."""
+        """Create/migrate the core tables and seed initial floor_whitelist if absent."""
         guest_floors = sorted({int(f) for f in (default_guest_floors or [1, 2, 12, 13])})
         staff_floors = sorted(set(guest_floors) | {18})
         timestamp = now_iso()
@@ -179,6 +246,7 @@ class HubDatabase:
             conn.executescript(_SCHEMA_SQL)
 
         with self.transaction(write=True) as conn:
+            _migrate(conn)
             existing = conn.execute("SELECT id FROM floor_whitelist WHERE id=1").fetchone()
             if existing is None:
                 conn.execute(
@@ -264,10 +332,27 @@ class HubDatabase:
         params.append(max(1, int(limit)))
         with self.transaction(write=False) as conn:
             rows = conn.execute(sql, params).fetchall()
-            return [self._row_to_event(row) for row in rows]
+            result = []
+            for row in rows:
+                try:
+                    result.append(self._row_to_event(row))
+                except (ValueError, TypeError, RecursionError):
+                    continue
+            return result
 
     @staticmethod
     def _row_to_event(row: sqlite3.Row) -> dict[str, Any]:
+        payload = json.loads(row["payload_json"])
+        if not isinstance(payload, dict):
+            raise ValueError("invalid event payload")
+        if row["event_type"] in ("checkin_fsm_event", "front_desk_assist", "pms_task_event"):
+            # Do not surface legacy copies of unrestricted notes.
+            payload.pop("detail", None)
+            payload.pop("message", None)
+            salutation = payload.get("guest_salutation")
+            if salutation is not None and (not isinstance(salutation, str) or not re.fullmatch(
+                    r"贵宾|客人|[一-龥](?:先生|女士|贵宾|[*][*])", salutation)):
+                payload.pop("guest_salutation", None)
         return {
             "event_id": row["event_id"],
             "event_type": row["event_type"],
@@ -277,7 +362,7 @@ class HubDatabase:
             "task_id": row["task_id"],
             "status": row["status"],
             "elapsed_ms": row["elapsed_ms"],
-            "payload": json.loads(row["payload_json"]),
+            "payload": payload,
             "created_at": row["created_at"],
         }
 
@@ -288,11 +373,11 @@ class HubDatabase:
         with self.transaction(write=True) as conn:
             cursor = conn.execute(
                 """
-                INSERT OR IGNORE INTO alerts (
+                INSERT INTO alerts (
                     alert_id, source_module, category, code, severity,
                     location_poi, message, acknowledged, acknowledged_by,
-                    acknowledged_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    acknowledged_at, created_at, task_id, session_id, dedupe_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
                 """,
                 (
                     alert_id,
@@ -305,7 +390,7 @@ class HubDatabase:
                     1 if alert.get("acknowledged") else 0,
                     alert.get("acknowledged_by"),
                     alert.get("acknowledged_at"),
-                    created_at,
+                    created_at, alert.get("task_id"), alert.get("session_id"), alert.get("dedupe_key"),
                 ),
             )
             return cursor.rowcount > 0
@@ -321,22 +406,15 @@ class HubDatabase:
         sql = f"SELECT * FROM alerts {where} ORDER BY created_at DESC, rowid DESC LIMIT ?"
         with self.transaction(write=False) as conn:
             rows = conn.execute(sql, (max(1, int(limit)),)).fetchall()
-            return [
-                {
-                    "alert_id": row["alert_id"],
-                    "source_module": row["source_module"],
-                    "category": row["category"],
-                    "code": row["code"],
-                    "severity": row["severity"],
-                    "location_poi": row["location_poi"],
-                    "message": row["message"],
-                    "acknowledged": bool(row["acknowledged"]),
-                    "acknowledged_by": row["acknowledged_by"],
-                    "acknowledged_at": row["acknowledged_at"],
-                    "created_at": row["created_at"],
-                }
-                for row in rows
-            ]
+            return [self._alert(row) for row in rows]
+
+    @staticmethod
+    def _alert(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        if result["category"] == "front_desk_assist" and not result["dedupe_key"]:
+            result["message"] = "历史人工协助记录，请前台核对。"
+        result["acknowledged"] = bool(row["acknowledged"])
+        return result
 
     def get_floor_whitelist(self) -> dict[str, Any]:
         """Return the singleton floor whitelist configuration."""
@@ -433,35 +511,45 @@ class HubDatabase:
             return self.get_floor_whitelist()
 
     def acknowledge_alert(self, alert_id: str, acknowledged_by: str) -> dict[str, Any] | None:
-        """Mark an alert as acknowledged and return the updated row."""
-        acked_at = now_iso()
+        return self._record_disposition(alert_id, acknowledged_by, None)
+
+    def resolve_alert(self, alert_id: str, resolved_by: str, resolution_code: str) -> dict[str, Any] | None:
+        if resolution_code not in checkin_contract()["resolution_codes"]:
+            raise ValueError("invalid_resolution_code")
+        return self._record_disposition(alert_id, resolved_by, resolution_code)
+
+    def _record_disposition(self, alert_id: str, actor: str, resolution: str | None) -> dict[str, Any] | None:
+        from .event_bus import make_event
+
         with self.transaction(write=True) as conn:
-            cursor = conn.execute(
-                """
-                UPDATE alerts
-                SET acknowledged=1, acknowledged_by=?, acknowledged_at=?
-                WHERE alert_id=?
-                """,
-                (acknowledged_by, acked_at, alert_id),
-            )
-            if cursor.rowcount == 0:
-                return None
+            if resolution:
+                cursor = conn.execute("""UPDATE alerts SET resolved_at=?, resolved_by=?, resolution_code=?
+                    WHERE alert_id=? AND acknowledged=1 AND resolved_at IS NULL""", (now_iso(), actor, resolution, alert_id))
+            else:
+                cursor = conn.execute("""UPDATE alerts SET acknowledged=1, acknowledged_by=?, acknowledged_at=?
+                    WHERE alert_id=? AND acknowledged=0""", (actor, now_iso(), alert_id))
             row = conn.execute("SELECT * FROM alerts WHERE alert_id=?", (alert_id,)).fetchone()
-            if row is None:
+            if not row:
                 return None
-            return {
-                "alert_id": row["alert_id"],
-                "source_module": row["source_module"],
-                "category": row["category"],
-                "code": row["code"],
-                "severity": row["severity"],
-                "location_poi": row["location_poi"],
-                "message": row["message"],
-                "acknowledged": bool(row["acknowledged"]),
-                "acknowledged_by": row["acknowledged_by"],
-                "acknowledged_at": row["acknowledged_at"],
-                "created_at": row["created_at"],
-            }
+            if resolution and not row["acknowledged"]:
+                raise StaleWrite("acknowledge_first")
+            if resolution and row["resolution_code"] != resolution:
+                raise StaleWrite("already_resolved")
+            result = self._alert(row)
+            operation = "resolve" if resolution else "ack"
+            result["already_resolved" if resolution else "already_acknowledged"] = not cursor.rowcount
+            if cursor.rowcount:
+                reason = row["code"] if row["code"] in checkin_contract()["reason_codes"] else "robot_fault"
+                payload = {"alert_id": alert_id, "reason": reason, "acknowledged": True,
+                           "severity": "urgent" if row["severity"] in ("urgent", "critical") else "warn"}
+                if resolution:
+                    payload["resolution_code"] = resolution
+                event = make_event("front_desk_assist", "module_c", payload, status="succeeded",
+                                   task_id=row["task_id"], session_id=row["session_id"],
+                                   event_id=f"alert:{alert_id}:{operation}")
+                if not self.insert_event(event):
+                    raise StaleWrite("disposition_event_conflict")
+            return result
 
     def insert_dialogue_metric(self, event: dict[str, Any]) -> bool:
         """Idempotently store a dialogue_turn_metrics event into dialogue_metrics."""
@@ -498,80 +586,104 @@ class HubDatabase:
             )
             return cursor.rowcount > 0
 
-    def upsert_checkin_session(self, session: dict[str, Any]) -> dict[str, Any]:
-        """Insert or update a Challenge 2 self-check-in FSM session."""
-        ts = now_iso()
-        session_id = str(session["session_id"])
-        created_at = str(session.get("created_at") or ts)
-        updated_at = str(session.get("updated_at") or ts)
+    def upsert_checkin_session(self, session: dict[str, Any], *, expected_version: int | None = None) -> dict[str, Any]:
+        """Insert once or perform a versioned active-only update. No replace on collision."""
+        sid, ts = session["session_id"], now_iso()
+        values = {k: session[k] for k in (*_SESSION_COLUMNS, "task_id", "lang", "current_state", "retry_count",
+                  "escalated", "ota_triggered", "guest_salutation") if k in session}
+        if values.get("guest_salutation") not in ("贵宾", "客人"):
+            values["guest_salutation"] = None
+        contract = checkin_contract()
+        for col, group in (("current_state", "states"), ("lifecycle", "lifecycle"), ("arrival_source", "arrival_sources"),
+                           ("proof_source", "proof_sources"), ("gesture_status", "gesture_statuses"),
+                           ("prompt_status", "send_states"), ("guidance_outcome", "guidance_outcomes"),
+                           ("close_reason", "reason_codes")):
+            if values.get(col) is not None and values[col] not in contract[group]:
+                raise ValueError("invalid_checkin_field")
+        if (values.get("lang", "zh") not in ("zh", "en", "ja", "ko") or
+                values.get("retry_from") not in (None, "WAIT_ID", "WAIT_FACE")):
+            raise ValueError("invalid_checkin_field")
+        values.update(updated_at=ts, last_activity_at=ts, detail=None)
         with self.transaction(write=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO checkin_sessions (
-                    session_id, task_id, lang, current_state, retry_count,
-                    guest_salutation, escalated, ota_triggered, detail,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET
-                    task_id=excluded.task_id,
-                    lang=excluded.lang,
-                    current_state=excluded.current_state,
-                    retry_count=excluded.retry_count,
-                    guest_salutation=excluded.guest_salutation,
-                    escalated=excluded.escalated,
-                    ota_triggered=excluded.ota_triggered,
-                    detail=excluded.detail,
-                    updated_at=excluded.updated_at
-                """,
-                (
-                    session_id,
-                    session.get("task_id"),
-                    str(session.get("lang") or "zh"),
-                    str(session["current_state"]),
-                    int(session.get("retry_count") or 0),
-                    session.get("guest_salutation"),
-                    1 if session.get("escalated") else 0,
-                    1 if session.get("ota_triggered") else 0,
-                    session.get("detail"),
-                    created_at,
-                    updated_at,
-                ),
-            )
-        result = self.get_checkin_session(session_id)
-        assert result is not None
-        return result
+            if expected_version is None:
+                values.update(session_id=sid, created_at=ts, version=1)
+                conn.execute(f"INSERT INTO checkin_sessions ({','.join(values)}) VALUES ({','.join('?' for _ in values)})",
+                             tuple(values.values()))
+            else:
+                for key in ("start_request_id", "task_id", "lease_generation", "arrival_source", "pms_task_id"):
+                    values.pop(key, None)
+                values["version"] = expected_version + 1
+                assignments = ','.join(f"{k}=?" for k in values)
+                changed = conn.execute(f"UPDATE checkin_sessions SET {assignments} "
+                    "WHERE session_id=? AND version=? AND lifecycle='active'",
+                    (*values.values(), sid, expected_version))
+                if not changed.rowcount:
+                    raise StaleWrite("stale_session")
+            return self.get_checkin_session(sid)
 
     def get_checkin_session(self, session_id: str) -> dict[str, Any] | None:
-        with self.transaction(write=False) as conn:
-            row = conn.execute(
-                "SELECT * FROM checkin_sessions WHERE session_id=?",
-                (session_id,),
-            ).fetchone()
-            return self._row_to_checkin(row) if row is not None else None
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM checkin_sessions WHERE session_id=?", (session_id,)).fetchone()
+            return self._row_to_checkin(row) if row else None
 
     def list_checkin_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
-        with self.transaction(write=False) as conn:
-            rows = conn.execute(
-                "SELECT * FROM checkin_sessions ORDER BY updated_at DESC, rowid DESC LIMIT ?",
-                (max(1, int(limit)),),
-            ).fetchall()
+        with self.transaction() as conn:
+            rows = conn.execute("SELECT * FROM checkin_sessions ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                                (max(1, int(limit)),)).fetchall()
             return [self._row_to_checkin(row) for row in rows]
 
     @staticmethod
     def _row_to_checkin(row: sqlite3.Row) -> dict[str, Any]:
-        return {
-            "session_id": row["session_id"],
-            "task_id": row["task_id"],
-            "lang": row["lang"],
-            "current_state": row["current_state"],
-            "retry_count": int(row["retry_count"]),
-            "guest_salutation": row["guest_salutation"],
-            "escalated": bool(row["escalated"]),
-            "ota_triggered": bool(row["ota_triggered"]),
-            "detail": row["detail"],
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
+        result = dict(row)
+        result.pop("detail", None)
+        result.pop("start_request_id", None)
+        if result["guest_salutation"] not in ("贵宾", "客人"):
+            result["guest_salutation"] = None
+        for key in ("escalated", "ota_triggered", "degraded"):
+            result[key] = bool(row[key])
+        return result
+
+    def get_reception_run(self, task_id: str) -> dict[str, Any] | None:
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM reception_runs WHERE pms_task_id=?", (task_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_reception_runs(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self.transaction() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM reception_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?", (limit,))]
+
+    def write_reception_run(self, task_id: str, kind: str, phase: str, **fields: Any) -> bool:
+        allowed = {"ack_state", "destination", "action_ref", "cancel_requested_at", "reason_code",
+                   "tts_status", "nav_status", "cancel_status"}
+        spec = checkin_contract()
+        if (fields.keys() - allowed or kind not in ("guide_check_in", "vip_welcome")
+                or fields.get("destination") not in (None, "front_desk", "self_checkin")
+                or fields.get("action_ref") not in (None, f"pms_{task_id}")
+                or fields.get("reason_code") is not None and fields["reason_code"] not in spec["reason_codes"]
+                or any(k in fields and fields[k] not in spec["send_states"] for k in
+                       ("tts_status", "nav_status", "cancel_status"))):
+            raise ValueError("unsupported reception field")
+        with self.transaction(write=True) as conn:
+            old = self.get_reception_run(task_id)
+            if old and (old["phase"] in RUN_TERMINALS or old["kind"] != kind):
+                return False
+            if old and old["phase"] == "cancel_requested" and phase not in (
+                    "cancel_requested", "cancelled", "failed", "needs_review"):
+                return False
+            ts = now_iso()
+            fields.update(phase=phase, updated_at=ts)
+            if phase in RUN_TERMINALS:
+                fields["terminal_at"] = ts
+            if old:
+                assignments = ','.join(f"{k}=?" for k in fields)
+                conn.execute(f"UPDATE reception_runs SET {assignments} WHERE pms_task_id=?", (*fields.values(), task_id))
+            else:
+                fields.update(pms_task_id=task_id, kind=kind, claimed_at=ts)
+                fields.setdefault("ack_state", "pending")
+                conn.execute(f"INSERT INTO reception_runs ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)})",
+                             tuple(fields.values()))
+            return True
 
     def upsert_program(self, program: dict[str, Any]) -> dict[str, Any]:
         """Insert or update a P2 program timeline definition."""

@@ -176,6 +176,7 @@ async def run_rehearsal() -> list[dict]:
                 "JWT_SECRET": "rehearsal-smoke-jwt-secret-0123456789abcdef",
                 "ROBOT_DEVICE_ID": "a3u-nanhu-01",
                 "ROBOT_DEVICE_TOKEN": "rehearsal-robot-token",
+                "PMS_INVENTORY_SOURCE": "sandbox",
                 "PMS_BASE_URL": f"http://127.0.0.1:{b_port}",
                 "PMS_POLL_INTERVAL_SEC": "0.25",
                 "PMS_SUMMARY_SYNC_SEC": "0.25",
@@ -320,7 +321,7 @@ async def run_rehearsal() -> list[dict]:
 
                 await _wait_until(
                     lambda: any(
-                        e["payload"].get("pms_status") in {"completed", "failed", "cancelled"}
+                        e["payload"].get("pms_status") in {"completed", "failed", "cancelled", "needs_review"}
                         for e in hub_app.state.db.list_events(event_type="pms_task_event")
                     ),
                     timeout=25.0,
@@ -474,21 +475,24 @@ async def run_rehearsal() -> list[dict]:
                 # ── TRACK 4: Challenge 2 (Checkin FSM retry escalation + DONE OTA) ─
                 t0 = time.monotonic()
                 mark = len(ctrl.commands)
+                await _wait_until(state.robot_gateway.business_ready)
                 s_fail_r = await hub_client.post(
                     "/api/checkin/sessions",
                     headers=mgr_headers,
-                    json={"session_id": "reh_chk_fail", "lang": "zh"},
+                    json={"start_request_id": "reh_chk_fail", "arrival_source": "simulated_arrival", "lang": "zh"},
                 )
                 assert s_fail_r.status_code == 200
                 s_fail = s_fail_r.json()["session"]
                 assert s_fail["current_state"] == "ARRIVED"
                 for nxt in ("WAIT_ID", "ERR_RETRY", "WAIT_ID", "ERR_RETRY"):
                     res = await hub_client.post(
-                        "/api/checkin/sessions/reh_chk_fail/transition",
+                        f"/api/checkin/sessions/{s_fail['session_id']}/transition",
                         headers=mgr_headers,
-                        json={"target_state": nxt},
+                        json={"target_state": nxt, "request_id": f"step-{s_fail['version']}",
+                              "expected_version": s_fail["version"], "proof_source": "simulated_kiosk"},
                     )
                     assert res.status_code == 200
+                    s_fail = res.json()["session"]
                 final_fail = res.json()["session"]
                 assert final_fail["current_state"] == "ERR_ESCALATE_HUMAN"
                 assert final_fail["escalated"] is True
@@ -501,38 +505,41 @@ async def run_rehearsal() -> list[dict]:
                     await hub_client.post(
                         f"/api/alerts/{chk_alerts[0]['alert_id']}/ack",
                         headers=mgr_headers,
-                        json={"note": "前台已接手"},
+                        json={},
                     )
                 ).status_code == 200
                 _assert_receipts(ctrl.commands[mark:], receipts(), [
                     ("cmd.checkin_gesture", step) for step in
-                    ("ARRIVED", "WAIT_ID", "ERR_RETRY", "WAIT_ID", "ERR_RETRY", "ERR_ESCALATE_HUMAN")
+                    ("ARRIVED", "WAIT_ID", "ERR_RETRY", "WAIT_ID", "ERR_ESCALATE_HUMAN")
                 ])
 
                 mark = len(ctrl.commands)
+                await _wait_until(state.robot_gateway.business_ready)
                 s_ok_r = await hub_client.post(
                     "/api/checkin/sessions",
                     headers=mgr_headers,
-                    json={"session_id": "reh_chk_ok", "lang": "ko"},
+                    json={"start_request_id": "reh_chk_ok", "arrival_source": "simulated_arrival", "lang": "ko"},
                 )
                 assert s_ok_r.status_code == 200
                 s_ok = s_ok_r.json()["session"]
                 assert s_ok["current_state"] == "ARRIVED"
                 for nxt in ("WAIT_ID", "WAIT_FACE", "ISSUE_CARD", "DONE"):
                     tr = await hub_client.post(
-                        "/api/checkin/sessions/reh_chk_ok/transition",
+                        f"/api/checkin/sessions/{s_ok['session_id']}/transition",
                         headers=mgr_headers,
-                        json={"target_state": nxt},
+                        json={"target_state": nxt, "request_id": f"step-{s_ok['version']}",
+                              "expected_version": s_ok["version"], "proof_source": "simulated_kiosk"},
                     )
                     assert tr.status_code == 200
-                assert tr.json()["session"]["ota_triggered"] is True
+                    s_ok = tr.json()["session"]
+                assert s_ok["ota_triggered"] is True and s_ok["guidance_outcome"] == "completed_verified"
                 scr_ko = (await hub_client.get("/api/screen/state")).json()
                 assert scr_ko["action"] == "SHOW_OTA_QR" and scr_ko["lang"] == "ko"
                 _assert_receipts(ctrl.commands[mark:], receipts(), [
                     ("cmd.checkin_gesture", step) for step in ("ARRIVED", "WAIT_ID", "WAIT_FACE", "ISSUE_CARD", "DONE")
                 ])
                 assert state.mutex_lock.is_idle and backend.ready() is None
-                print("Check-in: 11/11 gestures accepted and completed, escalation and OTA confirmed")
+                print("Check-in: 10/10 gestures accepted and completed, escalation and OTA confirmed")
                 results.append(
                     {"track": "Track 4 (Challenge 2)", "status": "PASS", "ms": round((time.monotonic() - t0) * 1000)}
                 )

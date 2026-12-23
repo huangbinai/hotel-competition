@@ -60,7 +60,7 @@ async def serve(home, run, sock, temp, ui):
         httpx.AsyncClient(transport=httpx.MockTransport(fake_dialogue), base_url="http://127.0.0.1:8765")
     ) as d_client:
         cfg = HubConfig(
-            deploy_mode="lan_fallback", app_env="simulation", hub_host=LOOPBACK, hub_port=port,
+            deploy_mode="lan_fallback", app_env="simulation", pms_inventory_source="sandbox", hub_host=LOOPBACK, hub_port=port,
             public_base_url=local, public_ws_url=f"ws://{LOOPBACK}:{port}", hub_cors_origins=[local],
             pms_public_view_url=local + "/pms/", hub_db_path=temp / "hub.sqlite3",
             admin_password=login_file.read_text(encoding="utf-8").strip(),

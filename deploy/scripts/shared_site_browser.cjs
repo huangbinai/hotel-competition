@@ -51,6 +51,24 @@ async function exercise(browser) {
   assert.equal((await context.cookies(base + '/api/health')).length, 0)
   console.log('[PASS] Dashboard deep link, PMS login, scoped Secure / HttpOnly / SameSite cookie')
 
+  const pmsDocument = await frame.locator('html').elementHandle()
+  const desktop = page.viewportSize()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await button('酒店速查').click()
+  const lookup = page.getByRole('dialog', { name: '酒店速查' })
+  const search = lookup.getByRole('searchbox')
+  for (const [word, answer] of [['2号包厢', '测试位置甲'], ['VIP12', '测试位置乙'], ['13F', '测试位置乙']]) {
+    await search.fill(word)
+    await visible(lookup.getByText(answer, { exact: true }))
+    assert.equal(await lookup.locator('article').count(), 1)
+  }
+  assert.ok(await lookup.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= window.innerWidth))
+  await button('关闭酒店速查').click()
+  await page.setViewportSize(desktop)
+  assert.ok(await pmsDocument.evaluate(el => el.isConnected))
+  await visible(button('前台已登录'))
+  console.log('[PASS] Authenticated hotel lookup, exact room and floor search, mobile width, preserved PMS session')
+
   for (const [name, tab, section] of [
     ['前台与订单', 'lobby', '#orders'], ['房态管理', 'rooms', '#rooms'],
     ['派单记录', 'tasks', '#tasks'], ['耗材补货', 'supplies', '#supplies']
@@ -85,6 +103,26 @@ async function exercise(browser) {
   assert.ok(resources.has('/hotel/pms/api/staff/activities'))
   console.log('[PASS] Four tabs, two refresh paths, activities, standalone PMS, logout, 9 assets + 4 translations')
 
+  const controls = await context.newPage()
+  for (const [route, api, heading] of [
+    ['/dispatch', '/api/whitelist/floors', '大堂礼宾带路调度'],
+    ['/programs', '/api/programs', '大堂与宴会厅演出编排']
+  ]) {
+    for (const refresh of [false, true]) {
+      const loaded = controls.waitForResponse(base + api)
+      if (refresh) await controls.reload()
+      else await controls.goto(base + route)
+      const response = await loaded
+      assert.equal(response.status(), 200)
+      assert.equal(response.request().method(), 'GET')
+      await visible(controls.getByRole('heading', { name: heading, exact: true }))
+      assert.equal(controls.url(), base + route)
+    }
+  }
+  await controls.close()
+  assert.deepEqual(failures, [])
+  console.log('[PASS] Authenticated dispatch and program pages, protected reads and full reloads')
+
   const screen = await context.newPage()
   const stream = screen.waitForResponse(base + '/api/screen/stream')
   await screen.goto(base + '/screen', { waitUntil: 'domcontentloaded' })
@@ -112,9 +150,9 @@ async function exercise(browser) {
 
   // Use the real summary over the two loopback hops, with no SDK or live microphone.
   const dashboard = await context.newPage()
-  const audio = dashboard.getByRole('region', { name: '唤醒词到首音' })
+  const audio = dashboard.getByRole('region', { name: '四语语音响应' })
   await dashboard.goto(base + '/')
-  await visible(audio.getByText('暂无唤醒词上报', { exact: true }))
+  await visible(audio.getByText('暂无语音唤醒记录', { exact: true }))
   for (const [index, [lang, ms]] of [['zh', 2000], ['en', 1000], ['ja', null], ['ko', 2400]].entries()) {
     const reply = await fetch(`http://127.0.0.1:${backend}/api/hub/events/dialogue`, {
       method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', 'X-Hub-Token': token },
@@ -127,13 +165,14 @@ async function exercise(browser) {
     assert.equal((await reply.json()).deduplicated, false)
   }
   await dashboard.reload()
+  await audio.getByRole('button', { name: '展开四语完整明细' }).click()
   const total = audio.getByRole('row').filter({ hasText: '总计' })
   await visible(total)
   assert.deepEqual(await total.locator('td').allTextContents(),
     ['3 / 4', '1', '75.00%', '1800.00 ms', '2400.00 ms', '2 轮', '66.67%', '50.00%'])
   assert.equal(await audio.locator('tbody tr').count(), 5)
   await dashboard.setViewportSize({ width: 390, height: 844 })
-  await visible(audio.getByText('日语', { exact: true }))
+  await visible(audio.getByRole('rowheader', { name: '日语', exact: true }))
   assert.ok(await audio.evaluate(el => el.getBoundingClientRect().right <= window.innerWidth + 1))
   assert.deepEqual(failures, [])
   console.log('[PASS] Four-language wake-word panel, no-data state, P95, both rates, narrow viewport')

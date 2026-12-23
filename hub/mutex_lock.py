@@ -34,6 +34,7 @@ class LockLease:
     priority: TaskPriority
     owner_module: str
     task_kind: str
+    generation: int = 0
     atomic: bool = False
     acquired_at: str = field(default_factory=now_iso)
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -46,6 +47,7 @@ class LockLease:
             "owner_module": self.owner_module,
             "task_kind": self.task_kind,
             "atomic": self.atomic,
+            "generation": self.generation,
             "acquired_at": self.acquired_at,
             "metadata": dict(self.metadata),
         }
@@ -66,6 +68,7 @@ PreemptionCallback = Callable[[LockLease, LockLease], Awaitable[None] | None]
 _LOW_BATTERY_BLOCKED_PRIORITIES = frozenset(
     {
         TaskPriority.PROGRAM_PERFORMING,
+        TaskPriority.CHECKIN_OR_ELEVATOR,
         TaskPriority.NAV_GOTO,
         TaskPriority.PMS_RECEPTION,
     }
@@ -79,6 +82,7 @@ class RobotMutexLock:
         self.low_battery_threshold_pct = float(low_battery_threshold_pct)
         self._lock = asyncio.Lock()
         self._current: LockLease | None = None
+        self._generation = 0
         self._battery_pct: float | None = 100.0
         self._charging: bool | None = False
         self._low_battery_blocked: bool = False
@@ -112,6 +116,11 @@ class RobotMutexLock:
 
     def current_lease(self) -> LockLease | None:
         return self._current
+
+    def owns_lease(self, task_id: str, generation: int) -> bool:
+        lease = self._current
+        return bool(lease and lease.task_id == task_id and lease.generation == generation
+                    and not lease.metadata.get("invalidated"))
 
     def can_claim_pms_task(self) -> bool:
         """P5 PMS reception tasks may only be claimed when idle and battery allows."""
@@ -147,6 +156,8 @@ class RobotMutexLock:
 
         async with self._lock:
             if self._current is not None and self._current.task_id == task_id:
+                if self._current.metadata.get("invalidated") or self._current.priority != prio:
+                    return AcquireResult(False, "invalid_lease", self._current)
                 if metadata:
                     self._current.metadata.update(metadata)
                 return AcquireResult(acquired=True, reason="renewed", lease=self._current)
@@ -166,6 +177,7 @@ class RobotMutexLock:
                 )
 
             candidate = LockLease(
+                generation=self._generation + 1,
                 task_id=task_id,
                 priority=prio,
                 owner_module=owner_module,
@@ -175,6 +187,7 @@ class RobotMutexLock:
             )
 
             if self._current is None:
+                self._generation = candidate.generation
                 self._current = candidate
                 return AcquireResult(acquired=True, reason="acquired", lease=candidate)
 
@@ -191,6 +204,7 @@ class RobotMutexLock:
 
             if prio < self._current.priority:
                 preempted_lease = self._current
+                self._generation = candidate.generation
                 self._current = candidate
                 new_lease = candidate
             else:
@@ -219,10 +233,11 @@ class RobotMutexLock:
             preempted=preempted_lease,
         )
 
-    async def release(self, task_id: str, *, reason: str = "completed") -> bool:
+    async def release(self, task_id: str, *, reason: str = "completed", generation: int | None = None) -> bool:
         """Release the lock only if currently held by task_id."""
         async with self._lock:
-            if self._current is None or self._current.task_id != task_id:
+            if (self._current is None or self._current.task_id != task_id
+                    or generation is not None and self._current.generation != generation):
                 return False
             logger.debug("Released mutex lock %s (reason=%s)", task_id, reason)
             self._current = None
@@ -240,6 +255,7 @@ class RobotMutexLock:
     def snapshot(self) -> dict[str, Any]:
         """Return a serializable snapshot for /api/health and diagnostics."""
         return {
+            "generation": self._generation,
             "idle": self.is_idle,
             "current": self._current.to_dict() if self._current is not None else None,
             "battery_pct": self._battery_pct,

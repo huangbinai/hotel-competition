@@ -1,5 +1,6 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { withBase } from '@/services/api'
+import { useAuthStore } from '@/stores/auth'
 import type { DashboardSummary, HubEventItem } from '@/types/api'
 
 export function useDashboardSocket(onEvent?: (evt: HubEventItem) => void) {
@@ -39,8 +40,12 @@ export function useDashboardSocket(onEvent?: (evt: HubEventItem) => void) {
     }
 
     ws.onopen = () => {
-      wsConnected.value = true
-      backoffMs = 1000
+      if (withBase('/ws/dashboard') === '/hotel/ws/dashboard') {
+        ws?.send(JSON.stringify({ type: 'dashboard.auth', token: useAuthStore().token.value }))
+      } else {
+        wsConnected.value = true
+        backoffMs = 1000
+      }
     }
 
     ws.onmessage = (msg) => {
@@ -51,6 +56,8 @@ export function useDashboardSocket(onEvent?: (evt: HubEventItem) => void) {
           event?: HubEventItem
         }
         if (parsed.type === 'dashboard.snapshot' && parsed.data) {
+          wsConnected.value = true
+          backoffMs = 1000
           summary.value = parsed.data
           lastUpdatedAt.value = parsed.data.generated_at
         } else if (parsed.type === 'hub.event' && parsed.event) {

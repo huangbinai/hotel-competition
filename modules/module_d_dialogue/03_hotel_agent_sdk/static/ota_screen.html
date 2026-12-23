@@ -437,56 +437,6 @@
       font-variant-numeric: tabular-nums;
     }
 
-    .qr-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 18px;
-    }
-
-    .qr-card {
-      background: #FFFFFF;
-      border: 1px solid var(--rule);
-      border-radius: 14px;
-      padding: 18px 16px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      text-align: center;
-    }
-
-    .qr-platform {
-      font-size: 16px;
-      font-weight: 600;
-      color: var(--ink);
-    }
-
-    .qr-frame {
-      width: clamp(132px, 12vw, 172px);
-      height: clamp(132px, 12vw, 172px);
-      padding: 10px;
-      border: 1px solid rgba(150, 115, 61, 0.28);
-      border-radius: 12px;
-      background: #FFFFFF;
-      display: grid;
-      place-items: center;
-    }
-
-    .qr-frame img, .qr-frame svg {
-      width: 100%;
-      height: 100%;
-      object-fit: contain;
-      display: block;
-    }
-
-    .qr-hint {
-      font-size: 12px;
-      color: var(--ink-muted);
-      line-height: 1.45;
-    }
-
-    /* Countdown bar */
     .progress-track {
       height: 4px;
       width: 100%;
@@ -577,59 +527,17 @@
     <main class="stage">
       <!-- Standby Lobby Screen -->
       <section class="view active" id="standbyView" aria-label="大堂迎宾待机屏">
-        <div class="standby-grid">
-          <div class="standby-hero">
-            <h1>科技赋能旅居<br />人文铸就服务</h1>
-            <p class="standby-lead">
-              欢迎莅临嘉兴南湖雷迪森酒店一楼大堂。我是智能迎宾助手远征 A3 Ultra（Luka），随时为您提供馆内设施指引、嘉兴周边景点路线推荐、大堂带路与自助入住引导。
-            </p>
-            <div class="lang-strip">
-              <span class="lang-tag">中文普通话</span>
-              <span class="lang-tag">English</span>
-              <span class="lang-tag">日本語</span>
-              <span class="lang-tag">한국어</span>
-            </div>
-          </div>
-
-          <aside class="floor-panel">
-            <div class="floor-panel-title">
-              馆内核心点位索引
-              <span>Directory</span>
-            </div>
-            <ul class="floor-list">
-              <li class="floor-item">
-                <span class="floor-num">1F</span>
-                <span class="floor-desc"><strong>前台大堂 · 自助入住机 · 曜大堂吧</strong>（10:00–20:00）· 四季国际宴会厅 · 户外草坪</span>
-              </li>
-              <li class="floor-item">
-                <span class="floor-num">2F</span>
-                <span class="floor-desc"><strong>会议中心</strong> · 菱舟 / 中兴 / 科创 / 集贤 / 科圣 / 智慧厅</span>
-              </li>
-              <li class="floor-item">
-                <span class="floor-num">12F</span>
-                <span class="floor-desc"><strong>云禾中餐厅</strong>（11:00–14:00 / 17:00–21:00）· 禾小馆 · 1–3 及 5–11 号包厢</span>
-              </li>
-              <li class="floor-item">
-                <span class="floor-num">13F</span>
-                <span class="floor-desc"><strong>嘉咖啡西餐厅</strong>（早餐 07:00–10:00/10:30）· 健身房 · 儿童乐园 · 12/13 号云顶包厢</span>
-              </li>
-              <li class="floor-item">
-                <span class="floor-num">14–22F</span>
-                <span class="floor-desc"><strong>高层全景客房</strong>（18F 配备自助洗衣房 08:00–22:00）</span>
-              </li>
-            </ul>
-          </aside>
-        </div>
+        <div class="standby-hero"><h1>欢迎莅临</h1></div>
       </section>
 
       <!-- Active OTA Review & Incentive Screen -->
-      <section class="view" id="otaView" aria-label="OTA 好评激励展示屏">
+      <section class="view" id="otaView" aria-label="OTA 评价提示">
         <div class="ota-shell">
           <div class="ota-head">
             <div>
-              <h2 class="ota-title" id="otaTitle">期待您的五星好评</h2>
+              <h2 class="ota-title" id="otaTitle">欢迎分享您的入住体验</h2>
               <p class="ota-subtitle" id="otaSubtitle">
-                感谢您体验嘉兴南湖雷迪森酒店智能迎宾服务，欢迎扫描下方任意预订平台二维码分享入住体验。
+                离店后，欢迎在原预订平台分享真实入住体验。
               </p>
             </div>
             <div class="ota-meta">
@@ -641,7 +549,7 @@
             </div>
           </div>
 
-          <div class="ota-body">
+          <div class="ota-body" style="grid-template-columns: 1fr">
             <div class="incentive-box">
               <div>
                 <div class="gift-heading">
@@ -650,22 +558,14 @@
                       <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
                     </svg>
                   </span>
-                  <span id="giftTitle">酒店专属好评礼遇</span>
+                  <span id="giftTitle">酒店礼遇</span>
                 </div>
                 <p class="gift-copy" id="giftCopy" style="margin-top: 12px;">
-                  点亮五星图文好评后，凭评价截图即可在 1 楼前台免费领取酒店为您准备的专属好评小礼遇（以当日大堂公告为准）。
+                  酒店礼遇详情请咨询前台。
                 </p>
               </div>
 
-              <ol class="steps-list" id="stepsList">
-                <li><span class="step-idx">1</span><span>微信或对应 App 扫描右侧酒店平台二维码</span></li>
-                <li><span class="step-idx">2</span><span>点亮五星好评并分享您的旅居与机器人互动体验</span></li>
-                <li><span class="step-idx">3</span><span>向 1 楼前台出示截图，立领专属礼遇</span></li>
-              </ol>
-            </div>
-
-            <div class="qr-grid" id="qrGrid">
-              <!-- Populated dynamically with either real /static/qr/*.png or crisp vector QR -->
+              <ol class="steps-list" id="stepsList"></ol>
             </div>
           </div>
 
@@ -680,7 +580,7 @@
       <div id="statsLine">嘉兴市南湖区亚太路 906 号 · 累计触发 OTA 评价引导：0 次</div>
       <div class="demo-controls" aria-label="现场联调与演示控制">
         <span>演示触发：</span>
-        <button class="demo-btn" type="button" onclick="demoTrigger('zh', 'dialogue_end')">中文好评</button>
+        <button class="demo-btn" type="button" onclick="demoTrigger('zh', 'dialogue_end')">中文评价</button>
         <button class="demo-btn" type="button" onclick="demoTrigger('en', 'dialogue_end')">English</button>
         <button class="demo-btn" type="button" onclick="demoTrigger('ja', 'dialogue_end')">日本語</button>
         <button class="demo-btn" type="button" onclick="demoTrigger('ko', 'dialogue_end')">한국어</button>
@@ -693,20 +593,11 @@
   <script>
     const I18N = {
       zh: {
-        title: "期待您的五星好评",
-        subtitle: "感谢体验嘉兴南湖雷迪森酒店智能迎宾服务，欢迎扫码分享您的入住与互动体验。",
-        giftTitle: "酒店专属好评礼遇",
-        giftCopy: "在您的预订平台点亮五星图文好评，现场向 1 楼前台出示截图即可免费领取酒店专属小礼遇（具体礼品以当日大堂公告为准）。",
-        steps: [
-          "打开对应预订平台或微信扫描右侧二维码",
-          "点亮五星好评并分享旅居或机器人互动瞬间",
-          "向 1 楼 24 小时前台出示截图领取专属礼遇"
-        ],
-        platforms: [
-          { key: "ctrip", name: "携程旅行", hint: "携程订单 · 点亮五星好评" },
-          { key: "meituan", name: "美团酒店", hint: "美团订单 · 分享入住图文" },
-          { key: "dianping", name: "大众点评", hint: "打卡雷迪森 · 好评领礼遇" }
-        ],
+        title: "欢迎分享您的入住体验",
+        subtitle: "离店后，欢迎在原预订平台分享真实入住体验。",
+        giftTitle: "酒店礼遇",
+        giftCopy: "详情请咨询前台。",
+        steps: ["打开原预订平台", "找到本次入住订单", "按平台提示自愿分享真实感受"],
         sources: {
           dialogue_end: "对话结束自动触发",
           explicit_inquiry: "好评活动咨询联动",
@@ -717,23 +608,13 @@
         },
         timerSuffix: " 秒后返回迎宾屏",
         dismiss: "返回迎宾",
-        demoQrHint: "可替换 static/qr/ 正式二维码"
       },
       en: {
-        title: "Share Your 5-Star Stay",
-        subtitle: "Thank you for experiencing smart concierge service at Landison Hotel Jiaxing Nanhu.",
-        giftTitle: "Complimentary Review Thank-You Gift",
-        giftCopy: "Leave a 5-star review on your booking platform and show the screenshot at our 1st-floor front desk to receive a complimentary hotel gift.",
-        steps: [
-          "Scan your booking platform QR code on the right",
-          "Share a 5-star rating and your stay or robot moment",
-          "Show your screenshot at the 1F Front Desk for a gift"
-        ],
-        platforms: [
-          { key: "ctrip", name: "Trip.com / Ctrip", hint: "Rate your stay on Trip.com" },
-          { key: "meituan", name: "Meituan Hotel", hint: "Share photos & 5-star review" },
-          { key: "dianping", name: "Dianping", hint: "Check in & share your moment" }
-        ],
+        title: "How was your stay?",
+        subtitle: "After checkout, you can share an honest review on your original booking platform.",
+        giftTitle: "Guest benefits",
+        giftCopy: "Ask the front desk for details.",
+        steps: ["Open your booking platform", "Find your reservation", "Share your experience if you wish"],
         sources: {
           dialogue_end: "Triggered at Service End",
           explicit_inquiry: "Review Inquiry Linked",
@@ -744,23 +625,13 @@
         },
         timerSuffix: "s to lobby standby",
         dismiss: "Return",
-        demoQrHint: "Replace via static/qr/"
       },
       ja: {
-        title: "五つ星レビューのお願い",
-        subtitle: "嘉興南湖レディソンホテルのスマート案内をご利用いただきありがとうございます。",
-        giftTitle: "ホテル限定レビュー特典",
-        giftCopy: "ご予約サイトにて高評価レビューをご投稿いただき、1階フロントで画面をご提示いただくと、ささやかなお礼の品をご用意しております。",
-        steps: [
-          "右側のご予約サイトQRコードを読み取ります",
-          "ご滞在やロボット案内のご感想を投稿します",
-          "1階フロントで画面をご提示の上、特典をお受け取りください"
-        ],
-        platforms: [
-          { key: "ctrip", name: "Trip.com / 携程", hint: "ご予約サイトで高評価投稿" },
-          { key: "meituan", name: "美団ホテル", hint: "写真付きレビューで特典進呈" },
-          { key: "dianping", name: "大衆点評", hint: "ホテル体験をシェア" }
-        ],
+        title: "ご宿泊の感想をお聞かせください",
+        subtitle: "チェックアウト後、ご予約サイトからご投稿いただけます。",
+        giftTitle: "ご宿泊特典",
+        giftCopy: "詳しくはフロントにお問い合わせください。",
+        steps: ["予約サイトを開く", "今回の予約を選ぶ", "よろしければ率直な感想を投稿する"],
         sources: {
           dialogue_end: "ご案内完了時に自動表示",
           explicit_inquiry: "特典のお問い合わせ連動",
@@ -771,23 +642,13 @@
         },
         timerSuffix: "秒後に待機画面へ戻ります",
         dismiss: "待機画面へ",
-        demoQrHint: "static/qr/ で公式QRに差替可"
       },
       ko: {
-        title: "별점 5점 리뷰 이벤트",
-        subtitle: "자싱 난후 랜디슨 호텔 스마트 안내 서비스를 이용해 주셔서 감사합니다.",
-        giftTitle: "호텔 전용 감사 선물 혜택",
-        giftCopy: "예약 플랫폼에 별점 5점 리뷰를 작성하시고 1층 프런트에 화면을 보여 주시면 호텔에서 준비한 소정의 감사 선물을 드립니다.",
-        steps: [
-          "오른쪽 예약 플랫폼 QR 코드를 스캔해 주세요",
-          "별점 5점과 투숙·로봇 체험 후기를 남겨 주세요",
-          "1층 프런트에 인증 화면을 보여 주시고 선물을 받으세요"
-        ],
-        platforms: [
-          { key: "ctrip", name: "트립닷컴 / 씨트립", hint: "예약 플랫폼 별점 5점 리뷰" },
-          { key: "meituan", name: "메이퇀 호텔", hint: "사진 리뷰 작성 후 선물 증정" },
-          { key: "dianping", name: "따중디엔핑", hint: "체크인 후기 공유하기" }
-        ],
+        title: "투숙 경험을 들려주세요",
+        subtitle: "체크아웃 후 예약하신 플랫폼에 솔직한 후기를 남겨 주세요.",
+        giftTitle: "호텔 혜택",
+        giftCopy: "자세한 내용은 프런트 데스크에 문의해 주세요.",
+        steps: ["예약 플랫폼 열기", "이번 예약 선택하기", "원하시면 솔직한 후기 남기기"],
         sources: {
           dialogue_end: "안내 종료 자동 연동",
           explicit_inquiry: "리뷰 혜택 문의 연동",
@@ -798,46 +659,15 @@
         },
         timerSuffix: "초 후 대기 화면으로 전환",
         dismiss: "돌아가기",
-        demoQrHint: "static/qr/ 공식 QR 교체 가능"
       }
     };
-
-    // Deterministic decorative QR SVG generator (distinct pattern per platform key)
-    function makeVectorQr(seedStr) {
-      let seed = 0;
-      for (let i = 0; i < seedStr.length; i++) seed = (seed * 31 + seedStr.charCodeAt(i)) >>> 0;
-      const n = 21;
-      const cells = [];
-      const isFinder = (r, c) =>
-        (r < 7 && c < 7) || (r < 7 && c >= n - 7) || (r >= n - 7 && c < 7);
-
-      for (let r = 0; r < n; r++) {
-        for (let c = 0; c < n; c++) {
-          if (isFinder(r, c)) continue;
-          seed = (seed * 1664525 + 1013904223) >>> 0;
-          if ((seed >>> 28) % 2 === 0) {
-            cells.push(`<rect x="${c}" y="${r}" width="1" height="1" fill="#19221F"/>`);
-          }
-        }
-      }
-      const finder = (x, y) => `
-        <rect x="${x}" y="${y}" width="7" height="7" rx="0.6" fill="#19221F"/>
-        <rect x="${x + 1}" y="${y + 1}" width="5" height="5" fill="#FFFFFF"/>
-        <rect x="${x + 2}" y="${y + 2}" width="3" height="3" fill="#96733D"/>
-      `;
-      return `<svg viewBox="0 0 ${n} ${n}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${seedStr} QR">
-        <rect width="${n}" height="${n}" fill="#FFFFFF"/>
-        ${finder(0, 0)}${finder(n - 7, 0)}${finder(0, n - 7)}
-        ${cells.join("")}
-      </svg>`;
-    }
 
     let currentState = null;
     let countdownTimer = null;
 
     function updateClock() {
       const now = new Date();
-      const hh = String(now.getHours()).padStart(2, "0");
+      const hh = String((now.getUTCHours() + 8) % 24).padStart(2, "0");
       const mm = String(now.getMinutes()).padStart(2, "0");
       document.getElementById("clock").textContent = `${hh}:${mm}`;
     }
@@ -874,25 +704,6 @@
       const stepsList = document.getElementById("stepsList");
       stepsList.innerHTML = t.steps
         .map((s, idx) => `<li><span class="step-idx">${idx + 1}</span><span>${s}</span></li>`)
-        .join("");
-
-      const customQrs = state.custom_qr_files || {};
-      const qrGrid = document.getElementById("qrGrid");
-      qrGrid.innerHTML = t.platforms
-        .map((p) => {
-          const customUrl = customQrs[p.key];
-          const qrInner = customUrl
-            ? `<img src="${customUrl}" alt="${p.name} QR" />`
-            : makeVectorQr(`landison-jiaxing-${p.key}`);
-          const subHint = customUrl ? p.hint : `${p.hint} · ${t.demoQrHint}`;
-          return `
-            <div class="qr-card">
-              <div class="qr-platform">${p.name}</div>
-              <div class="qr-frame">${qrInner}</div>
-              <div class="qr-hint">${subHint}</div>
-            </div>
-          `;
-        })
         .join("");
 
       standby.classList.remove("active");

@@ -11,7 +11,7 @@ D:/esp/python.exe -X utf8 -B deploy/scripts/hotelctl.py dialogue --json
 
 ## 验证边界
 
-入口是 D 的 `HotelDialogueEngine.handle_text_request`。演练实际执行路由工具调用解析、业务分发、FAQ 解析、知识参考拼接、流式文本清理、SDK 回调适配和匿名事件构造。检查回调的顺序、事件归属、文本内容和次数，同时核对语言、回复状态、地点提示与派发意图。
+除主动迎宾静音场景外，从 D 的 `HotelAsr2LlmCallback.on_request` 输入合成转写文本。演练实际执行路由工具调用解析、业务分发、FAQ 解析、知识参考拼接、流式文本清理、SDK 回调适配和匿名事件构造。另用 `.\hotelctl.cmd voice-package replay` 复核授权 SDK 的消息分发和响应顺序。两者都不测平台识别或扬声器。
 
 测试替换了 SDK、语音识别、路由模型、RAGFlow 传输、回复模型、OTA 触发和 Hub 发送端。模型按场景输出预设文本。问句、检索片段、回复及配置均为合成数据，命令不会读取真实 `.env`、D 配置或运行日志。匿名指标只写入独立临时目录，运行结束自动移除。命令行进程禁止通过套接字联网或启动外部进程。
 

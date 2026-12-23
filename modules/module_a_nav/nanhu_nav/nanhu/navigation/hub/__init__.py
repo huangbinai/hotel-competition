@@ -64,7 +64,7 @@ class Controller:
         if self.nav:
             data["current_task_id"] = self.nav["task_id"]
         if self.action:
-            data["active_mode"] = "CHECKIN_GUIDE" if self.action["checkin"] else "PROGRAM_PERFORMING"
+            data["active_mode"] = "CHECKIN_GUIDE" if self.action["kind"] == "checkin_gesture" else "PROGRAM_PERFORMING"
         if self.escort and data["active_mode"] == "IDLE":
             data.update(active_mode="ELEVATOR_ESCORT", current_task_id=self.escort["task_id"])
         return envelope(self.device, "robot.heartbeat", data)
@@ -148,12 +148,17 @@ class Controller:
                 return "POI_UNBOUND"
         if self.nav or self.action or self.escort:
             return "BUSY"
-        return self.backend.ready()
+        reason = self.backend.ready()
+        if not reason and kind == "play_action":
+            # All gestures can sweep outside the standing footprint. Keep this check local.
+            return self._clearance(data)["reason"]
+        return reason
 
     def _clearance(self, data):
         try:
             distance = self.backend.measure() if self.backend.simulation else None
-        except (OSError, ValueError, RuntimeError):
+        except Exception:
+            # A failing measurement provider must not bypass admission or leave a dance running.
             distance = None
         if not number(distance) or distance < 0:
             distance, reason = None, "CLEARANCE_UNAVAILABLE"
@@ -186,7 +191,7 @@ class Controller:
         elif kind in PROGRAM:
             checkin = kind == "checkin_gesture"
             self.backend.play(kind, data)
-            self.action = dict(cmd_id=data["cmd_id"], checkin=checkin,
+            self.action = dict(cmd_id=data["cmd_id"], kind=kind,
                                program_id=data["session_id"] if checkin else data["program_id"],
                                item_index=0 if checkin else data["item_index"])
             self._progress("STARTED", None)
@@ -258,6 +263,12 @@ class Controller:
             if self.nav:
                 self._advance_navigation()
             if self.action:
+                # The last tick must still be clear before the timer can complete a dance.
+                if self.action["kind"] == "play_dance":
+                    reason = self._clearance(self.action)["reason"]
+                    if reason:
+                        self._end_action("ABORTED", reason)
+                        return
                 if self.backend.agent.phase != "idle":
                     self._end_action("FAILED", "LOCAL_PROTECTION")
                 elif self.clock() >= self.backend.ends_at:

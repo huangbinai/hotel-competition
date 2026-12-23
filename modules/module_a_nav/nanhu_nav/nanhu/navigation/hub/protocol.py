@@ -1,7 +1,11 @@
 """A ↔ Hub v1.0 frames and command validation."""
 
+import json
+import logging
 import re
 from datetime import datetime, timezone
+from pathlib import Path
+from types import MappingProxyType
 from uuid import uuid4
 
 from ..model import number, require, text
@@ -10,19 +14,28 @@ from ..model import number, require, text
 EXPRESSIONS = ("smile", "welcome", "happy", "apology", "neutral")
 ACTIONS = ("wave_hands", "bow_welcome", "hand_heart", "point_left", "point_right", "point_front", "photo_pose")
 DANCES = ("welcome_dance_01", "wedding_celebration_01", "festival_dance_01")
-TARGETS = (
-    "kiosk_screen",
-    "id_reader",
-    "camera",
-    "card_slot",
-    "step_back_privacy",
-    "wave_hands",
-    "apology",
-    "point_front_desk",
-)
 PHASES = ("WHITELIST_BLOCKED", "CALLING_ELEVATOR", "ENTERING_CAR", "PRESSING_FLOOR",
           "ASKING_BYSTANDER", "ARRIVED_FLOOR", "EXITING_RETURNING", "FAILED")
 PROGRAM = ("play_tts", "set_expression", "play_action", "play_dance", "checkin_gesture")
+
+
+def _load_checkin_gestures():
+    """A standalone installation without the hotel contract cannot accept check-in gestures."""
+    try:
+        path = Path(__file__).resolve().parents[6] / "contracts" / "checkin_fsm.schema.json"
+        states = json.loads(path.read_text(encoding="utf-8"))["states"]
+        require(isinstance(states, dict) and states, "入住状态表无效")
+        gestures = {state: spec["a_gesture"] for state, spec in states.items()}
+        require(all(text(state, 128) and text(target, 128) for state, target in gestures.items()),
+                "入住手势映射无效")
+        return gestures
+    except (IndexError, OSError, ValueError, TypeError, KeyError):
+        logging.getLogger(__name__).warning("入住契约缺失或无效，禁止入住手势。")
+        return {}
+
+
+CHECKIN_GESTURES = MappingProxyType(_load_checkin_gestures())
+TARGETS = tuple(dict.fromkeys(CHECKIN_GESTURES.values()))
 
 
 def identifier(value):
@@ -55,8 +68,9 @@ def valid_frame(device, frame):
 
 def action_valid(kind, data):
     if kind == "checkin_gesture":
-        return (identifier(data.get("session_id")) and text(data.get("state"), 128)
-                and data.get("gesture_target") in TARGETS)
+        state = data.get("state")
+        return (identifier(data.get("session_id")) and text(state, 128)
+                and state in CHECKIN_GESTURES and data.get("gesture_target") == CHECKIN_GESTURES[state])
     if not (identifier(data.get("program_id")) and type(data.get("item_index")) is int
             and 0 <= data["item_index"] <= 2**31 - 1):
         return False

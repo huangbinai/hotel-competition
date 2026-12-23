@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from hub_bridge import DialogueControlState, HubBridge, build_ota_screen_event, opaque_id
+from hub_bridge import (CHECKIN_COMPLETE_SPEECH, OTA_SPOKEN_SUFFIX, DialogueControlState,
+                        HubBridge, build_ota_screen_event, opaque_id)
 from metrics_logger import detect_language
 
 logger = logging.getLogger(__name__)
@@ -100,40 +101,33 @@ _REPLY_HAS_OTA_KEYWORDS: tuple[str, ...] = (
     "好评",
     "五星",
     "评价",
+    "原预订平台",
     "二维码",
     "5-star",
     "five-star",
     "review",
+    "booking platform",
     "qr code",
     "レビュー",
     "ごひょうか",
+    "予約サイト",
+    "ご感想",
     "キューアール",
     "리뷰",
     "별점",
+    "예약하신 플랫폼",
+    "투숙 후기",
     "큐알",
 )
 
 # 确定性兜底口播话术（日语 100% 纯假名零汉字防 TTS 串中文，韩语零汉字）
-OTA_SPOKEN_SUFFIX: dict[str, str] = {
-    "zh": "如果您对今天的服务还满意，欢迎扫描大屏上的二维码为我们点亮五星好评，凭截图可在前台领取酒店专属小礼遇。",
-    "en": "If you enjoyed our service today, feel free to scan the screen QR code for a 5-star review and show your screenshot at the front desk for a complimentary hotel thank-you gift.",
-    "ja": "ほんじつの ごあんないに ごまんぞくいただけましたら、がめんの キューアールコードから ごひょうかを おねがいいたします。フロントにて ささやかな おれいのしなを ごよういしております。",
-    "ko": "오늘 서비스가 만족스러우셨다면 화면의 큐알코드로 별점 오점 리뷰를 남겨 주시고 프런트에서 소정의 감사 선물을 받아 가세요.",
-}
-
-# 外部任务完成（如 A 带路到达 / 挑战 2 自助机取卡完成）的标准播报语
-SERVICE_COMPLETE_SPEECH: dict[str, dict[str, str]] = {
-    "checkin_done": {
-        "zh": "房卡已顺利办好，祝您在嘉兴南湖雷迪森酒店入住愉快！欢迎扫描大屏二维码留下五星好评，凭截图可在前台领取专属小礼遇。",
-        "en": "Your room card is ready—welcome to Landison Hotel Jiaxing Nanhu! Feel free to scan the screen QR code for a 5-star review and collect a thank-you gift at the front desk.",
-        "ja": "ルームキーの おうけとりが かんりょういたしました。がめんの キューアールコードから ごひょうかを いただけますと、フロントにて おれいのしなを おわたししております。",
-        "ko": "객실 카드 발급이 완료되었습니다! 화면의 큐알코드로 별점 오점 리뷰를 남겨 주시면 프런트에서 감사 선물을 드립니다.",
-    },
+SERVICE_COMPLETE_SPEECH = {
+    "checkin_done": CHECKIN_COMPLETE_SPEECH,
     "nav_arrived": {
-        "zh": "已经为您带到目的地啦！如果对今天的引导服务满意，欢迎扫描大屏二维码留下五星好评，凭截图可在前台领取专属小礼遇。",
-        "en": "We have arrived at your destination! If you liked our guidance today, please scan the screen QR code for a 5-star review and receive a thank-you gift at the front desk.",
-        "ja": "もくてきちに とうちゃくいたしました。ごあんないに ごまんぞくいただけましたら、がめんの キューアールコードから ごひょうかを おねがいいたします。",
-        "ko": "목적지에 도착했습니다! 안내가 만족스러우셨다면 화면의 큐알코드로 별점 오점 리뷰를 남기고 프런트에서 감사 선물을 받아 가세요.",
+        "zh": "已到达引导终点。" + OTA_SPOKEN_SUFFIX["zh"],
+        "en": "We have reached the guide point. " + OTA_SPOKEN_SUFFIX["en"],
+        "ja": "もくてきちに とうちゃくいたしました。" + OTA_SPOKEN_SUFFIX["ja"],
+        "ko": "안내 지점에 도착했습니다. " + OTA_SPOKEN_SUFFIX["ko"],
     },
 }
 

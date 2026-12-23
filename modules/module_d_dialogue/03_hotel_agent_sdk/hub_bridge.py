@@ -22,6 +22,19 @@ DEFAULT_DIALOGUE_PUSH_URL = "http://127.0.0.1:8080/api/hub/events/dialogue"
 DEFAULT_OTA_WEBHOOK_URL = ""
 DEFAULT_NAV_REQUEST_URL = "http://127.0.0.1:8080/api/hub/events/nav-request"
 
+OTA_SPOKEN_SUFFIX = {
+    "zh": "离店后，欢迎在原预订平台分享真实入住体验。酒店礼遇详情请咨询前台。",
+    "en": "After checkout, you can share an honest review on your original booking platform. Ask the front desk about guest benefits.",
+    "ja": "チェックアウトのあと、ごよやくのサイトで そっちょくな ごかんそうを おきかせください。とくてんは フロントに おといあわせください。",
+    "ko": "체크아웃 후 예약하신 플랫폼에서 솔직한 투숙 후기를 남겨 주세요. 혜택은 프런트 데스크에 문의해 주세요.",
+}
+CHECKIN_COMPLETE_SPEECH = {
+    "zh": "房卡已顺利办好，祝您入住愉快！" + OTA_SPOKEN_SUFFIX["zh"],
+    "en": "Your room card is ready. Enjoy your stay! " + OTA_SPOKEN_SUFFIX["en"],
+    "ja": "ルームキーの おうけとりが かんりょういたしました。" + OTA_SPOKEN_SUFFIX["ja"],
+    "ko": "객실 카드 발급이 완료되었습니다! " + OTA_SPOKEN_SUFFIX["ko"],
+}
+
 VALID_TRIGGER_TYPES = frozenset(
     {"proactive_vision", "wake_word", "multi_turn", "audio2llm", "asr2llm"}
 )
@@ -95,12 +108,7 @@ CHECKIN_FSM_SPEECH_MAP: dict[str, dict[str, Any]] = {
         "a_gesture": "wave_hands",
         "trigger_ota": True,
         "create_front_desk_alert": False,
-        "speech": {
-            "zh": "房卡已顺利办好，祝您在嘉兴南湖雷迪森酒店入住愉快！欢迎扫描大屏二维码留下五星好评，凭截图可在前台领取专属小礼遇。",
-            "en": "Your room card is ready—welcome to Landison Hotel Jiaxing Nanhu! Feel free to scan the screen QR code for a 5-star review and collect a thank-you gift at the front desk.",
-            "ja": "ルームキーのお受け取りが完了いたしました。画面のQRコードからご評価をいただけますと、フロントにてささやかなお礼の品をお渡ししております。",
-            "ko": "객실 카드 발급이 완료되었습니다! 화면의 큐알코드로 별점 오점 리뷰를 남겨 주시면 프런트에서 감사 선물을 드립니다.",
-        },
+        "speech": CHECKIN_COMPLETE_SPEECH,
     },
     "ERR_RETRY": {
         "d_speech_key": "ERR_RETRY",

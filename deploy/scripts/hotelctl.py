@@ -26,7 +26,8 @@ TOOLS = {"report": "competition_report.py", "robot": "robot_readiness.py", "obse
          "callbacks": "bridge_rehearsal.py", "qa-window": "qa_window.py", "tts": "tts_trial.py",
          "test": "verify_offline.py", "rehearse": "rehearsal_smoke.py",
          "preflight": "linux_services.py", "qa": "hotel_qa.py",
-         "sdk": "sdk_evidence.py", "release": "hotel_release.py", "ai": "hotel_ai_check.py"}
+         "sdk": "sdk_evidence.py", "release": "hotel_release.py", "ai": "hotel_ai_check.py",
+         "local-d": "local_dialogue.py"}
 LOOPBACK = "127.0.0.1"
 
 
@@ -195,6 +196,8 @@ def doctor():
             checks[path.name] = False
     for name, ok in checks.items():
         print("[OK]" if ok else "[缺失或异常]", name)
+    for module, name in (("openpyxl", "openpyxl"), ("docx", "python-docx")):
+        print("[OK]" if importlib.util.find_spec(module) else "[可选依赖缺失]", "酒店资料导入", name)
     print("仅检查本机开发环境。生产配置、真机及 LinkSoul 未检查。")
     return int(not all(checks.values()))
 
@@ -206,9 +209,11 @@ def menu():
              ("离线核验只读工具", "robot"), ("停止本机仿真", "stop"),
              ("离线检查 Linux 部署材料", "preflight"), ("准备 120 题离线评测", "qa"),
              ("列出 A3U 配套证据缺项", "sdk"), ("查看本机候选包用法", "release"),
-             ("离线核对酒店专库与四语回调", "ai"),
+             ("离线核对纯云端 CAG 知识与四语回调", "ai"),
              ("离线彩排四语问答和带路请求", "dialogue"), ("查看声学首音证据缺项", "audio"),
-             ("离线核对同进程酒店回调", "callbacks"), ("查看 120 题实测缺项", "qa-window")]
+             ("离线核对同进程酒店回调", "callbacks"), ("查看 120 题实测缺项", "qa-window"),
+             ("查看酒店资料版本", "content"),
+             ("本机模块 D 与云端隧道管理", "local-d")]
     while True:
         print("\n南湖酒店机器人  ·  本机运维\n")
         for i, (label, _) in enumerate(items, 1):
@@ -218,7 +223,7 @@ def menu():
             return 0
         if choice in {str(i) for i in range(1, len(items) + 1)}:
             action = items[int(choice) - 1][1]
-            result = main([action, "--help"] if action == "release" else [action])
+            result = main([action, "--help"] if action in ("release", "local-d") else [action])
             if not result and action == "start":
                 state = read_state(HOME)
                 if state and state["ui"]:
@@ -228,15 +233,24 @@ def menu():
 
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
+    if args and args[0] == "content":
+        if len(args) == 1:
+            args = ["content", "list"]
+        return subprocess.call([sys.executable, "-B", "-X", "utf8", str(HERE / "hotel_content.py"), *args[1:]],
+                               cwd=ROOT, env=isolated_env())
     if args and args[0] in TOOLS:
         if args[0] in ("test", "rehearse") and len(args) > 1:
             raise SystemExit("离线回归和彩排无需额外参数。")
         forwarded = args if args[0] == "preflight" else args[1:]
         flags = ["-B", "-S"] if args[0] == "sdk" else ["-B"]
         env = isolated_env()
-        if args[0] in ("observe", "voice", "tts") and "PROGRAMDATA" in os.environ:
+        if args[0] in ("observe", "voice", "tts", "local-d") and "PROGRAMDATA" in os.environ:
             # Windows OpenSSH needs this even for ssh -V. Do not inherit deployment secrets.
             env["PROGRAMDATA"] = os.environ["PROGRAMDATA"]
+        if args[0] == "local-d":
+            for name in ("USERNAME", "USERDOMAIN"):
+                if name in os.environ:
+                    env[name] = os.environ[name]
         return subprocess.call([sys.executable, *flags, str(HERE / TOOLS[args[0]]), *forwarded],
                                cwd=ROOT if args[0] in ("test", "rehearse") else None, env=env)
     parser = argparse.ArgumentParser(description="南湖酒店机器人 · 单人运维。仅托管本机仿真。", allow_abbrev=False)
@@ -245,20 +259,21 @@ def main(argv=None):
     launch.add_argument("--profile", choices=["simulation"], default="simulation")
     launch.add_argument("--port", type=int, default=0, help="回环端口，默认由系统分配")
     launch.add_argument("--api-only", action="store_true", help="跳过前端构建")
-    for key, label in {"doctor": "检查依赖", "status": "查看仿真状态", "stop": "停止托管仿真",
+    for key, label in {"content": "酒店资料导入、审核、回退及导出", "doctor": "检查依赖", "status": "查看仿真状态", "stop": "停止托管仿真",
                        "logs": "近期生命周期日志", "robot": "离线首检", "report": "比赛评测报告",
                        "observe": "显式指定 SSH 别名，短时只读采集真机信息，可加 --dashboard 打开本机观测看板",
                        "voice": "显式指定 SSH 别名，只读核对语音状态和表情资源，不播放",
                        "tts": "指定别名只读核对交互模式。现场单句听测须另加 --supervised-once",
                        "callbacks": "在内存中检查酒店回调候选及宿主门控",
-                       "qa-window": "按题号和专库声明核对四语 120 题实测记录",
-                       "dialogue": "用合成检索和模型流离线彩排酒店 D 问答及带路请求",
+                       "qa-window": "按题号和全量知识摘要核对四语 120 题实测记录",
+                       "dialogue": "用合成模型流离线彩排纯云端 CAG 酒店 D 问答及带路请求",
                        "audio": "核验脱敏声学首音记录，可用 --template 生成空表",
                        "test": "全量离线回归", "rehearse": "六线离线彩排", "menu": "交互菜单",
                        "preflight": "静态检查 Linux 部署材料，不启停服务",
                        "release": "本机生成或验证 Hub+C 候选包，禁止自动发布",
-                       "qa": "离线核对酒店专库及 120 题评测材料",
-                       "ai": "核对选库摘要、回调清单和本机四语钩子，不接入语音服务",
+                       "local-d": "管理本机 Windows 模块 D（纯云端 CAG + 可选双向云端 Hub 隧道）",
+                       "qa": "离线核对全量知识文件及 120 题评测材料",
+                       "ai": "离线核对全量知识文件与本机四语回环钩子，不接入语音服务",
                        "sdk": "离线检查 RK3588 归档及协议 wheel，不执行包内程序"}.items():
         commands.add_parser(key, help=label)
     opts = parser.parse_args(args)

@@ -21,7 +21,7 @@ LOOPBACK = "127.0.0.1"
 HOOKS = {"DIALOGUE_METRICS_PUSH_URL": "dialogue", "HUB_NAV_REQUEST_URL": "nav-request",
          "OTA_SCREEN_WEBHOOK_URL": "ota-screen"}
 D_DIR = "modules/module_d_dialogue/03_hotel_agent_sdk"
-UNITS = ("hotel-pms-server", "hotel-hub-c", "hotel-dialogue-d")
+UNITS = ("hotel-pms-server", "hotel-hub-c")
 UNVERIFIED = [
     "Linux pidfd, systemd overrides, file permissions, port ownership and live processes",
     "B receiver absence, D global uniqueness, LinkSoul and hardware",
@@ -193,16 +193,6 @@ def pms(root):
             and not config.getboolean("receiver", "enabled", fallback=False))
 
 
-def dialogue(root, data):
-    d = env(root / D_DIR / ".env")
-    credentials(d, ("AGIBOT_APP_ID", "AGIBOT_APP_KEY", "AGIBOT_APP_SECRET", "AGIBOT_AGENT_CODE",
-                    "SCOPE_ROUTER_LLM_API_KEY", "GENERAL_CHAT_LLM_API_KEY", "BUSINESS_LLM_API_KEY"))
-    require(d["OTA_SCREEN_HOST"] == LOOPBACK and int(d["OTA_SCREEN_PORT"]) == int(data.get("OTA_SCREEN_PORT", "8765"))
-            and d["OTA_SCREEN_ENABLED"].lower() in ("true", "yes", "on", "1")
-            and d.get("HUB_INGEST_TOKEN", "") == data.get("HUB_INGEST_TOKEN", ""))
-    callbacks(d, int(data["HUB_PORT"]))
-
-
 def unit(root, name, data):
     path = root / "deploy/systemd" / (name + ".service")
     try:
@@ -225,10 +215,7 @@ def unit(root, name, data):
         key, value = key.strip(), value.strip()
         require(eq and not value.endswith("\\") and "receiver" not in value.lower())
         if key in ("Wants", "Requires", "BindsTo", "Upholds"):
-            require("hotel-dialogue-d" not in value)
-        if name == UNITS[2] and section == "[Unit]":
-            require(key in ("Description", "StartLimitIntervalSec", "StartLimitBurst")
-                    or (key in ("After", "Wants") and value == "network-online.target"))
+            require("dialogue" not in value)
         if section == "[Service]":
             require(not key.startswith("Exec") or key == "ExecStart")
             if key == "Environment":
@@ -246,14 +233,10 @@ def unit(root, name, data):
     else:
         file, = entries["EnvironmentFile"]
         require(file.removeprefix("-") == cwd + "/.env")
-        if name == UNITS[1]:
-            require(exe.endswith("/bin/uvicorn") and args[:2] == ["modules.module_c_dashboard.backend.main:app", "--host"]
-                    and args[2] in (LOOPBACK, "${HUB_HOST}") and args[3] == "--port"
-                    and args[4] in ("${HUB_PORT}", data.get("HUB_PORT")) and args[5:] in (
-                        ["--proxy-headers"], ["--proxy-headers", "--no-access-log"]))
-        else:
-            require(cwd.endswith("/" + D_DIR) and exe == cwd + "/.venv/bin/python" and args == ["-u", "main.py"]
-                    and file == cwd + "/.env" and "PYTHONPATH" not in "".join(entries.get("Environment", [])))
+        require(exe.endswith("/bin/uvicorn") and args[:2] == ["modules.module_c_dashboard.backend.main:app", "--host"]
+                and args[2] in (LOOPBACK, "${HUB_HOST}") and args[3] == "--port"
+                and args[4] in ("${HUB_PORT}", data.get("HUB_PORT")) and args[5:] in (
+                    ["--proxy-headers"], ["--proxy-headers", "--no-access-log"]))
     return source
 
 
@@ -409,12 +392,6 @@ def preflight(args):
     check("pms", "Check B loopback server and receiver settings", lambda: pms(root))
     for name in UNITS:
         check(name, "Check unit, command, user, dependencies and environment", lambda: unit(root, name, data or {}))
-    if args.with_d:
-        record("d_attestation", "passed" if args.confirm_d_unique else "missing",
-               "Operator confirmation only" if args.confirm_d_unique else "Confirm global D uniqueness separately")
-        check("d_env", "Check D credentials, loopback, hooks and ingest token", lambda: dialogue(root, data or {}))
-    else:
-        record("d_env", "skipped", "D disabled. Its private configuration was not opened")
     site = args.nginx or root / "deploy/nginx/hotel-competition.conf"
     check("nginx", "Check prepared site, origins, TLS, allowlists, event isolation, PMS, WSS and SSE",
           lambda: nginx(site, data or {}))

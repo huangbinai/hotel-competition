@@ -1,5 +1,7 @@
 # C 看板四语唤醒首音
 
+`dialogue_stats.asr2llm_by_lang` 按中英日韩分别累计 `trigger_type=asr2llm` 的平台文本对话轮次。`audio2llm_by_lang` 单独保留旧音频轮次供兼容，二者不混算。语言由 D 根据文本推断，不能据此判定平台识别正确率。`resolved_turns` 表示成功输出正文，用于有效回复率。人工核验正确率和实测声学首音单独采集，缺样本不补零。
+
 `GET /api/dashboard/summary` 的 `dialogue_stats.first_audio` 含 `overall` 及 `by_lang` 下固定的 `zh`、`en`、`ja`、`ko` 四组。各组累计统计 `trigger_type = wake_word` 的 D 上报事件。既有 `kpis.avg_response_ms` 继续统计全部触发类型。不得把 D 上报当作现场声学签收。
 
 | 字段 | 口径 |

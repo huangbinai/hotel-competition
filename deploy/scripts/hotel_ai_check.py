@@ -1,4 +1,4 @@
-"""Compare redacted Bridge declarations and exercise the hotel hooks on loopback only."""
+"""Exercise pure-cloud CAG knowledge check and hotel loopback hooks."""
 
 import argparse
 import asyncio
@@ -15,27 +15,8 @@ from deploy.scripts import hotel_qa as qa
 from deploy.scripts.offline_pms import loopback_only
 
 
-PDF = "RAGFLOW_PDF_DATASET_IDS"
 MUTE = "/api/control/proactive-mute"
 HOOKS = (MUTE, "/api/event/checkin_fsm", "/api/event/service_completed")
-
-
-def check_selection(scope, bridge):
-    summary = qa.verify_scope(scope)
-    qa.check(isinstance(bridge, dict) and set(bridge) == {qa.FAQ, PDF})
-    for key, other in ((qa.FAQ, qa.FAQ), (qa.DOC, PDF)):
-        qa.check(qa.hashes(bridge[other]) == set(scope["selected"][key]),
-                 "Bridge 与酒店 D 选库不一致，禁止混用或扩大检索范围。")
-    return {k: summary[k] for k in ("source", "faq_count", "document_count", "permissions_verified")}
-
-
-def missing_routes(record):
-    qa.check(isinstance(record, dict) and set(record) == {"http", "published_post"}
-             and type(record["http"]) is int and record["http"] == 200)
-    routes = record["published_post"]
-    qa.check(isinstance(routes, dict) and routes.keys() <= {*HOOKS, "/chat", "/chat/stream"}
-             and all(type(value) is bool for value in routes.values()))
-    return [path for path in HOOKS if routes.get(path) is not True]
 
 
 def check_screen(snapshot, source, lang, session, total):
@@ -118,45 +99,38 @@ def load(path):
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        self.exit(2, "参数无效。请查阅 ai --help，仅提供仓库外的脱敏清单。\n")
+        self.exit(2, "参数无效。请查阅 ai --help。\n")
 
 
 def main(argv=None):
-    parser = Parser(description="仅核对本地脱敏资料与回环钩子，不启动语音实例或访问 4090。", allow_abbrev=False)
-    parser.add_argument("--scope", type=qa.local_path, help="与 qa 共用的酒店专库摘要声明")
-    parser.add_argument("--bridge-selection", type=qa.local_path, help="独立取得的 Bridge FAQ 和 PDF 库摘要")
-    parser.add_argument("--routes", type=qa.local_path, help="脱敏的 bridge_routes 对象 JSON")
+    parser = Parser(description="离线核对纯云端 CAG 全量知识与本机 D 四语回环钩子，不启动语音实例。", allow_abbrev=False)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    if bool(args.scope) != bool(args.bridge_selection):
-        parser.error("pair")
     try:
-        scope = load(args.scope) if args.scope else qa.example_scope()
-        if args.scope:
-            qa.check(isinstance(scope, dict) and scope.get("source") == "declaration", "外部清单须为专库声明。")
-        selection = load(args.bridge_selection) if args.bridge_selection else {
-            qa.FAQ: [qa.digest("synthetic-faq")], PDF: [qa.digest("synthetic-doc")]}
-        libraries = check_selection(scope, selection)
-        missing = missing_routes(load(args.routes)) if args.routes else None
-        simulation = qa.InMemoryRag(libraries).replay(qa.load_cases())
+        knowledge = qa.inspect_inline_kb()
+        cases = qa.load_cases()
         hooks = asyncio.run(local_hooks())
     except qa.InvalidEvidence as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except Exception as exc:
-        print("本机复核未完成，请检查资料格式、依赖或回环钩子。", type(exc).__name__, file=sys.stderr)
+        print("本机复核未完成，请检查知识文件、依赖或回环钩子。", type(exc).__name__, file=sys.stderr)
         return 1
-    result = {"scope": libraries, "missing_post": missing, "simulation": simulation, "loopback": hooks,
-              "remote_callbacks_verified": False, "voice_ownership_verified": False, "production_ready": False}
+    result = {
+        "knowledge": knowledge,
+        "cases": len(cases),
+        "loopback": hooks,
+        "voice_ownership_verified": False,
+        "production_ready": False,
+    }
     if args.json:
         print(json.dumps(result, allow_nan=False))
     else:
-        print("本机合成检索", simulation["cases"], "题，选库来源", libraries["source"], "，未调用模型。")
-        print("回环静音及恢复", hooks["mute_roundtrips"], "次，入住", hooks["checkin"], "次，服务完成",
-              hooks["service_completed"], "次。")
-        print("远端清单", "未提供" if missing is None else ("缺少 " + "、".join(missing) if missing else "列出三条回调"))
-        print("未核实专库权限、远端行为或唯一语音实例归属。")
-    return int(bool(missing))
+        print(f"纯云端 CAG 知识就绪（{knowledge['chars']} 字），120 题题集校验通过。")
+        print(f"回环静音及恢复 {hooks['mute_roundtrips']} 次，入住 {hooks['checkin']} 次，"
+              f"服务完成 {hooks['service_completed']} 次。")
+        print("未启动语音实例，未核实实机播报或现场成绩。")
+    return 0
 
 
 if __name__ == "__main__":

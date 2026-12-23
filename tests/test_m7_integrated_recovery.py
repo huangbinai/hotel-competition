@@ -120,7 +120,7 @@ async def test_replayed_abort_and_pending_revoke_do_not_resume_show(live_hub_fac
             "items": [{"item_id": "one", "order": 0, "offset_sec": 0, "duration_sec": 1,
                        "type": "gesture", "params": {"action_id": "wave_hands"}}],
         })
-        backend = Simulation(_bound_demo_doc())
+        backend = Simulation(_bound_demo_doc(), measure=lambda: 2.4)
         with Controller(cfg.robot_device_id, tmp_path / "a.sqlite", backend) as ctrl:
             async with connect_a(ctrl, url, cfg):
                 await until(lambda: state.whitelist_sync.get_whitelist()["synced_to_robot"])

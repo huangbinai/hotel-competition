@@ -9,7 +9,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from hub.config import HubConfig
+from hub.config import HubConfig, now_iso
 from hub.mutex_lock import TaskPriority
 from modules.module_c_dashboard.backend.main import create_app
 
@@ -30,7 +30,8 @@ class ReceptionStage:
         self.claim = None
 
     async def send_text(self, text):
-        self.frames.put_nowait(json.loads(text))
+        if json.loads(text)["type"] != "hub.pong":
+            self.frames.put_nowait(json.loads(text))
 
     async def next_command(self, kind):
         frame = await asyncio.wait_for(self.frames.get(), 2)
@@ -69,7 +70,7 @@ class ReceptionStage:
         assert self.frames.empty()
         alerts = self.db.list_alerts(unacknowledged_only=True)
         assists = self.db.list_events(event_type="front_desk_assist")
-        assert len(alerts) == len(assists) == int(expected == "failed")
+        assert len(alerts) == len(assists) == int(expected in ("failed", "needs_review"))
         if alerts:
             assert alerts[0]["alert_id"] == assists[0]["payload"]["alert_id"]
             assert assists[0]["task_id"] == "pms_ticket"
@@ -77,8 +78,12 @@ class ReceptionStage:
 
 @pytest_asyncio.fixture
 async def stage(tmp_path, fake_b, fake_d):
+    @fake_b[0].get("/api/tasks")
+    def tasks():
+        return [{**row, "created_at": now_iso()} for row in fake_b[1].tasks]
+
     cfg = HubConfig.from_env(env_file=tmp_path / "unused.env", overrides={
-        "HUB_DB_PATH": str(tmp_path / "reception.sqlite3"),
+        "HUB_DB_PATH": str(tmp_path / "reception.sqlite3"), "RECEPTION_CANCEL_WAIT_TIMEOUT_SEC": "0.15",
     })
     async with (
         httpx.AsyncClient(transport=httpx.ASGITransport(app=fake_b[0]), base_url="http://fake-b") as b,
@@ -87,6 +92,8 @@ async def stage(tmp_path, fake_b, fake_d):
         app = create_app(cfg, start_background_tasks=False, pms_http_client=b, dialogue_http_client=d)
         async with app.router.lifespan_context(app):
             scene = ReceptionStage(app, fake_b[1])
+            await scene.receive("robot.heartbeat", active_mode="IDLE", estop=False, battery_pct=90, charging=False,
+                                localization_ok=True, alerts=[], current_task_id=None)
             try:
                 yield scene
             finally:
@@ -154,14 +161,16 @@ async def test_offline_or_disconnect_never_restarts(stage, phase):
             await stage.greet(tts)
             await stage.ack(await stage.next_command("cmd.goto_poi"))
         stage.gateway._mark_disconnected("ws_closed")
-    await stage.check_result("failed")
+    expected = "failed" if phase == "offline" else "needs_review"
+    await stage.check_result(expected)
     stage.gateway._websocket = stage
     stage.gateway.state.online = True
-    stage.gateway.state.active_mode = "IDLE"
+    await stage.receive("robot.heartbeat", active_mode="IDLE", estop=False, battery_pct=90, charging=False,
+                        localization_ok=True, alerts=[], current_task_id=None)
     stage.pms.tasks[0]["status"] = "pending"
-    assert (await asyncio.wait_for(stage.bridge.claim_once(), 2))["status"] == "acknowledged"
+    assert (await asyncio.wait_for(stage.bridge.claim_once(), 2))["status"] == expected
     assert stage.frames.empty() and stage.mutex.is_idle and stage.bridge.claimed_count == 1
-    assert stage.statuses() == ["acknowledged", "failed"]
+    assert stage.statuses() == ["acknowledged", expected]
 
 
 @pytest.mark.parametrize("during_nav", [False, True])
@@ -175,7 +184,9 @@ async def test_preemption_preserves_replacement_lease(stage, during_nav):
         cancel = await stage.next_command("cmd.cancel_task")
         assert cancel["task_id"] == "pms_ticket"
         await stage.ack(cancel)
-    await stage.check_result("cancelled", idle=False)
+        assert stage.db.get_reception_run("ticket")["phase"] == "cancel_requested"
+        await stage.nav("front_desk", "CANCELLED")
+    await stage.check_result("cancelled" if during_nav else "needs_review", idle=False)
     assert stage.mutex.current_lease() is replacement.lease
 
 
@@ -184,7 +195,7 @@ async def test_shutdown_records_cancellation_and_releases_lock(stage):
     stage.claim.cancel()
     with pytest.raises(asyncio.CancelledError):
         await stage.claim
-    assert stage.statuses() == ["acknowledged", "cancelled"]
+    assert stage.statuses() == ["acknowledged", "needs_review"]
     assert stage.mutex.is_idle and not stage.gateway._action_futures
 
 
@@ -208,7 +219,7 @@ async def test_nav_timeout_requests_cancellation(stage, monkeypatch):
     cancel = await stage.next_command("cmd.cancel_task")
     assert cancel["task_id"] == "pms_ticket"
     await stage.ack(cancel)
-    await stage.check_result("failed")
+    await stage.check_result("needs_review")
 
 
 @pytest.mark.parametrize("code,body", [(503, {}), (200, {"status": "failed", "task_id": "ticket"}),
@@ -219,8 +230,9 @@ async def test_invalid_b_ack_never_starts_or_strands_a_lease(stage, monkeypatch,
 
     monkeypatch.setattr(stage.bridge, "_post_ack_with_retry", invalid_ack)
     stage.pms.add_task(task_id="ticket")
-    assert await stage.bridge.claim_once() is None
-    assert stage.frames.empty() and stage.mutex.is_idle and not stage.statuses()
+    assert (await stage.bridge.claim_once())["status"] == "needs_review"
+    assert stage.frames.empty() and stage.mutex.is_idle and stage.statuses() == ["needs_review"]
+    assert len(stage.db.list_alerts()) == 1
 
 
 @pytest.mark.parametrize("raw,masked", [

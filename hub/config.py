@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -116,6 +117,8 @@ class HubConfig:
     hub_host: str = "127.0.0.1"
     hub_port: int = 8080
     hub_db_path: Path = field(default_factory=lambda: (REPO_ROOT / "runtime" / "hub_c.sqlite3").resolve())
+    hotel_content_db_path: Path = field(default_factory=lambda: REPO_ROOT / "runtime/hotel_content.sqlite3")
+    pms_inventory_source: str = "unknown"
     hub_cors_origins: list[str] = field(default_factory=lambda: ["https://hotel.example.com"])
 
     admin_username: str = "manager"
@@ -141,8 +144,20 @@ class HubConfig:
     hub_ingest_token: str = ""
 
     checkin_max_retry: int = 2
+    checkin_session_idle_timeout_sec: float = 120.0
+    checkin_session_max_duration_sec: float = 600.0
+    pms_reconcile_interval_sec: float = 2.0
+    pms_task_max_age_sec: float = 900.0
+    reception_cancel_wait_timeout_sec: float = 8.0
     dance_require_clearance_2m: bool = True
     default_floor_whitelist: list[int] = field(default_factory=lambda: [1, 2, 12, 13])
+
+    def __post_init__(self) -> None:
+        for name in ("checkin_session_idle_timeout_sec", "checkin_session_max_duration_sec",
+                     "pms_reconcile_interval_sec", "pms_task_max_age_sec", "reception_cancel_wait_timeout_sec"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
 
     @classmethod
     def from_env(
@@ -206,6 +221,9 @@ class HubConfig:
                 5.0,
             ),
             mock_robot_enabled=_parse_bool(get_val("MOCK_ROBOT_ENABLED", "mock_robot_enabled"), False),
+            hotel_content_db_path=_resolve_db_path(get_val(
+                "HOTEL_CONTENT_DB_PATH", "hotel_content_db_path") or "./runtime/hotel_content.sqlite3"),
+            pms_inventory_source=str(get_val("PMS_INVENTORY_SOURCE", "pms_inventory_source", "unknown")).strip(),
             pms_base_url=str(get_val("PMS_BASE_URL", "pms_base_url", "http://127.0.0.1:8082")).strip().rstrip("/"),
             pms_poll_interval_sec=_parse_float(get_val("PMS_POLL_INTERVAL_SEC", "pms_poll_interval_sec"), 2.0),
             pms_summary_sync_sec=_parse_float(get_val("PMS_SUMMARY_SYNC_SEC", "pms_summary_sync_sec"), 10.0),
@@ -235,6 +253,16 @@ class HubConfig:
             ),
             hub_ingest_token=str(get_val("HUB_INGEST_TOKEN", "hub_ingest_token", "")).strip(),
             checkin_max_retry=_parse_int(get_val("CHECKIN_MAX_RETRY", "checkin_max_retry"), 2),
+            checkin_session_idle_timeout_sec=_parse_float(
+                get_val("CHECKIN_SESSION_IDLE_TIMEOUT_SEC", "checkin_session_idle_timeout_sec"), 120.0),
+            checkin_session_max_duration_sec=_parse_float(
+                get_val("CHECKIN_SESSION_MAX_DURATION_SEC", "checkin_session_max_duration_sec"), 600.0),
+            pms_reconcile_interval_sec=_parse_float(
+                get_val("PMS_RECONCILE_INTERVAL_SEC", "pms_reconcile_interval_sec"), 2.0),
+            pms_task_max_age_sec=_parse_float(
+                get_val("PMS_TASK_MAX_AGE_SEC", "pms_task_max_age_sec"), 900.0),
+            reception_cancel_wait_timeout_sec=_parse_float(
+                get_val("RECEPTION_CANCEL_WAIT_TIMEOUT_SEC", "reception_cancel_wait_timeout_sec"), 8.0),
             dance_require_clearance_2m=_parse_bool(
                 get_val("DANCE_REQUIRE_CLEARANCE_2M", "dance_require_clearance_2m"),
                 True,
@@ -244,3 +272,8 @@ class HubConfig:
                 [1, 2, 12, 13],
             ),
         )
+
+
+@lru_cache(maxsize=1)
+def checkin_contract() -> dict[str, Any]:
+    return json.loads((CONTRACTS_DIR / "checkin_fsm.schema.json").read_text(encoding="utf-8"))

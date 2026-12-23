@@ -8,6 +8,7 @@ import type { FloorWhitelist, HubEventItem } from '@/types/api'
 const props = defineProps<{
   whitelist: FloorWhitelist | null
   elevatorEvents: HubEventItem[]
+  robotOnline?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -119,7 +120,7 @@ async function handleSyncOnly() {
 </script>
 
 <template>
-  <section class="nanhu-card p-4 sm:p-5">
+  <section class="nanhu-card p-5 sm:p-6">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2">
         <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-nanhu-gold-wash text-nanhu-gold-dark">
@@ -135,18 +136,32 @@ async function handleSyncOnly() {
           class="rounded-full border px-2.5 py-0.5 font-medium"
           :class="
             !modified && props.whitelist?.synced_to_robot
-              ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+              ? (props.robotOnline === false
+                  ? 'border-nanhu-border bg-[#f4f7f6] text-nanhu-ink-muted'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-700')
               : 'border-nanhu-gold/40 bg-nanhu-gold-wash text-nanhu-gold-dark'
           "
         >
-          {{ !props.whitelist ? '未获取' : modified ? '有未保存的修改' : props.whitelist.synced_to_robot ? '已同步机器人' : '待同步' }}
+          {{
+            !props.whitelist ? '未获取'
+              : modified ? '有未保存的修改'
+                : props.whitelist.synced_to_robot
+                  ? (props.robotOnline === false ? '已同步机器人（当前离线）' : '已同步机器人')
+                  : '待同步'
+          }}
         </span>
       </div>
     </div>
 
+    <p class="mt-3 text-xs leading-5 text-nanhu-ink-muted">派发受限时管理员仍可编辑。保存后以机器人对当前版本的回执为准，乘梯前还会在本机复核。</p>
+    <div v-if="modified && whitelist" role="status" class="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">
+      <p>宾客 {{ whitelist.guest_floors.join('、') }}F → {{ guestFloors.join('、') }}F</p>
+      <p>员工 {{ whitelist.staff_floors.join('、') }}F → {{ staffFloors.join('、') }}F</p>
+      <p v-if="!robotOnline">当前离线，保存后将待同步。机器人重连并上报心跳后会尝试同步最新版本。</p>
+    </div>
     <fieldset :disabled="busy" class="mt-4 grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
       <!-- Guest Floors -->
-      <div class="flex min-w-0 flex-col rounded-xl border border-nanhu-border bg-white p-3.5">
+      <div class="flex min-w-0 flex-col rounded-xl border border-nanhu-border bg-[#fbfcfc] p-3.5">
         <p class="text-xs font-semibold text-nanhu-jade">宾客授权楼层</p>
         <div class="mt-3 mb-auto flex flex-wrap gap-2">
           <span
@@ -203,7 +218,7 @@ async function handleSyncOnly() {
       </div>
 
       <!-- Staff Floors -->
-      <div class="flex min-w-0 flex-col rounded-xl border border-nanhu-border bg-white p-3.5">
+      <div class="flex min-w-0 flex-col rounded-xl border border-nanhu-border bg-[#fbfcfc] p-3.5">
         <p class="text-xs font-semibold text-nanhu-jade">员工授权楼层 <span class="font-normal text-nanhu-ink-muted">· 包含全部宾客楼层</span></p>
         <div class="mt-3 mb-auto flex flex-wrap gap-2">
           <span

@@ -2,12 +2,14 @@
 
 ## 1. 设计目标
 
-在“四组并行 + A 模块延后接入 + 公网云端托管 + 真机安全闭环”的约束下，采用 **模块化中枢架构**：
+由同一位开发者维护整个系统。Hub 与 C 构成模块化单体，单一 FastAPI 进程提供管理端。保留独立 PMS、语音实例与本机安全控制，避免把业务升级、音频依赖和运动控制绑定在一起。开发、测试、资料发布统一通过 `hotelctl.cmd`。历史分工不再适用。
+
+- **酒店内容**由 C 管理独立的 `runtime/hotel_content.sqlite3`，供管理端查询与本地版本回退。D 侧使用全量汇编知识 [`config/hotel_knowledge_full.md`](../modules/module_d_dialogue/03_hotel_agent_sdk/config/hotel_knowledge_full.md)（纯云端 CAG `inline_context` 前缀缓存）。C 的启用或回退不会自动改写 D 知识文件。无额外常驻服务。房态、派发和楼层授权各沿用原有数据源。详见[资料维护](20-HOTEL-CONTENT.md)。
 - **源码严格分层**：`contracts/`（唯一协议定义）← `hub/`（跨模块编排中枢）← `modules/module_c_dashboard/`（店长端看板与节目单编排）；
 - **运行时单进程合并**：`hub` 与 `module_c_dashboard/backend` 合并为同一 FastAPI + Uvicorn 进程（`127.0.0.1:8080`），共用 `hub_c.sqlite3`，减少进程间 RPC 损耗与部署复杂度；
 - **B 模块零入侵**：`modules/module_b_pms` 独立运行于 `127.0.0.1:8082`，仅启动 HTTP `server`（严禁启动 `receiver`）；
-- **D 模块轻量契约对齐**：`modules/module_d_dialogue/03_hotel_agent_sdk` 运行于 `127.0.0.1:8765`，保持单一 `AGIBOT_APP_ID` 长连接在线；
-- **A 模块主动出站 WSS**：机器人侧作为 WebSocket Client 主动出站连向公网 Nginx `wss://<domain>/ws/robot`，云端无须穿透酒店内网/4G NAT。
+- **D 独立运行于本机 Windows**。`hotelctl.cmd local-d` 管理独立 `.venv` 中的比赛应用，维持全网唯一 SDK 连接，`127.0.0.1:8765` 仅供本机控制和 OTA，经双向 SSH 隧道按需联动云端 Hub。正式语音链路采用 `audio2llm` + 火山 2.0 SAUC 一句话识别 + 专名纠错 + 纯云端 CAG（火山方舟 HTTPS）。详见[本机模块 D 配置](09-CLOUD-AND-AI.md)与[平台验收](22-PLATFORM-ASR.md)。
+- **A 模块主动出站 WSS**。共享站路径为 `wss://<domain>/hotel/ws/robot`。机器人侧主动连接，云端无须穿透酒店内网或 4G NAT。
 
 ---
 
@@ -17,7 +19,7 @@
 flowchart TB
     subgraph Clients["外部端"]
         Mgr["店长 PC / 手机端浏览器"]
-        Screen["大堂大屏 / 胸屏 (/screen)"]
+        Screen["可选活动展示端 (/screen)"]
         BotA["智元 A3-Ultra 机器人侧 (模块 A)"]
     end
 
@@ -29,20 +31,32 @@ flowchart TB
             DB[("SQLite: runtime/hub_c.sqlite3")]
             Hub --- DB
             ModC --- DB
+            ModC --- Content[("酒店资料版本库 · 只读查询")]
         end
         ModB["Module B: Hotel-PMS (127.0.0.1:8082, 禁receiver)"]
-        ModD["Module D: LinkSoul SDK (127.0.0.1:8765)"]
+    end
+    LS["灵心平台 · 原始音频 / 多语言 TTS"]
+    BotA -->|"语音"| LS
+    LS -->|"audio2llm 原始音频"| ModD
+    ModD -->|"流式文本与结束信号"| LS
+    LS -->|"扬声器播报"| BotA
+    subgraph Voice["本机 Windows 独立 .venv · 纯云端 CAG"]
+        ModD["D · 专名纠错、快速路由与回复"]
+        KB["全量知识 hotel_knowledge_full.md (inline_context)"]
+        ModD --- KB
+        ModD -->|"WSS"| VolcASR["火山 2.0 SAUC 识别"]
+        ModD -->|"HTTPS 前缀缓存"| ArkLLM["火山方舟 deepseek-v4-1-flash"]
     end
 
     Mgr -->|"HTTPS + WS"| Nginx
     Screen -->|"HTTPS + SSE"| Nginx
     BotA -->|"Outbound WSS + Bearer Token"| Nginx
     Nginx --> Unified
-    Nginx -.->|"/pms/ 按需代理"| ModB
+    ModC -->|"PMS 前台经 Hub 转发"| Hub
 
     Hub -->|"Pull claim/ack + 只读 occupancy/replenishment"| ModB
-    ModD -->|"异步指标上报 + OTA Webhook"| Hub
-    Hub -->|"service_completed / 互斥静音"| ModD
+    ModD -.->|"SSH 正向隧道 18080→8080 · 指标/带路/OTA"| Hub
+    Hub -.->|"SSH 反向隧道 18765→8765 · 演出静音"| ModD
 ```
 
 ---
@@ -51,9 +65,11 @@ flowchart TB
 
 | 服务名 | 监听地址（默认） | 公网暴露路径（Nginx） | 职责说明 |
 |---|---|---|---|
-| **Hub + Module C** | `127.0.0.1:8080` | `/`, `/api/*`, `/ws/*`, `/screen` | 统一后端 + Vue 3 前端静态产物托管 |
-| **Module B (PMS)** | `127.0.0.1:8082` | `/pms/`（可选带鉴权反代） | 预订、房态、派单、耗材预测（禁内置 receiver） |
-| **Module D (SDK)** | `127.0.0.1:8765` | 仅本机回环（不建议直接公网暴露） | LinkSoul WebSocket + SenseVoice + OTA 钩子 |
+| **Hub + Module C** | `127.0.0.1:8080` | `/hotel/` 下的前端、管理 API、WSS、可选 `/hotel/screen` | 统一后端与 Vue 3 前端静态产物托管 |
+| **Module B (PMS)** | `127.0.0.1:8082` | `/hotel/pms/` 经 C 和 Hub 转发 | 预订、房态、派单、耗材预测，禁内置 receiver |
+| **Module D (SDK)** | 本机 Windows 的 `127.0.0.1:8765` | 不公开（反向隧道 `18765→8765`） | OTA 与控制钩子。SDK 出站连接灵心 |
+
+表中为共享站路径。前缀由项目代理剥离一次。本机仿真使用根路径。现网仍以 [M8.32 发布记录](archive/13-HOTEL-RELEASE.md)为准，新增资料库只在本地启用。D 和 Hub 分属不同主机，回环地址不能跨机直连。
 
 ---
 

@@ -55,7 +55,8 @@ def turn_key(session_id, event_id, user_text, normalized_text, trigger_type):
 
 class GuideConfirmation:
     def __init__(self, catalog):
-        self._names = {pid: row["name_zh"] for pid, row in catalog.items() if pid in _DESTINATIONS}
+        self._names = {pid: row["name_zh"] for pid, row in catalog.items() if pid in _DESTINATIONS
+                       and row["name_zh"] in row.get("guide_targets", [])}
         self._lock = Lock()
         self._current = self._pending = None
         self._seen = {}
@@ -64,7 +65,7 @@ class GuideConfirmation:
         with self._lock:
             self._current = self._pending = None
 
-    def begin(self, session_id, event_id, user_text, normalized_text, trigger_type, hint, mute):
+    def begin(self, session_id, event_id, user_text, normalized_text, trigger_type, hint, mute, location_reply=""):
         with self._lock:
             now = time.monotonic()
             pending, self._pending = self._pending, None
@@ -81,7 +82,9 @@ class GuideConfirmation:
             raw, text = user_text.strip(), normalized_text.strip()
             turn = GuideTurn(key, session, epoch, direct_allowed=bool(eligible and not pending))
             if eligible and raw == text:
-                if text.startswith("确认去"):
+                if location_reply:
+                    turn = GuideTurn(key, session, epoch, location_reply)
+                elif text.startswith("确认去"):
                     turn = GuideTurn(key, session, epoch, _DECLINED)
                     if pending:
                         earlier, deadline = pending

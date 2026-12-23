@@ -1,43 +1,76 @@
 from __future__ import annotations
 
-import html
 import logging
+from pathlib import Path
 from typing import Any, Callable
 
 from app_config import ReplyRouteConfig
 from base_handler import BaseHandler, HandlerContext
-from knowledge_retriever import KnowledgeRetriever
+from controlled_policy import (
+    build_controlled_system_appendix,
+    build_language_lock_directive,
+    fallback_reply_for_policies,
+    has_emergency_policy,
+    match_controlled_policies,
+)
+from hotel_extensions import iter_smooth_tts_chunks
 from llm_client import LlmClient
 
 
 logger = logging.getLogger(__name__)
 
 
-_KNOWLEDGE_QUERY_HISTORY_MESSAGES = 4
-_KNOWLEDGE_QUERY_MAX_CHARS = 800
-
-
 class BusinessHandler(BaseHandler):
-    """Hospital guidance reply handler."""
+    """Hotel business reply handler backed by pure-cloud CAG (inline_context)."""
 
     def __init__(
         self,
         config: ReplyRouteConfig,
         llm: LlmClient | None = None,
-        knowledge_retriever: KnowledgeRetriever | None = None,
+        inline_knowledge_text: str | None = None,
     ) -> None:
         super().__init__(config, llm)
-        self.knowledge_retriever = knowledge_retriever
-        if self.knowledge_retriever is None and config.knowledge_base.enabled:
-            self.knowledge_retriever = KnowledgeRetriever.from_config(
-                config.knowledge_base,
-                config.agent,
-                config.language.knowledge_texts,
-                config.prompt_layout.knowledge,
-            )
+        self._inline_knowledge_text: str = ""
+        if inline_knowledge_text is not None:
+            text = inline_knowledge_text.strip()
+            if not text:
+                raise ValueError("Inline hotel knowledge text must not be empty")
+            self._inline_knowledge_text = text
+            return
+        kb_cfg = config.knowledge_base
+        if kb_cfg.enabled:
+            raw_path = getattr(kb_cfg, "inline_knowledge_path", None) or "config/hotel_knowledge_full.md"
+            kb_path = Path(raw_path)
+            if not kb_path.is_absolute():
+                kb_path = Path(__file__).resolve().parents[1] / kb_path
+            text = kb_path.read_text(encoding="utf-8").strip()
+            if not text:
+                raise ValueError(f"Inline hotel knowledge file is empty: {kb_path}")
+            self._inline_knowledge_text = text
+            logger.info("inline_knowledge_loaded chars=%d path=%s", len(text), kb_path)
+
+    def _inline_system_content(self, base_system: str) -> str:
+        return (
+            f"{base_system}\n\n"
+            "<hotel_knowledge>\n"
+            f"{self._inline_knowledge_text}\n"
+            "</hotel_knowledge>"
+        )
+
+    def build_warmup_messages(self) -> list[dict[str, Any]] | None:
+        if not getattr(self, "_inline_knowledge_text", ""):
+            return None
+        messages = self.llm.build_messages("hi")
+        if messages and messages[0].get("role") == "system":
+            messages[0] = {
+                **messages[0],
+                "content": self._inline_system_content(str(messages[0]["content"])),
+            }
+        return messages
 
     def handle(self, context: HandlerContext) -> str:
         text = context.user_text.strip()
+        matched_policies = match_controlled_policies(text)
         sent_chunks: list[str] = []
 
         def send_content(content: str) -> None:
@@ -50,23 +83,35 @@ class BusinessHandler(BaseHandler):
 
         try:
             messages = self.llm.build_messages(text, history=context.history)
-            if context.guide_ack and messages and messages[0].get("role") == "system":
-                # This optional wording comes from D's POI catalog, never from a guest or a retrieved document.
-                messages[0] = {**messages[0], "content": messages[0]["content"] + (
-                    "\n仅当本轮可以为客人申请带路时，完整回复以下原句，不加其他正文。"
+            dynamic_additions = [build_language_lock_directive(text)]
+            if matched_policies:
+                dynamic_additions.append(build_controlled_system_appendix(matched_policies))
+            if context.guide_ack and not has_emergency_policy(matched_policies):
+                # This optional wording comes from D's POI catalog, never from a guest or a knowledge file.
+                dynamic_additions.append(
+                    "仅当本轮可以为客人申请带路时，完整回复以下原句，不加其他正文。"
                     "这只表示尝试申请，不代表机器人已接受。拒绝或不确定时请正常说明，不要使用原句。\n"
                     + context.guide_ack
-                )}
-            if self.knowledge_retriever is not None:
-                knowledge_status, knowledge_context = self._retrieve_knowledge_context(
-                    text,
-                    context.history,
                 )
-                _attach_knowledge_reference(
-                    messages,
-                    status=knowledge_status,
-                    content=knowledge_context,
-                )
+
+            if getattr(self, "_inline_knowledge_text", ""):
+                # Keep messages[0] byte-identical across all turns and languages for Prefix Cache hits.
+                if messages and messages[0].get("role") == "system":
+                    messages[0] = {
+                        **messages[0],
+                        "content": self._inline_system_content(str(messages[0]["content"])),
+                    }
+                if messages and messages[-1].get("role") == "user":
+                    messages[-1] = {
+                        **messages[-1],
+                        "content": "\n".join(dynamic_additions) + "\n\n" + str(messages[-1].get("content", "")),
+                    }
+            elif messages and messages[0].get("role") == "system":
+                messages[0] = {
+                    **messages[0],
+                    "content": messages[0]["content"] + "\n" + "\n".join(dynamic_additions),
+                }
+
             reply_text = self._send_model_reply(
                 context,
                 messages,
@@ -85,7 +130,8 @@ class BusinessHandler(BaseHandler):
                 context.event_id,
                 exc,
             )
-            send_content(self.config.timeout_reply_text)
+            fallback_text = fallback_reply_for_policies(matched_policies, text) or self.config.timeout_reply_text
+            send_content(fallback_text)
             context.response.on_vlm_item_done(context.event_id, context.item_id)
             context.response.on_vlm_done(context.event_id)
             return "".join(sent_chunks).strip()
@@ -99,32 +145,11 @@ class BusinessHandler(BaseHandler):
                 exc,
             )
             if not sent_chunks:
-                send_content(self.config.timeout_reply_text)
+                fallback_text = fallback_reply_for_policies(matched_policies, text) or self.config.timeout_reply_text
+                send_content(fallback_text)
             context.response.on_vlm_item_done(context.event_id, context.item_id)
             context.response.on_vlm_done(context.event_id)
             return "".join(sent_chunks).strip()
-
-    def _retrieve_knowledge_context(
-        self,
-        text: str,
-        history: list[dict[str, str]],
-    ) -> tuple[str, str]:
-        config = self.config.knowledge_base
-        try:
-            if self.knowledge_retriever is None:
-                raise RuntimeError("knowledge retriever is unavailable")
-            query = _build_knowledge_query(
-                text,
-                history,
-                self.config.language.knowledge_query_texts,
-            )
-            retrieved = self.knowledge_retriever.retrieve_context(query)
-            if retrieved:
-                return "ok", retrieved
-            return "empty", config.empty_result or ""
-        except Exception as exc:  # noqa: BLE001 - constrain the answer on retrieval failure.
-            logger.warning("knowledge_retrieval_failed error=%s", exc)
-            return "unavailable", config.error_result or ""
 
     def _send_model_reply(
         self,
@@ -132,17 +157,16 @@ class BusinessHandler(BaseHandler):
         messages: list[dict[str, Any]],
         send_content: Callable[[str], None],
     ) -> str:
+        del context
         if self.llm.stream_enabled:
-            chunks: list[str] = []
-            for chunk in self.llm.stream_messages(messages):
-                send_content(chunk)
-                chunks.append(chunk)
-            reply_text = "".join(chunks).strip()
+            reply_text = "".join(
+                iter_smooth_tts_chunks(self.llm.stream_messages(messages))
+            ).strip()
         else:
             reply_text = _message_content(self.llm.complete_message(messages))
-            send_content(reply_text)
         if not reply_text:
             raise RuntimeError("business handler returned empty reply")
+        send_content(reply_text)
         return reply_text
 
 
@@ -151,70 +175,3 @@ def _message_content(message: dict[str, Any]) -> str:
     if not isinstance(content, str) or not content.strip():
         raise RuntimeError("business model returned empty content")
     return content.strip()
-
-
-def _build_knowledge_query(
-    text: str,
-    history: list[dict[str, str]],
-    query_texts: dict[str, str],
-) -> str:
-    current_line = f"{query_texts['current_question_prefix']}{text.strip()}"
-    if len(current_line) >= _KNOWLEDGE_QUERY_MAX_CHARS:
-        return current_line[:_KNOWLEDGE_QUERY_MAX_CHARS]
-
-    recent_lines: list[str] = []
-    for message in history[-_KNOWLEDGE_QUERY_HISTORY_MESSAGES:]:
-        role = message.get("role")
-        content = message.get("content")
-        if role not in {"user", "assistant"}:
-            continue
-        if not isinstance(content, str) or not content.strip():
-            continue
-        prefix = (
-            query_texts["user_prefix"]
-            if role == "user"
-            else query_texts["assistant_prefix"]
-        )
-        recent_lines.append(f"{prefix}{content.strip()}")
-
-    if not recent_lines:
-        return current_line
-
-    heading = f"\n{query_texts['recent_conversation_heading']}\n"
-    remaining = _KNOWLEDGE_QUERY_MAX_CHARS - len(current_line) - len(heading)
-    selected_reversed: list[str] = []
-    for line in reversed(recent_lines):
-        separator_length = 1 if selected_reversed else 0
-        available = remaining - separator_length
-        if available <= 0:
-            break
-        if len(line) > available:
-            selected_reversed.append(line[:available])
-            break
-        selected_reversed.append(line)
-        remaining = available - len(line)
-
-    if not selected_reversed:
-        return current_line
-    return current_line + heading + "\n".join(reversed(selected_reversed))
-
-
-def _attach_knowledge_reference(
-    messages: list[dict[str, Any]],
-    *,
-    status: str,
-    content: str,
-) -> None:
-    if not messages or messages[-1].get("role") != "user":
-        raise ValueError("business messages must end with a user message")
-    user_content = messages[-1].get("content")
-    if not isinstance(user_content, str):
-        raise ValueError("business user message content must be text")
-
-    escaped_content = html.escape(content.strip(), quote=False)
-    reference = (
-        f'<hotel_reference status="{status}">\n'
-        f"{escaped_content}\n"
-        "</hotel_reference>"
-    )
-    messages[-1]["content"] = f"{user_content.rstrip()}\n\n{reference}"

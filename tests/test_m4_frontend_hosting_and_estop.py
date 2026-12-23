@@ -225,14 +225,16 @@ async def test_spa_dist_hosting_and_subroute_refresh(tmp_path: Path) -> None:
             transport=httpx.ASGITransport(app=app),
             base_url="http://test-spa",
         ) as client:
-            for route_path in ("/", "/login", "/programs", "/screen"):
+            for route_path in ("/", "/index.html", "/login?redirect=/", "/lobby", "/dispatch", "/programs", "/screen"):
                 resp = await client.get(route_path)
                 assert resp.status_code == 200
                 assert "Hotel SPA" in resp.text
+                assert resp.headers["cache-control"] == "no-store"
 
             asset_resp = await client.get("/assets/app.js")
             assert asset_resp.status_code == 200
             assert "console.log('ok')" in asset_resp.text
+            assert "no-store" not in asset_resp.headers.get("cache-control", "")
 
             api_miss = await client.get("/api/nonexistent")
             assert api_miss.status_code == 404
@@ -251,4 +253,5 @@ def test_rewrite_pms_html_injects_4tab_embed_bridge() -> None:
     assert "data-embed-tab" in rewritten
     assert "max-width: 1320px" in rewritten
     assert "#rooms > .heading" in rewritten
+    assert "#guide" in rewritten
     assert 'html[data-embed-tab="lobby"] #tasks' in rewritten

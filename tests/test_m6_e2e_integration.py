@@ -305,12 +305,6 @@ def test_deploy_templates_and_mode_switch_configs(tmp_path: Path) -> None:
     assert "hotel_b" in pms_svc and "receiver" not in pms_svc.split("ExecStart=")[1]
     hub_svc = (REPO_ROOT / "deploy" / "systemd" / "hotel-hub-c.service.example").read_text(encoding="utf-8")
     assert "hotel-pms-server.service" in hub_svc and "uvicorn modules.module_c_dashboard.backend.main:app" in hub_svc
-    d_svc = (REPO_ROOT / "deploy" / "systemd" / "hotel-dialogue-d.service.example").read_text(encoding="utf-8")
-    d_home = "/opt/hotel-competition/modules/module_d_dialogue/03_hotel_agent_sdk"
-    assert all(unit not in d_svc for unit in ("hotel-hub-c.service", "a3u-linksoul", "a3u-rag"))
-    assert f"WorkingDirectory={d_home}\n" in d_svc and f"EnvironmentFile={d_home}/.env\n" in d_svc
-    assert f"ExecStart={d_home}/.venv/bin/python -u main.py\n" in d_svc
-    assert "User=hotel-dialogue\n" in d_svc and "UMask=0077\n" in d_svc
 
     # Verify cloud_nginx and lan_fallback configs both parse cleanly
     cloud_env = tmp_path / ".env.cloud"

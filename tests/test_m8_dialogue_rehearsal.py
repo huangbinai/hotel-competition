@@ -1,4 +1,4 @@
-"""Fixed, synthetic, offline exercise of the D text path and its failure reporting."""
+"""Fixed, synthetic, offline exercise of the pure-cloud CAG D text path and its failure reporting."""
 
 import json
 import logging
@@ -23,7 +23,7 @@ def test_real_d_path_is_offline_isolated_and_reproducible(tmp_path, monkeypatch,
     for obj, name in ((socket, "getaddrinfo"), (socket, "socket"), (urllib.request, "urlopen"),
                       (subprocess, "Popen")):
         monkeypatch.setattr(obj, name, forbidden)
-    for key in ("AGIBOT_APP_ID", "RAGFLOW_API_KEY", "HUB_URL", "OPENAI_API_KEY"):
+    for key in ("AGIBOT_APP_ID", "HUB_URL", "OPENAI_API_KEY"):
         monkeypatch.setenv(key, PRIVATE)
     monkeypatch.chdir(tmp_path)
     original = Path.open
@@ -51,27 +51,21 @@ def test_real_d_path_is_offline_isolated_and_reproducible(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("lang", ["zh", "en", "ja", "ko"])
-def test_four_languages_pass_through_real_retrieval_route_and_clean_sdk_text(lang, tmp_path, monkeypatch):
+def test_four_languages_pass_through_inline_cag_route_and_clean_sdk_text(lang, tmp_path, monkeypatch):
     case = next(case for case in trial.CASES if case.code == f"faq_{lang}")
     with trial._engine_module() as entry:
         from handlers.business_handler import BusinessHandler
-        from knowledge_retriever import KnowledgeRetriever
 
         seen = []
-        handle, retrieve = BusinessHandler.handle, KnowledgeRetriever._retrieve_ragflow_local
+        handle = BusinessHandler.handle
 
         def capture_handle(handler, ctx):
-            seen.append(("handler", ctx.user_text))
+            seen.append(("handler", ctx.user_text, bool(handler._inline_knowledge_text)))
             return handle(handler, ctx)
 
-        def capture_retrieve(retriever, query):
-            seen.append(("query", query))
-            return retrieve(retriever, query)
-
         monkeypatch.setattr(BusinessHandler, "handle", capture_handle)
-        monkeypatch.setattr(KnowledgeRetriever, "_retrieve_ragflow_local", capture_retrieve)
         assert trial._run_case(entry, case, tmp_path) == []
-        assert seen == [("handler", case.question), ("query", "当前问题：" + case.question)]
+        assert seen == [("handler", case.question, True)]
     content = (tmp_path / "synthetic.jsonl").read_text("utf-8")
     row = json.loads(content)
     assert row["lang"] == lang and row["resolved"] and row["wakeup_to_first_audio_ms"] is None
@@ -138,23 +132,6 @@ def test_fault_injection_detects_missing_repeated_and_unsafe_dispatch(code, forc
 
         monkeypatch.setattr(metrics_logger, "build_nav_request_event", changed)
         assert trial._run_case(entry, case, tmp_path) == [issue]
-
-
-def test_missing_or_unavailable_knowledge_must_reach_model_with_correct_status(monkeypatch):
-    cases = tuple(case for case in trial.CASES if case.reference != "ok")
-    assert {case.code for case in cases} == {"no_hit", "refusal", "retrieval_error"}
-    monkeypatch.setattr(trial, "CASES", cases)
-    original = trial._run_case
-
-    def changed(entry, case, scratch):
-        import handlers.business_handler as business
-        from unittest.mock import patch
-
-        with patch.object(business, "_attach_knowledge_reference", return_value=None):
-            return original(entry, case, scratch)
-
-    monkeypatch.setattr(trial, "_run_case", changed)
-    assert trial.rehearse()["failures"] == {case.code: ["knowledge_reference"] for case in cases}
 
 
 def test_wrong_callback_content_is_rejected_without_echoing_it(monkeypatch, capsys):

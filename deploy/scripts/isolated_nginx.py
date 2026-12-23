@@ -211,14 +211,16 @@ def with_silent_route(app):
     return serve
 
 
-async def keepalives(origins, tls, client):
+async def keepalives(origins, tls, client, cfg):
     """Observe real application heartbeats beyond one Nginx read timeout."""
     import aiohttp
+    from modules.module_c_dashboard.backend.auth import create_access_token
 
     origin = origins[0][0]
     async with asyncio.timeout(130), aiohttp.ClientSession(trust_env=False) as session, (
-        session.ws_connect(origin.replace("https://", "wss://") + "/hotel/ws/dashboard", ssl=tls)
+        session.ws_connect(origin.replace("https://", "wss://") + "/hotel/ws/dashboard", origin=origin, ssl=tls)
     ) as ws, session.get(origin + "/hotel/api/screen/stream", ssl=tls) as stream:
+        await ws.send_json({"type": "dashboard.auth", "token": create_access_token(cfg.admin_username, cfg)[0]})
         require((await ws.receive_json())["type"] == "dashboard.snapshot"
                 and stream.status == 200 and (await stream.content.readline()).startswith(b"data: "), "No initial state")
         clock = asyncio.get_running_loop().time
@@ -294,4 +296,4 @@ async def isolated(exe: Path, root, backend, inner, outer, app, *, long_lived=Fa
                     await robot_reconnect(origins[0][0], tls, app.state.config, app.state.whitelist_sync)
                     yield
                     if long_lived:
-                        await keepalives(origins, tls, client)
+                        await keepalives(origins, tls, client, app.state.config)

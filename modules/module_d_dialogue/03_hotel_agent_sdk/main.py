@@ -21,29 +21,36 @@ from linksoul_agentsdk.passive import (
     Asr2LlmResponse,
     AsrVideo2VlmCallback,
     AsrVideo2VlmResponse,
-    Audio2LlmCallback,
-    Audio2LlmResponse,
 )
+try:
+    from linksoul_agentsdk.passive import Audio2LlmCallback, Audio2LlmResponse
+except ImportError:  # Offline synthetic SDK stubs omit audio2llm unless explicitly provided.
+    class Audio2LlmCallback:  # type: ignore[no-redef]
+        def __init__(self, agent_sdk: AgentSdk) -> None:
+            self._agent_sdk = agent_sdk
+
+    Audio2LlmResponse = Any  # type: ignore[assignment,misc]
 
 from app_config import load_agent_config, load_reply_route_configs
 from base_handler import HandlerContext
+from controlled_policy import emergency_reply_for_text
 from conversation_manager import ConversationManager
 from hotel_extensions import AsrCorrector, UnifiedResponseAdapter
 from hub_bridge import DialogueControlState, HubBridge
 from metrics_logger import MetricsLogger, direct_guide_reply
-from multilingual_asr import SenseVoiceAsr, extract_sample_rate
 from ota_manager import OtaReviewManager, OtaScreenServer
 from route_dispatcher import build_route_dispatcher
-from scope_router import ScopeRoute, ScopeRouter, route_name
+from scope_router import ScopeRoute, ScopeRouter, is_spurious_asr_fragment, route_name
 from skill_handler import SkillHandler, skill_isolation_enabled
+from volc_asr import VolcRealtimeAsr, VolcRealtimeAsrSession, extract_sample_rate
 
 
 logger = logging.getLogger(__name__)
 COMPETITION_AGENT_CODE = "AI_AGENT_4d183159"
 
 _DIALOGUE_LOGGERS = {
-    "hotel_extensions", "multilingual_asr", "scope_router", "skill_handler",
-    "llm_client", "knowledge_retriever", "route_dispatcher",
+    "controlled_policy", "hotel_extensions", "scope_router", "skill_handler",
+    "llm_client", "route_dispatcher", "volc_asr",
     "handlers.business_handler", "handlers.general_chat_handler",
 }
 
@@ -99,11 +106,18 @@ def log_conversation(
     intent: str,
     assistant_text: str,
     elapsed_ms: float,
+    route_ms: float | None = None,
+    first_delta_ms: float | None = None,
+    asr_ms: float | None = None,
 ) -> None:
-    logger.info(
-        "conversation_turn intent=%s elapsed_ms=%.1f reply_chars=%d",
-        intent, elapsed_ms, len(assistant_text),
-    )
+    parts = [f"conversation_turn intent={intent} elapsed_ms={elapsed_ms:.1f} reply_chars={len(assistant_text)}"]
+    if asr_ms is not None:
+        parts.append(f"asr_ms={asr_ms:.1f}")
+    if route_ms is not None:
+        parts.append(f"route_ms={route_ms:.1f}")
+    if first_delta_ms is not None:
+        parts.append(f"first_delta_ms={first_delta_ms:.1f}")
+    logger.info(" ".join(parts))
 
 
 class MyAuth(AgentAuthCallback):
@@ -142,7 +156,7 @@ def get_llm_waiting_replies(
 
 
 class HotelDialogueEngine:
-    """Shared dialogue core for Landison Hotel Jiaxing Nanhu (Audio2LLM / ASR2LLM / VLM)."""
+    """Shared dialogue core for Landison Hotel Jiaxing Nanhu."""
 
     def __init__(
         self,
@@ -168,6 +182,65 @@ class HotelDialogueEngine:
         )
         self.ota_manager = ota_manager or OtaReviewManager.from_env(hub_bridge=hub_bridge)
         self.tts_state: str | None = None
+        self.tts_state_updated_at: float | None = None
+        self._last_reply_chars: int = 0
+
+    def _is_tts_actively_playing(self) -> bool:
+        if self.tts_state != "playing":
+            return False
+        ignore_flag = os.getenv("HOTEL_IGNORE_WHILE_SPEAKING", "").strip().lower()
+        if ignore_flag in {"false", "0", "no", "off"}:
+            logger.info("tts_barge_in_allowed")
+            self.tts_state = "interrupted"
+            self.tts_state_updated_at = time.monotonic()
+            return False
+        updated_at = getattr(self, "tts_state_updated_at", None)
+        if updated_at is None:
+            return True
+        raw_max = os.getenv("HOTEL_TTS_PLAYING_MAX_SEC", "8.0").strip()
+        try:
+            max_sec = max(1.0, float(raw_max))
+        except ValueError:
+            max_sec = 8.0
+        last_chars = getattr(self, "_last_reply_chars", 0)
+        guard_sec = min(max_sec, max(2.0, last_chars * 0.16 + 1.5)) if last_chars > 0 else max_sec
+        elapsed = time.monotonic() - updated_at
+        if elapsed > guard_sec:
+            logger.info("tts_state_stale_cleared elapsed_s=%.2f guard_s=%.2f", elapsed, guard_sec)
+            self.tts_state = "idle_timeout"
+            self.tts_state_updated_at = time.monotonic()
+            return False
+        return True
+
+    def warmup_async(self) -> threading.Thread | None:
+        """Warm up LLM imports, TLS pool, and Ark Prefix Cache in background after SDK init."""
+        flag = os.getenv("HOTEL_LLM_WARMUP", "true").strip().lower()
+        if flag in {"0", "false", "no", "off"}:
+            return None
+
+        def _worker() -> None:
+            started_at = time.perf_counter()
+            try:
+                handlers = getattr(self.route_dispatcher, "_handlers", {}) or {}
+                business = handlers.get("business")
+                general = handlers.get("general")
+                if business is not None and getattr(business, "llm", None) is not None:
+                    warmup_msgs = (
+                        business.build_warmup_messages()
+                        if callable(getattr(business, "build_warmup_messages", None))
+                        else None
+                    )
+                    business.llm.warmup(warmup_msgs)
+                if general is not None and getattr(general, "llm", None) is not None:
+                    general.llm.warmup(None)
+                elapsed_ms = (time.perf_counter() - started_at) * 1000
+                logger.info("llm_warmup_completed elapsed_ms=%.1f", elapsed_ms)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("llm_warmup_failed error=%s", type(exc).__name__)
+
+        thread = threading.Thread(target=_worker, name="hotel-llm-warmup", daemon=True)
+        thread.start()
+        return thread
 
     def close(self) -> None:
         for component in (self.scope_router, self.route_dispatcher, self.skill_handler):
@@ -188,6 +261,7 @@ class HotelDialogueEngine:
             if isinstance(tts_state, str) and tts_state:
                 previous = self.tts_state
                 self.tts_state = tts_state
+                self.tts_state_updated_at = time.monotonic()
                 logger.info("tts_state_changed previous=%s current=%s", previous, self.tts_state)
         elif state_name == "robot_form":
             logger.info("robot_form_updated")
@@ -201,6 +275,8 @@ class HotelDialogueEngine:
         param: Any,
         response: UnifiedResponseAdapter,
         trigger_type: str = "asr2llm",
+        asr_ms: float | None = None,
+        normalized_text: str | None = None,
     ) -> None:
         if not raw_text or not raw_text.strip():
             self.metrics.clear_guide()
@@ -213,7 +289,36 @@ class HotelDialogueEngine:
             return
 
         started_at = time.perf_counter()
-        text = self.asr_corrector.normalize(raw_text.strip())
+        text = normalized_text if normalized_text is not None else self.asr_corrector.normalize(raw_text.strip())
+        emergency_reply = emergency_reply_for_text(text) if trigger_type in {"asr2llm", "audio2llm"} else ""
+        if emergency_reply:
+            # Interrupt even during playback. Do not feed a distress call into later prompts.
+            self.metrics.clear_guide()
+            self.conversation.clear()
+            item_id = IdGenerator.generate_item_id()
+            response.on_interrupt(event_id, "chat", None)
+            response.on_vlm_item_delta(event_id, item_id, emergency_reply)
+            response.on_vlm_item_done(event_id, item_id)
+            response.on_vlm_done(event_id)
+            body = response.completed_body(event_id, item_id)
+            if body:
+                self._last_reply_chars = len(body)
+            elapsed_ms = (time.perf_counter() - started_at) * 1000
+            first_delta_at = getattr(response, "first_delta_at", None)
+            first_delta_ms = (first_delta_at - started_at) * 1000 if first_delta_at is not None else None
+            logger.info("controlled_emergency_reply completed=%s", bool(body))
+            log_conversation(
+                agent_id=agent_id, event_id=event_id, user_text=text, intent="business",
+                assistant_text=body, elapsed_ms=elapsed_ms, first_delta_ms=first_delta_ms,
+                asr_ms=asr_ms,
+            )
+            self.metrics.record(
+                session_id=agent_id, event_id=event_id, user_text=raw_text, normalized_text=text,
+                route="business", assistant_text=body, elapsed_ms=elapsed_ms,
+                reply_succeeded=bool(body), trigger_type=trigger_type, ota_triggered=False,
+            )
+            return
+
         guide = self.metrics.begin_guide(
             session_id=agent_id, event_id=event_id, user_text=raw_text, normalized_text=text,
             trigger_type=trigger_type, mute=self.control_state.guide_mute_state,
@@ -228,7 +333,8 @@ class HotelDialogueEngine:
             history=history,
         )
         current_route = route_name(route_result.route)
-        logger.info("scope_route_decided route=%s", current_route)
+        route_ms = (time.perf_counter() - started_at) * 1000
+        logger.info("scope_route_decided route=%s route_ms=%.1f", current_route, route_ms)
 
         item_id = IdGenerator.generate_item_id()
         if route_result.route is ScopeRoute.TIMEOUT:
@@ -270,7 +376,7 @@ class HotelDialogueEngine:
             response.on_interrupt(event_id, "chat", None)
             return
 
-        if self.tts_state == "playing":
+        if self._is_tts_actively_playing():
             logger.info("request_ignored_while_speaking route=%s", current_route)
             return
 
@@ -321,6 +427,7 @@ class HotelDialogueEngine:
             response.on_vlm_done(event_id)
             body = response.completed_body(event_id, item_id)
             if body:
+                self._last_reply_chars = len(body)
                 self.conversation.add_turn(agent_id, user_text=text, assistant_text=body)
             self.metrics.record(
                 session_id=agent_id, event_id=event_id, user_text=raw_text, normalized_text=text,
@@ -382,11 +489,15 @@ class HotelDialogueEngine:
             response.on_vlm_done(event_id)
 
         body = response.completed_body(event_id, item_id)
+        if body:
+            self._last_reply_chars = len(body)
         if body and not reply_failed:
             self.conversation.add_turn(agent_id, user_text=text, assistant_text=body)
         elif body and send_fallback:
             self.conversation.add_failed_turn(agent_id, user_text=text, assistant_text=body)
         elapsed_ms = (time.perf_counter() - started_at) * 1000
+        first_delta_at = getattr(response, "first_delta_at", None)
+        first_delta_ms = (first_delta_at - started_at) * 1000 if first_delta_at is not None else None
         log_conversation(
             agent_id=agent_id,
             event_id=event_id,
@@ -394,6 +505,9 @@ class HotelDialogueEngine:
             intent=current_route,
             assistant_text=body,
             elapsed_ms=elapsed_ms,
+            route_ms=route_ms,
+            first_delta_ms=first_delta_ms,
+            asr_ms=asr_ms,
         )
         self.metrics.record(
             session_id=agent_id,
@@ -408,112 +522,6 @@ class HotelDialogueEngine:
             guide_turn=guide, mute=self.control_state.guide_mute_state,
             trigger_type=trigger_type,
         )
-
-
-class HotelAudio2LlmCallback(Audio2LlmCallback):
-    """Handles `audio2llm` mode (输入=原始音频, 图像=关, 输出=文本) using local SenseVoice ASR."""
-
-    def __init__(
-        self,
-        agent_sdk: AgentSdk,
-        engine: HotelDialogueEngine,
-        asr: SenseVoiceAsr,
-    ) -> None:
-        super().__init__(agent_sdk)
-        self._engine = engine
-        self._asr = asr
-        self._buffers: dict[str, tuple[float, int, bytearray]] = {}
-        self._lock = threading.Lock()
-
-    def _cleanup_stale(self) -> None:
-        now = time.monotonic()
-        stale = [k for k, (ts, _, _) in self._buffers.items() if now - ts > 60.0]
-        for k in stale:
-            self._buffers.pop(k, None)
-
-    def on_request(
-        self,
-        agent_id: str,
-        event_id: str,
-        flag: int,
-        buf: bytes | None,
-        param: AgentParam,
-        response: Audio2LlmResponse,
-    ) -> None:
-        if flag == 0:
-            sr = extract_sample_rate(param, default=16000)
-            with self._lock:
-                self._cleanup_stale()
-                self._buffers[event_id] = (time.monotonic(), sr, bytearray())
-            if buf:
-                with self._lock:
-                    self._buffers[event_id][2].extend(buf)
-            logger.info(
-                "audio_request_start sr=%d init_bytes=%d",
-                sr,
-                len(buf) if buf else 0,
-            )
-            return
-
-        if flag == 1:
-            if buf:
-                with self._lock:
-                    entry = self._buffers.get(event_id)
-                    if entry is None:
-                        sr = extract_sample_rate(param, default=16000)
-                        entry = (time.monotonic(), sr, bytearray())
-                        self._buffers[event_id] = entry
-                    entry[2].extend(buf)
-            return
-
-        if flag == 2:
-            with self._lock:
-                entry = self._buffers.pop(event_id, None)
-            try:
-                if entry is None:
-                    audio_bytes = bytes(buf) if buf else b""
-                    sr = extract_sample_rate(param, default=16000)
-                else:
-                    _, sr, ba = entry
-                    if buf:
-                        ba.extend(buf)
-                    audio_bytes = bytes(ba)
-
-                logger.info(
-                    "audio_request_commit sr=%d total_bytes=%d",
-                    sr,
-                    len(audio_bytes),
-                )
-                raw_text, _, _ = self._asr.transcribe_pcm(audio_bytes, sample_rate=sr)
-                if not raw_text or not raw_text.strip():
-                    self._engine.metrics.clear_guide()
-                    logger.info("audio_asr_empty")
-                    return
-                normalized = self._engine.asr_corrector.normalize(raw_text)
-                if response.on_asr_final(event_id, normalized) is False:
-                    self._engine.metrics.clear_guide()
-                    return
-            except Exception:
-                # A committed but lost user turn still interrupts a pending confirmation.
-                self._engine.metrics.clear_guide()
-                raise
-            self._engine.handle_text_request(
-                agent_id=agent_id,
-                event_id=event_id,
-                raw_text=raw_text,
-                param=param,
-                response=UnifiedResponseAdapter(response, mode="llm"),
-                trigger_type="audio2llm",
-            )
-
-    def on_face_info(self, agent_id: str, event_id: str, param: AgentParam) -> None:
-        return None
-
-    def on_video_frame(self, agent_id, event_id, flag, buf, is_key_frame, local_ts, param) -> None:
-        return None
-
-    def on_state(self, agent_id: str, event_id: str, state_name: str, state_value: str) -> None:
-        self._engine.handle_state(agent_id, event_id, state_name, state_value)
 
 
 class HotelAsr2LlmCallback(Asr2LlmCallback):
@@ -534,7 +542,8 @@ class HotelAsr2LlmCallback(Asr2LlmCallback):
         self._engine.handle_text_request(
             agent_id=agent_id,
             event_id=event_id,
-            raw_text=text,
+            raw_text=text if isinstance(text, str) else "",
+            trigger_type="asr2llm",
             param=param,
             response=UnifiedResponseAdapter(response, mode="llm"),
         )
@@ -585,32 +594,168 @@ class HotelAsrVideo2VlmCallback(AsrVideo2VlmCallback):
         self._engine.handle_state(agent_id, event_id, state_name, state_value)
 
 
+class HotelAudio2LlmCallback(Audio2LlmCallback):
+    """Handles `audio2llm` mode (输入=原始音频, 图像=关, 输出=文本) using Volcengine SAUC multilingual ASR (bigmodel_nostream)."""
+
+    def __init__(
+        self,
+        agent_sdk: AgentSdk,
+        engine: HotelDialogueEngine,
+        asr: VolcRealtimeAsr,
+    ) -> None:
+        super().__init__(agent_sdk)
+        self._engine = engine
+        self._asr = asr
+        self._sessions: dict[str, tuple[float, VolcRealtimeAsrSession]] = {}
+        self._lock = threading.Lock()
+
+    def _cleanup_stale(self) -> list[VolcRealtimeAsrSession]:
+        now = time.monotonic()
+        expired: list[VolcRealtimeAsrSession] = []
+        for key in list(self._sessions):
+            ts, sess = self._sessions[key]
+            if now - ts > 60.0:
+                self._sessions.pop(key, None)
+                expired.append(sess)
+        return expired
+
+    def _get_or_create_session(self, event_id: str, param: AgentParam) -> VolcRealtimeAsrSession:
+        sr = extract_sample_rate(param, default=16000)
+        with self._lock:
+            expired = self._cleanup_stale()
+            item = self._sessions.get(event_id)
+            if item is None:
+                sess = self._asr.create_session(sample_rate=sr)
+                sess.start()
+                self._sessions[event_id] = (time.monotonic(), sess)
+            else:
+                sess = item[1]
+        for old in expired:
+            old.abort()
+        return sess
+
+    def on_request(
+        self,
+        agent_id: str,
+        event_id: str,
+        flag: int,
+        buf: bytes | None,
+        param: AgentParam,
+        response: Audio2LlmResponse,
+    ) -> None:
+        if flag == 0:
+            sr = extract_sample_rate(param, default=16000)
+            with self._lock:
+                expired = self._cleanup_stale()
+                previous = self._sessions.pop(event_id, None)
+                sess = self._asr.create_session(sample_rate=sr)
+                self._sessions[event_id] = (time.monotonic(), sess)
+            for old in expired:
+                old.abort()
+            if previous is not None:
+                previous[1].abort()
+            sess.start()
+            if buf:
+                sess.append(buf)
+            logger.info("audio_request_start sr=%d init_bytes=%d", sr, len(buf) if buf else 0)
+            return
+
+        if flag == 1:
+            if buf:
+                sess = self._get_or_create_session(event_id, param)
+                sess.append(buf)
+            return
+
+        if flag == 2:
+            with self._lock:
+                item = self._sessions.pop(event_id, None)
+            sess = item[1] if item is not None else self._asr.create_session(
+                sample_rate=extract_sample_rate(param, default=16000),
+            )
+            try:
+                raw_text, asr_ms, total_bytes = sess.finish(final_chunk=buf)
+                logger.info(
+                    "audio_request_commit total_bytes=%d asr_ms=%.1f has_text=%s",
+                    total_bytes, asr_ms, bool(raw_text),
+                )
+                if not raw_text or not raw_text.strip():
+                    self._engine.metrics.clear_guide()
+                    logger.info("audio_asr_empty")
+                    return
+                if is_spurious_asr_fragment(raw_text):
+                    self._engine.metrics.clear_guide()
+                    logger.info("audio_asr_fragment_ignored")
+                    return
+                normalized = self._engine.asr_corrector.normalize(raw_text)
+                if response.on_asr_final(event_id, normalized) is False:
+                    self._engine.metrics.clear_guide()
+                    return
+            except Exception:
+                self._engine.metrics.clear_guide()
+                raise
+            self._engine.handle_text_request(
+                agent_id=agent_id,
+                event_id=event_id,
+                raw_text=raw_text,
+                param=param,
+                response=UnifiedResponseAdapter(response, mode="llm"),
+                trigger_type="audio2llm",
+                asr_ms=asr_ms,
+                normalized_text=normalized,
+            )
+
+    def on_face_info(self, agent_id: str, event_id: str, param: AgentParam) -> None:
+        return None
+
+    def on_video_frame(self, agent_id, event_id, flag, buf, is_key_frame, local_ts, param) -> None:
+        return None
+
+    def on_state(self, agent_id: str, event_id: str, state_name: str, state_value: str) -> None:
+        self._engine.handle_state(agent_id, event_id, state_name, state_value)
+
+
+def _hotel_input_mode() -> str:
+    mode = (os.getenv("HOTEL_INPUT_MODE", "asr2llm") or "asr2llm").strip().lower()
+    if mode not in ("asr2llm", "audio2llm"):
+        raise ValueError("HOTEL_INPUT_MODE must be asr2llm or audio2llm")
+    return mode
+
+
+def _is_valid_llm_url(raw: str) -> bool:
+    try:
+        url = urlsplit(raw)
+        if url.username is not None or url.password is not None or url.query or url.fragment:
+            return False
+        return url.scheme == "https" and bool(url.hostname)
+    except ValueError:
+        return False
+
+
 def _validate_competition_config(agent_code: str) -> None:
     """Reject legacy application settings before starting any listeners or SDK client."""
+    mode = _hotel_input_mode()
     if agent_code != COMPETITION_AGENT_CODE:
         raise ValueError("AGIBOT_AGENT_CODE must match the dedicated hotel agent")
+    if not skill_isolation_enabled():
+        raise ValueError("Hotel competition requires HOTEL_SKILL_ISOLATION=true")
     if os.getenv("OTA_SCREEN_HOST", "").strip() not in ("", "127.0.0.1"):
         raise ValueError("OTA_SCREEN_HOST must be 127.0.0.1")
-    if os.getenv("HOTEL_KB_PROVIDER", "").strip().lower() != "ragflow_local":
-        raise ValueError("HOTEL_KB_PROVIDER must be ragflow_local")
-    if not any(
-        item.strip()
-        for key in ("RAGFLOW_FAQ_DATASET_IDS", "RAGFLOW_DOC_DATASET_IDS")
-        for item in os.getenv(key, "").split(",")
-    ):
-        raise ValueError("Configure the dedicated hotel RAGFlow datasets before startup")
-    for key in ("RAGFLOW_API_KEY", "SCOPE_ROUTER_LLM_API_KEY", "GENERAL_CHAT_LLM_API_KEY", "BUSINESS_LLM_API_KEY"):
+    kb_provider = os.getenv("HOTEL_KB_PROVIDER", "").strip().lower()
+    if kb_provider != "inline_context":
+        raise ValueError("HOTEL_KB_PROVIDER must be inline_context")
+    for key in ("SCOPE_ROUTER_LLM_API_KEY", "GENERAL_CHAT_LLM_API_KEY", "BUSINESS_LLM_API_KEY"):
         if not os.getenv(key, "").strip():
-            raise ValueError(f"{key} is required for the local hotel AI services")
-    for key in ("HOTEL_LLM_BASE_URL", "RAGFLOW_BASE_URL", "RERANK_BASE_URL"):
-        try:
-            url = urlsplit(os.getenv(key, "").strip())
-            local = (url.scheme == "http" and url.hostname == "127.0.0.1" and url.port
-                     and url.username is None and not url.query and not url.fragment)
-        except ValueError:
-            local = False
-        if not local:
-            raise ValueError(f"{key} must use a local HTTP endpoint on 127.0.0.1 with an explicit port")
+            raise ValueError(f"{key} is required for the hotel AI service")
+    if mode == "audio2llm" and not os.getenv("VOLC_ASR_API_KEY", "").strip():
+        raise ValueError("VOLC_ASR_API_KEY is required when HOTEL_INPUT_MODE=audio2llm")
+    if not _is_valid_llm_url(os.getenv("HOTEL_LLM_BASE_URL", "").strip()):
+        raise ValueError("HOTEL_LLM_BASE_URL must use HTTPS")
+    kb_rel = os.getenv("HOTEL_KB_INLINE_PATH", "").strip() or "config/hotel_knowledge_full.md"
+    kb_path = Path(kb_rel)
+    if not kb_path.is_absolute():
+        kb_path = Path(__file__).resolve().parent / kb_path
+    if not kb_path.is_file() or not kb_path.read_text(encoding="utf-8").strip():
+        raise ValueError("HOTEL_KB_INLINE_PATH must point to a non-empty hotel knowledge file")
 
 
 def main() -> None:
@@ -647,7 +792,6 @@ def main() -> None:
         hub_bridge=hub_bridge,
         control_state=control_state,
     )
-    asr = SenseVoiceAsr(num_threads=4)
 
     sdk = AgentSdk.create(
         url=agent_config.sdk_url,
@@ -655,16 +799,32 @@ def main() -> None:
         app_key=agent_config.app_key,
         app_secret=agent_config.app_secret,
     )
+    input_mode = _hotel_input_mode()
     sdk.register_auth(MyAuth())
     # LinkSoul v1.5.0 supports one passive callback per client.
-    sdk.register_audio2_llm(HotelAudio2LlmCallback(sdk, engine, asr))
+    if input_mode == "audio2llm":
+        asr = VolcRealtimeAsr.from_env()
+        sdk.register_audio2_llm(HotelAudio2LlmCallback(sdk, engine, asr))
+    else:
+        sdk.register_asr2_llm(HotelAsr2LlmCallback(sdk, engine))
 
     try:
         sdk.initialize()
-        logger.info(
-            "application_initialized agent_code=%s mode=audio2llm skill_isolation=%s",
-            agent_config.agent_code, skill_isolation_enabled(),
-        )
+        if input_mode == "audio2llm":
+            logger.info(
+                "application_initialized agent_code=%s mode=audio2llm asr_provider=volcengine skill_isolation=%s",
+                agent_config.agent_code, skill_isolation_enabled(),
+            )
+        else:
+            logger.info(
+                "application_initialized agent_code=%s mode=asr2llm skill_isolation=%s",
+                agent_config.agent_code, skill_isolation_enabled(),
+            )
+        if not any(
+            os.getenv(k, "").strip().startswith(("offline-", "fixture-"))
+            for k in ("SCOPE_ROUTER_LLM_API_KEY", "GENERAL_CHAT_LLM_API_KEY", "BUSINESS_LLM_API_KEY")
+        ):
+            engine.warmup_async()
         while True:
             time.sleep(3)
     except KeyboardInterrupt:

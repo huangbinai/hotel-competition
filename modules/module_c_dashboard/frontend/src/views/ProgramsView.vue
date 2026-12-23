@@ -12,12 +12,12 @@ import {
   Hand,
   History,
   MessageSquareText,
-  MonitorPlay,
   Music2,
   Pencil,
   Play,
   Plus,
   Save,
+  ShieldAlert,
   ShieldCheck,
   Smile,
   Sparkles,
@@ -25,10 +25,7 @@ import {
   X
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import AlertBellDrawer from '@/components/AlertBellDrawer.vue'
-import AppShell from '@/components/AppShell.vue'
 import ClearanceBlockedModal from '@/components/ClearanceBlockedModal.vue'
-import EstopModal from '@/components/EstopModal.vue'
 import { useHotelWorkspace } from '@/composables/useHotelWorkspace'
 import { cloneProgram, useProgramDraft } from '@/composables/useProgramDraft'
 import {
@@ -63,9 +60,8 @@ const stopping = ref(false)
 let startAttempt = 0
 let programEvent = 0
 const {
-  activeSummary: summary, wsConnected, lastUpdatedAt, requestRefresh, refreshBase, unackedCount,
-  alerts, alertNotice, alertDrawerOpen, ackingId, handleAcknowledge,
-  estopModalOpen, estopLoading, estopNotice, estopPending, handleEstopConfirm, toastMsg: toast, showToast
+  activeSummary: summary, requestRefresh, refreshBase,
+  observeOnly, estopNotice, estopModalOpen, estopLoading, estopPending, toastMsg: toast, showToast
 } = useHotelWorkspace({
   eventLimit: 0,
   onEvent: handleHubEvent,
@@ -157,7 +153,7 @@ function handleHubEvent(evt: HubEventItem) {
 const isProgramRunning = computed(() => Boolean(activeProgramId.value) || summary.value?.mutex.current?.task_kind === 'program_performing')
 const editingDisabled = computed(() => !libraryReady.value || saving.value || !!startingId.value || stopping.value || isProgramRunning.value)
 const startBlocked = computed(() => estopLoading.value || estopModalOpen.value || estopPending.value || summary.value?.robot.estop
-  || summary.value?.robot.alerts?.some(item => item.code === 'OBSERVE_ONLY')
+  || observeOnly.value
   || summary.value?.mutex.current?.task_kind === 'manual_estop')
 
 onBeforeUnmount(() => { startAttempt++ })
@@ -251,7 +247,7 @@ function themeSceneTag(theme: string) {
     case 'lobby_activity':
       return '1F 大堂 · 迎宾秀'
     case 'vip_ceremony':
-      return 'VIP 贵宾礼遇'
+      return '指定迎宾仪式'
     default:
       return '自定义活动'
   }
@@ -595,34 +591,13 @@ async function handleStopProgram() {
 </script>
 
 <template>
-  <AppShell
-    :estop-notice="estopNotice"
-    :ws-connected="wsConnected"
-    :robot-online="Boolean(summary?.robot.online)"
-    :unacked-count="unackedCount"
-    :last-updated-at="summary?.generated_at || lastUpdatedAt"
-    @open-alerts="alertDrawerOpen = true"
-    @open-estop="estopModalOpen = true"
-    @refresh="refreshBase"
-  >
-    <div
-      v-if="toast"
-      class="mb-4 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-sm"
-      :class="
-        toast.ok
-          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-          : 'border-nanhu-cinnabar/30 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
-      "
-    >
-      {{ toast.text }}
-    </div>
-
+  <div>
     <!-- Top Stage Action Header -->
-    <section class="nanhu-card mb-5 flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+    <section class="nanhu-card mb-4 flex flex-wrap items-center justify-between gap-3 px-5 py-4 sm:px-6">
       <div>
-        <h2 class="panel-heading">大堂与宴会厅场控台</h2>
+        <h2 class="panel-heading">大堂与宴会厅演出编排</h2>
         <p class="mt-0.5 text-xs text-nanhu-ink-muted">
-          一键启动迎宾致辞、庆典舞蹈与嘉宾合影，支持每日定时自动执行，起舞前自动检测周围 2 米安全距离。
+          管理迎宾致辞、庆典舞蹈与嘉宾合影流程，支持每日定时执行，起舞前自动完成 2 米安全净空核验。
         </p>
       </div>
 
@@ -636,16 +611,6 @@ async function handleStopProgram() {
           <span>演出记录 ({{ runs.length }})</span>
         </button>
 
-        <RouterLink
-          to="/screen"
-          target="_blank"
-          rel="noopener"
-          class="inline-flex items-center gap-1.5 rounded-xl border border-nanhu-gold/40 bg-nanhu-gold-wash px-3 py-2 text-xs font-semibold text-nanhu-gold-dark hover:bg-nanhu-gold/25"
-        >
-          <MonitorPlay class="h-3.5 w-3.5" />
-          <span>大堂公屏联动预览</span>
-        </RouterLink>
-
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-jade px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-nanhu-jade-mid"
@@ -658,24 +623,36 @@ async function handleStopProgram() {
       </div>
     </section>
 
+    <div
+      v-if="observeOnly"
+      class="mb-4 flex items-center gap-2 rounded-xl border border-amber-200/90 bg-amber-50/85 px-4 py-2.5 text-xs font-medium text-amber-900"
+    >
+      <ShieldAlert class="h-4 w-4 shrink-0 text-amber-700" />
+      <span>当前为安全只读观察模式，支持编辑与保存方案，启动演出暂未开放。</span>
+    </div>
+
     <!-- Live Performing Status Bar -->
     <section
-      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs shadow-sm"
+      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-2.5 text-xs transition"
       :class="
         (lastClearanceInfo && !lastClearanceInfo.ok) || toast?.ok === false
-          ? 'border-nanhu-cinnabar/40 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
-          : isProgramRunning ? 'border-emerald-200 bg-emerald-50/90 text-emerald-900' : 'border-nanhu-border bg-white text-nanhu-ink'
+          ? 'border-nanhu-cinnabar/40 bg-nanhu-cinnabar-wash text-nanhu-cinnabar shadow-sm'
+          : isProgramRunning
+            ? 'border-emerald-200 bg-emerald-50/90 text-emerald-900 shadow-sm'
+            : 'border-nanhu-border bg-white/90 text-nanhu-ink-muted'
       "
     >
       <div class="flex flex-wrap items-center gap-2.5">
         <span
-          class="h-2.5 w-2.5 rounded-full"
-          :class="isProgramRunning ? 'bg-emerald-600 animate-ping' : 'bg-nanhu-gold-dark'"
+          class="h-2 w-2 rounded-full"
+          :class="isProgramRunning ? 'bg-emerald-600 animate-ping' : (lastClearanceInfo && !lastClearanceInfo.ok) ? 'bg-nanhu-cinnabar' : 'bg-[#8ea19f]'"
         />
-        <span class="font-semibold">{{ liveStatusText || (isProgramRunning ? '演出正在进行' : '暂无演出进行中') }}</span>
+        <span class="font-semibold" :class="isProgramRunning || (lastClearanceInfo && !lastClearanceInfo.ok) ? '' : 'text-nanhu-ink'">
+          {{ liveStatusText || (isProgramRunning ? '演出正在进行' : '暂无演出进行中') }}
+        </span>
         <span
           v-if="lastClearanceInfo"
-          class="inline-flex items-center gap-1 rounded-full border bg-white/80 px-2.5 py-0.5 font-semibold"
+          class="inline-flex items-center gap-1 rounded-full border bg-white/85 px-2.5 py-0.5 font-semibold"
         >
           <ShieldCheck class="h-3.5 w-3.5" />
           {{
@@ -688,7 +665,7 @@ async function handleStopProgram() {
 
       <button
         type="button"
-        class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-cinnabar px-3.5 py-1.5 text-xs font-bold text-white hover:bg-red-700"
+        class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-cinnabar px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-red-700 disabled:opacity-45"
         :disabled="stopping || !isProgramRunning"
         @click="handleStopProgram"
       >
@@ -702,7 +679,7 @@ async function handleStopProgram() {
       <article
         v-for="prog in programs"
         :key="prog.program_id"
-        class="nanhu-card flex flex-col justify-between p-5 transition hover:border-nanhu-gold/70"
+        class="nanhu-card flex flex-col justify-between p-5 transition duration-150 hover:border-nanhu-jade/35 sm:p-6"
         :class="activeProgramId === prog.program_id ? 'ring-2 ring-emerald-500/50' : ''"
       >
         <div>
@@ -1327,22 +1304,5 @@ async function handleStopProgram() {
       @close="clearanceModal.open = false"
       @retry="handleStartProgram(clearanceModal.programId)"
     />
-
-    <AlertBellDrawer
-      :notice="alertNotice"
-      :unacked-count="unackedCount"
-      :open="alertDrawerOpen"
-      :alerts="alerts"
-      :acking-id="ackingId"
-      @close="alertDrawerOpen = false"
-      @acknowledge="handleAcknowledge"
-    />
-
-    <EstopModal
-      :open="estopModalOpen"
-      :loading="estopLoading"
-      @close="estopModalOpen = false"
-      @confirm="handleEstopConfirm"
-    />
-  </AppShell>
+  </div>
 </template>

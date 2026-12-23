@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,17 @@ DEFAULT_CONFUSION_MAP = (
     _LOCAL_CONFUSION_MAP if _LOCAL_CONFUSION_MAP.exists() else _FALLBACK_CONFUSION_MAP
 )
 
+_YOUQUAN_RE = re.compile(
+    r"(?:油|由|有|邮|优|游|尤)(?:全|钱|拳|权|泉|船)包[厢箱]|邮箱包[厢箱]"
+)
+_VIP12_YOUQUAN_RE = re.compile(
+    r"(VIP\s*12\s*)(?:全|邮箱|油钱|由钱|有钱|邮钱|优钱|游船|油全|由全|有全|油拳|游权|尤全|邮泉)(?:包[厢箱])",
+    re.IGNORECASE,
+)
+_KO_TRUMP_FRONT_RE = re.compile(
+    r"트럼프(?=(?:는|은|가|이|에|에서|로|으로)?\s*(?:어디|몇\s*층|위치|안내|체크인|체크아웃|문의|로비|1층))"
+)
+
 
 class AsrCorrector:
     """Apply deterministic homophone corrections for hotel & Jiaxing proper nouns."""
@@ -26,6 +38,10 @@ class AsrCorrector:
     def __init__(self, pairs: list[tuple[str, str]]) -> None:
         # Longest wrong-variant first to avoid partial overlaps.
         self._pairs = sorted(pairs, key=lambda x: len(x[0]), reverse=True)
+        self._rules: list[tuple[re.Pattern[str] | str, str]] = [
+            (re.compile(re.escape(wrong), re.IGNORECASE) if wrong.isascii() else wrong, target)
+            for wrong, target in self._pairs
+        ]
 
     @classmethod
     def from_file(cls, path: Path | str = DEFAULT_CONFUSION_MAP) -> "AsrCorrector":
@@ -44,9 +60,14 @@ class AsrCorrector:
 
     def normalize(self, text: str) -> str:
         corrected = text
-        for wrong, target in self._pairs:
-            if wrong in corrected:
-                corrected = corrected.replace(wrong, target)
+        for pattern, target in self._rules:
+            if isinstance(pattern, re.Pattern):
+                corrected = pattern.sub(lambda _m, t=target: t, corrected)
+            elif pattern in corrected:
+                corrected = corrected.replace(pattern, target)
+        corrected = _YOUQUAN_RE.sub("由拳包厢", corrected)
+        corrected = _VIP12_YOUQUAN_RE.sub(r"\1由拳包厢", corrected)
+        corrected = _KO_TRUMP_FRONT_RE.sub("프런트", corrected)
         if corrected != text:
             logger.info("asr_corrected raw=%s normalized=%s", text, corrected)
         return corrected
@@ -71,6 +92,11 @@ class UnifiedResponseAdapter:
         self._appended_suffix: str = ""
         self._on_before_done: Callable[[str], str | None] | None = None
         self._sanitizer = _StreamingSpeechSanitizer()
+        self._first_delta_at: float | None = None
+
+    @property
+    def first_delta_at(self) -> float | None:
+        return self._first_delta_at
 
     def begin_reply(self, event_id: str, item_id: str) -> None:
         """Separate the answer from a closed waiting item, even with a reused ID."""
@@ -82,6 +108,7 @@ class UnifiedResponseAdapter:
         self._emitted_chunks.clear()
         self._appended_suffix = ""
         self._sanitizer = _StreamingSpeechSanitizer()
+        self._first_delta_at = None
 
     def completed_body(self, event_id: str, item_id: str) -> str:
         """Only successful SDK text callbacks count. They do not prove audio playback."""
@@ -139,6 +166,8 @@ class UnifiedResponseAdapter:
     def _emit_body(self, event_id: str, item_id: str, clean: str) -> None:
         self._send("item_delta", event_id, item_id, clean)
         if not self._failed:
+            if self._first_delta_at is None:
+                self._first_delta_at = time.perf_counter()
             self._emitted_chunks.append(clean)
 
     def on_vlm_item_done(self, event_id: str, item_id: str) -> None:
@@ -186,7 +215,7 @@ class UnifiedResponseAdapter:
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_RAGFLOW_REF_RE = re.compile(r"##\d+\$\$|\[ID:\d+\]")
+_CITATION_REF_RE = re.compile(r"##\d+\$\$|\[ID:\d+\]")
 _PARTIAL_REF_SUFFIX_RE = re.compile(r"(?:##\d*\$?|#|\[(?:I(?:D(?::\d*)?)?)?)$")
 
 
@@ -263,7 +292,7 @@ def _partial_ref_suffix_len(text: str) -> int:
 
 def _sanitize_speech_text(chunk: str) -> str:
     cleaned = _THINK_BLOCK_RE.sub("", chunk)
-    cleaned = _RAGFLOW_REF_RE.sub("", cleaned)
+    cleaned = _CITATION_REF_RE.sub("", cleaned)
     return _strip_tts_markdown(cleaned)
 
 
@@ -273,3 +302,81 @@ def _strip_tts_markdown(chunk: str) -> str:
         if ch in chunk:
             chunk = chunk.replace(ch, "")
     return chunk
+
+
+_CLAUSE_FLUSH_RE = re.compile(r"[。！？；，、!?;]|(?<!\d)[.,](?!\d)(?=\s|$)")
+_HAS_CJK_OR_KANA_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
+
+
+def _join_without_hard_newline(buf: str, part: str) -> str:
+    """Replace line breaks so TTS does not pause unnaturally, preserving spaces between Latin words."""
+    normalized = part.replace("\r\n", "\n").replace("\r", "\n")
+    if "\n" not in normalized:
+        return buf + normalized
+    segments = normalized.split("\n")
+    out = buf
+    for idx, seg in enumerate(segments):
+        if idx > 0:
+            if out and out[-1].isascii() and (out[-1].isalnum() or out[-1] in ".,!?;:"):
+                out += " "
+        out += seg
+    return out
+
+
+def _find_tts_flush_pos(buf: str) -> int:
+    """Return index (exclusive) to flush a natural clause chunk, or 0 to keep buffering."""
+    if len(buf) < 4:
+        return 0
+    # Prefer flushing right after a natural clause/sentence boundary.
+    last_end = 0
+    for match in _CLAUSE_FLUSH_RE.finditer(buf):
+        end = match.end()
+        if end >= 4:
+            last_end = end
+    if last_end:
+        # Include trailing space after ASCII punctuation so words stay cleanly separated.
+        if last_end < len(buf) and buf[last_end] == " ":
+            last_end += 1
+        return last_end
+    limit = 28 if _HAS_CJK_OR_KANA_RE.search(buf) else 56
+    if len(buf) >= limit:
+        if not _HAS_CJK_OR_KANA_RE.search(buf):
+            space_idx = buf.rfind(" ", 20)
+            if space_idx != -1:
+                return space_idx + 1
+        return len(buf)
+    return 0
+
+
+def iter_smooth_tts_chunks(chunks: Iterator[str]) -> Iterator[str]:
+    """Merge tiny streaming LLM deltas into smooth clause-sized TTS chunks and remove hard newlines."""
+    buf = ""
+    passthrough = False
+    for raw in chunks:
+        if not raw:
+            continue
+        if passthrough:
+            yield raw
+            if "</think>" in raw.lower():
+                passthrough = False
+            continue
+        if "<think" in raw.lower():
+            if buf:
+                yield buf
+                buf = ""
+            passthrough = "</think>" not in raw.lower()
+            yield raw
+            continue
+        buf = _join_without_hard_newline(buf, raw)
+        if "<think" in buf.lower():
+            passthrough = "</think>" not in buf.lower()
+            yield buf
+            buf = ""
+            continue
+        cut = _find_tts_flush_pos(buf)
+        if cut > 0:
+            emit, buf = buf[:cut], buf[cut:]
+            if emit:
+                yield emit
+    if buf:
+        yield buf

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from controlled_policy import detect_policy_language
 from guide_confirmation import GuideConfirmation, GuideTurn, turn_key as guide_key
 from hub_bridge import (
     HubBridge,
@@ -81,22 +82,22 @@ _FALLBACK_POI_CATALOG: list[dict[str, Any]] = [
     {
         "poi_id": "restaurant",
         "name_zh": "全日餐厅",
-        "voice_triggers": ["餐厅", "全日餐厅", "吃早餐", "自助餐", "早餐厅", "晚餐厅", "restaurant", "breakfast", "レストラン", "레스토랑"],
+        "voice_triggers": ["全日餐厅", "早餐厅"],
     },
     {
         "poi_id": "ballroom",
         "name_zh": "四季国际宴会厅",
-        "voice_triggers": ["四季国际宴会厅", "四季厅", "宴会厅", "年代厅", "婚宴", "草坪", "ballroom", "banquet"],
+        "voice_triggers": ["四季国际宴会厅", "四季厅"],
     },
     {
         "poi_id": "meeting_stairs",
         "name_zh": "二楼会议区指引口",
-        "voice_triggers": ["二楼会议区", "2楼会议室", "会议室", "中兴厅", "科创厅", "集贤厅", "科圣厅", "智慧厅", "菱舟厅", "meeting room"],
+        "voice_triggers": ["二楼会议区", "2楼会议室"],
     },
     {
         "poi_id": "charging_station",
         "name_zh": "机器人充电桩",
-        "voice_triggers": ["充电桩", "回充点", "充电位", "charging dock", "charging station"],
+        "voice_triggers": ["机器人充电桩", "回充点"],
     },
 ]
 
@@ -134,14 +135,6 @@ _GUIDE_PATTERNS = {
     "ko": r"(.+?)(?:으로|로)\s*안내해\s*주세요",
 }
 
-# Catalog triggers also include services ("退房") and activities ("上楼").
-# They remain useful as hints, but do not uniquely name a physical destination.
-_HINT_ONLY_TERMS = {
-    "办入住", "开发票", "退房", "人工办理", "上楼", "去客房", "乘梯", "存包", "放行李",
-    "寄行李", "喝咖啡", "下午茶", "吃早餐", "自助餐", "breakfast", "婚宴", "草坪",
-}
-
-
 def load_poi_catalog() -> list[dict[str, Any]]:
     """Load the 11 standard POIs from contracts/poi_catalog.json with built-in fallback."""
     if _CONTRACTS_POI_PATH.exists():
@@ -177,6 +170,33 @@ def _build_poi_rules(catalog) -> list[tuple[str, tuple[str, ...]]]:
     return rules
 
 
+def _read_information_only() -> dict[str, int]:
+    try:
+        data = json.loads(_CONTRACTS_POI_PATH.read_text(encoding="utf-8"))
+        return {name: row["floor"] for row in data.get("information_only", []) for name in row["aliases"]}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+
+
+_INFO_ONLY = _read_information_only()
+
+
+def _location_reply(text: str) -> str:
+    match = re.fullmatch(_GUIDE_PATTERNS["zh"], text.strip().rstrip("。！.!"))
+    if not match:
+        return ""
+    name = match[1].strip()
+    if name in {"餐厅", "会议室", "宴会厅", "会议区"}:
+        return "您想去的是哪一处？请告诉我具体名称，我可以先帮您确认位置。"
+    if name in {"充电桩", "汽车充电桩", "新能源充电桩"}:
+        return "如需车辆充电，请向前台确认停车场充电位置。"
+    if name not in _INFO_ONLY:
+        return ""
+    floor = _INFO_ONLY[name]
+    direction = "请从一楼大堂乘电梯前往。" if floor > 1 else ""
+    return f"{name}在{floor}楼。{direction}如需协助，请联系前台。"
+
+
 _CATALOG = get_poi_catalog_map()
 _POI_RULES: list[tuple[str, tuple[str, ...]]] = _build_poi_rules(_CATALOG)
 
@@ -188,30 +208,26 @@ def explicit_guide_target(text: str) -> str | None:
     if not match:
         return None
     target = match.group(1).strip().replace("二楼会议室", "2楼会议室")
-    if target in _HINT_ONLY_TERMS or detect_language(target) != lang:
+    if detect_language(target) != lang:
         return None
-    matches = [pid for pid, terms in _POI_RULES if target in terms]
+    matches = [pid for pid, row in _CATALOG.items()
+               if target in {word.lower() for word in row.get("guide_targets", [])}]
     if len(matches) == 1 and matches[0] not in {"charging_station", "welcome_origin"}:
         return matches[0]
     return None
 
 
-def detect_language(text: str) -> str:
-    if re.search(r"[\u3040-\u30ff]", text):
-        return "ja"
-    if re.search(r"[\uac00-\ud7af]", text):
-        return "ko"
-    if re.search(r"[\u4e00-\u9fff]", text):
-        return "zh"
-    if re.search(r"[A-Za-z]", text):
-        return "en"
-    return "zh"
+detect_language = detect_policy_language
 
 
 def detect_demand_category(text: str) -> str:
-    if detect_nav_poi(text) is not None:
-        return "大堂带路"
     t = text.lower()
+    if re.search(r"带我[去到]|带路|(?:take|guide) me to|案内してください|안내해\s*주세요", t):
+        return "大堂带路"
+    if re.search(r"在哪|几楼|几层|怎么走|哪里有|where (?:is|are)|どこ|어디", t) and not re.search(
+        r"景点|博物馆|古镇|梅花洲|南湖景区|槜李湖|月河历史", t
+    ):
+        return "楼层包厢"
     if any(k in t for k in ("早", "餐", "吃", "午", "晚", "下午茶", "送餐", "breakfast", "dinner", "朝食", "조식")):
         return "餐饮时间"
     if any(k in t for k in ("包厢", "楼", "厅", "健身", "洗衣", "乐园", "嬉水", "floor", "gym", "laundry")):
@@ -230,7 +246,9 @@ def detect_demand_category(text: str) -> str:
 
 
 def detect_nav_poi(text: str) -> str | None:
-    t = text.lower()
+    t = text.lower().replace("二楼会议室", "2楼会议室")
+    if any(name in t for name in _INFO_ONLY) or re.search(r"汽车充电|新能源|电车充电", t):
+        return None
     if not any(trigger in t for trigger in _NAV_INTENT_TRIGGERS):
         return None
     for poi_id, keywords in _POI_RULES:
@@ -249,10 +267,10 @@ def direct_guide_reply(raw: str, normalized: str) -> str:
         return ""
     entry = _CATALOG[poi]
     if lang == "zh":
-        name = entry.get("name_zh")
+        name = entry.get("guide_name_zh") or entry.get("name_zh")
         return f"我会尝试申请带您去{name}，请等候确认。" if name else ""
     if lang == "en":
-        name = entry.get("name_en")
+        name = entry.get("guide_name_en") or entry.get("name_en")
         return f"I will request guidance to the {name}. Please wait for confirmation." if name else ""
     # For Japanese and Korean, use the first localized label in the POI contract.
     script = r"[\u3040-\u30ff]" if lang == "ja" else r"[\uac00-\ud7af]"
@@ -288,7 +306,7 @@ class MetricsLogger:
     def begin_guide(self, *, session_id, event_id, user_text, normalized_text,
                     trigger_type="asr2llm", mute=(False, 0)) -> GuideTurn:
         return self._guide.begin(session_id, event_id, user_text, normalized_text, trigger_type,
-                                 detect_nav_poi(normalized_text), mute)
+                                 detect_nav_poi(normalized_text), mute, _location_reply(normalized_text))
 
     def clear_guide(self):
         self._guide.clear()

@@ -46,6 +46,42 @@ def say(logger, seq, text, **kwargs):
 ACK = "我会尝试申请带您去前台，请等候确认。"
 
 
+@pytest.mark.parametrize("place,floor", [
+    ("南湖厅", 13), ("云禾", 12), ("禾小馆", 12), ("草坪", 1),
+    ("嬉水池", 1), ("年代厅", 1), ("禾城会客厅", 1), ("中兴厅", 2),
+])
+def test_information_only_names_cannot_redirect_to_unrelated_waypoints(turns, place, floor):
+    from metrics_logger import detect_demand_category, direct_guide_reply
+
+    text = "带我去" + place
+    assert f"{floor}楼" in say(turns, "a", text, trigger="audio2llm")
+    assert not direct_guide_reply(text, text)
+    assert detect_demand_category(place + "在哪里？") == "楼层包厢"
+    say(turns, "b", "确认去电梯口", trigger="audio2llm")
+    assert not requests(turns)
+
+
+def test_official_audio_route_allows_named_front_desk_only_after_correct_reply(turns):
+    from metrics_logger import direct_guide_reply
+
+    for n, text in enumerate(("带我去餐厅", "带我去会议室", "带我去汽车充电桩", "前台在哪里？", "带我去迎宾原点")):
+        assert not direct_guide_reply(text, text)
+        say(turns, str(n), text, trigger="audio2llm")
+    assert not requests(turns)
+    args = begin(turns, "named", "带我去前台", trigger="audio2llm")
+    turns.record(**{**args, "assistant_text": direct_guide_reply("带我去前台", "带我去前台")})
+    assert [e["payload"]["poi_id"] for e in requests(turns)] == ["front_desk"]
+
+
+def test_review_messages_never_depend_on_a_screen_or_promise_a_reward():
+    from hub_bridge import OTA_SPOKEN_SUFFIX
+
+    for lang, word in {"zh": "原预订平台", "en": "original booking platform", "ja": "ごよやく", "ko": "예약하신"}.items():
+        text = OTA_SPOKEN_SUFFIX[lang]
+        assert word in text
+        assert all(term not in text.lower() for term in ("扫码", "五星", "礼品", "gift", "scan", "qr", "特典をプレゼント", "선물"))
+
+
 def test_direct_ack_requires_live_turn_and_is_consumed_once(turns):
     args = begin(turns, "direct", "带我去前台")
     args["assistant_text"] = ACK
@@ -170,8 +206,7 @@ def engine(monkeypatch, turns):
     for module, names in {
         "linksoul_agentsdk": "AgentAuthCallback AgentParam AgentSdk",
         "linksoul_agentsdk.passive": "Asr2LlmCallback Asr2LlmResponse AsrVideo2VlmCallback "
-                                    "AsrVideo2VlmResponse Audio2LlmCallback Audio2LlmResponse",
-        "multilingual_asr": "SenseVoiceAsr extract_sample_rate",
+                                    "AsrVideo2VlmResponse",
     }.items():
         stub = ModuleType(module)
         for name in names.split():
@@ -238,7 +273,6 @@ def test_partial_or_fallback_model_reply_never_authorizes_a_direct_command(engin
 
     eng, speak, _ = engine
     handler = BusinessHandler.__new__(BusinessHandler)
-    handler.knowledge_retriever = None
     handler.config = SimpleNamespace(timeout_reply_text="请稍后重试")
     handler.llm = Mock(stream_enabled=True)
     handler.llm.build_messages.side_effect = lambda *a, **kw: [
@@ -250,7 +284,8 @@ def test_partial_or_fallback_model_reply_never_authorizes_a_direct_command(engin
 
     handler.llm.stream_messages.side_effect = partial
     eng.route_dispatcher.dispatch.side_effect = lambda route, ctx: handler.handle(ctx)
-    assert "稍等" in speak("a", "带我去前台")
+    reply = speak("a", "带我去前台")
+    assert "稍等" not in reply and reply == "请稍后重试"
     assert not requests(turns)
     assert turns.hub_bridge.push_dialogue_metrics.call_args.args[0]["payload"]["resolved"] is False
     handler.llm.stream_messages.side_effect = lambda *args: iter(["收到"])

@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import re
+import time
 from contextlib import suppress
 from datetime import datetime
 from http.cookies import CookieError, SimpleCookie
@@ -16,8 +17,10 @@ from uuid import uuid4
 import httpx
 import jsonschema
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import RedirectResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from hub.db import StaleWrite
 
 from hub.a_ws_gateway import RobotOfflineError
 from hub.checkin_fsm import CheckinConflictError, CheckinFsmError
@@ -28,14 +31,19 @@ from hub.navigation import GuideRejected, dispatch_guide
 from hub.program_runner import ProgramBusyError
 
 from .analytics import build_dashboard_summary
+from .hotel_content import current_content
 from .auth import (
     create_access_token,
+    manager_claims,
     require_hub_ingest_token,
     require_manager,
+    require_shared_manager,
+    shared_hotel,
     verify_manager_credentials,
 )
 
 router = APIRouter()
+_MANAGER_READ = [Depends(require_shared_manager)]
 _DIALOGUE_FIELDS = json.loads((CONTRACTS_DIR / "events.schema.json").read_text(encoding="utf-8"))[
     "$defs"
 ]["dialogue_turn_metrics"]["properties"]
@@ -46,23 +54,35 @@ class LoginBody(BaseModel):
     password: str = Field(min_length=1)
 
 
-class AlertAckBody(BaseModel):
-    note: str | None = None
+class BusinessBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class CheckinStartBody(BaseModel):
-    session_id: str | None = None
-    task_id: str | None = None
-    lang: str = "zh"
+class AlertResolveBody(BusinessBody):
+    resolution_code: str
+
+
+class CheckinStartBody(BusinessBody):
+    start_request_id: str
+    lang: str
+    arrival_source: str
     guest_salutation: str | None = None
-    detail: str | None = None
+    pms_task_id: str | None = None
 
 
-class CheckinTransitionBody(BaseModel):
-    target_state: str = Field(min_length=1)
-    detail: str | None = None
-    reason: str | None = None
+class CheckinTransitionBody(BusinessBody):
+    request_id: str
+    expected_version: int = Field(ge=1)
+    target_state: str
+    proof_source: str
+    reason_code: str | None = None
     lang: str | None = None
+
+
+class CheckinStopBody(BusinessBody):
+    request_id: str
+    expected_version: int = Field(ge=1)
+    reason_code: str
 
 
 class WhitelistUpdateBody(BaseModel):
@@ -179,6 +199,11 @@ async def ingest_ota_screen_event(
     if source not in ("manual_demo", "explicit_inquiry", "dialogue_end", "llm_invited",
                       "checkin_done", "nav_arrived"):
         source = "ota_webhook"
+    reference = str(body.get("session_id") or "")
+    if (source == "checkin_done" and action == "SHOW_OTA_QR" and
+            (reference.startswith("chk_") or request.app.state.checkin_fsm.owns_ota(reference))):
+        # Managed sessions publish their one screen event with the verified terminal transaction.
+        return {"ok": True, "deduplicated": True, "event_id": None}
     event = make_event(
         "ui_screen_action", "module_d",
         {"action": action, "lang": lang, "duration_sec": duration, "trigger_source": source},
@@ -252,18 +277,28 @@ async def ingest_nav_request_event(
             task_id=task_id, status="failed",
         ))
         return {**result, "reason": str(exc)}
+    await state.event_bus.publish(make_event(
+        "nav_task_event", "hub", {"poi_id": poi_id, "nav_status": "STARTED", "reason": "guide_accepted"},
+        task_id=task_id, status="started",
+    ))
     return {**result, "dispatched": True}
 
 
 # --- Challenge 4 Dashboard & Alerts ---
 
 
-@router.get("/api/dashboard/summary")
+@router.get("/api/dashboard/content", dependencies=[Depends(require_manager)])
+def hotel_content(request: Request, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
+    return current_content(request.app.state.config.hotel_content_db_path)
+
+
+@router.get("/api/dashboard/summary", dependencies=_MANAGER_READ)
 async def dashboard_summary(request: Request) -> dict[str, Any]:
     return build_dashboard_summary(request.app.state)
 
 
-@router.get("/api/events")
+@router.get("/api/events", dependencies=_MANAGER_READ)
 async def list_events(
     request: Request,
     event_type: str | None = Query(default=None),
@@ -278,7 +313,7 @@ async def list_events(
     return {"items": items, "count": len(items)}
 
 
-@router.get("/api/alerts")
+@router.get("/api/alerts", dependencies=_MANAGER_READ)
 async def list_alerts(
     request: Request,
     unacknowledged_only: bool = Query(default=False),
@@ -291,49 +326,54 @@ async def list_alerts(
     return {"items": items, "count": len(items)}
 
 
+async def _disposition(request: Request, alert_id: str, manager: str, resolution: str | None = None):
+    state = request.app.state
+    try:
+        alert = (state.db.resolve_alert(alert_id, manager, resolution) if resolution is not None
+                 else state.db.acknowledge_alert(alert_id, manager))
+    except ValueError:
+        raise HTTPException(422, "invalid_resolution_code") from None
+    except StaleWrite as exc:
+        raise HTTPException(409, str(exc)) from None
+    if not alert:
+        raise HTTPException(404, "alert_not_found")
+    duplicate = "already_resolved" if resolution else "already_acknowledged"
+    if not alert[duplicate]:
+        event = state.db.get_event(f"alert:{alert_id}:{'resolve' if resolution else 'ack'}")
+        await state.event_bus.publish(event, persist=False)
+    return {"ok": True, "alert": alert, duplicate: alert[duplicate]}
+
+
 @router.post("/api/alerts/{alert_id}/ack")
-async def acknowledge_alert(
-    alert_id: str,
-    request: Request,
-    body: AlertAckBody | None = None,
-    manager: str = Depends(require_manager),
-) -> dict[str, Any]:
-    updated = request.app.state.db.acknowledge_alert(alert_id, manager)
-    if updated is None:
-        raise HTTPException(status_code=404, detail="alert_not_found")
-    await request.app.state.event_bus.publish(
-        make_event(
-            "front_desk_assist",
-            "module_c",
-            {
-                "alert_id": updated["alert_id"],
-                "reason": updated["code"]
-                if updated["code"]
-                in {
-                    "checkin_retry_exceeded",
-                    "card_empty",
-                    "foreign_passport_assist",
-                    "elevator_failed",
-                    "robot_fault",
-                    "policy_block",
-                }
-                else "robot_fault",
-                "severity": "urgent" if updated["severity"] in {"urgent", "critical"} else "warn",
-                "location_poi": updated.get("location_poi"),
-                "message": updated["message"],
-                "acknowledged": True,
-            },
-            status="succeeded",
-        ),
-        persist=False,
-    )
-    return {"ok": True, "alert": updated}
+async def acknowledge_alert(alert_id: str, request: Request, body: BusinessBody | None = None,
+                            manager: str = Depends(require_manager)):
+    return await _disposition(request, alert_id, manager)
+
+
+@router.post("/api/alerts/{alert_id}/resolve")
+async def resolve_alert(alert_id: str, request: Request, body: AlertResolveBody,
+                        manager: str = Depends(require_manager)):
+    return await _disposition(request, alert_id, manager, body.resolution_code)
+
+
+@router.get("/api/reception/runs", dependencies=[Depends(require_manager)])
+async def reception_runs(request: Request, limit: int = Query(100, ge=1, le=500)):
+    items = request.app.state.db.list_reception_runs(limit)
+    return {"items": items, "count": len(items)}
+
+
+@router.post("/api/reception/runs/{pms_task_id}/cancel", dependencies=[Depends(require_manager)])
+async def cancel_reception(pms_task_id: str, request: Request):
+    run = await request.app.state.reception.cancel(pms_task_id)
+    if run is None:
+        raise HTTPException(404, "reception_not_found")
+    return {"ok": True, "run": run}
 
 
 # --- Challenge 2 Self Check-in FSM ---
 
 
-@router.get("/api/checkin/sessions")
+@router.get("/api/checkin/sessions", dependencies=[Depends(require_manager)])
 async def list_checkin_sessions(
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
@@ -342,7 +382,7 @@ async def list_checkin_sessions(
     return {"items": items, "count": len(items)}
 
 
-@router.get("/api/checkin/sessions/{session_id}")
+@router.get("/api/checkin/sessions/{session_id}", dependencies=[Depends(require_manager)])
 async def get_checkin_session(session_id: str, request: Request) -> dict[str, Any]:
     sess = request.app.state.checkin_fsm.get_session(session_id)
     if sess is None:
@@ -350,51 +390,42 @@ async def get_checkin_session(session_id: str, request: Request) -> dict[str, An
     return sess
 
 
-@router.post("/api/checkin/sessions")
-async def start_checkin_session(
-    body: CheckinStartBody,
-    request: Request,
-    manager: str = Depends(require_manager),
-) -> dict[str, Any]:
+async def _checkin_write(request: Request, operation, session_id: str | None = None):
     try:
-        sess = await request.app.state.checkin_fsm.start_session(
-            session_id=body.session_id,
-            task_id=body.task_id,
-            lang=body.lang,
-            guest_salutation=body.guest_salutation,
-            detail=body.detail,
-        )
-    except CheckinConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from None
-    return {"ok": True, "session": sess}
-
-
-@router.post("/api/checkin/sessions/{session_id}/transition")
-async def transition_checkin_session(
-    session_id: str,
-    body: CheckinTransitionBody,
-    request: Request,
-    manager: str = Depends(require_manager),
-) -> dict[str, Any]:
-    try:
-        sess = await request.app.state.checkin_fsm.transition(
-            session_id,
-            body.target_state,
-            detail=body.detail,
-            reason=body.reason,
-            lang=body.lang,
-        )
+        return {"ok": True, "session": await operation}
     except KeyError:
-        raise HTTPException(status_code=404, detail="checkin_session_not_found") from None
+        raise HTTPException(404, "checkin_session_not_found") from None
     except CheckinFsmError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
-    return {"ok": True, "session": sess}
+        raise HTTPException(422, str(exc)) from None
+    except (CheckinConflictError, StaleWrite) as exc:
+        current = request.app.state.checkin_fsm.get_session(session_id) if session_id else getattr(exc, "session", None)
+        return JSONResponse({"detail": str(exc), "session": current}, status_code=409)
+
+
+@router.post("/api/checkin/sessions", dependencies=[Depends(require_manager)])
+async def start_checkin_session(body: CheckinStartBody, request: Request):
+    return await _checkin_write(request, request.app.state.checkin_fsm.start_session(**body.model_dump()))
+
+
+@router.post("/api/checkin/sessions/{session_id}/transition", dependencies=[Depends(require_manager)])
+async def transition_checkin_session(session_id: str, body: CheckinTransitionBody, request: Request):
+    return await _checkin_write(request, request.app.state.checkin_fsm.transition(session_id, **body.model_dump()), session_id)
+
+
+@router.post("/api/checkin/sessions/{session_id}/cancel", dependencies=[Depends(require_manager)])
+async def cancel_checkin_session(session_id: str, body: CheckinStopBody, request: Request):
+    return await _checkin_write(request, request.app.state.checkin_fsm.cancel_session(session_id, **body.model_dump()), session_id)
+
+
+@router.post("/api/checkin/sessions/{session_id}/handoff", dependencies=[Depends(require_manager)])
+async def handoff_checkin_session(session_id: str, body: CheckinStopBody, request: Request):
+    return await _checkin_write(request, request.app.state.checkin_fsm.handoff_session(session_id, **body.model_dump()), session_id)
 
 
 # --- Challenge 3 Floor Whitelist ---
 
 
-@router.get("/api/whitelist/floors")
+@router.get("/api/whitelist/floors", dependencies=_MANAGER_READ)
 async def get_floor_whitelist(request: Request) -> dict[str, Any]:
     mgr = request.app.state.whitelist_sync
     return {
@@ -431,13 +462,13 @@ async def sync_floor_whitelist(
 # --- Bonus P2 Program Timeline & Runner ---
 
 
-@router.get("/api/programs")
+@router.get("/api/programs", dependencies=_MANAGER_READ)
 async def list_programs(request: Request) -> dict[str, Any]:
     items = request.app.state.program_runner.list_programs()
     return {"items": items, "count": len(items)}
 
 
-@router.get("/api/programs/{program_id}")
+@router.get("/api/programs/{program_id}", dependencies=_MANAGER_READ)
 async def get_program(program_id: str, request: Request) -> dict[str, Any]:
     prog = request.app.state.program_runner.get_program(program_id)
     if prog is None:
@@ -518,7 +549,7 @@ async def stop_active_program(
     return await request.app.state.program_runner.stop_active_program(reason=opts.reason)
 
 
-@router.get("/api/programs/{program_id}/runs")
+@router.get("/api/programs/{program_id}/runs", dependencies=_MANAGER_READ)
 async def list_program_runs_for_program(
     program_id: str,
     request: Request,
@@ -528,7 +559,7 @@ async def list_program_runs_for_program(
     return {"items": items, "count": len(items)}
 
 
-@router.get("/api/program-runs")
+@router.get("/api/program-runs", dependencies=_MANAGER_READ)
 async def list_all_program_runs(
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
@@ -656,6 +687,10 @@ async def cancel_robot_nav(
     if (lease is None or lease.priority not in {TaskPriority.NAV_GOTO, TaskPriority.PMS_RECEPTION}
             or not lease.metadata.get("nav_pending")):
         raise HTTPException(status_code=409, detail="当前没有可取消的带路任务")
+    if lease.priority == TaskPriority.PMS_RECEPTION:
+        run = await request.app.state.reception.cancel(lease.task_id[4:])
+        return {"ok": True, "task_id": lease.task_id, "robot_notified": bool(run and run["cancel_status"] in
+                ("sent", "confirmed")), "lock_released": False, "run": run}
     try:
         ack = await gw.cancel_task(lease.task_id, reason="manager_cancel_nav", wait_ack=True)
     except (RobotOfflineError, TimeoutError, OSError):
@@ -716,7 +751,37 @@ async def stream_screen(request: Request) -> StreamingResponse:
 
 @router.websocket("/ws/dashboard")
 async def dashboard_ws(websocket: WebSocket) -> None:
+    cfg = websocket.app.state.config
+    protected = shared_hotel(cfg)
+    if protected:
+        base = urlsplit(cfg.public_base_url)
+        if websocket.headers.getlist("origin") != [f"{base.scheme}://{base.netloc}"]:
+            await websocket.close(code=1008)
+            return
     await websocket.accept()
+    if not protected:
+        await _serve_dashboard(websocket)
+        return
+    try:
+        frame = await asyncio.wait_for(websocket.receive_json(), timeout=5)
+        if (not isinstance(frame, dict) or frame.get("type") != "dashboard.auth"
+                or not isinstance(frame.get("token"), str)):
+            raise ValueError("missing authentication")
+        claims = manager_claims(frame["token"], cfg)
+        remaining = int(claims["exp"]) - time.time()
+    except WebSocketDisconnect:
+        return
+    except (ValueError, TimeoutError, TypeError, KeyError, OverflowError, RecursionError):
+        await websocket.close(code=1008)
+        return
+    try:
+        await asyncio.wait_for(_serve_dashboard(websocket), timeout=remaining)
+    except asyncio.TimeoutError:
+        with suppress(RuntimeError, WebSocketDisconnect, OSError):
+            await websocket.close(code=1008)
+
+
+async def _serve_dashboard(websocket: WebSocket) -> None:
     app_state = websocket.app.state
     event_bus = app_state.event_bus
     queue = event_bus.subscribe()
@@ -777,7 +842,7 @@ _PMS_EMBED_BRIDGE = """<script>
     var st = document.createElement("style");
     st.textContent = [
       "html, body { background: #f4f7f6 !important; }",
-      "#top, #lobby > .heading, #maintenance, footer { display: none !important; }",
+      "#top, #guide, #lobby > .heading, #maintenance, footer { display: none !important; }",
       "main.wrap { width: 100% !important; max-width: 1320px !important; margin: 0 auto !important; padding: 4px 12px 24px !important; }",
       "@media (min-width: 640px) { main.wrap { padding-inline: 24px !important; } }",
       "@media (min-width: 1280px) { main.wrap { padding-inline: 32px !important; } }",
@@ -890,11 +955,24 @@ async def proxy_module_b_pms(request: Request, subpath: str = "") -> Response:
         raise HTTPException(status_code=403, detail="invalid_origin")
     if any(part in (".", "..") for part in subpath.split("/")) or "\\" in subpath:
         raise HTTPException(status_code=400, detail="invalid_pms_path")
+    subpath = subpath.lstrip("/")
     # The front desk must never compete with Hub for claim/ack.
     if request.method != "GET" and not subpath.startswith(("api/staff/", "api/sandbox/")):
         raise HTTPException(status_code=403, detail="not_frontdesk_operation")
     staff = request.cookies.get("hotel_b_staff", "")
     try:
+        if (request.app.state.config.pms_inventory_source != "sandbox" and
+                re.match(r"^api/(orders|rooms|tasks)(/|$)", subpath)):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", staff):
+                raise HTTPException(401, "staff_session_required")
+            verified = await bridge.request_frontdesk("GET", "api/staff/session", b"", body=b"",
+                content_type=None, accept="application/json", staff_session=staff)
+            try:
+                authenticated = verified.is_success and verified.json().get("authenticated") is True
+            except (ValueError, AttributeError):
+                authenticated = False
+            if not authenticated:
+                raise HTTPException(401, "staff_session_required")
         upstream = await bridge.request_frontdesk(
             request.method, subpath, request.scope["query_string"], body=await request.body(),
             content_type=request.headers.get("content-type"), accept=request.headers.get("accept"),

@@ -5,13 +5,19 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import json
+
+from jsonschema import Draft202012Validator
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
-from .config import now_iso
+from .config import CONTRACTS_DIR, now_iso
 from .db import HubDatabase
 
 logger = logging.getLogger(__name__)
+_DEFS = json.loads((CONTRACTS_DIR / "events.schema.json").read_text(encoding="utf-8"))["$defs"]
+_RESTRICTED = {name: Draft202012Validator(_DEFS[name]) for name in
+               ("checkin_fsm_event", "pms_task_event", "front_desk_assist")}
 
 VALID_EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -88,6 +94,8 @@ class EventBus:
         if not isinstance(payload, dict):
             raise ValueError("Event payload must be a dict")
 
+        if event_type in _RESTRICTED and not _RESTRICTED[event_type].is_valid(payload):
+            raise ValueError("invalid_business_event")
         return {
             "event_id": str(event.get("event_id") or f"evt_{uuid4().hex[:16]}"),
             "event_type": event_type,
@@ -99,6 +107,37 @@ class EventBus:
             "elapsed_ms": event.get("elapsed_ms"),
             "payload": dict(payload),
         }
+
+    def stage(self, event: dict[str, Any], committed: list) -> None:
+        """Join the caller's write transaction. Fan out only after it commits."""
+        normalized = self.validate_event(event)
+        if self.db is None or not self.db.insert_event(normalized):
+            raise RuntimeError("business_event_conflict")
+        committed.append(normalized)
+
+    def stage_assist(self, committed: list, *, task_id: str, reason: str,
+                     session_id: str | None = None) -> None:
+        key = f"{session_id or task_id}:assist"
+        severity = "urgent" if session_id else "warn"
+        message = ("入住引导已中断，请前台核对机具流程并接手。" if session_id else
+                   "接待未确认完成，请前台核对派单并确认机器人状态。")
+        if not self.db.insert_alert({
+            "alert_id": key, "dedupe_key": key, "task_id": task_id, "session_id": session_id,
+            "source_module": "hub", "category": "front_desk_assist", "severity": severity,
+            "code": reason, "location_poi": "self_checkin" if session_id else None, "message": message,
+        }):
+            with self.db.transaction() as conn:
+                if not conn.execute("SELECT 1 FROM alerts WHERE dedupe_key=?", (key,)).fetchone():
+                    raise RuntimeError("assist_not_persisted")
+            return
+        self.stage(make_event("front_desk_assist", "hub", {
+            "alert_id": key, "reason": reason, "reason_code": reason, "severity": severity,
+            "acknowledged": False, "location_poi": "self_checkin" if session_id else None,
+        }, task_id=task_id, session_id=session_id, event_id=key, status="escalated"), committed)
+
+    async def broadcast_committed(self, committed: list) -> None:
+        for event in committed:
+            await self.publish(event, persist=False)
 
     def subscribe(
         self,

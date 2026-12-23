@@ -132,13 +132,13 @@ def test_poi_matching_covers_all_11_standard_pois() -> None:
         ("带我去全日餐厅吃早餐", "restaurant"),
         ("四季国际宴会厅在哪里", "ballroom"),
         ("请带我去二楼会议室", "meeting_stairs"),
-        ("带我去充电桩", "charging_station"),
+        ("带我去机器人充电桩", "charging_station"),
     ]
     matched_ids = set()
     for utterance, expected_poi in samples:
         got = detect_nav_poi(utterance)
         assert got == expected_poi, f"{utterance!r} -> {got!r} != {expected_poi!r}"
-        assert detect_demand_category(utterance) == "大堂带路"
+        assert detect_demand_category(utterance) == ("大堂带路" if "带我去" in utterance else "楼层包厢")
         matched_ids.add(got)
 
     assert matched_ids == expected_ids
@@ -345,16 +345,9 @@ def test_proactive_mute_suppresses_proactive_vision_in_engine(monkeypatch, tmp_p
     fake_passive.Asr2LlmResponse = _Dummy
     fake_passive.AsrVideo2VlmCallback = _Dummy
     fake_passive.AsrVideo2VlmResponse = _Dummy
-    fake_passive.Audio2LlmCallback = _Dummy
-    fake_passive.Audio2LlmResponse = _Dummy
-
-    fake_asr_mod = types.ModuleType("multilingual_asr")
-    fake_asr_mod.SenseVoiceAsr = _Dummy
-    fake_asr_mod.extract_sample_rate = lambda *a, **kw: 16000
 
     monkeypatch.setitem(sys.modules, "linksoul_agentsdk", fake_sdk)
     monkeypatch.setitem(sys.modules, "linksoul_agentsdk.passive", fake_passive)
-    monkeypatch.setitem(sys.modules, "multilingual_asr", fake_asr_mod)
 
     main_mod = importlib.import_module("main")
     engine = main_mod.HotelDialogueEngine.__new__(main_mod.HotelDialogueEngine)
@@ -419,7 +412,7 @@ def test_hub_ingest_token_protection_and_d_bridge_auth(tmp_path: Path) -> None:
     from hub.config import HubConfig
     from modules.module_c_dashboard.backend.main import create_app
 
-    token = "shared-ingest-secret-4090-to-cloud"
+    token = "shared-ingest-secret-local-to-cloud"
     cfg = HubConfig.from_env(
         env_file=tmp_path / "missing.env",
         overrides={

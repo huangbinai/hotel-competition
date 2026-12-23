@@ -74,6 +74,7 @@
 - `active_mode` 枚举：`IDLE | NAVIGATING | CHECKIN_GUIDE | ELEVATOR_ESCORT | PROGRAM_PERFORMING | RECHARGING | ESTOP | FAULT`
 - `alerts` 元素格式：`{"code": "LOW_BATTERY", "severity": "warn", "message": "电量低于20%，准备自主回充"}`
 - `pose.yaw` 单位为弧度（rad）；在仅地图/只读遥测模式（如 `--mode observe` / `--map-tf`）下，`battery_pct`、`charging`、`estop` 与 `pose` 允许为 `null`，由 Hub 安全降级展示（不得手填伪造正常值）。
+- 共享站 `/hotel` 的 Hub 启动时先建立 P0 只读保护，再启动业务轮询。此保护不表示设备在线或已触发物理急停。离线、未知状态、只读告警以及未确认停稳时保持保护。只在已鉴权设备的心跳明确报告 `IDLE`、无在途任务、`estop=false`、`charging=false`、有效定位、正常电量且没有告警时解除启动保护。后续急停和人工接管仍独立处理，云端重启不向 A 发动作。
 
 ### 4.2 `cmd.ack`（收到指令即回执）
 ```json

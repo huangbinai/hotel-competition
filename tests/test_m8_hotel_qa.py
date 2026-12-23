@@ -1,4 +1,4 @@
-"""No credentials, customer knowledge, LinkSoul, sockets or model processes."""
+"""Offline tests for pure-cloud CAG hotel QA preparation and validation."""
 
 import csv
 import json
@@ -37,107 +37,32 @@ def run(out, capsys, *args):
     return saved
 
 
-def test_replay_uses_real_d_methods_without_network_credentials_or_original_answers(tmp_path, monkeypatch, capsys):
+def test_inline_cag_prepare_is_offline_deterministic_and_redacted(tmp_path, monkeypatch, capsys):
     def forbidden(*args, **kwargs):
-        pytest.fail("Unexpected network, process, SDK or live transport")
+        pytest.fail("Unexpected network or subprocess")
 
     for obj, name in ((socket, "getaddrinfo"), (socket, "socket"), (urllib.request, "urlopen"),
-                      (subprocess, "Popen"), (qa.retrieval.KnowledgeRetriever, "_post_json")):
+                      (subprocess, "Popen")):
         monkeypatch.setattr(obj, name, forbidden)
-    for name in ("RAGFLOW_API_KEY", "RAGFLOW_BASE_URL", qa.FAQ, qa.DOC, "AGIBOT_APP_ID", "HOTEL_KB_PROVIDER"):
-        monkeypatch.setenv(name, SECRET)
     monkeypatch.chdir(tmp_path)
     before = qa.report.DATASET.read_bytes()
-    original = qa.retrieval.KnowledgeRetriever._retrieve_ragflow_local
-    observed = []
-
-    def capture(self, query):
-        observed.append(query)
-        return original(self, query)
-
-    monkeypatch.setattr(qa.retrieval.KnowledgeRetriever, "_retrieve_ragflow_local", capture)
     one, two = tmp_path / "one", tmp_path / "two"
     result = run(one, capsys)
     cases = qa.load_cases()
-    assert observed == [r["测试问句"].strip() for r in cases]
-    assert result["mode"] == "offline" and result["simulation"] == {
-        "source": "simulation", "cases": 120, "model_answers": 0, "grades": 0,
-        "calls": {"faq": 120, "doc": 120, "rerank": 90}, "fixtures": dict.fromkeys(qa.FIXTURES, 30),
-    }
+    assert result["mode"] == "offline" and result["provider"] == "inline_context"
+    assert result["knowledge"]["provider"] == "inline_context"
+    assert len(result["knowledge"]["knowledge_revision_sha256"]) == 64
     assert {lang: scores["total"] for lang, scores in result["languages"].items()} == qa.LANGUAGES
     assert result["human_grades"]["untested"] == len(result["cases"]) == 120
     assert result["human_grades"]["full_accuracy_pct"] is None
     assert result["answers"]["answered"] == 0 and result["expected_routes"]["nav_intent"] == 6
-    assert result["scope"]["source"] == "synthetic" and not result["scope"]["permissions_verified"]
     assert run(two, capsys) == result
     for path in one.iterdir():
         assert path.read_bytes() == (two / path.name).read_bytes()
         text = path.read_text(encoding="utf-8-sig")
         assert cases[0]["测试问句"] not in text and cases[0]["期望命中要点"] not in text
-        assert "in-memory-only" not in text and "synthetic paragraph" not in text
     assert set(qa.report.read_grades(one / "grades.csv", {r["ID"] for r in cases}).values()) == {"untested"}
     assert qa.report.DATASET.read_bytes() == before
-
-
-def declaration():
-    faq, doc, excluded = [qa.digest(f"private-scope-{key}") for key in ("faq", "doc", "other")]
-    return {"project": "hotel-competition", "provider": "ragflow_local", "source": "declaration",
-            "approved": {"faq": [faq], "doc": [doc]}, "excluded": [excluded],
-            "selected": {qa.FAQ: [faq], qa.DOC: [doc]}}
-
-
-def test_private_membership_is_checked_but_no_identifiers_or_credentials_are_exported(tmp_path, capsys):
-    scope = declaration()
-    scope["selected"][qa.DOC].append(qa.digest("second-document"))
-    scope["approved"]["doc"].append(qa.digest("second-document"))
-    path, out = tmp_path / "reviewed.json", tmp_path / "result"
-    path.write_text(json.dumps(scope))
-    result = run(out, capsys, "--scope", str(path))
-    assert result["scope"]["source"] == "declaration"
-    assert result["scope"]["document_count"] == 2 and not result["scope"]["permissions_verified"]
-    assert all(scope["selected"][qa.FAQ][0] not in f.read_text(encoding="utf-8-sig") for f in out.iterdir())
-
-
-@pytest.mark.parametrize("invalid", [
-    "foreign", "mixed", "wrong_role", "overlap", "empty", "raw", "duplicate", "bridge", "secret",
-    "agibot", "shared_chat", "false_declaration", "duplicate_key", "not_json",
-])
-def test_foreign_or_malformed_scope_fails_closed_without_echo(tmp_path, capsys, invalid):
-    scope = declaration()
-    if invalid == "foreign":
-        scope["selected"][qa.FAQ] = [qa.digest("foreign")]
-    elif invalid == "mixed":
-        scope["approved"]["doc"] += scope["excluded"]
-    elif invalid == "wrong_role":
-        scope["selected"][qa.FAQ] = scope["approved"]["doc"]
-    elif invalid == "overlap":
-        scope["approved"]["doc"] += scope["approved"]["faq"]
-    elif invalid == "empty":
-        scope["selected"][qa.DOC] = []
-    elif invalid == "raw":
-        scope["approved"]["doc"] = [SECRET]
-    elif invalid == "duplicate":
-        scope["selected"][qa.FAQ] *= 2
-    elif invalid == "bridge":
-        scope["selected"]["RAGFLOW_PDF_DATASET_IDS"] = scope["selected"].pop(qa.DOC)
-    elif invalid == "secret":
-        scope["RAGFLOW_API_KEY"] = SECRET
-    elif invalid == "agibot":
-        scope["provider"] = "agibot"
-    elif invalid == "shared_chat":
-        scope["endpoint"] = "http://127.0.0.1:8090/chat"
-    elif invalid == "false_declaration":
-        scope = {**qa.example_scope(), "source": "declaration"}
-    encoded = json.dumps(scope)
-    if invalid == "duplicate_key":
-        encoded = '{"project":"' + SECRET + '",' + encoded[1:]
-    elif invalid == "not_json":
-        encoded = "{invalid" + SECRET
-    path, out = tmp_path / "scope.json", tmp_path / "out"
-    path.write_text(encoded)
-    assert qa.main(["--scope", str(path), "--out-dir", str(out)]) == 1
-    logs = capsys.readouterr()
-    assert not out.exists() and not logs.out and SECRET not in logs.err
 
 
 def test_operator_answers_are_distinct_from_human_scores_and_round_trip_to_existing_report(tmp_path, capsys):
@@ -149,7 +74,7 @@ def test_operator_answers_are_distinct_from_human_scores_and_round_trip_to_exist
     path = write_csv(tmp_path / "private.csv", fields, rows)
     out = tmp_path / "review"
     result = run(out, capsys, "--confirm-real", "--answers", path)
-    assert result["simulation"] == original["simulation"]
+    assert result["knowledge"] == original["knowledge"]
     assert result["answers"] == {"source": "operator_declared_model", "answered": 3, "provenance_verified": False}
     assert result["human_grades"] == {"total": 120, "pass": 1, "fail": 1, "untested": 117, "review": 1,
                                       "graded_accuracy_pct": 50.0, "full_accuracy_pct": None}
@@ -164,7 +89,7 @@ def test_original_copy_can_be_imported_without_exporting_content(tmp_path, capsy
     path = write_csv(tmp_path / "original-copy.csv", fields, rows)
     result = run(tmp_path / "summary", capsys, "--confirm-real", "--answers", path)
     assert result["human_grades"]["full_accuracy_pct"] == 87.5
-    assert result["answers"]["answered"] == 120 and result["simulation"]["model_answers"] == 0
+    assert result["answers"]["answered"] == 120
 
 
 @pytest.mark.parametrize("invalid", [
@@ -206,7 +131,7 @@ def test_reject_unbound_scores_bad_evidence_and_simulated_answers(tmp_path, caps
 
 @pytest.mark.parametrize("args", [
     ["--confirm-real"], ["--answers", "private.csv"], ["--scope", "https://example.invalid/info.json"],
-    ["--scope", "//other-host/data.json"], ["--out-dir", "../escape"], ["--token", SECRET],
+    ["--out-dir", "../escape"], ["--token", SECRET],
 ])
 def test_cli_rejects_remote_paths_incomplete_declarations_and_secrets(args, capsys):
     with pytest.raises(SystemExit) as error:
@@ -214,16 +139,17 @@ def test_cli_rejects_remote_paths_incomplete_declarations_and_secrets(args, caps
     assert error.value.code == 2 and SECRET not in capsys.readouterr().err
 
 
-def test_no_overwrite_no_private_output_in_repo_and_detect_protocol_drift(tmp_path, monkeypatch, capsys):
+def test_no_overwrite_no_private_output_in_repo_and_detect_bad_kb(tmp_path, capsys):
     out = tmp_path / "original"
     run(out, capsys)
     before = {p: p.read_bytes() for p in out.iterdir()}
     assert qa.main(["--out-dir", str(out)]) == 1
     assert before == {p: p.read_bytes() for p in out.iterdir()}
     assert qa.main(["--out-dir", str(qa.ROOT / "runtime" / "qa-not-created")]) == 1
-    monkeypatch.setattr(qa.retrieval.KnowledgeRetriever, "_rerank_chunks", lambda self, *args: [])
-    broken = tmp_path / "broken"
-    assert qa.main(["--out-dir", str(broken)]) == 1 and not broken.exists()
+    crlf_kb = tmp_path / "bad_kb.md"
+    crlf_kb.write_bytes(b"# title\r\nbody\n")
+    with pytest.raises(qa.InvalidEvidence):
+        qa.inspect_inline_kb(crlf_kb)
 
 
 def test_script_is_callable_from_another_directory(tmp_path):

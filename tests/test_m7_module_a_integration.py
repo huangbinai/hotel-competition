@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from hub.a_ws_gateway import RobotOfflineError
 from hub.config import CONTRACTS_DIR, HubConfig, now_iso_ms
 from modules.module_c_dashboard.backend.auth import create_access_token
 
@@ -279,7 +280,15 @@ async def test_real_nanhu_observer_nullable_telemetry_with_live_hub(
         wl_ack = await gw.sync_floor_whitelist([1, 2], [1, 2, 18], updated_at=now_iso_ms())
         assert wl_ack["accepted"] is True
 
-        nav_ack = await gw.goto_poi("front_desk", task_id="obs_reject_01")
+        sent = gw.wire_commands_sent
+        with pytest.raises(RobotOfflineError, match="robot_protected"):
+            await gw.goto_poi("front_desk", task_id="obs_reject_01")
+        assert gw.wire_commands_sent == sent
+        # Check the independent local guard with the same synthetic frame, without sending on WS.
+        nav_ack = ctrl.receive(envelope(cfg.robot_device_id, "cmd.goto_poi", {
+            "cmd_id": "observer_guard", "task_id": "obs_reject_01", "poi_id": "front_desk",
+            "auto_return_origin": True, "spoken_intro": "",
+        }))["payload"]
         assert nav_ack["accepted"] is False
         assert nav_ack["reject_reason"] == "OBSERVE_ONLY"
     finally:

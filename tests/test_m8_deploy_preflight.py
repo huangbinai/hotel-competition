@@ -166,7 +166,6 @@ def test_staged_cli_and_missing_materials_are_read_only(snapshot, tmp_path, caps
     assert not missing.exists() and report["root_env"] == report["nginx"] == report["pms"] == "missing"
     # A copy is data only. Importing its code would fail this test.
     write(snapshot / "hub/__init__.py", "raise AssertionError\n")
-    write(snapshot / pf.D_DIR / ".env", "DO NOT OPEN\n")
     result = subprocess.run([sys.executable, "-B", str(svc.ROOT / "deploy/scripts/linux_services.py"),
                              "preflight", "--root", str(snapshot), "--json"],
                             capture_output=True, text=True, check=True, timeout=20)
@@ -187,12 +186,12 @@ def test_staged_cli_and_missing_materials_are_read_only(snapshot, tmp_path, caps
     original = pf.local_file
 
     def check_path(path):
-        assert path.is_relative_to(snapshot) and path != snapshot / pf.D_DIR / ".env"
+        assert path.is_relative_to(snapshot)
         return original(path)
 
     monkeypatch.setattr(pf, "local_file", check_path)
     result = run(snapshot, capsys, expected=0)
-    assert result["d_env"] == result["certificate"] == "skipped"
+    assert result["certificate"] == "skipped"
     assert not (snapshot / "runtime").exists()
     assert before == {p: p.read_bytes() for p in snapshot.rglob("*") if p.is_file()}
 
@@ -224,15 +223,9 @@ def test_staged_hub_configuration(snapshot, before, after, name, capsys):
     ("hotel-pms-server", "-m hotel_b", "-m hotel_b.receiver", "hotel-pms-server"),
     ("hotel-pms-server", "Restart=always", "ExecStartPost=/bin/other\nRestart=always", "hotel-pms-server"),
     ("hotel-hub-c", "${HUB_HOST}", "0.0.0.0", "hotel-hub-c"),
-    ("hotel-hub-c", "Wants=", "Wants=hotel-dialogue-d.service ", "hotel-hub-c"),
+    ("hotel-hub-c", "Wants=", "Wants=hotel-dialogue.service ", "hotel-hub-c"),
     ("hotel-hub-c", "Environment=", "Environment=HUB_HOST=0.0.0.0\nEnvironment=", "hotel-hub-c"),
     ("hotel-hub-c", "User=hotel", "User=hotel\nUser=root", "hotel-hub-c"),
-    ("hotel-dialogue-d", "Restart=on-failure", "ExecStart=main.py\nRestart=on-failure", "hotel-dialogue-d"),
-    ("hotel-dialogue-d", "After=", "After=hotel-hub-c.service ", "hotel-dialogue-d"),
-    ("hotel-dialogue-d", "Wants=", "Conflicts=a3u-linksoul.service\nWants=", "hotel-dialogue-d"),
-    ("hotel-dialogue-d", "EnvironmentFile=/", "EnvironmentFile=-/", "hotel-dialogue-d"),
-    ("hotel-dialogue-d", "/.venv/bin/python", "/bin/python", "hotel-dialogue-d"),
-    ("hotel-dialogue-d", "Environment=", "Environment=PYTHONPATH=/external\nEnvironment=", "hotel-dialogue-d"),
     (SITE, "listen 443", "listen 444", "nginx"),
     (SITE, "allow 192.168.71.0/24;", "", "nginx"),
     (SITE, "allow 192.168.71.0/24;", "allow 0.0.0.0/0;", "nginx"),
@@ -255,29 +248,6 @@ def test_rejects_unsafe_site_and_service_files(snapshot, file, before, after, na
         shutil.copyfile(snapshot / (file + ".example"), snapshot / file)
     replace(snapshot / file, before, after)
     assert run(snapshot, capsys)[name] == "failed"
-
-
-def test_d_is_opt_in_attested_and_checks_token_and_local_bindings(snapshot, capsys):
-    flags = ("--with-d", "--confirm-d-unique")
-    assert run(snapshot, capsys, *flags)["d_env"] == "missing"
-    data = pf.env(snapshot / ".env")
-    keys = ("AGIBOT_APP_ID", "AGIBOT_APP_KEY", "AGIBOT_APP_SECRET", "AGIBOT_AGENT_CODE",
-            "SCOPE_ROUTER_LLM_API_KEY", "GENERAL_CHAT_LLM_API_KEY", "BUSINESS_LLM_API_KEY")
-    path = snapshot / pf.D_DIR / ".env"
-    config = ("OTA_SCREEN_HOST=127.0.0.1\nOTA_SCREEN_PORT=8765\nOTA_SCREEN_ENABLED=true\n"
-              + "".join(f"{key}={SECRET}\n" for key in keys)
-              + "".join(f"{key}={data[key]}\n" for key in pf.HOOKS))
-    write(path, config)
-    assert run(snapshot, capsys, "--with-d")["d_attestation"] == "missing"
-    assert run(snapshot, capsys, *flags, expected=0)["d_env"] == "passed"
-    for bad in (config.replace(SECRET, "REPLACE_WITH_APP_SECRET"), config.replace(SECRET, "CHANGE_THIS_LLM_API_KEY"),
-                config.replace("127.0.0.1", "0.0.0.0"),
-                config + f"HUB_INGEST_TOKEN={SECRET}\n", config.replace("/events/", "/other/")):
-        write(path, bad)
-        assert run(snapshot, capsys, *flags)["d_env"] == "failed"
-    with pytest.raises(SystemExit) as exc:
-        svc.parse_cli(["preflight", "--confirm-d-unique"])
-    assert exc.value.code == 2
 
 
 def test_lan_custom_tls_port_requires_consistent_redirect_and_explicit_site(snapshot, tmp_path, capsys):

@@ -1,7 +1,14 @@
 import { useAuthStore } from '@/stores/auth'
 import type {
   AlertItem,
+  CheckinSession,
+  CheckinStart,
+  CheckinStop,
+  CheckinTransition,
+  ReceptionRun,
+  ResolutionCode,
   DashboardSummary,
+  HotelContent,
   HubEventItem,
   ProgramRecord,
   ProgramRunRecord,
@@ -13,7 +20,7 @@ export class ApiError extends Error {
   status: number
   detail: string
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, readonly session?: CheckinSession | null) {
     super(detail)
     this.status = status
     this.detail = detail
@@ -60,7 +67,7 @@ async function requestJson<T>(path: string, init: RequestInit = {}, auth = true)
       unauthorizedHandler?.()
     }
     const detail = typeof parsed.detail === 'string' ? parsed.detail : `HTTP ${resp.status}`
-    throw new ApiError(resp.status, detail)
+    throw new ApiError(resp.status, detail, parsed.session as CheckinSession | null | undefined)
   }
 
   return parsed as T
@@ -96,7 +103,11 @@ export const api = {
       db_ok: boolean
       pms: { online: boolean }
       robot: { online: boolean; alerts: Array<{ code: string }> }
-    }>('/api/health', { signal, cache: 'no-store' }, false)
+    }>('/api/health', { signal, cache: 'no-store' })
+  },
+
+  getHotelContent() {
+    return requestJson<HotelContent>('/api/dashboard/content', { cache: 'no-store' })
   },
 
   getDashboardSummary() {
@@ -115,11 +126,51 @@ export const api = {
     )
   },
 
-  acknowledgeAlert(alertId: string, note = '') {
-    return requestJson<{ ok: boolean; alert: AlertItem }>(`/api/alerts/${encodeURIComponent(alertId)}/ack`, {
-      method: 'POST',
-      body: JSON.stringify({ note: note || null })
-    })
+  acknowledgeAlert(alertId: string) {
+    return requestJson<{ ok: boolean; alert: AlertItem; already_acknowledged: boolean }>(
+      `/api/alerts/${encodeURIComponent(alertId)}/ack`, { method: 'POST' })
+  },
+
+  resolveAlert(alertId: string, resolution_code: ResolutionCode) {
+    return requestJson<{ ok: boolean; alert: AlertItem; already_resolved: boolean }>(
+      `/api/alerts/${encodeURIComponent(alertId)}/resolve`, { method: 'POST', body: JSON.stringify({ resolution_code }) })
+  },
+
+  getReceptionRuns(limit = 100) {
+    return requestJson<{ items: ReceptionRun[]; count: number }>(`/api/reception/runs?limit=${limit}`)
+  },
+
+  cancelReception(taskId: string) {
+    return requestJson<{ ok: boolean; run: ReceptionRun }>(
+      `/api/reception/runs/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' })
+  },
+
+  getCheckinSessions(limit = 50) {
+    return requestJson<{ items: CheckinSession[]; count: number }>(`/api/checkin/sessions?limit=${limit}`)
+  },
+
+  getCheckinSession(id: string) {
+    return requestJson<CheckinSession>(`/api/checkin/sessions/${encodeURIComponent(id)}`)
+  },
+
+  startCheckin(body: CheckinStart) {
+    return requestJson<{ ok: boolean; session: CheckinSession }>(
+      '/api/checkin/sessions', { method: 'POST', body: JSON.stringify(body) })
+  },
+
+  transitionCheckin(id: string, body: CheckinTransition) {
+    return requestJson<{ ok: boolean; session: CheckinSession }>(
+      `/api/checkin/sessions/${encodeURIComponent(id)}/transition`, { method: 'POST', body: JSON.stringify(body) })
+  },
+
+  cancelCheckin(id: string, body: CheckinStop) {
+    return requestJson<{ ok: boolean; session: CheckinSession }>(
+      `/api/checkin/sessions/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: JSON.stringify(body) })
+  },
+
+  handoffCheckin(id: string, body: CheckinStop) {
+    return requestJson<{ ok: boolean; session: CheckinSession }>(
+      `/api/checkin/sessions/${encodeURIComponent(id)}/handoff`, { method: 'POST', body: JSON.stringify(body) })
   },
 
   getFloorWhitelist() {

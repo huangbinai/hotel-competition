@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { Camera, Languages, MapPinned, DoorOpen, ArrowUpDown, ShieldAlert, Sparkles, Star } from 'lucide-vue-next'
+import { Camera, ShieldAlert, Sparkles, Star } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import ctripHotel from '@/assets/ctrip-hotel.png'
 import pagoda from '@/assets/nanhu-pagoda.svg'
 import HotelBrand from '@/components/HotelBrand.vue'
-import { HOTEL_FACILITY_HOURS, HOTEL_PROFILE } from '@/data/hotelCatalog'
+import { HOTEL_PROFILE } from '@/data/hotelCatalog'
 import { api, withBase } from '@/services/api'
 import type { ScreenState } from '@/types/api'
 
@@ -57,12 +57,6 @@ const welcome: ScreenState = {
 }
 const state = ref<ScreenState>(welcome)
 
-const services = [
-  { icon: Languages, title: '四语问答', detail: '中文 · English · 日本語 · 한국어' },
-  { icon: MapPinned, title: '大堂带路', detail: '前台 · 餐厅 · 宴会厅 · 电梯' },
-  { icon: DoorOpen, title: '自助入住', detail: '读证 · 核验 · 取卡指引' },
-  { icon: ArrowUpDown, title: '乘梯引导', detail: '前往已授权楼层' }
-]
 const sseConnected = ref(false)
 const nowTime = ref(new Date())
 const activeOtaLang = ref<typeof languages[number]>('zh')
@@ -76,11 +70,11 @@ let disposed = false
 let lastOtaEventId: string | undefined
 
 const formattedClock = computed(() =>
-  nowTime.value.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  nowTime.value.toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
 )
 
 const formattedDate = computed(() =>
-  nowTime.value.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })
+  nowTime.value.toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })
 )
 
 const isSafetyWarning = computed(() => (state.value.title || '').includes('净空'))
@@ -327,31 +321,13 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <section v-else key="IDLE" class="w-full">
+        <section v-else key="IDLE" class="w-full text-center">
           <p v-if="!state.title?.startsWith('欢迎莅临')" class="welcome font-brush tracking-[0.22em] text-nanhu-gold-light">欢迎莅临</p>
-          <h1 class="hotel-title mt-2 font-serif font-semibold leading-tight tracking-wide">{{ state.title || HOTEL_PROFILE.name }}</h1>
-          <p class="mt-4 text-base tracking-widest text-nanhu-celadon sm:text-xl">{{ state.subtitle || '智能迎宾助手为您服务' }}</p>
+          <h1 class="hotel-title mt-3 font-serif font-semibold leading-tight">{{ state.title || HOTEL_PROFILE.name }}</h1>
         </section>
       </Transition>
     </main>
-    <footer class="bg-nanhu-jade-deep/90 px-[5vw] py-[3vh]">
-      <div v-if="state.action === 'IDLE'" class="grid grid-cols-2 gap-x-4 gap-y-5 border-b border-white/15 pb-[3vh] lg:grid-cols-4">
-        <div v-for="service in services" :key="service.title" class="flex items-start gap-3">
-          <component :is="service.icon" class="mt-0.5 hidden h-6 w-6 shrink-0 text-nanhu-gold-light sm:block" />
-          <div>
-            <p class="font-medium tracking-wider sm:text-xl">{{ service.title }}</p>
-            <p class="mt-1.5 text-xs text-nanhu-celadon sm:text-sm xl:text-base">{{ service.detail }}</p>
-          </div>
-        </div>
-      </div>
-      <div v-if="state.action === 'IDLE'" class="mt-[2.5vh] grid grid-cols-2 gap-3 text-xs text-nanhu-celadon sm:text-sm lg:grid-cols-4">
-        <div v-for="fac in HOTEL_FACILITY_HOURS" :key="fac.name">
-          <span class="block font-medium text-nanhu-gold-light">{{ fac.floor }} {{ fac.name }}</span>
-          <span class="mt-1 block tabular-nums">{{ fac.hours }}</span>
-        </div>
-      </div>
-      <p v-else class="text-center text-sm text-nanhu-celadon">{{ HOTEL_PROFILE.address }}</p>
-    </footer>
+
   </div>
 </template>
 
@@ -371,7 +347,6 @@ onBeforeUnmount(() => {
   .ota-panel { padding-block: 1rem; }
   .ota-panel > div + div { margin-top: 0.75rem; }
   .ota-panel figure, .ota-benefits { padding-block: 0.5rem; }
-  footer { padding-block: 1.5vh; }
 }
 .screen-fade-enter-active,
 .screen-fade-leave-active {

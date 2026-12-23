@@ -1,6 +1,11 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import WorkspaceLayout from '@/components/WorkspaceLayout.vue'
 import { useAuthStore } from '@/stores/auth'
+import DashboardView from '@/views/DashboardView.vue'
+import DispatchView from '@/views/DispatchView.vue'
+import LobbyOpsView from '@/views/LobbyOpsView.vue'
 import LoginView from '@/views/LoginView.vue'
+import ProgramsView from '@/views/ProgramsView.vue'
 
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
@@ -12,11 +17,17 @@ const router = createRouter({
   routes: [
     { path: '/login', name: 'login', component: LoginView, meta: { public: true } },
     { path: '/screen', name: 'screen', component: () => import('@/views/ScreenView.vue'), meta: { public: true } },
-    { path: '/', name: 'dashboard', component: () => import('@/views/DashboardView.vue') },
-    { path: '/lobby', name: 'lobby', component: () => import('@/views/LobbyOpsView.vue') },
-    { path: '/dispatch', name: 'dispatch', component: () => import('@/views/DispatchView.vue') },
-    { path: '/security', redirect: '/dispatch' },
-    { path: '/programs', name: 'programs', component: () => import('@/views/ProgramsView.vue') },
+    {
+      path: '/',
+      component: WorkspaceLayout,
+      children: [
+        { path: '', name: 'dashboard', component: DashboardView },
+        { path: 'lobby', name: 'lobby', component: LobbyOpsView, meta: { fullHeight: true, bleed: true } },
+        { path: 'dispatch', name: 'dispatch', component: DispatchView },
+        { path: 'security', redirect: '/dispatch' },
+        { path: 'programs', name: 'programs', component: ProgramsView }
+      ]
+    },
     { path: '/:pathMatch(.*)*', redirect: '/' }
   ]
 })

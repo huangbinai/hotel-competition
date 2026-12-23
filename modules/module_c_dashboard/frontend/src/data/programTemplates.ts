@@ -184,5 +184,157 @@ export const PRESET_PROGRAMS: ProgramRecord[] = [
         }
       }
     ]
+  },
+  {
+    program_id: 'prog_lawn_ceremony_welcome',
+    name: '户外草坪庆典迎宾',
+    theme: 'banquet',
+    description: '1F 1200㎡ 户外草坪仪式、酒会与新品发布会开场：致辞欢迎 + 礼貌微笑 + 挥手致意 + 2m 净空迎宾舞 + 3-2-1 嘉宾合影',
+    mutex_policy: {
+      lock_robot: true,
+      pause_proactive_dialogue: true,
+      pause_pms_claim: true
+    },
+    schedule: {
+      mode: 'manual',
+      cron: '0 16 * * *',
+      run_at: null,
+      enabled: false
+    },
+    items: [
+      {
+        item_id: 'lawn_speech_1',
+        order: 0,
+        offset_sec: 0,
+        duration_sec: 1.5,
+        type: 'speech',
+        label: '草坪庆典开场致辞',
+        params: {
+          text: '各位来宾下午好，欢迎莅临嘉兴南湖雷迪森酒店一楼户外草坪，共同开启今天的盛大庆典！',
+          lang: 'zh',
+          speed: 1.0,
+          screen_subtitle: '南湖雷迪森 · 1200㎡ 户外草坪庆典盛启'
+        }
+      },
+      {
+        item_id: 'lawn_expr_2',
+        order: 1,
+        offset_sec: 1.5,
+        duration_sec: 1.0,
+        type: 'expression',
+        label: '礼貌微笑表情',
+        params: { expression_id: 'smile' }
+      },
+      {
+        item_id: 'lawn_gest_3',
+        order: 2,
+        offset_sec: 2.5,
+        duration_sec: 1.0,
+        type: 'gesture',
+        label: '挥手致意礼仪',
+        params: { action_id: 'wave_hands' }
+      },
+      {
+        item_id: 'lawn_dance_4',
+        order: 3,
+        offset_sec: 3.5,
+        duration_sec: 2.0,
+        type: 'dance',
+        label: '礼宾欢快迎宾舞',
+        params: {
+          dance_id: 'welcome_dance_01',
+          require_clearance_2m: true
+        }
+      },
+      {
+        item_id: 'lawn_photo_5',
+        order: 4,
+        offset_sec: 5.5,
+        duration_sec: 2.4,
+        type: 'countdown_photo',
+        label: '草坪嘉宾合影倒计时',
+        params: {
+          countdown_sec: 3,
+          prompt_text: '请各位来宾移步镜头前微笑，一起 3-2-1 定格阳光草坪时刻！',
+          pose_action_id: 'photo_pose'
+        }
+      }
+    ]
+  },
+  {
+    program_id: 'prog_tech_forum_welcome',
+    name: '科技城会务论坛迎宾',
+    theme: 'vip_ceremony',
+    description: '2F 中兴厅/科创厅连通政务与商务论坛迎宾：开场欢迎 + 热情迎宾 + 轻躬身礼 + 2m 净空主题舞 + 会务留影倒计时',
+    mutex_policy: {
+      lock_robot: true,
+      pause_proactive_dialogue: true,
+      pause_pms_claim: true
+    },
+    schedule: {
+      mode: 'manual',
+      cron: '0 9 * * *',
+      run_at: null,
+      enabled: false
+    },
+    items: [
+      {
+        item_id: 'forum_speech_1',
+        order: 0,
+        offset_sec: 0,
+        duration_sec: 1.5,
+        type: 'speech',
+        label: '会务论坛欢迎词',
+        params: {
+          text: '尊敬的各位嘉宾，欢迎莅临嘉兴科技城嘉兴南湖雷迪森酒店二楼会议区，预祝本次会议圆满成功！',
+          lang: 'zh',
+          speed: 1.0,
+          screen_subtitle: '嘉兴科技城会务论坛 · 2F 中兴厅 / 科创厅欢迎您'
+        }
+      },
+      {
+        item_id: 'forum_expr_2',
+        order: 1,
+        offset_sec: 1.5,
+        duration_sec: 1.0,
+        type: 'expression',
+        label: '热情迎宾表情',
+        params: { expression_id: 'welcome' }
+      },
+      {
+        item_id: 'forum_gest_3',
+        order: 2,
+        offset_sec: 2.5,
+        duration_sec: 1.0,
+        type: 'gesture',
+        label: '轻躬身礼迎宾',
+        params: { action_id: 'bow_welcome' }
+      },
+      {
+        item_id: 'forum_dance_4',
+        order: 3,
+        offset_sec: 3.5,
+        duration_sec: 2.0,
+        type: 'dance',
+        label: '节日盛典主题舞',
+        params: {
+          dance_id: 'festival_dance_01',
+          require_clearance_2m: true
+        }
+      },
+      {
+        item_id: 'forum_photo_5',
+        order: 4,
+        offset_sec: 5.5,
+        duration_sec: 2.4,
+        type: 'countdown_photo',
+        label: '会务嘉宾合影倒计时',
+        params: {
+          countdown_sec: 3,
+          prompt_text: '请各位与会嘉宾面向大屏微笑，我们一起 3-2-1 留下会务合影！',
+          pose_action_id: 'photo_pose'
+        }
+      }
+    ]
   }
 ]

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://hotel-competition.local/contracts/events.schema.json",
   "title": "A3-Ultra 酒店多模块统一事件契约",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "object",
   "required": ["event_id", "event_type", "source_module", "timestamp", "payload"],
   "properties": {
@@ -52,6 +52,11 @@
       "type": "object"
     }
   },
+  "allOf": [
+    {"if": {"properties": {"event_type": {"const": "checkin_fsm_event"}}}, "then": {"properties": {"payload": {"$ref": "#/$defs/checkin_fsm_event"}}}},
+    {"if": {"properties": {"event_type": {"const": "pms_task_event"}}}, "then": {"properties": {"payload": {"$ref": "#/$defs/pms_task_event"}}}},
+    {"if": {"properties": {"event_type": {"const": "front_desk_assist"}}}, "then": {"properties": {"payload": {"$ref": "#/$defs/front_desk_assist"}}}}
+  ],
   "$defs": {
     "dialogue_turn_metrics": {
       "type": "object",
@@ -120,8 +125,15 @@
     },
     "pms_task_event": {
       "type": "object",
+      "additionalProperties": false,
+      "description": "只允许受控枚举和匿名关联号，禁止自由文本、证件、支付信息、订单明细或未脱敏姓名。",
       "required": ["pms_task_id", "kind", "pms_status"],
       "properties": {
+        "reason_code": {"enum": ["no_booking", "order_not_found", "room_not_ready", "payment_incomplete", "card_issue_failed", "card_empty", "timeout", "guest_left", "kiosk_fault", "network_unavailable", "pms_unavailable", "policy_block", "foreign_passport_assist", "checkin_retry_exceeded", "guest_cancelled", "other_assistance", "robot_fault", "elevator_failed", "interrupted", "restart_review", "ack_unknown", "task_expired", "task_cancelled", "cancel_unconfirmed", "action_unconfirmed"]},
+        "proof_source": {"enum": ["manual_staff_confirmed", "simulated_kiosk", "kiosk_receipt"]},
+        "gesture_status": {"enum": ["completed", "degraded_offline", "failed", "skipped_protected"]},
+        "guidance_outcome": {"enum": ["completed_verified", "completed_degraded", "handed_over", "cancelled", "expired"]},
+        "prompt_status": {"enum": ["pending", "sent", "confirmed", "failed", "unknown"]},
         "pms_task_id": { "type": "string" },
         "kind": {
           "type": "string",
@@ -129,19 +141,27 @@
         },
         "guest_salutation": {
           "type": ["string", "null"],
-          "description": "脱敏称呼（如：陈先生），严禁完整姓名/房号/证件号"
+          "pattern": "^(贵宾|客人|[一-龥](先生|女士|贵宾|[*][*]))$",
+          "description": "仅受控脱敏称呼，严禁姓名原文、房号、证件号"
         },
         "pms_status": {
           "type": "string",
           "description": "acknowledged 仅表示 Hub 已接单。必需动作完成后才报 completed，拒绝或失联报 failed，中止报 cancelled。同一 pms_task_id 按最终结果计一次，关联导航共用 task_id=pms_<pms_task_id>。",
-          "enum": ["claimed", "acknowledged", "completed", "failed", "cancelled"]
+          "enum": ["claimed", "acknowledged", "cancel_requested", "needs_review", "completed", "failed", "cancelled"]
         }
       }
     },
     "checkin_fsm_event": {
       "type": "object",
+      "additionalProperties": false,
+      "description": "只允许受控枚举和匿名关联号，禁止自由文本、证件、支付信息、订单明细或未脱敏姓名。",
       "required": ["state", "retry_count", "lang"],
       "properties": {
+        "reason_code": {"enum": ["no_booking", "order_not_found", "room_not_ready", "payment_incomplete", "card_issue_failed", "card_empty", "timeout", "guest_left", "kiosk_fault", "network_unavailable", "pms_unavailable", "policy_block", "foreign_passport_assist", "checkin_retry_exceeded", "guest_cancelled", "other_assistance", "robot_fault", "elevator_failed", "interrupted", "restart_review", "ack_unknown", "task_expired", "task_cancelled", "cancel_unconfirmed", "action_unconfirmed"]},
+        "proof_source": {"enum": ["manual_staff_confirmed", "simulated_kiosk", "kiosk_receipt"]},
+        "gesture_status": {"enum": ["completed", "degraded_offline", "failed", "skipped_protected"]},
+        "guidance_outcome": {"enum": ["completed_verified", "completed_degraded", "handed_over", "cancelled", "expired"]},
+        "prompt_status": {"enum": ["pending", "sent", "confirmed", "failed", "unknown"]},
         "state": {
           "type": "string",
           "enum": [
@@ -159,7 +179,8 @@
         },
         "retry_count": { "type": "integer", "minimum": 0 },
         "lang": { "type": "string", "enum": ["zh", "en", "ja", "ko"] },
-        "detail": { "type": ["string", "null"] }
+        "lifecycle": {"enum": ["active", "suspended", "completed", "handed_over", "cancelled", "expired"]},
+        "version": {"type":"integer","minimum":1}
       }
     },
     "elevator_task_event": {
@@ -229,24 +250,32 @@
     },
     "front_desk_assist": {
       "type": "object",
+      "additionalProperties": false,
+      "description": "只允许受控枚举和匿名关联号，禁止自由文本、证件、支付信息、订单明细或未脱敏姓名。",
       "required": ["alert_id", "reason", "severity"],
       "properties": {
+        "reason_code": {"enum": ["no_booking", "order_not_found", "room_not_ready", "payment_incomplete", "card_issue_failed", "card_empty", "timeout", "guest_left", "kiosk_fault", "network_unavailable", "pms_unavailable", "policy_block", "foreign_passport_assist", "checkin_retry_exceeded", "guest_cancelled", "other_assistance", "robot_fault", "elevator_failed", "interrupted", "restart_review", "ack_unknown", "task_expired", "task_cancelled", "cancel_unconfirmed", "action_unconfirmed"]},
+        "proof_source": {"enum": ["manual_staff_confirmed", "simulated_kiosk", "kiosk_receipt"]},
+        "gesture_status": {"enum": ["completed", "degraded_offline", "failed", "skipped_protected"]},
+        "guidance_outcome": {"enum": ["completed_verified", "completed_degraded", "handed_over", "cancelled", "expired"]},
+        "prompt_status": {"enum": ["pending", "sent", "confirmed", "failed", "unknown"]},
         "alert_id": { "type": "string" },
         "reason": {
           "type": "string",
-          "enum": ["checkin_retry_exceeded", "card_empty", "foreign_passport_assist", "elevator_failed", "robot_fault", "policy_block"]
+          "enum": ["no_booking", "order_not_found", "room_not_ready", "payment_incomplete", "card_issue_failed", "card_empty", "timeout", "guest_left", "kiosk_fault", "network_unavailable", "pms_unavailable", "policy_block", "foreign_passport_assist", "checkin_retry_exceeded", "guest_cancelled", "other_assistance", "robot_fault", "elevator_failed", "interrupted", "restart_review", "ack_unknown", "task_expired", "task_cancelled", "cancel_unconfirmed", "action_unconfirmed"]
         },
         "severity": { "type": "string", "enum": ["warn", "urgent"] },
         "location_poi": { "type": ["string", "null"] },
-        "message": { "type": "string" },
+        "resolution_code": {"enum": ["handled_by_staff", "guest_declined", "verified_safe", "duplicate", "resolved"]},
         "acknowledged": { "type": "boolean" }
       }
     },
     "ui_screen_action": {
       "type": "object",
-      "description": "D 的 OTA 入口只接收 SHOW_OTA_QR 和 IDLE，按语言选择看板内置文案，不转存外部播报、标题、字幕或对话内容。节目横幅与倒计时由 C 编排器产生。",
+      "description": "D 的 OTA 入口只接收 SHOW_OTA_QR 和 IDLE，按语言选择看板内置文案，不转存外部播报、标题、字幕或对话内容。节目横幅与倒计时由 C 编排器产生。入住引导仅在核实完成后使用中性反馈，不指定星级或承诺奖励。",
       "required": ["action"],
       "properties": {
+        "trigger_source": {"type":"string"},
         "action": {
           "type": "string",
           "enum": ["SHOW_OTA_QR", "SHOW_EVENT_BANNER", "SHOW_COUNTDOWN", "IDLE"]

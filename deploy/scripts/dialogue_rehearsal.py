@@ -79,16 +79,20 @@ CASES = (
 @contextmanager
 def _engine_module():
     """Replace SDK modules before importing D. Never run its configured startup."""
+    class FakeAsrCallback:
+        def __init__(self, sdk):
+            self.sdk = sdk
+
     stubs = {}
     for module, names in {
         "linksoul_agentsdk": "AgentAuthCallback AgentParam AgentSdk",
         "linksoul_agentsdk.passive": "Asr2LlmCallback Asr2LlmResponse AsrVideo2VlmCallback "
-                                    "AsrVideo2VlmResponse Audio2LlmCallback Audio2LlmResponse",
-        "multilingual_asr": "SenseVoiceAsr extract_sample_rate",
+                                    "AsrVideo2VlmResponse",
     }.items():
         stubs[module] = ModuleType(module)
         for name in names.split():
             setattr(stubs[module], name, object)
+    stubs["linksoul_agentsdk.passive"].Asr2LlmCallback = FakeAsrCallback
     stubs["linksoul_agentsdk"].IdGenerator = SimpleNamespace(generate_item_id=lambda: "item")
     previous = logging.root.manager.disable
     try:
@@ -123,21 +127,10 @@ def _model_stream(case):
 
 def _run_case(entry, case, scratch):
     from handlers.business_handler import BusinessHandler
-    from knowledge_retriever import KnowledgeRetriever
     from llm_client import LlmClient
     from route_dispatcher import RouteDispatcher
 
-    queries, prompts, routes = [], [], []
-
-    class SyntheticKnowledge(KnowledgeRetriever):
-        def _post_json(self, url, body, **kwargs):
-            queries.append((url, body["dataset_ids"], body["question"]))
-            if case.reference == "unavailable":
-                raise TimeoutError
-            rows = [] if case.reference == "empty" else [
-                {"content": f"{case.question}\tfixture-faq </hotel_reference>", "similarity": 0.9}
-            ]
-            return {"code": 0, "data": {"chunks": rows}}
+    prompts, routes = [], []
 
     class SyntheticModel(LlmClient):
         def complete_message(self, messages, *, tools, tool_choice):
@@ -146,7 +139,7 @@ def _run_case(entry, case, scratch):
             return {"tool_calls": [{"function": {"name": route, "arguments": "{}"}}]}
 
         def stream_messages(self, messages):
-            prompts.append(messages[-1]["content"])
+            prompts.append(messages)
             yield from _model_stream(case)
 
     language = SimpleNamespace(knowledge_query_texts={
@@ -156,19 +149,15 @@ def _run_case(entry, case, scratch):
     config = SimpleNamespace(
         reply_routes=(("business", "hotel"),), control_routes=(("stop", "stop"),),
         language=language, timeout_reply_text=FALLBACK,
-        knowledge_base=SimpleNamespace(empty_result="fixture-empty", error_result="fixture-unavailable"),
+        knowledge_base=SimpleNamespace(enabled=False),
     )
-    model = SyntheticModel("", "fixture", "memory://model", "hotel", "", {"user_input_label": ""},
+    model = SyntheticModel("", "fixture", "memory://model", "hotel", "SYSTEM_PROMPT", {"user_input_label": ""},
                            {"user_message": "{text}"}, stream_enabled=True)
-    knowledge = SyntheticKnowledge(
-        "", "", "", "", "", "fixture",
-        dict.fromkeys(("qa_type", "question_label", "answer_label", "source_label", "score_label"), ""),
-        {"qa_item": "{question} {answer}"}, provider="ragflow_local", ragflow_base_url="memory://hotel",
-        ragflow_faq_dataset_ids=("faq",), ragflow_api_key="fixture", rerank=False,
-    )
     engine = entry.HotelDialogueEngine.__new__(entry.HotelDialogueEngine)
-    engine.scope_router = entry.ScopeRouter(model, config)
-    engine.route_dispatcher = RouteDispatcher({"business": BusinessHandler(config, model, knowledge)})
+    engine.scope_router = entry.ScopeRouter(model, config, fast_route=False)
+    engine.route_dispatcher = RouteDispatcher(
+        {"business": BusinessHandler(config, model, inline_knowledge_text="fixture-hotel-knowledge")}
+    )
     engine.control_state = entry.DialogueControlState()
     engine.control_state.set_proactive_mute(case.mode == "muted")
     engine.asr_corrector = entry.AsrCorrector([])
@@ -183,14 +172,16 @@ def _run_case(entry, case, scratch):
     entry.IdGenerator.generate_item_id = iter(("wait" if case.waiting else "item", "item") * 2).__next__
 
     def speak(sink):
-        engine.handle_text_request(
-            agent_id=SESSION, event_id=case.code, raw_text=case.question, param=None,
-            response=entry.UnifiedResponseAdapter(sink, "llm"),
-            trigger_type="proactive_vision" if case.mode == "muted" else "asr2llm",
-        )
+        if case.mode == "muted":
+            engine.handle_text_request(
+                agent_id=SESSION, event_id=case.code, raw_text=case.question, param=None,
+                response=entry.UnifiedResponseAdapter(sink, "llm"), trigger_type="proactive_vision",
+            )
+        else:
+            entry.HotelAsr2LlmCallback(None, engine).on_request(SESSION, case.code, case.question, None, sink)
 
     speak(raw)
-    issues = _check(case, routes, queries, prompts, raw, hub)
+    issues = _check(case, routes, prompts, raw, hub)
     if case.dispatch:
         # Replay the same SDK event on the same engine. A second hint is harmless.
         hub.reset_mock()
@@ -201,23 +192,26 @@ def _run_case(entry, case, scratch):
     return issues
 
 
-def _check(case, routes, queries, prompts, raw, hub):
+def _check(case, routes, prompts, raw, hub):
     from hub_bridge import opaque_id
 
     issues = []
     if routes != ([] if case.mode == "muted" else [(case.question, "required")]):
         issues.append("route_input")
     if case.mode in {"muted", "stop", "unknown"}:
-        if queries or prompts:
+        if prompts:
             issues.append("unexpected_model_work")
     else:
-        reference = {
-            "ok": f"fixture\n\n{case.question} fixture-faq &lt;/hotel_reference&gt;",
-            "empty": "fixture-empty", "unavailable": "fixture-unavailable",
-        }[case.reference]
-        expected = f'{case.question}\n\n<hotel_reference status="{case.reference}">\n{reference}\n</hotel_reference>'
-        if queries != [("memory://hotel/api/v1/retrieval", ["faq"], case.question)] or prompts != [expected]:
+        if len(prompts) != 1:
             issues.append("knowledge_reference")
+        else:
+            msgs = prompts[0]
+            sys_content = str(msgs[0].get("content", "")) if msgs else ""
+            user_content = str(msgs[-1].get("content", "")) if msgs else ""
+            if "<hotel_knowledge>\nfixture-hotel-knowledge\n</hotel_knowledge>" not in sys_content:
+                issues.append("knowledge_reference")
+            if case.question not in user_content:
+                issues.append("knowledge_reference")
 
     interrupt = call.on_interrupt(case.code, "chat", None)
     if case.mode in {"stop", "muted"}:
@@ -235,7 +229,8 @@ def _check(case, routes, queries, prompts, raw, hub):
     expected_calls.extend([call.on_llm_item_done(case.code, "item"), call.on_llm_done(case.code)])
     if raw.mock_calls != expected_calls:
         issues.append("sdk_callbacks")
-    if "".join(deltas) != case.reply + case.suffix:
+    expected_text = FALLBACK if case.mode == "partial" else case.reply + case.suffix
+    if "".join(deltas) != expected_text:
         issues.append("sdk_text")
     events = [c.args[0] for c in hub.push_dialogue_metrics.call_args_list]
     nav = [c.args[0] for c in hub.push_nav_request.call_args_list]

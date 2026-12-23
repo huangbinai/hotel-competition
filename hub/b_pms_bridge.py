@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
+import time
+from datetime import datetime
 from contextlib import suppress
 from http.cookiejar import DefaultCookiePolicy
 from typing import Any, Awaitable, Callable
@@ -12,7 +15,8 @@ from urllib.parse import quote
 
 import httpx
 
-from .config import HubConfig, now_iso
+from .config import HubConfig, now_iso, now_shanghai
+from .db import RUN_TERMINALS
 from .event_bus import EventBus, make_event
 from .mutex_lock import RobotMutexLock, TaskPriority
 
@@ -76,9 +80,17 @@ class BPmsBridge:
         self._on_task_claimed = on_task_claimed
         self.auto_release_lock = auto_release_lock
         self._claim_lock = asyncio.Lock()
+        self.db = event_bus.db
+        self._task_cache: dict[str, dict] = {}
+        self._inspected_at = float("-inf")
+        self._legacy_terminal: set[str] = set()
+        self._restore_pending = False
+        self._next_restore = 0.0
+        self.occupancy_consistent: bool | None = None
 
         self.b_online: bool = False
         self.last_sync_at: str | None = None
+        self.summary_sync_ok = False
         self.last_error: str | None = None
         self.occupancy_cache: dict[str, Any] | None = None
         self.replenishment_cache: dict[str, Any] | None = None
@@ -129,7 +141,10 @@ class BPmsBridge:
         interval = max(0.05, float(self.config.pms_poll_interval_sec))
         while True:
             try:
-                await self.claim_once()
+                if self._restore_pending and time.monotonic() >= self._next_restore:
+                    await self._recover_remote()
+                if not self._restore_pending:
+                    await self.claim_once()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -153,16 +168,26 @@ class BPmsBridge:
     async def sync_summary_once(self) -> dict[str, Any]:
         """Read-only sync of /health, /api/occupancy, and /api/replenishment."""
         try:
-            health_resp, occ_resp, rep_resp = await asyncio.gather(
+            health_resp, occ_resp, rep_resp, rooms_resp = await asyncio.gather(
                 self._client.get("/health"),
                 self._client.get("/api/occupancy"),
                 self._client.get("/api/replenishment"),
+                self._client.get("/api/rooms"),
             )
             health_resp.raise_for_status()
             occ_resp.raise_for_status()
             rep_resp.raise_for_status()
-        except (httpx.HTTPError, ValueError) as exc:
+            occupancy, replenishment = occ_resp.json(), rep_resp.json()
+            if not isinstance(occupancy, dict) or not isinstance(replenishment, dict):
+                raise ValueError("invalid PMS summary")
+            rooms = rooms_resp.json() if rooms_resp.is_success else None
+            self.occupancy_consistent = (isinstance(rooms, list) and len(rooms) == occupancy.get("total")
+                and all(isinstance(room, dict) and room.get("state") in ("occupied", "reserved", "available") for room in rooms)
+                and len({room.get("room_no") for room in rooms}) == len(rooms)
+                and sum(room["state"] == "occupied" for room in rooms) == occupancy.get("occupied"))
+        except (httpx.HTTPError, ValueError, TypeError) as exc:
             self.b_online = False
+            self.summary_sync_ok = False
             self.last_error = type(exc).__name__
             return {
                 "online": False,
@@ -174,8 +199,9 @@ class BPmsBridge:
         self.b_online = True
         self.last_error = None
         self.last_sync_at = now_iso()
-        self.occupancy_cache = occ_resp.json()
-        self.replenishment_cache = rep_resp.json()
+        self.summary_sync_ok = True
+        self.occupancy_cache = occupancy
+        self.replenishment_cache = replenishment
         return {
             "online": True,
             "last_sync_at": self.last_sync_at,
@@ -223,9 +249,137 @@ class BPmsBridge:
         assert last_exc is not None
         raise last_exc
 
+    @staticmethod
+    def _anonymous_id(value: Any) -> bool:
+        return bool(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value)
+                    and (re.fullmatch(r"[a-f0-9]{32}", value) or not re.search(r"[0-9]{11}", value)))
+
+    async def _read_receptions(self, *, force: bool) -> dict[str, dict] | None:
+        if not force and time.monotonic() - self._inspected_at < self.config.pms_reconcile_interval_sec:
+            return self._task_cache
+        try:
+            response = await self._client.get("/api/tasks")
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, list):
+                raise ValueError("invalid_tasks")
+            projection = {}
+            for item in data:
+                if not isinstance(item, dict) or item.get("target") != "reception":
+                    continue
+                tid = item.get("task_id")
+                if not self._anonymous_id(tid) or item.get("kind") not in ("vip_welcome", "guide_check_in"):
+                    continue
+                if tid in projection:
+                    raise ValueError("duplicate_task")
+                if (item.get("status") not in ("claimed", "pending", "acknowledged", "cancelled", "failed")
+                        or not isinstance(item.get("created_at"), str)):
+                    continue
+                projection[tid] = {k: item[k] for k in ("task_id", "kind", "status", "created_at")}
+            self._task_cache = projection
+            self._inspected_at = time.monotonic()
+            return projection
+        except (httpx.HTTPError, ValueError, TypeError):
+            self._task_cache.clear()
+            self.last_error = "task_reconciliation_unavailable"
+            return None
+
+    async def inspect_reception_task(self, task_id: str, *, force: bool = False) -> dict | None:
+        item = (await self._read_receptions(force=force) or {}).get(task_id)
+        return dict(item) if item else None
+
+    def _age(self, task: dict) -> float | None:
+        try:
+            now = now_shanghai()
+            stamp = datetime.fromisoformat(task["created_at"])
+            if stamp.tzinfo and stamp.astimezone(now.tzinfo).date() == now.date():
+                return (now - stamp).total_seconds()
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+        return None
+
+    async def check_reception(self, task_id: str, kind: str, *, force: bool = True) -> str | None:
+        task = await self.inspect_reception_task(task_id, force=force)
+        if not task or task["kind"] != kind:
+            return "pms_unavailable"
+        if task["status"] == "cancelled":
+            return "task_cancelled"
+        age = self._age(task)
+        if age is None or not -1 <= age <= self.config.pms_task_max_age_sec:
+            return "task_expired"
+        return None if task["status"] == "acknowledged" else "ack_unknown"
+
+    async def record(self, tid: str, kind: str, phase: str, reason: str | None = None,
+                     *, salutation: str | None = None, **fields) -> bool:
+        """Persist a phase, its public event and any handoff as one unit."""
+        events = []
+        task_id = f"pms_{tid}"
+        with self.db.transaction(write=True):
+            if not self.db.write_reception_run(tid, kind, phase, reason_code=reason, **fields):
+                return False
+            if phase == "acknowledged" or phase in RUN_TERMINALS:
+                payload = {"pms_task_id": tid, "kind": kind, "pms_status": phase, "guest_salutation": salutation}
+                if reason:
+                    payload["reason_code"] = reason
+                status = {"completed": "succeeded", "acknowledged": "in_progress",
+                          "needs_review": "escalated"}.get(phase, phase)
+                suffix = "ack" if phase == "acknowledged" else "terminal"
+                self.event_bus.stage(make_event("pms_task_event", "module_b" if suffix == "ack" else "hub",
+                    payload, event_id=f"{task_id}:{suffix}", task_id=task_id, status=status), events)
+            # A guest may already have heard the invitation when B withdraws it.
+            run = self.db.get_reception_run(tid)
+            interrupted_greeting = (phase == "cancelled" and reason == "task_cancelled"
+                                    and run["tts_status"] in ("confirmed", "unknown") and run["nav_status"] == "pending")
+            if phase in ("failed", "needs_review") or interrupted_greeting:
+                self.event_bus.stage_assist(events, task_id=task_id, reason=reason or "robot_fault")
+        await self.event_bus.broadcast_committed(events)
+        return True
+
+    async def recover(self, *, inspect_b: bool = True) -> None:
+        # Recover local evidence even when B is unreachable. Never resume an effect.
+        with self.db.transaction() as conn:
+            rows = conn.execute("""SELECT * FROM reception_runs WHERE phase IN
+                ('claimed','ack_pending','acknowledged','running','cancel_requested')""").fetchall()
+            legacy = conn.execute("""SELECT * FROM events WHERE event_type='pms_task_event'
+                AND NOT EXISTS (SELECT 1 FROM reception_runs WHERE pms_task_id=substr(events.task_id,5))
+                ORDER BY rowid""").fetchall()
+        for row in rows:
+            fields = {k: "unknown" for k in ("tts_status", "nav_status", "cancel_status") if row[k] == "sent"}
+            await self.record(row["pms_task_id"], row["kind"], "needs_review", "restart_review",
+                              ack_state="confirmed" if row["ack_state"] == "confirmed" else "unknown", **fields)
+        self._legacy_terminal = set()
+        accepted = {}
+        for row in legacy:
+            try:
+                event = self.db._row_to_event(row)["payload"]
+            except (ValueError, TypeError, RecursionError):
+                continue
+            tid, kind = event.get("pms_task_id"), event.get("kind")
+            if not self._anonymous_id(tid) or kind not in ("vip_welcome", "guide_check_in"):
+                continue
+            if not isinstance(event.get("pms_status"), str):
+                continue
+            if event.get("pms_status") in RUN_TERMINALS:
+                self._legacy_terminal.add(tid)
+            elif event.get("pms_status") == "acknowledged":
+                accepted[tid] = kind
+        for tid in accepted.keys() - self._legacy_terminal:
+            await self.record(tid, accepted[tid], "needs_review", "restart_review", ack_state="confirmed")
+        if inspect_b:
+            await self._recover_remote()
+
+    async def _recover_remote(self) -> None:
+        tasks = await self._read_receptions(force=True)
+        self._restore_pending = tasks is None
+        self._next_restore = time.monotonic() + self.config.pms_reconcile_interval_sec
+        for tid, task in (tasks or {}).items():
+            if (task["status"] == "acknowledged" and self._age(task) is not None
+                    and tid not in self._legacy_terminal and not self.db.get_reception_run(tid)):
+                await self.record(tid, task["kind"], "needs_review", "restart_review", ack_state="confirmed")
+
     async def claim_once(self) -> dict[str, Any] | None:
         """Poll POST /api/tasks/claim for reception tasks and ack within 15s lease."""
-        if self._claim_lock.locked() or not self.mutex_lock.can_claim_pms_task():
+        if self._restore_pending or self._claim_lock.locked() or not self.mutex_lock.can_claim_pms_task():
             return None
         if self._can_receive is not None and not self._can_receive():
             return None
@@ -257,12 +411,17 @@ class BPmsBridge:
         if (not isinstance(task, dict) or task.get("target") != "reception"
                 or task.get("status") != "claimed"
                 or task.get("kind") not in ("vip_welcome", "guide_check_in")
-                or not task.get("task_id") or not task.get("claim_token")):
+                or not self._anonymous_id(task.get("task_id")) or not task.get("claim_token")):
             self.last_error = "invalid_reception_claim"
             return None
         task_id = str(task["task_id"])
         kind = task["kind"]
         lock_task_id = f"pms_{task_id}"
+        if not self.db:
+            raise RuntimeError("reception_requires_persistence")
+        previous = self.db.get_reception_run(task_id)
+        if previous or task_id in self._legacy_terminal:
+            return {"task_id": task_id, "status": previous["phase"] if previous else "needs_review"}
 
         acq = await self.mutex_lock.acquire(
             lock_task_id,
@@ -279,93 +438,59 @@ class BPmsBridge:
 
         handoff = False
         try:
-            result = await self._ack_and_execute(task, task_id, kind, lock_task_id)
-            handoff = result is not None and not self.auto_release_lock
+            result = await self._ack_and_execute(task, task_id, kind)
+            handoff = (not self.auto_release_lock and self.db.get_reception_run(task_id)["phase"] == "acknowledged")
             return result
+        except asyncio.CancelledError:
+            run = self.db.get_reception_run(task_id)
+            if run and run["phase"] not in RUN_TERMINALS:
+                await self.record(task_id, kind, "needs_review", "interrupted",
+                                  ack_state="confirmed" if run["ack_state"] == "confirmed" else "unknown")
+            raise
         finally:
             if not handoff and self.mutex_lock.current_lease() is acq.lease:
                 await self.mutex_lock.release(lock_task_id, reason="pms_finished")
 
-    async def _ack_and_execute(
-        self, task: dict[str, Any], task_id: str, kind: str, lock_task_id: str,
-    ) -> dict[str, Any] | None:
+    async def _ack_and_execute(self, task: dict, task_id: str, kind: str) -> dict:
+        destination = "front_desk" if kind == "vip_welcome" else "self_checkin"
+        await self.record(task_id, kind, "ack_pending", ack_state="pending", destination=destination,
+                          action_ref=f"pms_{task_id}", tts_status="pending", nav_status="pending")
         try:
-            ack_resp = await self._post_ack_with_retry(task_id, str(task["claim_token"]))
-            if ack_resp.status_code in {404, 409}:
-                await self.event_bus.publish(make_event(
-                    "pms_task_event", "module_b",
-                    {"pms_task_id": task_id, "kind": kind, "guest_salutation": None,
-                     "pms_status": "cancelled"},
-                    task_id=lock_task_id, status="cancelled",
-                ))
-                return None
-            ack_resp.raise_for_status()
-            ack_data = ack_resp.json()
-            if (not isinstance(ack_data, dict) or ack_data.get("task_id") != task_id
-                    or ack_data.get("status") != "acknowledged"):
-                self.last_error = "invalid_reception_ack"
-                return None
-        except (httpx.HTTPError, ValueError) as exc:
-            self.b_online = False
-            self.last_error = type(exc).__name__
-            return None
+            response = await self._post_ack_with_retry(task_id, str(task["claim_token"]))
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict) or data.get("task_id") != task_id or data.get("status") != "acknowledged":
+                raise ValueError("invalid_ack")
+        except (httpx.HTTPError, ValueError):
+            self.last_error = "ack_unconfirmed"
+            remote = await self.inspect_reception_task(task_id, force=True)
+            status = remote.get("status") if remote else None
+            phase = "cancelled" if status == "cancelled" else "needs_review"
+            await self.record(task_id, kind, phase, "task_cancelled" if phase == "cancelled" else "ack_unknown",
+                              ack_state={"acknowledged": "confirmed", "cancelled": "rejected"}.get(status, "unknown"))
+            return {"task_id": task_id, "status": phase}
 
-        # The token and order never cross the bridge. A repeated receipt must
-        # not trigger a second physical action, even after a Hub restart.
         salutation = sanitize_guest_salutation(task.get("guest_name"), is_vip=kind == "vip_welcome")
-        payload = {"pms_task_id": task_id, "kind": kind, "guest_salutation": salutation}
-        outcome = None
+        if task.get("order_id"):
+            masked = await self.fetch_masked_order(str(task["order_id"]))
+            if masked and masked["guest_salutation"] and masked["is_vip"] == (kind == "vip_welcome"):
+                salutation = masked["guest_salutation"]
+        receipt = {"task_id": task_id, "status": "acknowledged"}
+        if not await self.record(task_id, kind, "acknowledged", ack_state="confirmed", salutation=salutation):
+            return receipt
+        self.claimed_count += 1
         try:
-            if task.get("order_id"):
-                masked = await self.fetch_masked_order(str(task["order_id"]))
-                if (masked is not None and masked["guest_salutation"]
-                        and masked["is_vip"] == (kind == "vip_welcome")):
-                    salutation = masked["guest_salutation"]
-                    payload["guest_salutation"] = salutation
-            _, is_new = await self.event_bus.publish(make_event(
-                "pms_task_event", "module_b", {**payload, "pms_status": "acknowledged"},
-                event_id=f"{lock_task_id}:ack", task_id=lock_task_id, status="in_progress",
-            ))
-            if not is_new:
-                return ack_data
-            self.claimed_count += 1
-            if self._on_task_claimed is not None:
+            reason = await self.check_reception(task_id, kind)
+            if reason:
+                await self.record(task_id, kind, "cancelled" if reason == "task_cancelled" else "needs_review", reason)
+            elif self._on_task_claimed is not None:
                 res = self._on_task_claimed({"task_id": task_id, "kind": kind}, salutation)
                 outcome = await res if inspect.isawaitable(res) else res
-        except asyncio.CancelledError:
-            outcome = "cancelled"
-            raise
-        except Exception as exc:
-            outcome = "failed"
-            logger.warning("PMS reception failed (%s)", type(exc).__name__)
-        finally:
-            if outcome is not None:
-                if outcome not in ("completed", "cancelled"):
-                    outcome = "failed"
-                _, inserted = await self.event_bus.publish(make_event(
-                    "pms_task_event", "hub", {**payload, "pms_status": outcome},
-                    event_id=f"{lock_task_id}:terminal", task_id=lock_task_id,
-                    status="succeeded" if outcome == "completed" else outcome,
-                ))
-                if inserted and outcome == "failed":
-                    await self._request_assistance(lock_task_id)
-        return ack_data
-
-    async def _request_assistance(self, task_id: str) -> None:
-        """B has acknowledged the order and will not automatically reassign it."""
-        alert_id = f"{task_id}:assist"
-        message = "机器人未完成接待，请前台接手并确认机器人状态。"
-        if self.event_bus.db is not None:
-            self.event_bus.db.insert_alert({
-                "alert_id": alert_id, "source_module": "hub", "category": "front_desk_assist",
-                "code": "robot_fault", "severity": "warn", "message": message,
-            })
-        await self.event_bus.publish(make_event(
-            "front_desk_assist", "hub",
-            {"alert_id": alert_id, "reason": "robot_fault", "severity": "warn",
-             "message": message, "acknowledged": False},
-            event_id=alert_id, task_id=task_id, status="escalated",
-        ))
+                if outcome:
+                    await self.record(task_id, kind, outcome, "robot_fault" if outcome == "failed" else None)
+        except (OSError, RuntimeError, ValueError):
+            await self.record(task_id, kind, "needs_review", "action_unconfirmed")
+        return receipt
 
     def snapshot(self) -> dict[str, Any]:
         """Return PMS bridge health and cached read-only summary status."""
@@ -375,6 +500,8 @@ class BPmsBridge:
             "last_sync_at": self.last_sync_at,
             "last_error": self.last_error,
             "claimed_count": self.claimed_count,
+            "summary_sync_ok": self.summary_sync_ok,
+            "occupancy_consistent": self.occupancy_consistent,
             "has_occupancy_cache": self.occupancy_cache is not None,
             "has_replenishment_cache": self.replenishment_cache is not None,
         }

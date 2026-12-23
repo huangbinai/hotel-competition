@@ -7,10 +7,11 @@ import math
 import sqlite3
 import sys
 from bisect import bisect_right
+from datetime import datetime, timedelta
 from statistics import mean
 from typing import Any
 
-from hub.config import now_iso
+from hub.config import now_iso, now_shanghai
 
 _LANGUAGES = ("zh", "en", "ja", "ko")
 _VALID_AUDIO_SQL = (
@@ -60,21 +61,48 @@ def _wake_word_audio(conn: sqlite3.Connection, turns: dict[str, int]) -> dict[st
     }
 
 
-def _nav_outcomes(conn: sqlite3.Connection) -> dict[str | int, bool]:
+def _payload(row, integrity: dict) -> dict | None:
+    try:
+        payload = json.loads(row["payload_json"])
+        for field in ("nav_status", "poi_id", "pms_status", "pms_task_id", "kind"):
+            if payload.get(field) is not None and not isinstance(payload[field], str):
+                raise TypeError("invalid_business_field")
+        return payload
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        integrity["corrupt_event_rows"] += 1
+        return None
+
+
+def _nav_outcomes(conn: sqlite3.Connection, integrity: dict) -> tuple[dict[str | int, bool], dict[str, int]]:
     """Count each journey once, including its return leg when requested."""
     targets: dict[str | int, str] = {}
     destinations: dict[str | int, str] = {}
     origins: set[str | int] = set()
     returning: set[str | int] = set()
     outcomes: dict[str | int, bool] = {}
+    requests, accepted, failed, arrived = {}, set(), set(), set()
     for row in conn.execute(
-        "SELECT rowid, task_id, payload_json FROM events WHERE event_type='nav_task_event'"
+        "SELECT rowid, source_module, task_id, payload_json FROM events WHERE event_type='nav_task_event' ORDER BY rowid"
     ):
         # Integer rowids keep legacy events without a task ID distinct from string IDs.
         key = row["task_id"] or row["rowid"]
-        payload = json.loads(row["payload_json"])
+        payload = _payload(row, integrity)
+        if payload is None:
+            continue
         status = payload.get("nav_status")
         poi_id = payload.get("poi_id")
+        source = row["source_module"]
+        if source == "module_d" and payload.get("dispatch_requested") is True:
+            requests[key] = poi_id
+            if not row["task_id"]:
+                failed.add(key)
+        if source == "hub" and payload.get("reason") == "guide_accepted":
+            accepted.add(key)
+            continue
+        if status in {"FAILED", "CANCELLED"} and source in {"module_a", "hub"}:
+            failed.add(key)
+        if source == "module_a" and status == "ARRIVED" and requests.get(key) == poi_id:
+            arrived.add(key)
         if status == "STARTED" and poi_id:
             targets[key] = poi_id
         if payload.get("auto_return_origin") is True or status == "RETURNING_ORIGIN":
@@ -95,27 +123,93 @@ def _nav_outcomes(conn: sqlite3.Connection) -> dict[str | int, bool]:
             key in origins if target == "welcome_origin" else destinations.get(key) == target
         )
         outcomes.setdefault(key, reached)
-    return outcomes
+    return outcomes, {
+        "requested": len(requests), "accepted": len(accepted & requests.keys()),
+        "arrived": len(arrived & requests.keys()), "failed": len(failed & requests.keys()),
+    }
 
 
-def _pms_outcomes(conn: sqlite3.Connection) -> tuple[dict[str | int, bool | None], int]:
+def _pms_outcomes(conn: sqlite3.Connection, integrity: dict) -> tuple[dict, int, dict]:
     """Track accepted tasks separately from their eventual execution results."""
-    outcomes: dict[str | int, bool | None] = {}
+    phases = {}
     vip_tasks: set[str | int] = set()
     for row in conn.execute(
         "SELECT rowid, task_id, payload_json FROM events WHERE event_type='pms_task_event' ORDER BY rowid"
     ):
-        payload = json.loads(row["payload_json"])
+        payload = _payload(row, integrity)
+        if payload is None:
+            continue
         task_id = payload.get("pms_task_id")
         key = f"pms_{task_id}" if task_id else row["task_id"] or row["rowid"]
         if payload.get("kind") == "vip_welcome":
             vip_tasks.add(key)
         status = payload.get("pms_status")
-        if status in {"completed", "failed", "cancelled"}:
-            outcomes[key] = status == "completed"
-        else:
-            outcomes.setdefault(key, None)
-    return outcomes, len(vip_tasks)
+        if phases.get(key) not in ("failed", "cancelled", "needs_review", "completed"):
+            phases[key] = status
+    degraded = 0
+    for row in conn.execute("SELECT pms_task_id,kind,phase,tts_status,nav_status FROM reception_runs"):
+        if row["phase"] in ("failed", "needs_review") and (row["tts_status"] in ("failed", "unknown")
+                                                         or row["nav_status"] in ("failed", "unknown")):
+            degraded += 1
+        key = "pms_" + row["pms_task_id"]
+        phases[key] = row["phase"]
+        if row["kind"] == "vip_welcome":
+            vip_tasks.add(key)
+    outcomes = {k: (v == "completed" if v in ("completed", "cancelled", "failed", "needs_review") else None)
+                for k, v in phases.items()}
+    counts = {f"{phase}_count": sum(p == phase for p in phases.values())
+              for phase in ("failed", "cancelled", "needs_review", "cancel_requested")}
+    return outcomes, len(vip_tasks), {**counts, "numerator": sum(v is True for v in outcomes.values()),
+        "denominator": sum(v is not None for v in outcomes.values()), "degraded_count": degraded,
+        "in_progress_count": sum(v is None for v in outcomes.values())}
+
+
+def _pms_summary(bridge, config, vip_count):
+    snapshot = bridge.snapshot()
+    now = now_shanghai()
+    interval = getattr(config, "pms_summary_sync_sec", 10)
+    try:
+        last = datetime.fromisoformat(snapshot.get("last_sync_at") or "")
+        age = (now - last).total_seconds()
+        fresh = (snapshot.get("online") and snapshot.get("summary_sync_ok", True)
+                 and last.astimezone(now.tzinfo).date() == now.date() and 0 <= age <= max(30, interval * 3))
+    except (TypeError, ValueError, OverflowError):
+        fresh = False
+
+    def state(valid, day, offset=0):
+        if not valid:
+            return "missing"
+        expected = (now.date() + timedelta(days=offset)).isoformat()
+        return "current" if fresh and day == expected else "stale"
+
+    occupancy = bridge.occupancy_cache or {}
+    total, occupied = occupancy.get("total"), occupancy.get("occupied")
+    has_rooms = (snapshot.get("has_occupancy_cache") and type(total) is int and total > 0
+                 and type(occupied) is int and 0 <= occupied <= total)
+    if snapshot.get("occupancy_consistent") is False:
+        has_rooms, occupancy = False, {}
+    if has_rooms:
+        occupancy = {**occupancy, "occupancy_rate": round(100 * occupied / total, 1)}
+    report = bridge.replenishment_cache or {}
+    items = report.get("items") or []
+    items = [r for r in items if isinstance(r, dict)] if isinstance(items, list) else []
+    complete = (snapshot.get("has_replenishment_cache") and items and items == report["items"] and all(
+        r.get("item") and r.get("item_label") and r.get("unit") and r.get("level") in ("normal", "urgent", "watch", "warning")
+        and all(type(r.get(k)) is int and r[k] >= 0 for k in ("stock", "suggested")) for r in items
+    ))
+    source = getattr(config, "pms_inventory_source", "unknown")
+    return {
+        "bridge": snapshot,
+        "inventory_source": source if source in {"sandbox", "connected"} else "unknown",
+        "occupancy_state": state(has_rooms, occupancy.get("date")),
+        "occupancy": occupancy or None,
+        "replenishment_state": state(complete, report.get("date"), 1),
+        "replenishment_items": items,
+        "replenishment_alerts": [r for r in items if r.get("level") in ("urgent", "watch", "warning")],
+        "replenishment_date": report.get("date"),
+        "vip_welcome_count": vip_count,
+        "public_view_url": config.pms_public_view_url,
+    }
 
 
 def build_dashboard_summary(app_state: Any) -> dict[str, Any]:
@@ -149,7 +243,9 @@ def build_dashboard_summary(app_state: Any) -> dict[str, Any]:
         lang_rows = conn.execute(
             """
             SELECT lang, COUNT(*) AS cnt,
-                   COUNT(CASE WHEN trigger_type = 'wake_word' THEN 1 END) AS wake_turns
+                   COUNT(CASE WHEN trigger_type = 'wake_word' THEN 1 END) AS wake_turns,
+                   COUNT(CASE WHEN trigger_type = 'asr2llm' THEN 1 END) AS asr_turns,
+                   COUNT(CASE WHEN trigger_type = 'audio2llm' THEN 1 END) AS audio_turns
             FROM dialogue_metrics GROUP BY lang
             """
         ).fetchall()
@@ -172,20 +268,29 @@ def build_dashboard_summary(app_state: Any) -> dict[str, Any]:
             for r in demand_rows
         ]
 
-        nav_outcomes = _nav_outcomes(conn)
+        corrupt = conn.execute("""SELECT count(*) FROM events WHERE event_type NOT IN ('nav_task_event','pms_task_event')
+            AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json)!='object' ELSE 1 END""").fetchone()[0]
+        integrity = {"corrupt_event_rows": corrupt}
+        nav_outcomes, guide_stats = _nav_outcomes(conn, integrity)
         nav_arrived = sum(nav_outcomes.values())
         nav_terminal = len(nav_outcomes)
         nav_success_rate = round(100.0 * nav_arrived / nav_terminal, 1) if nav_terminal else 0.0
 
-        chk_row = conn.execute(
-            """
-            SELECT
-                COUNT(*) AS total,
-                COALESCE(SUM(CASE WHEN current_state='DONE' THEN 1 ELSE 0 END), 0) AS done_cnt,
-                COALESCE(SUM(CASE WHEN escalated=1 THEN 1 ELSE 0 END), 0) AS escalated_cnt
+        checkin = dict(conn.execute("""
+            SELECT COUNT(CASE WHEN lifecycle='completed' AND guidance_outcome='completed_verified'
+                          AND degraded=0 AND gesture_status='completed' AND prompt_status='confirmed'
+                          AND proof_source IN ('manual_staff_confirmed','simulated_kiosk','kiosk_receipt')
+                          THEN 1 END) AS numerator,
+                COUNT(CASE WHEN lifecycle!='active' THEN 1 END) AS denominator,
+                COUNT(CASE WHEN degraded=1 OR guidance_outcome='completed_degraded' THEN 1 END) AS degraded_count,
+                COUNT(CASE WHEN lifecycle='suspended' THEN 1 END) AS needs_review_count,
+                COUNT(CASE WHEN lifecycle='completed' AND guidance_outcome IS NULL THEN 1 END) AS legacy_count,
+                COUNT(CASE WHEN lifecycle='handed_over' THEN 1 END) AS handed_over_count,
+                COUNT(CASE WHEN lifecycle='cancelled' THEN 1 END) AS cancelled_count,
+                COUNT(CASE WHEN lifecycle='expired' THEN 1 END) AS expired_count,
+                COUNT(CASE WHEN lifecycle='active' THEN 1 END) AS in_progress_count
             FROM checkin_sessions
-            """
-        ).fetchone()
+            """).fetchone())
 
         prog_row = conn.execute(
             """
@@ -197,7 +302,7 @@ def build_dashboard_summary(app_state: Any) -> dict[str, Any]:
             """
         ).fetchone()
 
-        pms_outcomes, vip_welcome_count = _pms_outcomes(conn)
+        pms_outcomes, vip_welcome_count, reception = _pms_outcomes(conn, integrity)
 
         unacked_row = conn.execute(
             "SELECT COUNT(*) AS cnt FROM alerts WHERE acknowledged=0"
@@ -205,8 +310,7 @@ def build_dashboard_summary(app_state: Any) -> dict[str, Any]:
 
     total_dlg = int(dlg_row["total_turns"])
     resolved_dlg = int(dlg_row["resolved_turns"])
-    chk_done = int(chk_row["done_cnt"])
-    chk_terminal = chk_done + int(chk_row["escalated_cnt"])
+    chk_done, chk_terminal = checkin["numerator"], checkin["denominator"]
     prog_ok = int(prog_row["completed_cnt"])
     prog_terminal = prog_ok + int(prog_row["failed_cnt"])
 
@@ -216,14 +320,14 @@ def build_dashboard_summary(app_state: Any) -> dict[str, Any]:
     overall_total = total_dlg + chk_terminal + prog_terminal + sum(v is not None for v in tasks.values())
     task_completion_rate = round(100.0 * overall_completed / overall_total, 1) if overall_total else 0.0
 
-    rep_cache = pms_bridge.replenishment_cache or {}
-    rep_items = rep_cache.get("items") or []
-    urgent_replenishment = [
-        item for item in rep_items if item.get("level") in {"urgent", "watch", "warning"}
-    ]
-
+    if overall_completed < overall_total:
+        task_completion_rate = min(task_completion_rate, 99.9)
+    as_of = now_iso()
     return {
-        "generated_at": now_iso(),
+        "generated_at": as_of, "as_of": as_of,
+        "data_integrity": {**integrity, "complete": not integrity["corrupt_event_rows"]},
+        "checkin_breakdown": checkin, "reception_breakdown": reception,
+        "completion_breakdown": {"numerator": overall_completed, "denominator": overall_total},
         "kpis": {
             "avg_response_ms": round(avg_ms, 1) if avg_ms is not None else None,
             "nav_success_rate": nav_success_rate,
@@ -235,23 +339,18 @@ def build_dashboard_summary(app_state: Any) -> dict[str, Any]:
             "unacknowledged_alerts": int(unacked_row["cnt"]),
         },
         "top_demands": top_demands,
+        "guide_stats": guide_stats,
         "dialogue_stats": {
             "total_turns": total_dlg,
             "resolved_turns": resolved_dlg,
             "ota_triggered_count": int(dlg_row["ota_count"]),
             "escalated_count": int(dlg_row["escalated_count"]),
             "by_lang": by_lang,
+            "asr2llm_by_lang": {**dict.fromkeys(_LANGUAGES, 0), **{r["lang"]: r["asr_turns"] for r in lang_rows}},
+            "audio2llm_by_lang": {**dict.fromkeys(_LANGUAGES, 0), **{r["lang"]: r["audio_turns"] for r in lang_rows}},
             "first_audio": first_audio,
         },
-        "pms_summary": {
-            "bridge": pms_bridge.snapshot(),
-            "occupancy": pms_bridge.occupancy_cache,
-            "replenishment_alerts": urgent_replenishment,
-            "replenishment_items": rep_items,
-            "replenishment_date": rep_cache.get("date"),
-            "vip_welcome_count": vip_welcome_count,
-            "public_view_url": app_state.config.pms_public_view_url,
-        },
+        "pms_summary": _pms_summary(pms_bridge, app_state.config, vip_welcome_count),
         "robot": robot_gateway.snapshot(),
         "mutex": mutex_lock.snapshot(),
         "recent_alerts": db.list_alerts(unacknowledged_only=False, limit=10),

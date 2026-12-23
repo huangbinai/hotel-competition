@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 
 from base_handler import BaseHandler, HandlerContext
+from controlled_policy import build_language_lock_directive
+from hotel_extensions import iter_smooth_tts_chunks
 
 
 logger = logging.getLogger(__name__)
@@ -24,18 +26,34 @@ class GeneralChatHandler(BaseHandler):
             sent_chunks.append(content)
 
         try:
+            lang_lock = build_language_lock_directive(text)
+            has_build_messages = callable(getattr(self.llm, "build_messages", None))
+            messages = self.llm.build_messages(text, history=context.history) if has_build_messages else None
+            if messages and messages[0].get("role") == "system":
+                messages[0] = {
+                    **messages[0],
+                    "content": f"{messages[0]['content']}\n{lang_lock}",
+                }
             if self.llm.stream_enabled:
-                chunks: list[str] = []
-                for chunk in self.llm.stream(text, history=context.history):
-                    send_content(chunk)
-                    chunks.append(chunk)
-                if not sent_chunks:
+                stream_iter = (
+                    self.llm.stream_messages(messages)
+                    if messages is not None and callable(getattr(self.llm, "stream_messages", None))
+                    else self.llm.stream(text, history=context.history)
+                )
+                reply_text = "".join(iter_smooth_tts_chunks(stream_iter)).strip()
+                if not reply_text:
                     raise RuntimeError("general chat handler returned empty reply")
-                reply_text = "".join(chunks)
+                send_content(reply_text)
             else:
-                reply_text = self.llm(text, history=context.history)
+                if messages is not None and callable(getattr(self.llm, "complete_message", None)):
+                    message = self.llm.complete_message(messages)
+                    content = message.get("content") if isinstance(message, dict) else ""
+                    reply_text = content if isinstance(content, str) else ""
+                else:
+                    reply_text = self.llm(text, history=context.history)
                 if not reply_text.strip():
                     raise RuntimeError("general chat handler returned empty reply")
+                reply_text = reply_text.strip()
                 send_content(reply_text)
 
             context.response.on_vlm_item_done(context.event_id, context.item_id)

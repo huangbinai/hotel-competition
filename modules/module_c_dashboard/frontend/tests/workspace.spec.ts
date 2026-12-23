@@ -5,6 +5,7 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { api } from '@/services/api'
 import { useAuthStore } from '@/stores/auth'
 import { PRESET_PROGRAMS } from '@/data/programTemplates'
+import WorkspaceLayout from '@/components/WorkspaceLayout.vue'
 import LobbyOpsView from '@/views/LobbyOpsView.vue'
 import DashboardView from '@/views/DashboardView.vue'
 import ProgramsView from '@/views/ProgramsView.vue'
@@ -13,7 +14,7 @@ import DispatchView from '@/views/DispatchView.vue'
 vi.mock('@/services/api', () => ({
   withBase: (path: string) => path,
   api: {
-    getDashboardSummary: vi.fn(), getHealth: vi.fn(), getEvents: vi.fn(), getFloorWhitelist: vi.fn(),
+    getDashboardSummary: vi.fn(), getHotelContent: vi.fn(), getHealth: vi.fn(), getEvents: vi.fn(), getFloorWhitelist: vi.fn(),
     dispatchGotoPoi: vi.fn(), cancelRobotNav: vi.fn(), updateFloorWhitelist: vi.fn(),
     getAlerts: vi.fn(), acknowledgeAlert: vi.fn(), triggerRobotEstop: vi.fn(),
     getPrograms: vi.fn(), getProgramRuns: vi.fn(), stopActiveProgram: vi.fn(),
@@ -23,10 +24,14 @@ vi.mock('@/services/api', () => ({
 
 class DashboardSocket {
   static current: DashboardSocket
+  static created = 0
   onmessage!: (event: { data: string }) => void
   onopen!: () => void
   close = vi.fn()
-  constructor() { DashboardSocket.current = this }
+  constructor() {
+    DashboardSocket.current = this
+    DashboardSocket.created += 1
+  }
   async send(message: object) {
     this.onmessage({ data: JSON.stringify(message) })
     await nextTick()
@@ -52,15 +57,23 @@ async function open(path = '/programs') {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
-      { path: '/', component: DashboardView }, { path: '/lobby', component: LobbyOpsView },
-      { path: '/programs', component: ProgramsView }, { path: '/security', redirect: '/dispatch' },
-      { path: '/dispatch', component: DispatchView },
+      {
+        path: '/',
+        component: WorkspaceLayout,
+        children: [
+          { path: '', component: DashboardView },
+          { path: 'lobby', component: LobbyOpsView, meta: { fullHeight: true, bleed: true } },
+          { path: 'programs', component: ProgramsView },
+          { path: 'security', redirect: '/dispatch' },
+          { path: 'dispatch', component: DispatchView }
+        ]
+      },
       { path: '/:pathMatch(.*)*', component: { template: '<div />' } }
     ]
   })
   await router.push(path)
   const page = mount(RouterView, { global: { plugins: [router], stubs: {
-    teleport: true, PmsSummaryCard: true, TopDemandsChart: true, DialogueOtaChart: true
+    teleport: true, TopDemandsChart: true, DialogueOtaChart: true
   } } })
   await flushPromises()
   const button = (name: string) => {
@@ -73,6 +86,7 @@ async function open(path = '/programs') {
 
 enableAutoUnmount(afterEach)
 beforeEach(() => {
+  DashboardSocket.created = 0
   vi.stubGlobal('WebSocket', DashboardSocket)
   Object.assign(HTMLDialogElement.prototype, { showModal: vi.fn(), close: vi.fn() })
   sessionStorage.clear()
@@ -94,28 +108,87 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it('matches numbered rooms and floors exactly and keeps the PMS tab open', async () => {
+  const item = { kind: '酒店设施', source: '演练', body: '演练资料', conditions: '' }
+  mocks.getHotelContent.mockResolvedValue({ version: 'test', published_at: null, items: [
+    { ...item, title: '2号包厢', floor: 1 },
+    { ...item, title: '12号演练包厢在哪里？VIP12包厢在哪里？', floor: 13 },
+    { ...item, title: '嘉·咖啡西餐厅', floor: 11 },
+    { ...item, title: '位置汇总', body: '2号包厢、12号包厢', floor: null }
+  ] })
+  const { page, button } = await open('/lobby')
+  const frame = page.get('iframe').element
+  await button('酒店速查').trigger('click')
+  await flushPromises()
+  const dialog = page.get('dialog')
+  for (const [query, answer] of [['VIP 12', '13F'], ['12号包厢', '13F'], ['2号包厢', '1F'], ['1楼', '2号'], ['嘉咖啡', '11F']]) {
+    await dialog.get('input').setValue(query)
+    expect(dialog.findAll('article')).toHaveLength(1)
+    expect(dialog.get('article').text()).toContain(answer)
+  }
+  await dialog.get('input').setValue('4号包厢')
+  expect(dialog.text()).toContain('没有匹配资料')
+  await dialog.get('[aria-label="关闭酒店速查"]').trigger('click')
+  expect(page.get('iframe').element).toBe(frame)
+})
+
+it('keeps missing and stale data separate from a current zero replenishment recommendation', async () => {
+  const { page } = await open('/')
+  expect(page.text()).toContain('暂无完整耗材数据')
+  expect(page.text()).not.toContain('暂无耗材预警')
+  const items = [{ item: 'water', item_label: '水', suggested: 0, stock: 1, level: 'watch', unit: '瓶' }]
+  const pms = { ...summary.pms_summary, inventory_source: 'sandbox', replenishment_alerts: items,
+    replenishment_items: items, replenishment_state: 'current', bridge: { online: true } }
+  await DashboardSocket.current.send({ type: 'dashboard.snapshot', data: { ...summary, pms_summary: pms } })
+  expect(page.text()).toContain('沙箱房源')
+  expect(page.text()).toContain('预警 1 项 · 建议补货 0 项')
+  await DashboardSocket.current.send({ type: 'dashboard.snapshot', data: {
+    ...summary, pms_summary: { ...pms, replenishment_state: 'stale' }
+  } })
+  expect(page.text()).toContain('耗材预测已过期')
+  expect(page.text()).not.toContain('建议补货 0 项')
+})
+
+it('previews offline floor changes without submitting or claiming a receipt', async () => {
+  const whitelist = { version: 3, guest_floors: [1], staff_floors: [1, 18], synced_to_robot: false }
+  mocks.getFloorWhitelist.mockResolvedValue({ whitelist, elevator_events: [] })
+  const { page } = await open('/dispatch')
+  const input = page.get('[aria-label="添加宾客楼层"]')
+  await input.setValue(13)
+  await input.trigger('keyup.enter')
+  expect(page.text()).toContain('宾客 1F → 1、13F')
+  expect(page.text()).toContain('员工 1、18F → 1、13、18F')
+  expect(page.text()).toContain('当前离线，保存后将待同步')
+  expect(mocks.updateFloorWhitelist).not.toHaveBeenCalled()
+})
+
 it('labels the embedded simulator separately from a real connection', async () => {
   const { page } = await open('/')
   const status = page.get('[aria-label="运行环境"]')
-  expect(status.text()).toContain('内置仿真已配置')
-  expect(status.text()).toContain('数据库正常')
-  expect(status.text()).toContain('PMS 在线')
+  expect(status.text()).toContain('演练仿真环境')
+  await status.get('button').trigger('click')
+  expect(status.text()).toContain('数据服务')
+  expect(status.text()).toContain('正常')
+  expect(status.text()).toContain('酒店房态 PMS')
+  expect(status.text()).toContain('在线')
   mocks.getHealth.mockRejectedValueOnce(new Error('offline'))
   DashboardSocket.current.onopen()
   await flushPromises()
-  expect(status.text()).toContain('运行环境未确认')
-  expect(status.text()).not.toContain('数据库正常')
+  expect(status.text()).toContain('运行状态待确认')
+  expect(status.text()).not.toContain('数据服务')
 })
 
-it('keeps an observer locked even if it reports IDLE', async () => {
+it('keeps an observer locked without an E-stop alert banner even if it reports IDLE', async () => {
   const robot = { online: true, active_mode: 'IDLE', localization_ok: true, estop: false,
     alerts: [{ code: 'OBSERVE_ONLY' }] }
   mocks.getHealth.mockResolvedValue({ deploy_mode: 'cloud_nginx', db_ok: true, pms: { online: false }, robot })
-  mocks.getDashboardSummary.mockResolvedValue({ ...summary, robot, mutex: { idle: true, current: null } })
+  mocks.getDashboardSummary.mockResolvedValue({ ...summary, robot, mutex: { idle: true, current: { priority: 0, task_kind: 'observe_only' } } })
   const { page, button } = await open('/dispatch')
   DashboardSocket.current.onopen()
   await flushPromises()
-  expect(page.get('[aria-label="运行环境"]').text()).toContain('只读联调 · 禁止派单')
+  expect(page.get('[aria-label="运行环境"]').text()).toContain('安全只读模式')
+  expect(page.find('[role="alert"]').exists()).toBe(false)
+  expect(page.text()).toContain('安全只读观察模式')
   const controls = page.findAll('button').filter(b => b.text() === '派往')
   expect(controls).toHaveLength(11)
   for (const control of [...controls, button('回迎宾原点'), button('去充电桩')]) {
@@ -348,6 +421,48 @@ it('withholds a misleading comparison when dialogue events are capped or unavail
   expect(trend.text()).toContain('对话趋势暂不可用')
 })
 
+it('reuses a single WebSocket and keeps RuntimeStatus mounted across tab switches', async () => {
+  mocks.getHealth.mockResolvedValue({
+    deploy_mode: 'cloud_nginx', mock_robot_enabled: false, db_ok: true, pms: { online: true },
+    robot: { online: false, alerts: [] }
+  })
+  mocks.getDashboardSummary.mockResolvedValue({
+    ...summary, mutex: { idle: true, current: { priority: 0, task_kind: 'observe_only' } }
+  })
+  const { page, router } = await open('/')
+  expect(DashboardSocket.created).toBe(1)
+  expect(page.get('[aria-label="运行环境"]').text()).toContain('安全只读模式')
+  for (const next of ['/dispatch', '/programs', '/lobby', '/']) {
+    await router.push(next)
+    await flushPromises()
+    expect(DashboardSocket.created).toBe(1)
+    expect(page.get('[aria-label="运行环境"]').text()).toContain('安全只读模式')
+    expect(page.get('[aria-label="运行环境"]').text()).not.toContain('检测连接中')
+  }
+})
+
+it('hides the legacy PMS guide and never exposes an internal base URL when offline', async () => {
+  mocks.getDashboardSummary.mockResolvedValue({
+    ...summary,
+    pms_summary: { bridge: { online: false, base_url: 'http://127.0.0.1:8082' }, occupancy: null, replenishment_alerts: [] }
+  })
+  const { page } = await open('/lobby')
+  expect(page.text()).toContain('酒店 PMS 房态服务当前离线')
+  expect(page.text()).not.toContain('127.0.0.1')
+  expect(page.text()).not.toContain(':8082')
+  const frame = page.get('iframe')
+  const doc = document.implementation.createHTMLDocument('PMS')
+  doc.body.innerHTML = '<aside id="guide"><a href="http://127.0.0.1:8082/">http://127.0.0.1:8082/</a></aside><main id="lobby" hidden></main>'
+  Object.defineProperty(frame.element, 'contentDocument', { value: doc, configurable: true })
+  await frame.trigger('load')
+  expect(doc.querySelector('style[data-hotel-hide-guide]')?.textContent).toContain('#guide { display: none !important; }')
+  expect(frame.classes()).toContain('opacity-0')
+  doc.getElementById('lobby')!.hidden = false
+  await flushPromises()
+  await nextTick()
+  expect(frame.classes()).toContain('opacity-100')
+})
+
 it('preserves the PMS workspace and shares E-stop warnings there', async () => {
   const { page, button } = await open('/lobby')
   expect(page.get('iframe').attributes('src')).toContain('/pms/?embed=1#lobby')
@@ -399,13 +514,22 @@ const zeroAudio = {
 
 it('distinguishes unavailable wake statistics from zero turns and unmeasured turns', async () => {
   const { page } = await open('/')
-  const panel = page.get('[aria-label="唤醒词到首音"]')
-  expect(panel.text()).toContain('明细暂不可用')
+  const panel = page.get('[aria-label="四语语音响应"]')
+  expect(panel.text()).toContain('语音响应统计暂不可用')
   expect(panel.text()).not.toContain('0%')
+    await DashboardSocket.current.send({ type: 'dashboard.snapshot', data: {
+      ...summary, dialogue_stats: {
+        asr2llm_by_lang: { zh: 5, en: 2, ja: 1, ko: 1 }, audio2llm_by_lang: { zh: 88 }
+      }
+    } })
+    expect(panel.text()).toContain('灵心 ASR 对话 9 轮')
+    expect(panel.text()).toContain('中文 5')
+    expect(panel.text()).not.toContain('88')
+    expect(panel.text()).toContain('语音响应统计暂不可用')
   await DashboardSocket.current.send({ type: 'dashboard.snapshot', data: {
     ...summary, dialogue_stats: { first_audio: { overall: missingAudio, by_lang: { zh: missingAudio } } }
   } })
-  expect(panel.text()).toContain('明细暂不可用')
+  expect(panel.text()).toContain('语音响应统计暂不可用')
   for (const overall of [noAudio, missingAudio]) {
     await DashboardSocket.current.send({ type: 'dashboard.snapshot', data: {
       ...summary, dialogue_stats: { first_audio: {
@@ -413,17 +537,19 @@ it('distinguishes unavailable wake statistics from zero turns and unmeasured tur
       } }
     } })
     if (!overall.turns) {
-      expect(panel.text()).toContain('暂无唤醒词上报')
+      expect(panel.text()).toContain('暂无语音唤醒记录')
       expect(panel.find('table').exists()).toBe(false)
     } else {
-      expect(panel.text()).toContain('已上报 1 轮唤醒，暂无有效首音样本')
+      expect(panel.text()).toContain('已记录 1 轮唤醒，暂无有效首响样本')
+      expect(panel.find('table').exists()).toBe(false)
+      await panel.get('button').trigger('click')
       expect(panel.get('tbody tr').findAll('td').map(cell => cell.text()))
         .toEqual(['0 / 1', '1', '0.00%', '—', '—', '0 轮', '—', '0.00%'])
     }
   }
 })
 
-it('shows four language rows, both wake denominators and an unverified source independently of all triggers', async () => {
+it('shows four language rows after expanding details, with both wake denominators and unverified source', async () => {
   mocks.getDashboardSummary.mockResolvedValue({
     ...summary, kpis: { ...summary.kpis, avg_response_ms: 320 }, dialogue_stats: { first_audio: {
       overall: { ...zeroAudio, turns: 2, missing_or_invalid: 1, coverage_pct: 50, within_2s_all_turns_pct: 50 },
@@ -432,8 +558,12 @@ it('shows four language rows, both wake denominators and an unverified source in
   })
   const { page } = await open('/')
   expect(page.get('[aria-label="核心运行指标"]').text()).toMatch(/对话首响时间\s*320\s*ms/)
-  const panel = page.get('[aria-label="唤醒词到首音"]')
-  expect(panel.text()).toContain('D 累计上报 · 可能含演练数据 · 未经现场声学核验')
+  const panel = page.get('[aria-label="四语语音响应"]')
+  expect(panel.text()).toContain('累计上报统计 · 含演练记录 · 未经现场声学核验')
+  expect(panel.find('table').exists()).toBe(false)
+  expect(panel.text()).toContain('1 / 2')
+  expect(panel.text()).toContain('100.00%')
+  await panel.get('button').trigger('click')
   expect(panel.findAll('tbody th').map(cell => cell.text())).toEqual(['总计', '中文', '英语', '日语', '韩语'])
   const rows = panel.findAll('tbody tr')
   expect(rows[0].findAll('td').map(cell => cell.text()))

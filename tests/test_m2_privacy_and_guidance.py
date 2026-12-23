@@ -66,7 +66,7 @@ def test_only_valid_first_audio_samples_are_reported(tmp_path, value, expected):
 
 @pytest.mark.parametrize(("text", "poi", "reply"), [
     ("请带我去自助入住机", "self_checkin", "我会尝试申请带您去自助入住机，请等候确认。"),
-    ("您好，带我去二楼会议室", "meeting_stairs", "我会尝试申请带您去二楼会议区指引口，请等候确认。"),
+    ("您好，带我去二楼会议室", "meeting_stairs", "我会尝试申请带您去一楼通往二楼会议区的指引口，请等候确认。"),
     ("Please guide me to the front desk.", "front_desk",
      "I will request guidance to the Front Desk. Please wait for confirmation."),
     ("フロントまで案内してください。", "front_desk", "フロントまでのご案内を申請します。確認をお待ちください。"),
@@ -101,6 +101,9 @@ def test_location_hints_never_authorize_motion(tmp_path, text, overrides):
     bridge = Mock(spec=HubBridge)
     metrics = MetricsLogger(tmp_path / "turns.jsonl", hub_bridge=bridge)
     _record(metrics, text, assistant_text="我会尝试申请带您去前台，请等候确认。", **overrides)
+    if text == "带我去充电桩":
+        bridge.push_nav_request.assert_not_called()
+        return
     assert bridge.push_nav_request.call_args.args[0]["payload"]["dispatch_requested"] is False
 
 
@@ -144,8 +147,7 @@ def test_sdk_entrypoint_suppresses_payloads_and_exceptions(monkeypatch, caplog):
     for module, attrs in {
         "linksoul_agentsdk": "AgentAuthCallback AgentParam AgentSdk IdGenerator",
         "linksoul_agentsdk.passive": "Asr2LlmCallback Asr2LlmResponse AsrVideo2VlmCallback "
-                                    "AsrVideo2VlmResponse Audio2LlmCallback Audio2LlmResponse",
-        "multilingual_asr": "SenseVoiceAsr extract_sample_rate",
+                                    "AsrVideo2VlmResponse",
     }.items():
         stub = types.ModuleType(module)
         for key in attrs.split():
@@ -163,8 +165,8 @@ def test_sdk_entrypoint_suppresses_payloads_and_exceptions(monkeypatch, caplog):
     secret = "王五13812340000"
     entry.log_conversation(agent_id=secret, event_id=secret, user_text=secret, intent="business",
                            assistant_text=secret, elapsed_ms=25.6)
-    for name in ("llm_client", "hotel_extensions", "multilingual_asr", "skill_handler",
-                 "scope_router", "linksoul_agentsdk.client", "linksoul_agentsdk.other", "knowledge_retriever"):
+    for name in ("llm_client", "hotel_extensions", "handlers.business_handler", "skill_handler",
+                 "scope_router", "linksoul_agentsdk.client", "linksoul_agentsdk.other"):
         try:
             raise ValueError(secret)
         except ValueError:

@@ -108,6 +108,11 @@ def _sample_program(
 @pytest.mark.asyncio
 async def test_auth_dashboard_aggregation_alerts_ws_and_sse(live_hub_factory, fake_b, fake_d) -> None:
     fake_b_app, _ = fake_b
+
+    @fake_b_app.get("/api/rooms")
+    def rooms():
+        return [{"room_no": str(i), "state": "occupied" if i < 12 else "available"} for i in range(20)]
+
     fake_d_app, _ = fake_d
     b_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=fake_b_app), base_url="http://fake-b")
     d_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=fake_d_app), base_url="http://fake-d")
@@ -271,37 +276,22 @@ async def test_challenge2_checkin_fsm_escalation_and_done_ota(live_hub_factory, 
         async with httpx.AsyncClient(base_url=http_url) as client:
             headers = await _login_headers(client)
 
-            # Case A: 2 consecutive ERR_RETRY auto-escalates to ERR_ESCALATE_HUMAN + front_desk_assist alert
-            s1 = await client.post(
-                "/api/checkin/sessions",
-                headers=headers,
-                json={"session_id": "chk_retry_case", "lang": "zh"},
-            )
-            assert s1.status_code == 200
-            await client.post(
-                "/api/checkin/sessions/chk_retry_case/transition",
-                headers=headers,
-                json={"target_state": "WAIT_ID"},
-            )
-            r1 = await client.post(
-                "/api/checkin/sessions/chk_retry_case/transition",
-                headers=headers,
-                json={"target_state": "ERR_RETRY"},
-            )
-            assert r1.json()["session"]["current_state"] == "ERR_RETRY"
-            assert r1.json()["session"]["retry_count"] == 1
+            async def start(key, lang):
+                await _wait_until(lambda: app.state.robot_gateway.business_ready())
+                result = await client.post("/api/checkin/sessions", headers=headers, json={
+                    "start_request_id": key, "arrival_source": "staff_manual", "lang": lang})
+                return result.raise_for_status().json()["session"]
 
-            await client.post(
-                "/api/checkin/sessions/chk_retry_case/transition",
-                headers=headers,
-                json={"target_state": "WAIT_ID"},
-            )
-            r2 = await client.post(
-                "/api/checkin/sessions/chk_retry_case/transition",
-                headers=headers,
-                json={"target_state": "ERR_RETRY"},
-            )
-            sess2 = r2.json()["session"]
+            async def step(session, target):
+                result = await client.post(f"/api/checkin/sessions/{session['session_id']}/transition",
+                    headers=headers, json={"request_id": f"step-{session['version']}", "expected_version": session["version"],
+                                           "target_state": target, "proof_source": "manual_staff_confirmed"})
+                return result.raise_for_status().json()["session"]
+
+            first = await start("retry", "zh")
+            retry = await step(await step(first, "WAIT_ID"), "ERR_RETRY")
+            assert retry["current_state"] == "ERR_RETRY" and retry["retry_count"] == 1
+            sess2 = await step(await step(retry, "WAIT_ID"), "ERR_RETRY")
             assert sess2["current_state"] == "ERR_ESCALATE_HUMAN"
             assert sess2["escalated"] is True
             assert app.state.mutex_lock.is_idle is True
@@ -309,25 +299,14 @@ async def test_challenge2_checkin_fsm_escalation_and_done_ota(live_hub_factory, 
             alerts = (await client.get("/api/alerts?unacknowledged_only=true")).json()["items"]
             assert any(a["code"] == "checkin_retry_exceeded" and a["severity"] == "urgent" for a in alerts)
 
-            # Case B: Happy path -> DONE triggers Fake D checkin_done + /screen SHOW_OTA_QR + gestures
-            await client.post(
-                "/api/checkin/sessions",
-                headers=headers,
-                json={"session_id": "chk_happy", "lang": "en"},
-            )
+            happy_sess = await start("happy", "en")
             for st in ("WAIT_ID", "WAIT_FACE", "ISSUE_CARD", "DONE"):
-                tr = await client.post(
-                    "/api/checkin/sessions/chk_happy/transition",
-                    headers=headers,
-                    json={"target_state": st},
-                )
-                assert tr.status_code == 200
-
-            happy_sess = tr.json()["session"]
+                happy_sess = await step(happy_sess, st)
             assert happy_sess["current_state"] == "DONE"
             assert happy_sess["ota_triggered"] is True
             assert app.state.mutex_lock.is_idle is True
-            assert any(c["event"] == "checkin_done" and c["lang"] == "en" for c in d_state.service_completed_calls)
+            assert sum(c["state"] == "DONE" and c["lang"] == "en" for c in d_state.checkin_calls) == 1
+            assert not d_state.service_completed_calls
             assert app.state.screen_state["action"] == "SHOW_OTA_QR"
             await _wait_until(
                 lambda: any(c["type"] == "cmd.checkin_gesture" for c in robot.executed_commands)

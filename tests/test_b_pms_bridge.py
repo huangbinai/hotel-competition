@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from hub.b_pms_bridge import BPmsBridge, sanitize_guest_salutation
-from hub.config import HubConfig
+from hub.config import HubConfig, now_iso
 from hub.db import HubDatabase
 from hub.event_bus import EventBus
 from hub.mutex_lock import RobotMutexLock, TaskPriority
@@ -17,6 +17,11 @@ from hub.mutex_lock import RobotMutexLock, TaskPriority
 @pytest.mark.asyncio
 async def test_b_pms_bridge_sync_and_claim_ack_with_masking(fake_b, tmp_path: Path) -> None:
     fake_b_app, b_state = fake_b
+
+    @fake_b_app.get("/api/tasks")
+    def tasks():
+        return [{**row, "created_at": now_iso()} for row in b_state.tasks]
+
     b_state.add_task(
         task_id="task_vip_01",
         kind="vip_welcome",
@@ -65,6 +70,11 @@ async def test_b_pms_bridge_sync_and_claim_ack_with_masking(fake_b, tmp_path: Pa
 @pytest.mark.asyncio
 async def test_b_pms_bridge_skips_when_busy_and_handles_409(fake_b, tmp_path: Path) -> None:
     fake_b_app, b_state = fake_b
+
+    @fake_b_app.get("/api/tasks")
+    def tasks():
+        return [{**row, "created_at": now_iso()} for row in b_state.tasks]
+
     b_state.lease_seconds = 0.01  # Immediate expiry to trigger 409 invalid_claim on ack
     b_state.add_task(task_id="task_expire_01", kind="guide_check_in")
 
@@ -97,10 +107,10 @@ async def test_b_pms_bridge_skips_when_busy_and_handles_409(fake_b, tmp_path: Pa
 
         client.post = _delayed_ack_post  # type: ignore[method-assign]
         res_expired = await bridge.claim_once()
-        assert res_expired is None
+        assert res_expired["status"] == "needs_review"
         assert lock.is_idle is True
         events = db.list_events(event_type="pms_task_event")
-        assert events[0]["payload"]["pms_status"] == "cancelled"
+        assert events[0]["payload"]["pms_status"] == "needs_review"
     finally:
         await bridge.stop()
         await client.aclose()

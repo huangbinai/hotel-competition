@@ -1,8 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "嘉兴南湖雷迪森酒店统一 POI 点位注册表",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "A(SLAM标定与goto)、C(看板统计)、D(语义意图识别)三端唯一事实来源。共11个标准点位。",
+  "information_only": [
+    {"aliases": ["南湖厅"], "floor": 13},
+    {"aliases": ["云禾", "云禾中餐厅", "中餐厅", "禾小馆", "禾小馆平价海鲜餐厅"], "floor": 12},
+    {"aliases": ["户外草坪", "草坪", "儿童嬉水池", "户外儿童嬉水池", "嬉水池", "年代厅", "禾城会客厅"], "floor": 1},
+    {"aliases": ["中兴厅", "科创厅", "集贤厅", "科圣厅", "智慧厅", "菱舟厅", "菱舟会客厅"], "floor": 2}
+  ],
   "pois": [
     {
       "poi_id": "welcome_origin",
@@ -12,7 +18,8 @@
       "category": "origin",
       "is_origin": true,
       "next_workflow": null,
-      "voice_triggers": ["迎宾原点", "回原点", "归位", "原点", "welcome origin", "home"]
+      "voice_triggers": ["迎宾原点", "回原点", "归位", "原点", "welcome origin", "home"],
+      "guide_targets": []
     },
     {
       "poi_id": "front_desk",
@@ -22,7 +29,8 @@
       "category": "service",
       "is_origin": false,
       "next_workflow": null,
-      "voice_triggers": ["前台", "总台", "办入住", "开发票", "退房", "人工办理", "front desk", "フロント", "프런트"]
+      "voice_triggers": ["前台", "总台", "办入住", "开发票", "退房", "人工办理", "front desk", "フロント", "프런트"],
+      "guide_targets": ["前台", "总台", "front desk", "フロント", "프런트"]
     },
     {
       "poi_id": "self_checkin",
@@ -32,7 +40,8 @@
       "category": "service",
       "is_origin": false,
       "next_workflow": "checkin_fsm",
-      "voice_triggers": ["自助入住机", "自助入住", "自助机", "刷身份证机", "房卡机", "self-check-in", "kiosk", "セルフチェックイン", "셀프 체크인"]
+      "voice_triggers": ["自助入住机", "自助入住", "自助机", "刷身份证机", "房卡机", "self-check-in", "kiosk", "セルフチェックイン", "셀프 체크인"],
+      "guide_targets": ["自助入住机", "自助入住", "自助机", "刷身份证机", "房卡机", "self-check-in", "kiosk", "セルフチェックイン", "셀프 체크인"]
     },
     {
       "poi_id": "elevator",
@@ -42,7 +51,8 @@
       "category": "transit",
       "is_origin": false,
       "next_workflow": "elevator_escort",
-      "voice_triggers": ["电梯口", "电梯", "上楼", "去客房", "乘梯", "elevator", "エレベーター", "엘리베이터"]
+      "voice_triggers": ["电梯口", "电梯", "上楼", "去客房", "乘梯", "elevator", "エレベーター", "엘리베이터"],
+      "guide_targets": ["电梯口", "电梯", "elevator", "エレベーター", "엘리베이터"]
     },
     {
       "poi_id": "restroom",
@@ -52,7 +62,8 @@
       "category": "facility",
       "is_origin": false,
       "next_workflow": null,
-      "voice_triggers": ["洗手间", "卫生间", "厕所", "WC", "restroom", "toilet", "お手洗い", "トイレ", "화장실"]
+      "voice_triggers": ["洗手间", "卫生间", "厕所", "WC", "restroom", "toilet", "お手洗い", "トイレ", "화장실"],
+      "guide_targets": ["洗手间", "卫生间", "厕所", "WC", "restroom", "toilet", "お手洗い", "トイレ", "화장실"]
     },
     {
       "poi_id": "luggage",
@@ -62,7 +73,8 @@
       "category": "service",
       "is_origin": false,
       "next_workflow": null,
-      "voice_triggers": ["行李寄存", "存包", "放行李", "寄行李", "luggage", "荷物預かり", "수하물"]
+      "voice_triggers": ["行李寄存", "存包", "放行李", "寄行李", "luggage", "荷物預かり", "수하물"],
+      "guide_targets": ["行李寄存处", "行李寄存", "luggage", "荷物預かり", "수하물"]
     },
     {
       "poi_id": "lobby_bar",
@@ -72,17 +84,21 @@
       "category": "dining",
       "is_origin": false,
       "next_workflow": null,
-      "voice_triggers": ["曜大堂吧", "大堂吧", "喝咖啡", "下午茶", "lobby lounge", "lobby bar", "ロビーラウンジ", "로비 라운지"]
+      "voice_triggers": ["曜大堂吧", "大堂吧", "喝咖啡", "下午茶", "lobby lounge", "lobby bar", "ロビーラウンジ", "로비 라운지"],
+      "guide_targets": ["曜大堂吧", "大堂吧", "lobby lounge", "lobby bar", "ロビーラウンジ", "로비 라운지"]
     },
     {
       "poi_id": "restaurant",
       "name_zh": "全日餐厅",
-      "name_en": "All-Day Dining Restaurant",
-      "floor": "1F",
+      "guide_name_zh": "一楼全日餐厅乘梯指引点",
+      "guide_name_en": "first-floor dining elevator guide point",
+      "name_en": "Jia Cafe All-Day Dining (13F)",
+      "floor": "1F → 13F",
       "category": "dining",
       "is_origin": false,
       "next_workflow": null,
-      "voice_triggers": ["餐厅", "全日餐厅", "吃早餐", "自助餐", "早餐厅", "晚餐厅", "restaurant", "breakfast", "レストラン", "레스토랑"]
+      "voice_triggers": ["全日餐厅", "早餐厅", "嘉咖啡", "嘉·咖啡西餐厅", "西餐厅", "all-day dining"],
+      "guide_targets": ["全日餐厅", "早餐厅", "嘉咖啡", "嘉·咖啡西餐厅", "西餐厅", "all-day dining"]
     },
     {
       "poi_id": "ballroom",
@@ -92,17 +108,21 @@
       "category": "event",
       "is_origin": false,
       "next_workflow": null,
-      "voice_triggers": ["四季国际宴会厅", "四季厅", "宴会厅", "年代厅", "婚宴", "草坪", "ballroom", "banquet"]
+      "voice_triggers": ["四季国际宴会厅", "四季厅", "四季A厅", "四季B厅", "四季C厅", "four seasons ballroom"],
+      "guide_targets": ["四季国际宴会厅", "四季厅", "四季A厅", "四季B厅", "四季C厅", "four seasons ballroom"]
     },
     {
       "poi_id": "meeting_stairs",
       "name_zh": "二楼会议区指引口",
+      "guide_name_zh": "一楼通往二楼会议区的指引口",
+      "guide_name_en": "first-floor guide point for the second-floor meeting area",
       "name_en": "2F Meeting Area Entrance",
-      "floor": "1F",
+      "floor": "1F → 2F",
       "category": "event",
       "is_origin": false,
       "next_workflow": null,
-      "voice_triggers": ["二楼会议区", "2楼会议室", "会议室", "中兴厅", "科创厅", "集贤厅", "科圣厅", "智慧厅", "菱舟厅", "meeting room"]
+      "voice_triggers": ["二楼会议区", "二楼会议室", "2楼会议室", "二楼会议区指引口", "2f meeting area entrance"],
+      "guide_targets": ["二楼会议区指引口", "二楼会议区", "二楼会议室", "2楼会议室", "2f meeting area entrance"]
     },
     {
       "poi_id": "charging_station",
@@ -112,7 +132,8 @@
       "category": "ops",
       "is_origin": false,
       "next_workflow": "auto_recharge",
-      "voice_triggers": ["充电桩", "回充点", "充电位", "charging dock", "charging station"]
+      "voice_triggers": ["机器人充电桩", "回充点", "robot charging dock"],
+      "guide_targets": []
     }
   ]
 }

@@ -61,6 +61,8 @@ async def proxy(sock, upstream, tls=None):
         target = f"http://{LOCAL}:{upstream}" + path
         headers = {"Host": request.host, "X-Forwarded-Proto": "https"}
         if request.headers.get("Upgrade", "").lower() == "websocket":
+            if "Origin" in request.headers:
+                headers["Origin"] = request.headers["Origin"]
             downstream = web.WebSocketResponse()
             async with client.ws_connect(target, headers=headers) as upstream_ws:
                 await downstream.prepare(request)
@@ -117,6 +119,7 @@ async def check(dist, temp, backend, inner, outer, *, nginx=None, long_lived=Fal
     import uvicorn
     from deploy_preflight import check_hotel_build
     from hub.config import HubConfig
+    from modules.module_c_dashboard.backend.hotel_content import Entry, activate, stage
     from modules.module_c_dashboard.backend.main import create_app
 
     check_hotel_build(dist)
@@ -130,11 +133,17 @@ async def check(dist, temp, backend, inner, outer, *, nginx=None, long_lived=Fal
     ):
         cfg = HubConfig(
             app_env="simulation", hub_db_path=temp / "hub.sqlite3", hub_cors_origins=[origin],
+            hotel_content_db_path=temp / "content.sqlite3", pms_inventory_source="sandbox",
             pms_public_view_url=origin + "/hotel/pms/", public_base_url=origin + "/hotel",
             admin_password=secrets.token_urlsafe(24), jwt_secret=secrets.token_urlsafe(40),
             hub_ingest_token=secrets.token_urlsafe(32), robot_device_id="loopback-simulation",
             robot_device_token=secrets.token_urlsafe(32),
         )
+        draft = stage(cfg.hotel_content_db_path, [
+            Entry("a", "酒店设施", "2号演练包厢", "测试位置甲", "离线演练", 12),
+            Entry("b", "酒店设施", "12号演练包厢", "测试位置乙", "离线演练", 13),
+        ], {"test": "local"})
+        activate(cfg.hotel_content_db_path, draft, "offline test")
         app = create_app(cfg, pms_http_client=client, start_background_tasks=False, frontend_dist_dir=dist)
         served = app
         if long_lived:

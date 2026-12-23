@@ -20,7 +20,7 @@ from deploy.scripts import hotelctl
     ("audio", "audio_evidence.py", ["--input", "synthetic record.json", "--json"]),
 ])
 def test_delegation_uses_isolated_interpreter_and_preserves_result(monkeypatch, command, script, args):
-    for key in ("AGIBOT_APP_ID", "DIALOGUE_BASE_URL", "RAGFLOW_API_KEY", "HUB_INGEST_TOKEN",
+    for key in ("AGIBOT_APP_ID", "DIALOGUE_BASE_URL", "VOLC_ASR_API_KEY", "HUB_INGEST_TOKEN",
                 "PYTHONPATH", "HTTP_PROXY", "HDU_ALIAS"):
         monkeypatch.setenv(key, "private-value")
     monkeypatch.setenv("PROGRAMDATA", "system-folder")

@@ -42,7 +42,7 @@ SOURCES = {
     *(f"hub/{n}.py" for n in ("__init__", "a_ws_gateway", "b_pms_bridge", "checkin_fsm", "config",
                               "d_dialogue_client", "db", "event_bus", "mutex_lock", "navigation",
                               "program_runner", "reception", "whitelist_sync")),
-    *(f"modules/module_c_dashboard/backend/{n}.py" for n in ("__init__", "analytics", "auth", "main", "routes")),
+    *(f"modules/module_c_dashboard/backend/{n}.py" for n in ("__init__", "analytics", "auth", "hotel_content", "main", "routes")),
     # main.py imports this class even with the simulator disabled. No robot driver is included.
     "modules/module_a_nav/__init__.py", "modules/module_a_nav/mock_robot.py",
 }

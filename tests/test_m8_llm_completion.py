@@ -45,7 +45,6 @@ def model(monkeypatch, tmp_path):
             create.return_value = result
             handler = BusinessHandler.__new__(BusinessHandler)
             handler.config = SimpleNamespace(timeout_reply_text="请稍后再试。")
-            handler.knowledge_retriever = None
             handler.llm = make_client(stream)
             hub = Mock()
             engine = entry.HotelDialogueEngine.__new__(entry.HotelDialogueEngine)

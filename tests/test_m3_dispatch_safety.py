@@ -107,6 +107,19 @@ async def test_dialogue_dispatch_requires_explicit_fresh_authorized_request(stag
     assert not stage.frames and stage.state.mutex_lock.is_idle
 
 
+@pytest.mark.parametrize("poi_id,endpoint", [
+    ("restaurant", "一楼全日餐厅乘梯指引点"),
+    ("meeting_stairs", "一楼通往二楼会议区的指引口"),
+])
+async def test_guide_describes_the_actual_lobby_endpoint_and_counts_confirmed_ack(stage, poi_id, endpoint):
+    response = await stage.client.post(NAV, headers=TOKEN, json=guide(poi_id=poi_id))
+    assert response.json()["dispatched"]
+    command, = stage.frames
+    assert command["payload"]["spoken_intro"] == f"请随我前往{endpoint}"
+    summary = (await stage.client.get("/api/dashboard/summary")).json()
+    assert summary["guide_stats"] == dict(requested=1, accepted=1, arrived=0, failed=0)
+
+
 async def test_dedup_before_ack_and_cancel_waits_for_real_terminal(stage):
     stage.accept = None
     request = guide(spoken_intro="未审核播报")
@@ -191,6 +204,9 @@ async def test_offline_estop_can_retry_and_only_local_reset_clears_lock(stage):
         await stage.gw._handle_heartbeat({}, {"active_mode": "IDLE", "estop": unknown})
         assert mutex.current_lease().priority == TaskPriority.ESTOP_FAULT
     await stage.gw._handle_heartbeat({}, {"active_mode": "IDLE", "estop": False})
+    assert mutex.current_lease().priority == TaskPriority.ESTOP_FAULT
+    await stage.gw._handle_heartbeat({}, {"active_mode": "IDLE", "estop": False, "battery_pct": 90,
+        "charging": False, "localization_ok": True, "alerts": [], "current_task_id": None})
     assert mutex.is_idle
 
 

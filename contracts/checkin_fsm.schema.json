@@ -2,8 +2,31 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://hotel-competition.local/contracts/checkin_fsm.schema.json",
   "title": "挑战任务 2 · 自助入住机联动状态机契约",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Hub 托管状态流转，驱动 A 摆出指向手势 + D 触发对应四语安抚/引导话术；核验与收银全程不经机器人。",
+  "lifecycle": ["active", "suspended", "completed", "handed_over", "cancelled", "expired"],
+  "arrival_sources": ["reception_arrived", "staff_manual", "simulated_arrival"],
+  "proof_sources": ["manual_staff_confirmed", "simulated_kiosk", "kiosk_receipt"],
+  "reason_codes": [
+    "no_booking", "order_not_found", "room_not_ready", "payment_incomplete", "card_issue_failed",
+    "card_empty", "timeout", "guest_left", "kiosk_fault", "network_unavailable", "pms_unavailable",
+    "policy_block", "foreign_passport_assist", "checkin_retry_exceeded", "guest_cancelled",
+    "other_assistance", "robot_fault", "elevator_failed", "interrupted", "restart_review",
+    "ack_unknown", "task_expired", "task_cancelled", "cancel_unconfirmed", "action_unconfirmed"
+  ],
+  "resolution_codes": ["handled_by_staff", "guest_declined", "verified_safe", "duplicate", "resolved"],
+  "gesture_statuses": ["completed", "degraded_offline", "failed", "skipped_protected"],
+  "send_states": ["pending", "sent", "confirmed", "failed", "unknown"],
+  "guidance_outcomes": ["completed_verified", "completed_degraded", "handed_over", "cancelled", "expired"],
+  "requests": {
+    "start": ["start_request_id", "lang", "arrival_source"],
+    "transition": ["request_id", "expected_version", "target_state", "proof_source"],
+    "cancel_or_handoff": ["request_id", "expected_version", "reason_code"],
+    "idempotency": "开始键全局唯一，操作键在会话内唯一。同键同义读回首个结果，异义、版本不符、终态或步骤冲突为 409。会话和任务 ID 仅由服务端生成。请求键为 1–80 位匿名 ASCII 标识，禁止个人信息。",
+    "retry_from": "ERR_RETRY 仅可返回原 WAIT_ID / WAIT_FACE 或转人工。同一步连续失败计数，正常换步清零。",
+    "proof": "推进必传确认来源。进入 ISSUE_CARD 表示授权人员确认净房及支付处置，DONE 表示确认取卡。模拟来源仅用于隔离仿真。未确认转人工。机器人不读取身份、收款或发卡。",
+    "privacy": "拒绝 detail、外部会话及任务号，入住会话称呼仅保留受控值 `客人` 或 `贵宾`，其余丢弃。挂起或终态不恢复发令。确认后才可使用中性反馈模板。"
+  },
   "states": {
     "ARRIVED": {
       "description": "已带客抵达自助入住机前",
@@ -63,7 +86,7 @@
       "next_states": ["ARRIVED", "ERR_ESCALATE_HUMAN"]
     },
     "ERR_ESCALATE_HUMAN": {
-      "description": "连续失败>=2次/缺卡/外宾护照，向 C 店长看板推送紧急人工接手告警",
+      "description": "连续失败>=2次/缺卡/外宾护照，向 C 店长看板推送紧急人工接手告警。缺卡或重试超限时只发送一次转人工手势和提示，未确认仍保留原业务原因。",
       "a_gesture": "apology",
       "d_speech_key": "ERR_ESCALATE_HUMAN",
       "create_front_desk_alert": true,

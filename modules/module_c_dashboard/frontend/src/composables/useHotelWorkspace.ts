@@ -1,15 +1,20 @@
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, provide, ref, watch, type InjectionKey } from 'vue'
 import { useDashboardSocket } from '@/composables/useDashboardSocket'
 import { api } from '@/services/api'
 import type { AlertItem, DashboardSummary, HubEventItem } from '@/types/api'
 
-export function useHotelWorkspace(options?: {
+export interface WorkspaceOptions {
   eventLimit?: number
   onEvent?: (evt: HubEventItem) => void
   onRefresh?: () => Promise<void>
   onProgramStopped?: () => void
-}) {
-  const eventLimit = options?.eventLimit ?? 16
+}
+
+type EventListenerFn = (evt: HubEventItem) => void
+type RefreshListenerFn = () => Promise<void>
+type ProgramStoppedFn = () => void
+
+function createWorkspaceCore(eventLimit = 18) {
   const activeSummary = ref<DashboardSummary | null>(null)
   const alerts = ref<AlertItem[]>([])
   const alertError = ref('')
@@ -25,6 +30,11 @@ export function useHotelWorkspace(options?: {
   const ackingId = ref<string | null>(null)
   const toastMsg = ref<{ ok: boolean; text: string } | null>(null)
 
+  const eventListeners = new Set<EventListenerFn>()
+  const refreshListeners = new Set<RefreshListenerFn>()
+  const programStoppedListeners = new Set<ProgramStoppedFn>()
+  let refreshOverride: (() => void | Promise<void>) | null = null
+
   const {
     summary: liveSummary,
     recentEvents: liveWsEvents,
@@ -36,7 +46,7 @@ export function useHotelWorkspace(options?: {
       || (evt.event_type === 'program_execution_event' && evt.payload.phase === 'CLEARANCE_BLOCKED')) {
       void loadAlerts()
     }
-    options?.onEvent?.(evt)
+    for (const fn of eventListeners) fn(evt)
   })
 
   watch(liveSummary, (next, previous) => {
@@ -46,14 +56,22 @@ export function useHotelWorkspace(options?: {
       void loadAlerts()
     }
   })
+
   let connectedOnce = false
   watch(wsConnected, connected => {
     if (!connected) return
     if (connectedOnce) void refreshBase()
     connectedOnce = true
   })
+
   watch(alertDrawerOpen, open => {
     if (open) void loadAlerts()
+  })
+
+  const observeOnly = computed(() => {
+    const lock = activeSummary.value?.mutex.current
+    const robot = activeSummary.value?.robot
+    return lock?.task_kind === 'observe_only' || Boolean(robot?.alerts?.some(item => item.code === 'OBSERVE_ONLY'))
   })
 
   // The manager event is emitted by the Hub even when A is offline. Only
@@ -71,10 +89,10 @@ export function useHotelWorkspace(options?: {
     }
     if (estopResult.value === 'sent') return '机器人已受理软急停，尚未确认机器人急停状态。请立即现场确认停稳。'
     if (lock?.task_kind === 'manual_estop') return '云端已锁定任务，机器人急停状态未确认。请现场核实。'
-    if (lock?.task_kind === 'observe_only') return '机器人仅上报状态，未授权运动。'
-    if (lock?.priority === 0) return '机器人安全锁定中，请现场核实急停或故障状态。'
+    if (lock?.priority === 0 && lock?.task_kind !== 'observe_only') return '机器人安全锁定中，请现场核实急停或故障状态。'
     return ''
   })
+
   watch(activeSummary, next => {
     if (next?.robot.online && next.robot.estop === true && wsConnected.value) estopResult.value = null
   })
@@ -146,11 +164,20 @@ export function useHotelWorkspace(options?: {
 
   async function refreshBase() {
     try {
-      await Promise.all([loadSummary(), loadAlerts(), loadRecentEvents(), options?.onRefresh?.()])
+      const extras = [...refreshListeners].map(fn => fn())
+      await Promise.all([loadSummary(), loadAlerts(), loadRecentEvents(), ...extras])
       requestRefresh()
     } catch {
       showToast(false, '部分数据刷新失败，请检查连接后重试')
     }
+  }
+
+  function triggerHeaderRefresh() {
+    if (refreshOverride) {
+      void refreshOverride()
+      return
+    }
+    void refreshBase()
   }
 
   async function handleAcknowledge(alertId: string) {
@@ -174,7 +201,9 @@ export function useHotelWorkspace(options?: {
     try {
       const res = await api.triggerRobotEstop(reason)
       estopResult.value = !res.ok ? 'failed' : res.robot_notified ? 'sent' : 'unconfirmed'
-      if (res.program_stopped) options?.onProgramStopped?.()
+      if (res.program_stopped) {
+        for (const fn of programStoppedListeners) fn()
+      }
     } catch {
       estopResult.value = 'failed'
     } finally {
@@ -182,6 +211,25 @@ export function useHotelWorkspace(options?: {
       estopLoading.value = false
       void refreshBase()
     }
+  }
+
+  function subscribeEvents(fn: EventListenerFn) {
+    eventListeners.add(fn)
+    return () => { eventListeners.delete(fn) }
+  }
+
+  function registerRefresh(fn: RefreshListenerFn) {
+    refreshListeners.add(fn)
+    return () => { refreshListeners.delete(fn) }
+  }
+
+  function registerProgramStopped(fn: ProgramStoppedFn) {
+    programStoppedListeners.add(fn)
+    return () => { programStoppedListeners.delete(fn) }
+  }
+
+  function setRefreshOverride(fn: (() => void | Promise<void>) | null) {
+    refreshOverride = fn
   }
 
   onMounted(() => {
@@ -193,6 +241,7 @@ export function useHotelWorkspace(options?: {
     activeSummary,
     alerts,
     alertNotice,
+    observeOnly,
     estopNotice,
     estopPending: computed(() => Boolean(estopNotice.value)),
     mergedEvents,
@@ -209,8 +258,46 @@ export function useHotelWorkspace(options?: {
     loadAlerts,
     loadRecentEvents,
     refreshBase,
+    triggerHeaderRefresh,
     requestRefresh,
     handleAcknowledge,
-    handleEstopConfirm
+    handleEstopConfirm,
+    subscribeEvents,
+    registerRefresh,
+    registerProgramStopped,
+    setRefreshOverride
   }
+}
+
+export type SharedHotelWorkspace = ReturnType<typeof createWorkspaceCore>
+
+const HOTEL_WORKSPACE_KEY: InjectionKey<SharedHotelWorkspace> = Symbol('hotel-workspace')
+
+export function provideHotelWorkspace() {
+  const workspace = createWorkspaceCore(18)
+  provide(HOTEL_WORKSPACE_KEY, workspace)
+  return workspace
+}
+
+export function useHotelWorkspace(options?: WorkspaceOptions) {
+  const shared = inject(HOTEL_WORKSPACE_KEY, null)
+  if (shared) {
+    const cleanups: Array<() => void> = []
+    if (options?.onEvent) cleanups.push(shared.subscribeEvents(options.onEvent))
+    if (options?.onRefresh) cleanups.push(shared.registerRefresh(options.onRefresh))
+    if (options?.onProgramStopped) cleanups.push(shared.registerProgramStopped(options.onProgramStopped))
+    onMounted(() => {
+      if (options?.onRefresh) void options.onRefresh()
+    })
+    onBeforeUnmount(() => {
+      for (const cleanup of cleanups) cleanup()
+    })
+    return shared
+  }
+
+  const local = createWorkspaceCore(options?.eventLimit ?? 16)
+  if (options?.onEvent) local.subscribeEvents(options.onEvent)
+  if (options?.onRefresh) local.registerRefresh(options.onRefresh)
+  if (options?.onProgramStopped) local.registerProgramStopped(options.onProgramStopped)
+  return local
 }

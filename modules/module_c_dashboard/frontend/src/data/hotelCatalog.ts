@@ -31,7 +31,7 @@ export const HOTEL_POIS: HotelPoiMeta[] = [
     name_en: 'Front Desk',
     floor: '1F',
     zone: '礼宾接待',
-    note: '24 小时人工接待与 VIP 礼宾'
+    note: '前台接待与人工协助'
   },
   {
     poi_id: 'self_checkin',
@@ -47,7 +47,7 @@ export const HOTEL_POIS: HotelPoiMeta[] = [
     name_en: 'Luggage Storage',
     floor: '1F',
     zone: '礼宾接待',
-    note: '住客行李免费暂存与派送'
+    note: '住客行李免费暂存服务'
   },
   {
     poi_id: 'lobby_bar',
@@ -55,15 +55,15 @@ export const HOTEL_POIS: HotelPoiMeta[] = [
     name_en: 'Yao Lobby Lounge',
     floor: '1F',
     zone: '餐饮会宴',
-    note: '10:00–20:00 · 茗茶咖啡下午茶'
+    note: '大堂茶饮区 · 营业安排见酒店速查'
   },
   {
     poi_id: 'restaurant',
     name_zh: '全日餐厅',
-    name_en: 'All-Day Dining Restaurant',
-    floor: '1F / 13F',
+    name_en: 'Jia Cafe All-Day Dining (13F)',
+    floor: '终点 1F',
     zone: '餐饮会宴',
-    note: '“嘉”咖啡西餐厅 · 环球自助餐'
+    note: '13F “嘉”咖啡西餐厅 · 自助早餐与周五六自助晚餐（1F 乘梯指引）'
   },
   {
     poi_id: 'ballroom',
@@ -71,15 +71,15 @@ export const HOTEL_POIS: HotelPoiMeta[] = [
     name_en: 'Four Seasons Ballroom',
     floor: '1F',
     zone: '餐饮会宴',
-    note: '750㎡ 无柱宴会厅 · 婚宴盛典'
+    note: '仅到四季国际宴会厅，不含其他厅或户外场地'
   },
   {
     poi_id: 'meeting_stairs',
     name_zh: '二楼会议区指引口',
     name_en: '2F Meeting Area Entrance',
-    floor: '1F → 2F',
+    floor: '终点 1F',
     zone: '餐饮会宴',
-    note: '中兴厅 · 科创厅 · 菱舟会客厅'
+    note: '2F 会议区 · 仅到一楼指引口'
   },
   {
     poi_id: 'elevator',
@@ -107,13 +107,6 @@ export const HOTEL_POIS: HotelPoiMeta[] = [
   }
 ]
 
-export const HOTEL_FACILITY_HOURS = [
-  { name: '“曜”大堂吧', floor: '1F', hours: '10:00 – 20:00', desc: '咖啡茗茶 · 预约下午茶' },
-  { name: '“云禾”中餐厅', floor: '12F', hours: '11:00–14:00 · 17:00–21:00', desc: '新派杭帮 · 江南 12 雅室' },
-  { name: '“嘉”咖啡西餐厅', floor: '13F', hours: '早餐 07:00 – 10:00', desc: '周末延至 10:30 · 周五六自助晚宴' },
-  { name: '云顶健身房', floor: '13F', hours: '06:00 – 22:00', desc: '住店宾客免费畅享' }
-] as const
-
 export const QUICK_SELECT_FLOORS = [1, 2, 12, 13, 18]
 
 const ALERT_LABELS: Record<string, string> = {
@@ -124,7 +117,7 @@ const ALERT_LABELS: Record<string, string> = {
   ELEVATOR_FAILED: '乘梯引导失败',
   ROBOT_FAULT: '机器人故障',
   HEARTBEAT_TIMEOUT: '机器人心跳超时',
-  ROBOT_OBSERVE_ONLY: '机器人仅上报状态',
+  ROBOT_OBSERVE_ONLY: '安全只读观察',
   ROBOT_ESTOP: '机器人急停',
   MANAGER_ESTOP: '店长发起软急停',
   D_RESTORE_UNCONFIRMED: '主动问候恢复未确认',
@@ -146,11 +139,11 @@ export function formatSeverity(severity: string) {
 }
 
 export function getFloorLabel(floor: number): string {
-  if (floor === 1) return '大堂·宴会'
-  if (floor === 2) return '会议区'
-  if (floor === 12) return '云禾中餐'
-  if (floor === 13) return '嘉咖啡·康体'
-  if (floor === 18) return '客房·洗衣房'
+  if (floor === 1) return '大堂·宴会·草坪'
+  if (floor === 2) return '6大商务会议厅'
+  if (floor === 12) return '云禾中餐·禾小馆·包厢'
+  if (floor === 13) return '嘉咖啡·康体·南湖厅·云顶包厢'
+  if (floor === 18) return '全景客房·自助洗衣房'
   if (floor >= 14 && floor <= 22) return '全景客房'
   return ''
 }
@@ -166,13 +159,13 @@ const EVENT_TYPE_LABELS: Record<string, string> = {
   program_execution_event: '大堂节目演出',
   robot_health_alert: '机器人状态更新',
   robot_telemetry: '机器人状态心跳',
-  ui_screen_action: '大堂公屏联动',
+  ui_screen_action: '活动展示联动',
   checkin_fsm_event: '自助入住引导',
   checkin_fsm_state: '自助入住引导',
   checkin_event: '自助入住引导',
   pms_task_claimed: '客房礼宾派单',
   pms_task_event: '客房礼宾派单',
-  pms_vip_welcome: 'VIP 贵宾迎宾',
+  pms_vip_welcome: '指定迎宾任务',
   whitelist_synced: '梯控白名单同步'
 }
 
@@ -257,19 +250,19 @@ export function formatRobotMode(mode: string | null | undefined): string {
 }
 
 export function getTimeGreeting(now: Date): { period: string; greeting: string; tip: string } {
-  const h = now.getHours()
+  const h = (now.getUTCHours() + 8) % 24
   if (h >= 6 && h < 11) {
     return {
       period: '晨安',
       greeting: '晨光初照南湖，祝今日接待顺遂有序',
-      tip: '13F “嘉”咖啡西餐厅早茶与早餐时段服务中'
+      tip: '早餐时间及当日安排请查看酒店速查'
     }
   }
   if (h >= 11 && h < 14) {
     return {
       period: '午安',
       greeting: '正午礼宾高峰，智元 A3-Ultra 在岗护航',
-      tip: '12F “云禾”中餐厅及 1F “曜”大堂吧接待中'
+      tip: '餐饮地点及时间请查看酒店速查'
     }
   }
   if (h >= 14 && h < 18) {

@@ -1,4 +1,4 @@
-"""Review one redacted hotel QA declaration, without running a retriever or model."""
+"""Review one redacted pure-cloud CAG 120-question evaluation window."""
 
 import argparse
 import csv
@@ -17,27 +17,26 @@ from deploy.scripts import competition_report as report, hotel_ai_check as ai, h
 TARGET_PCT = 90
 SOURCE = "field_declaration"
 GAPS = {"missing": "缺记录", "untested": "未测", "no_response": "无有效回复", "review": "待评分", "fail": "错答"}
+ASR_GRADES = ("untested", "correct", "corrected", "wrong", "no_result")
+CALLBACKS = ("audio2llm", "asr2llm")
 
 
-def selection(scope_path, bridge_path):
-    if not scope_path:
-        return None
-    scope = ai.load(scope_path)
-    qa.check(isinstance(scope, dict) and scope.get("source") == "declaration", "须提供酒店专库声明，不能用合成清单。")
-    ai.check_selection(scope, ai.load(bridge_path))
-    return qa.verify_scope(scope)
-
-
-def template(scope=None):
+def template(knowledge_sha256=None, *, callback="audio2llm"):
+    qa.check(callback in CALLBACKS, "请指定有效语音入口（audio2llm 或 asr2llm）。")
     cases = qa.load_cases()
-    return {
+    kb_sha = knowledge_sha256 or qa.inspect_inline_kb()["knowledge_revision_sha256"]
+    blank = {
         "source": "blank", "window_id": None,
         "dataset_sha256": hashlib.sha256(report.DATASET.read_bytes()).hexdigest(),
-        "scope_manifest_sha256": scope["manifest_sha256"] if scope else None,
-        "model_revision_sha256": None, "knowledge_revision_sha256": None,
+        "provider": "inline_context",
+        "callback": callback,
+        "model_revision_sha256": None,
+        "knowledge_revision_sha256": kb_sha,
         "records": [{"id": case["ID"], "lang": case["语种"], "question_sha256": case["题目摘要"],
-                     "window_id": None, "answer_sha256": None, "grade": "untested"} for case in cases],
+                     "window_id": None, "answer_sha256": None, "grade": "untested", "asr_grade": "untested"}
+                    for case in cases],
     }
+    return blank
 
 
 def valid_digest(value):
@@ -50,10 +49,12 @@ def validate(data, blank):
              "请按模板提供单次实际模型评测声明。")
     qa.check(type(data["window_id"]) is int and 1 <= data["window_id"] <= 100000
              and all(valid_digest(data[k]) for k in ("model_revision_sha256", "knowledge_revision_sha256")),
-             "请核对窗口编号、模型版本和知识批次摘要。")
+             "请核对窗口编号、模型版本和全量知识文件摘要。")
+    qa.check(data["provider"] == "inline_context" and data["callback"] == blank["callback"],
+             "请核对评测提供方与语音入口。")
+    qa.check(data["knowledge_revision_sha256"] == blank["knowledge_revision_sha256"],
+             "本次评测与指定的全量知识文件摘要不一致。")
     qa.check(data["dataset_sha256"] == blank["dataset_sha256"], "评测题集版本与当前仓库不一致。")
-    qa.check(blank["scope_manifest_sha256"] and data["scope_manifest_sha256"] == blank["scope_manifest_sha256"],
-             "评测窗口与本次酒店专库声明不一致。")
     cases = {case["id"]: case for case in blank["records"]}
     qa.check(isinstance(data["records"], list) and len(data["records"]) <= len(cases), "题目记录格式或数量有误。")
     states = {}
@@ -65,6 +66,9 @@ def validate(data, blank):
                  and row["question_sha256"] == case["question_sha256"], "记录字段、语种或题目摘要不匹配。")
         grade = row["grade"]
         qa.check(grade in (*report.STATUSES, "no_response"), "请检查逐题评分状态。")
+        asr = row["asr_grade"]
+        qa.check(asr in ASR_GRADES and (grade != "untested" or asr == "untested")
+                 and (asr != "no_result" or grade == "no_response"), "识别记录与作答状态不一致。")
         if grade == "untested":
             qa.check(row["window_id"] is None, "未测题不能提供窗口编号。")
         else:
@@ -75,6 +79,15 @@ def validate(data, blank):
             qa.check(valid_digest(row["answer_sha256"]), "已有评分或待评分的题目须有有效答复摘要。")
         states[case["id"]] = grade
     return states
+
+
+def asr_scores(records, total):
+    counts = {grade: sum(row["asr_grade"] == grade for row in records) for grade in ASR_GRADES}
+    counts["untested"] += total - len(records)
+    measured = total - counts["untested"]
+    return {**counts, "total": total, "measured": measured,
+            "platform_correct_pct": report.percent(counts["correct"], measured),
+            "after_correction_pct": report.percent(counts["correct"] + counts["corrected"], measured)}
 
 
 def review(blank, data=None):
@@ -90,22 +103,33 @@ def review(blank, data=None):
     scores = report.score_counts(rows)
     accuracy = scores["full_accuracy_pct"]
     complete = accuracy is not None
-    selection_matched = blank["scope_manifest_sha256"] is not None
+    records = data["records"] if data is not None else []
     result = {
         "source": SOURCE if data is not None else "none",
         "status": "not_sampled" if data is None else ("complete" if complete else "incomplete"),
-        "selection_matched": selection_matched, "dataset_sha256": blank["dataset_sha256"],
-        "answered": scores["total"] - scores["untested"], "scores": scores,
+        "provider": "inline_context",
+        "callback": blank["callback"],
+        "knowledge_revision_sha256": blank["knowledge_revision_sha256"],
+        "dataset_sha256": blank["dataset_sha256"],
+        "answered": scores["total"] - scores["untested"],
+        "scores": scores,
         "languages": {lang: report.score_counts([r for r in rows if r["lang"] == lang]) for lang in qa.LANGUAGES},
-        "gap_ids": gaps, "report_exportable": complete, "project_target_pct": TARGET_PCT,
+        "gap_ids": gaps,
+        "report_exportable": complete,
+        "project_target_pct": TARGET_PCT,
         "project_target_met": accuracy >= TARGET_PCT if complete else None,
-        "permissions_verified": False, "provenance_verified": False, "field_accepted": False,
+        "asr": {
+            "overall": asr_scores(records, len(blank["records"])),
+            "by_lang": {lang: asr_scores([row for row in records if row["lang"] == lang], total)
+                        for lang, total in qa.LANGUAGES.items()},
+        },
+        "provenance_verified": False,
+        "field_accepted": False,
     }
     return result, rows
 
 
 def write_grades(rows):
-    # Export only canonical question IDs, fixed language codes and controlled enums.
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["ID", "语种", report.ANSWERED, report.GRADE])
     for row in rows:
@@ -114,41 +138,43 @@ def write_grades(rows):
 
 def display(result):
     scores = result["scores"]
-    print(f"酒店问答 · 已答 {result['answered']}/{scores['total']}，正确 {scores['pass']}，"
-          f"全卷正确率 {report.display(scores['full_accuracy_pct'], '%')}，项目目标 ≥{TARGET_PCT}%。")
-    if not result["selection_matched"]:
-        print("待提供酒店专库声明与独立 Bridge 选库摘要。")
+    print(f"酒店问答（纯云端 CAG · {result['callback']}）· 已答 {result['answered']}/{scores['total']}，"
+          f"正确 {scores['pass']}，全卷正确率 {report.display(scores['full_accuracy_pct'], '%')}，"
+          f"项目目标 ≥{TARGET_PCT}%。")
     if result["status"] == "not_sampled":
         print("未提供实测窗口，可用 --template 生成空表。")
     for lang, group in result["languages"].items():
         print(f"{report.LANGS[lang]}已评分 {group['pass'] + group['fail']}/{group['total']}")
+        asr = result["asr"]["by_lang"][lang]
+        print(f"  已核对识别 {asr['measured']}/{asr['total']}，"
+              f"识别直对 {report.display(asr['platform_correct_pct'], '%')}，"
+              f"纠错后正确 {report.display(asr['after_correction_pct'], '%')}")
     for name, ids in result["gap_ids"].items():
         if ids:
             print(GAPS[name], len(ids), "题", "、".join(ids[:5]), "…" if len(ids) > 5 else "")
-    print("仅核对本地声明，未核实专库权限、模型来源或现场成绩。")
+    print("仅核对本地声明，未核实模型来源或现场成绩。")
 
 
 class SafeParser(argparse.ArgumentParser):
     def error(self, message):
-        self.exit(2, "参数无效，请查看 qa-window --help。实测需同时提供两份选库声明，禁止传入凭据。\n")
+        self.exit(2, "参数无效，请查看 qa-window --help，禁止传入凭据。\n")
 
 
 def main(argv=None):
-    parser = SafeParser(description="核验脱敏的酒店 120 题实测窗口，不访问模型或业务服务。", allow_abbrev=False)
-    parser.add_argument("--scope", type=qa.local_path, help="仓库外的酒店专库声明 JSON")
-    parser.add_argument("--bridge-selection", type=qa.local_path, help="仓库外的 Bridge 选库摘要 JSON")
+    parser = SafeParser(description="核验脱敏的纯云端 CAG 120 题实测窗口，不访问模型或业务服务。", allow_abbrev=False)
+    parser.add_argument("--knowledge-sha256", help="固定全量酒店知识文件 SHA-256（默认读取当前仓库）")
+    parser.add_argument("--callback", choices=CALLBACKS, default="audio2llm", help="语音入口（默认 audio2llm）")
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--template", action="store_true", help="输出绑定当前题集的空白窗口模板")
+    source.add_argument("--template", action="store_true", help="输出绑定当前题集与知识摘要的空白窗口模板")
     source.add_argument("--input", type=qa.local_path, metavar="FILE", help="仓库外的脱敏实测窗口 JSON")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="输出脱敏 JSON 摘要和全部缺项题号")
     output.add_argument("--grades", action="store_true", help="完整评分时输出 report 可读 CSV")
     args = parser.parse_args(argv)
-    if (bool(args.scope) != bool(args.bridge_selection) or (args.input and not args.scope)
-            or (args.grades and not args.input)):
+    if (args.knowledge_sha256 is not None and not valid_digest(args.knowledge_sha256)) or (args.grades and not args.input):
         parser.error("invalid combination")
     try:
-        blank = template(selection(args.scope, args.bridge_selection))
+        blank = template(args.knowledge_sha256, callback=args.callback)
         if args.template:
             print(json.dumps(blank, indent=2))
             return 0
@@ -163,7 +189,7 @@ def main(argv=None):
         print(str(exc), file=sys.stderr)
         return 2
     except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError, csv.Error):
-        print("核验失败，请检查仓库外脱敏 JSON 文件、选库和版本声明。", file=sys.stderr)
+        print("核验失败，请检查仓库外脱敏 JSON 文件和知识摘要。", file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(result, allow_nan=False))

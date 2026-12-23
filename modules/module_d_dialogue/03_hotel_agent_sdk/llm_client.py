@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -228,6 +229,27 @@ class LlmClient:
                     ),
                 )
             return self._client
+
+    def warmup(self, messages: list[dict[str, Any]] | None = None) -> float:
+        """Pre-import openai/httpx, initialize connection pool, and optionally warm Prefix Cache."""
+        started_at = time.perf_counter()
+        client = self._get_client()
+        if (
+            messages
+            and self.base_url.startswith(("https://", "http://127.0.0.1"))
+            and not self.api_key.startswith(("offline-", "fixture-"))
+        ):
+            request: dict[str, Any] = {
+                "model": self.model,
+                "messages": messages,
+                "temperature": 0.0,
+                "max_tokens": 1,
+                "stream": False,
+            }
+            if self.extra_body is not None:
+                request["extra_body"] = self.extra_body
+            client.chat.completions.create(**request)
+        return (time.perf_counter() - started_at) * 1000
 
     def close(self) -> None:
         client = self._client
@@ -549,8 +571,13 @@ def _require_message_content(message: dict[str, Any]) -> str:
     return content
 
 
+_ENGLISH_SENTENCE_PERIOD_RE = re.compile(r"(?<!\d)\.(?!\d)")
+
+
 def _contains_sentence_boundary(
     text: str,
 ) -> bool:
     sentence_boundaries = ("。", "！", "？", "!", "?", "；", ";", "\n")
-    return any(boundary in text for boundary in sentence_boundaries)
+    return any(boundary in text for boundary in sentence_boundaries) or bool(
+        _ENGLISH_SENTENCE_PERIOD_RE.search(text)
+    )

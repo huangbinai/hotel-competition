@@ -1,213 +1,56 @@
-# 现网核查与双机部署方案
+# 09 · 本机模块 D 运行配置与云端共享站概况
 
-## 当前决策 · M8.31 酒店 D 独立部署
+> 2026-12-23 起，酒店 D 已全面切换为**纯云端 CAG + 火山 2.0 SAUC** 架构，主运行机为**本机 Windows 独立 `.venv`**（彻底退场原 4090 服务器、本地 RAGFlow / Ollama / Rerank 与 SenseVoice）。历史 M8 核查记录见 [09-CLOUD-AND-AI-M8-HISTORY.md](archive/09-CLOUD-AND-AI-M8-HISTORY.md)。
 
-**后续会话以本节为准。** 负责人已在公司组织下新建比赛独立应用、SDK 模板和「嘉兴雷迪森酒店SDK_新」`AI_AGENT_4d183159`。此前关于复用或合并原语音进程、交接旧应用、改用 ASR 文本入口的建议全部作废。下面的旧环境观测仅供追溯。
+## 1. 本机 Windows 模块 D 主运行方案
 
-| 项目 | 已确认的配置或边界 |
-| --- | --- |
-| 平台 | A3 Ultra，`audio2llm` 原始音频输入、文本输出，小天 1x，Agent 调用，识别信息传入 Agent |
-| 现场 | 主动迎宾和动作联动关闭，空间任务留空，关联酒店知识库。拟将测试 A3-Ultra 直接绑定新智能体。平台配置由负责人确认，设备绑定和现场问答待验 |
-| 公司云主机 | 保持 `/hotel/`、B 和 Hub+C 现有边界。云主机不启动比赛 D。旧的 `--with-d` 同机流程不适用于这套部署 |
-| 4090 | 酒店 D 独立运行。禁止改造、重启、切换或影响原 `a3u-linksoul.service`、`a3u-rag` 及其依赖、授权、锁和数据。两个应用各自保持全网单实例 |
-| 数据 | 仅通过本机 HTTP 复用 Ollama、RAGFlow 和 Rerank。酒店专用 FAQ 库及文档库待单独创建和授权。灵心已关联的酒店库不能证明 RAGFlow 已准备就绪 |
+### 架构与关键开关
+- **独立环境**：`modules/module_d_dialogue/03_hotel_agent_sdk/.venv`（原生 Windows Python 3.12），安装本地纯 Python `linksoul_agentsdk-1.5.0a1` wheel 与 `openai==2.48.0`、`websocket-client>=1.7.0`、`PyJWT>=2.8.0`。
+- **正式语音链路**：灵心「嘉兴雷迪森酒店SDK_新」`AI_AGENT_4d183159` 原始音频 → 本机 D `audio2llm`（`HOTEL_INPUT_MODE=audio2llm`）→ 火山 2.0 SAUC（`volc.seedasr.sauc.duration`）→ 专名纠错 → 纯云端 CAG（`HOTEL_KB_PROVIDER=inline_context`，全量知识 [`config/hotel_knowledge_full.md`](../modules/module_d_dialogue/03_hotel_agent_sdk/config/hotel_knowledge_full.md)）→ 火山方舟 `deepseek-v4-1-flash-261214`（关闭深度思考，HTTPS 强制）→ 多语言音色 `zh-CN-YunxiaoMultilingualNeural` 语速 `1.0`。
+- **隔离与并发**：保持 `HOTEL_SKILL_ISOLATION=true`、`HOTEL_FAST_ROUTE=true`、`HOTEL_IGNORE_WHILE_SPEAKING=false`、`OTA_SCREEN_HOST=127.0.0.1`、`OTA_SCREEN_PORT=8765`。同一 `AGIBOT_APP_ID` 全网仅允许 **1 个**实例。
 
-### 4090 独立部署清单
+### 云端共享站双向 SSH 隧道（零云端改动）
 
-以下为待授权部署清单。本轮只准备本地文件。路径、端口及模型为候选配置，现场先核对可用性与负载。不得照搬原始交付手册中的旧应用、自动安装脚本或另一个常驻服务模板。
+云端共享站 Nginx 明确对公网 `/hotel/api/hub/events` 返回 403，且云主机 `127.0.0.1:8765` 已有其他监听（云端 Hub 的 `DIALOGUE_BASE_URL` 已预设为 `http://127.0.0.1:18765`）。本机 `hotelctl.cmd local-d start` 默认自动维护以下双向隧道（保活与后台断线重连，不阻塞语音主进程）：
 
-1. 为酒店 D 准备独立低权限账号 `hotel-dialogue` 和 `/opt/hotel-competition/modules/module_d_dialogue/03_hotel_agent_sdk`。保留项目相对路径和 `contracts/poi_catalog.json`。D 使用本目录的 `.venv`、模型、私有 `.env` 及服务账号可写的 `logs/`。不激活、写入或升级公司 Bridge 环境。采用与授权 wheel 兼容的 Python 3.11 或 3.12，按[独立依赖清单](../modules/module_d_dialogue/03_hotel_agent_sdk/requirements-4090.txt)准备 LinkSoul Python SDK v1.5.0 系列、OpenAI 兼容客户端、NumPy、sherpa-onnx 及传递依赖。禁止运行旧 `setup_and_run.sh` 或使用原附 `1.4.0a0` wheel。单独的 Starlette 回调适配候选未接入此入口。
-2. 在 D 目录的 `models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/` 独立准备 `model.int8.onnx` 或 `model.onnx` 及 `tokens.txt`。核实来源和完整性，离线检查四语识别、无声片段和分片结束。权重不得入库。
-3. 负责人从 [D 专用样例](../modules/module_d_dialogue/03_hotel_agent_sdk/.env.example) 创建私有 `.env`，仅服务账号可读，建议权限 `0600`。应用三项凭据及所需接口密钥仅由负责人手工填写，不输出、不入 Git，不复制旧服务配置。核对新应用归属和唯一登录位置，正式运行只注册 `audio2llm`，保留 `HOTEL_SKILL_ISOLATION=true`。主动问候开关、技能隔离、Hub 带路授权是独立控制。
-4. 按本机回环 HTTP 核对 Ollama 兼容端点 `127.0.0.1:11434/v1`、RAGFlow `127.0.0.1:9380` 和 Rerank `127.0.0.1:11435/v1/rerank`。选择现有获准的模型，检查关闭思考、并发和显存预算。使用 `HOTEL_KB_PROVIDER=ragflow_local`，只填酒店独立授权的 `RAGFLOW_FAQ_DATASET_IDS`、`RAGFLOW_DOC_DATASET_IDS`。核实专用令牌最小读取权限与反向隔离。缺库、范围不清或影响其他业务时停止部署，不借用原 Bridge 的选库或 `/chat`。旧版双声明评测适用于历史 Bridge 方案，独立 D 的实测需另行对齐核验来源。
-5. 只使用 [hotel-dialogue-d.service 模板](../deploy/systemd/hotel-dialogue-d.service.example)，核实账号、工作目录、强制环境文件、端口可用性与本机服务隔离。不要同时运行 `hotel-agent-sdk.service`、开发机副本或旧版一键启动。D 仅绑定回环，跨机通道未验收前保持上报和带路禁用。回环 `8080` 不能直接指向远端 Hub。后续须独立验证双向鉴权、脱敏、静音恢复、入住与 OTA 去重。
-6. 经另行授权后先做空载和单句测试，核对新应用、设备在线事件、原始音频与文本回执，确认动作被拒且无跨库检索，再验证四语、首音和 120 题评测。回退仅停止或回滚酒店 D，保留原有服务与配置。历史仿真、单句 TTS 和旧登录事件均不算本次验收。
+| 隧道方向 | 映射 | 用途 |
+| --- | --- | --- |
+| 正向 `-L` | 本机 `127.0.0.1:18080` → 云端 `127.0.0.1:8080` | 对话指标上看板、OTA 大屏切码、一句话带路申请 |
+| 反向 `-R` | 云端 `127.0.0.1:18765` → 本机 `127.0.0.1:8765` | 云端 Hub 演出时反调本机 `POST /api/control/proactive-mute` |
 
-### 独立环境核验
+- 私有 SSH 目标仅写入本机私有 `.env` 的 `HOTEL_CLOUD_SSH_HOST` 或通过 `--cloud-ssh` 传入，严禁写入 Git。
+- 异地无云端 SSH 时可传 `--standalone`：跳过隧道并清空三个 Hub 上报 URL 与 `HUB_INGEST_TOKEN`，语音对话照常可用。
 
-以下命令仅供后续获准安装时在 D 目录执行。本轮未安装。先核对 `HOTEL_WHEEL_DIR` 指向独立、经授权且已校验的离线包目录，每项依赖只放经核准的构建。清单接受 `1.5.0a1` 起的 1.5.0 系列，实际授权版本和 Python 兼容性待核实。禁止向旧服务的环境安装依赖。
-
-```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install --no-index --find-links "${HOTEL_WHEEL_DIR:?}" --only-binary=:all: -r requirements-4090.txt
-.venv/bin/python -m pip check
-.venv/bin/python -c "import linksoul_agentsdk, numpy, openai, sherpa_onnx, main"
-```
-
-- 新应用的三项凭据、路由和两类问答客户端的接口配置、RAGFlow 访问凭据均留空。当前客户端即使使用 Ollama 兼容接口也要求三个 `*_LLM_API_KEY` 字段非空。仅在私有 `.env` 中按实际接口要求填写。保留本机代理例外，避免转发回环请求。
-- 正式入口在启动监听和创建 SDK 前检查新 Code、回环 HTTP 地址和端口、`ragflow_local`、接口配置及至少一组非空酒店库 ID。多库用英文逗号分隔。配置检查无法证明应用凭据归属或库权限。还需在平台核对绑定，并验证专用令牌无法读取其他业务资料。
-- `HOTEL_SKILL_ISOLATION` 缺失、为空或误填时均阻止全部 `on_skill` 调用。只有显式 `false` 才解除隔离，吊装期间禁止解除。隔离时只输出四语提示，指标为 `resolved=false`。技能请求、Hub 带路申请、A 本机运动安全分别核验。跨机通道就绪前保持三个上报 URL 及 `HUB_INGEST_TOKEN` 为空。
-
-## 历史核查记录
-
-**2026 年 12 月 18 日，生产只读核查。** 保留 `mozai.sparkrobot.cloud` 下的 `/hotel/` 和 `/hotel/pms/`，继续复用魔仔的两层代理。酒店应用已有独立目录和服务。此次没有上传文件、操作数据库、重载代理、切换语音或重启服务。
-
-## 现网项目卡
-
-| 核对项 | 实测结果 |
-|---|---|
-| 目录与管理方式 | 公司云主机 `/opt/white-dew/hotel-competition`，分配账号的 `systemd --user`。账号及授权以公司《平台运维》手册为准 |
-| 公网与共享代理 | 系统 Nginx 443 → `x2-nginx.service` 回环 18767。项目配置位于 `/opt/white-dew/x2-telepresence/deploy/x2-nginx.conf`。根路径属于魔仔，酒店没有独立的系统站点 |
-| Hub + C | `hotel-hub-c.service` 在项目根目录运行，回环 8080，状态 `active/running`，自动重启计数 0 |
-| B | `hotel-pms-server.service` 在 `modules/module_b_pms/src` 运行，回环 8082。已核对 `python -u -m hotel_b`，未看到该账号匹配的 receiver 进程 |
-| D | 云主机用户级 `hotel-dialogue-d.service` 未安装。不能据此判断其他主机或其他管理器的语音状态 |
-| 只读健康核查 | 本机回环、项目代理、外部 HTTPS 的酒店健康接口均返回 200，Hub 报数据库正常、PMS 在线、机器人离线。未登录业务账号，未读访客数据，未测 WSS、SSE 或运动 |
-| 首页交付 | 外部 HTTPS 的首页、入口 JS、CSS 各返回 200，三个 SHA-256 均与云主机 `frontend/dist` 对应文件一致 |
-| 异常历史 | 12 月 17 日日志中出现 19 次缺少 `hotel_b.server`，服务记录 18 次自动重启。现用 `-m hotel_b`，两项酒店服务自 12 月 17 日 11:02:58 起处于运行态。后续发布不得复用旧错误入口 |
-
-### 请求路径
-
-| 公开路径 | 项目代理当前处理 | 发布时必须保留 |
-|---|---|---|
-| `/hotel`、`/hotel/pms` | 301 补尾斜杠 | 深链接与相对资源定位 |
-| `/hotel/pms/…` | 去掉该前缀后直接交给 B。现网代理改写静态资源、API 和 Cookie 路径 | 前台 Cookie 限定 `/hotel/pms/api`。保留单层改写，独立站的 C 代理方案不能叠加 |
-| `/hotel/…` | 去掉 `/hotel/` 后交给 8080 | 以 `VITE_BASE_PATH=/hotel/` 构建。浏览器 API、路由、大屏和 WebSocket 地址均须保留前缀 |
-| 其他路径 | 由现有魔仔配置处理 | 酒店发布清单不得包含共享代理、根路径、魔仔应用或其他项目资源 |
-
-两层代理配置均可见 HTTP/1.1、Upgrade 转发、关闭缓冲与 90 秒读取超时。配置文件不能证明所有长连接正常。两层均能看到 16 KiB 的请求体默认上限，需用酒店实际大小的节目单在隔离环境核对。不得为酒店直接扩大共享站点的全局限制。
-
-### 发布前优先验证嵌入式前台
-
-只读获取 `/hotel/pms/?embed=1` 返回 200，页面含 9 条 `/hotel/pms/static/` 引用。返回的 HTML 中没有新版 C 后端注入的 `pms:nav`、`pms:click`、`pms:status` 或 `data-embed-tab`。当前 [LobbyOpsView](../modules/module_c_dashboard/frontend/src/views/LobbyOpsView.vue) 依赖这些消息同步标签页和前台账号状态，[C 代理](../modules/module_c_dashboard/backend/routes.py) 才负责注入脚本。**直接换成新版看板有嵌入控件失效的风险。** 尚未用登录后的真实浏览器验证。
-
-### M8.7 本机复现与候选路径
-
-旧版本 C 代理有两个独立问题。指定共享入口后，页面生成的 `/hotel/pms/static/` 引用为 0，Cookie 仍为 `/pms/api`。在临时 B 库上，第一位员工登录后，另一个未带 Cookie 的客户端也被判定已登录。复现的是本机 C 和 Hub 共用的 HTTP 客户端保存了上游会话。现网该路径直达 B，本次未用生产账户测试，也没有证据表明线上发生过同类串用。
-
-本机已按[前台嵌入契约](../contracts/pms_embed.md)修改。Hub 连接池不保存 Cookie，每次只传当前浏览器的前台会话。C 校验来源、改写前缀并限定 Cookie 作用域，阻止前台领取或确认机器人任务。父页与 iframe 只接收指定同源窗口的消息，不传账号文本。B 仍负责前台鉴权。两个独立客户端已验证互不继承会话，一端退出与另一端查会话、Hub 同步并发时结果正确。
-
-本机 Chromium 通过两层回环代理和一次性 TLS 证书验证了登录深链接、4 个页签、iframe 刷新、整页刷新、活动设置、独立前台、退出、9 个 JS/CSS 和 4 个语言资源。看板从 WSS 收到初始快照和指定事件 ID，大屏从 SSE 收到新事件并切换为英文评价引导。复查入口见[运维说明](03-DEPLOYMENT-AND-OPS.md)。本机代理模拟路径和转发行为，未加载生产 Nginx 配置，未测真实证书、90 秒以上保活、生产活动通知、机器人 WSS 或真实业务数据。
-
-| 仅供评审的改动 | 验收与回退条件 |
-|---|---|
-| 公网 `/hotel/`、`/hotel/pms/`、补斜杠规则和查询串原样保留。酒店构建、环境基址、C 与 Hub 同版交付 | 核对入口与动态资源，保持根站及所有非酒店路由原样。不得直接套用独立站配置 |
-| 经授权后取消酒店前台直达 B 的专用转发，让现有 `/hotel/` 规则仅剥一次 `/hotel`，交给 8080 的 `/pms/`。去除旧前台的 `sub_filter` 和 `proxy_cookie_path` | 先确认原有前台来源限制已在新路径等效保留，不能把共享回环代理的地址当成访客身份。保留 Upgrade、禁缓冲和受信的外部协议。外部不得直写 Hub 事件 |
-| 先在隔离的实际 Nginx 副本验证，再单独申请上线 | 任一页签、会话隔离、静态路径、长连接或邻站检查失败即停止。保留旧酒店前端、后端、环境及前台路由的成套恢复版本，禁止整站回滚 |
-
-## 代码版本差异
-
-服务器酒店目录未见 `.git`。逐文件对比本地 Git 对象与云主机磁盘文件的 SHA-256，选取源码、契约、文档和部署样例中的可比文本。跳过机密、业务配置、运行数据、模型、依赖、参考原件和生成物。只从云端取摘要。
-
-| 本地基准 | 相同 | 同名有差异 | 仅在本地清单中 | 仅在云端清单中 |
-|---|---:|---:|---:|---:|
-| `43d1050` | 236 | 0 | 0 | 0 |
-| 当前 `main` 的 `3b4b999` | 182 | 54 | 25 | 0 |
-
-`43d1050` 是最吻合的源码基线，无法证明部署来源、构建参数或进程实际加载的每一字节。表格以两个提交为基准，本轮工作区未提交内容另算。未扫描清单之外的云端文件。`43d1050` 到 `3b4b999` 的可达提交差集为 6 个，包含合并和分支提交。直接比较本地两个提交共 86 个文件变化，其中 79 个在上述比对范围内，另 7 个涉及图片、字体、前端构建及配置样例等未纳入云端比对的文件。
-
-| 领域 | 现有基线与本机的关键差异 | 发布前复核 |
-|---|---|---|
-| 带路及接待 | 旧版 D 带路入口仅发布事件。新版有明确请求、鉴权、时效检查、互斥、回执和接待状态处理 | 严禁只替换前端或只升级 D 后把事件写入成功当成派发成功 |
-| A 安全及节目 | 本机增加失联后收尾、白名单版本保护、节目完成与中止判定和静音恢复核查 | 先在临时库仿真断线、重连、急停和 D 失败。不得由云端取代 A 的本机保护 |
-| 看板与统计 | 本机新增派发界面、多个独立工作页、首音缺测处理和更细的运行状态 | 用同一版本配套构建 Hub+C，验证旧数据和浏览器缓存兼容性 |
-| 知识库 | 本机 D 已有本地 RAGFlow、重排及模型适配，现网源码基线更早 | 对接前核对模型、数据集隔离、语音实例归属及真实回复效果 |
-| 运维 | 本轮新增统一入口、离线预检与评测，尚未发布 | 独立站预检不会识别公司两层共享代理和用户级 unit，不能据此认定生产已通过发布检查 |
-
-## M8.8 · 4090 只读核查
-
-2026 年 12 月 18 日通过已授权账号核对现有服务状态与回环健康接口。只读检查没有调用推理、检索客户资料、打开凭据、连接 LinkSoul 或切换实例。没有修改配置或启停服务。
-
-| 检查范围 | 读到的结果 | 结论边界 |
-|---|---|---|
-| 仓库与服务 | `/data/a3u-rag/repo` 的 Git HEAD 与本机 `a3u-rag` 同为 `89743c9`。`a3u-ollama`、`a3u-rerank`、`a3u-bridge`、`a3u-admin`、`a3u-linksoul` 五个系统服务均 `active/running`，`NRestarts` 均为 0 | 未审计工作区差异、进程实际加载版本或长期可用性 |
-| 检索与重排 | Bridge `/health` 返回 200，`ragflow`、`llm`、`rerank` 均 `ok`。RAGFlow 和重排各自的健康请求均 200，重排报告 CUDA。正式 Infinity 容器 `healthy` | 可继续评估复用。未检查酒店库清单、权限、内容、向量维度或吞吐 |
-| 推理 | Ollama `/api/tags` 有 `qwen3-embedding:4b`、`qwen3-vl:8b`、`qwen3:14b`。`/api/ps` 当时为空 | 模型已列出，当时没有驻留模型。未测冷启动、首音、显存余量和并发 |
-| 语音 | 受管服务的工作目录在 `a3u-rag`。同名进程计数 1，授权标记文件存在 | 不读取应用标识和标记内容。未证实酒店应用归属、跨机唯一、网关在线或可播报。按已占用处理，不启第二个 D |
-
-### 本地代码适配差距
-
-1. 酒店 D 与既有 Bridge 均可对接 RAGFlow `/api/v1/retrieval` 和 `/v1/rerank`，但酒店使用 `RAGFLOW_DOC_DATASET_IDS`，Bridge 使用 `RAGFLOW_PDF_DATASET_IDS`。Bridge 的 `/chat` 按实例选库，不能按请求切换酒店租户。酒店应单独核准知识库、最小权限、会话与规则，不把共享 `/chat` 当酒店专库。未确认授权前只用合成资料。
-2. 既有语音入口直接调用内部路由，未走 HTTP `/chat`。酒店 D 的模型客户端使用 OpenAI 兼容接口，既有 Bridge 还支持 Ollama 原生接口。复用时须核对提供方选择、关闭思考模式、FAQ 直出、未知业务兜底和冲突处理。首段文本耗时不能填进声学首音。
-3. 现有 Bridge HTTP 入口未提供酒店所需的主动静音、入住状态与服务完成三个回调。酒店[上报器](../modules/module_d_dialogue/03_hotel_agent_sdk/hub_bridge.py)的 HTTP 成功也不能证明已派发或抵达。先在模拟端核对静音状态回读、恢复失败告警、重复请求和拒绝终态。实际禁声和播报须另行听测。
-
-## M8.14 · 4090 路由与酒店回调复核
-
-2026 年 12 月 18 日 15:32（北京时间）再次只读核对。五个受管服务均为 `active/running`，重启计数均为 0，仓库 HEAD 与本机 `a3u-rag` 同为 `89743c9fc90e`。RAGFlow 与重排健康请求返回 200，重排报告 CUDA。Ollama 列出前述三个模型，当时没有驻留模型。此次未重新检查 Infinity，未读取客户资料、数据集内容、应用标识或令牌。
-
-| 证据 | 结果 |
-|---|---|
-| 4090 既有 Bridge 的 OpenAPI 清单 | 列出 `POST /chat` 和 `/chat/stream`，未列出 `POST /api/control/proactive-mute`、`/api/event/checkin_fsm`、`/api/event/service_completed`。只读了公开接口定义，未向服务发送业务请求。不能据此排除单独部署的适配层 |
-| 本机 Hub 客户端与 D 的回环 HTTP 钩子 | 重复静音和恢复各两次，GET 回读状态与节目编号一致，状态代次只变化两次。合法入住提示、非法状态拒绝、服务完成触发英文 OTA 通过。未启语音引擎，没测到声音 |
-| [本机回归](../tests/test_m8_ai_reuse.py) | 模拟只提供问答的服务时，三种酒店回调均失败。模拟缺路由、断网、超时和相反静音状态时未下发节目动作。恢复超时即便模拟动作完成也会使整场失败并产生 `D_RESTORE_UNCONFIRMED` |
-
-**修复前的误报。** 本机临时库另测三种回执，只有 `ok=true`、恢复时遗漏 `proactive_muted`、回执带其他节目的 `program_id`。原 [Hub 节目执行器](../hub/program_runner.py) 对缺失状态采用请求值，且未校对节目编号。三组都执行了 1 次模拟播报并记录 `COMPLETED`，告警均为 0。三组均为本机故障注入，不能用来推断 4090 实际回包。
-
-模型接入也需分别验证。酒店 D 访问本地 Ollama 兼容接口时，默认配置会请求 `reasoning_effort=none`，既有 Bridge 的原生分支可以传 `think=false`。两条路径的请求参数和实际输出需在获准后以同题实测。不得以健康检查代替 120 题作答或声学首音采集。
-
-### M8.16 · 本机修复与复测
-
-启用主动问候互斥时，开场和收尾都要收到[明确匹配的回执](../contracts/robot_ws_protocol.md)。即使静音尝试失败，也通过原客户端尝试一次恢复。恢复未确认时增加 `dialogue_restore_unconfirmed` 并写入 `D_RESTORE_UNCONFIRMED` 告警。静音前就缺少客户端时直接失败。仅显式关闭 `pause_proactive_dialogue` 的节目跳过这两次调用。
-
-| 本机回放 | 模拟播报次数 | 修复后整场结果 | 恢复告警 |
-|---|---:|---|---:|
-| 两次都只返回 `ok=true` | 0 | `FAILED`，开场和恢复都未确认 | 1 |
-| 开场确认有效，恢复只返回 `ok=true` | 1 | `FAILED`，恢复未确认 | 1 |
-| 两次都返回其他节目 ID | 0 | `FAILED`，开场和恢复都未确认 | 1 |
-| 两次状态和节目 ID 都一致 | 1 | `COMPLETED` | 0 |
-
-四组均已释放节目锁。另用模拟 A 验证，断线、动作被拒、急停和净空不足再遇错误恢复回执时，保留原来的失败、中止或拦截原因，急停的 P0 锁保持有效。D 本机 HTTP 钩子已返回所需字段，无须修改语音端代码。
-
-仍需核对跨机回调鉴权和实际禁声。节目 ID 可以跨次运行复用，当前回执没有独立的运行编号，不能据此排除同一节目的旧回执重放。现有 4090 Bridge 未确认具有这些酒店接口，暂不接管语音。
-
-## M8.18 · 酒店专库和本机回调核对
-
-北京时间 2026 年 12 月 18 日 16:19，只读复查 4090 既有 Bridge 的 `/openapi.json`，HTTP 200。与 15:32 的五项清单相同。两个问答入口在列，静音、入住、服务完成三个 POST 均未列出。本轮没有向远端提交业务请求、读取知识库或调用模型。仍按语音实例已占用处理。
+### 常用运维命令
 
 ```powershell
-.\hotelctl.cmd ai --json
-.\hotelctl.cmd ai --scope D:/evidence/hotel-scope.json --bridge-selection D:/evidence/bridge-selection.json --routes D:/evidence/bridge-routes.json --json
+# 1) 生成/补齐本机私有 .env（并锁定仅当前 Windows 用户可读）
+.\hotelctl.cmd local-d init-env
+
+# 2) 从云端共享站静默同步连接信息与 HUB_INGEST_TOKEN（绝不回显明文）
+.\hotelctl.cmd local-d sync-cloud --cloud-ssh <user@cloud-host>
+
+# 3) 只读自检（环境、依赖、.env 字段 SET/EMPTY 状态与本机端口）
+.\hotelctl.cmd local-d check
+
+# 4) 启动（默认按配置拉起双向隧道；离线降级可加 --standalone）
+.\hotelctl.cmd local-d start
+.\hotelctl.cmd local-d status
+.\hotelctl.cmd local-d logs
+.\hotelctl.cmd local-d stop
 ```
 
-[本机核对工具](../deploy/scripts/hotel_ai_check.py)默认用合成选库清单，重放 120 题内存检索，调用酒店 D 绑定在随机回环端口的 HTTP 钩子。未提供远端清单时 `missing_post` 为 `null`。第二条示例只适用于已取得的仓库外脱敏材料，三个输入均不接受地址、密钥、库原始 ID 或业务正文。
+## 2. 公司既有服务隔离红线
 
-1. `--scope` 和 `--bridge-selection` 必须一起使用。前者沿用[专库声明](11-HOTEL-QA.md)的 `declaration` 格式。后者仅含 `RAGFLOW_FAQ_DATASET_IDS` 和 `RAGFLOW_PDF_DATASET_IDS` 两个键，值为由 Bridge 拟用配置独立取得的 SHA-256 摘要数组。FAQ 对 FAQ，PDF 对 D 的 DOC，要求两端各类选择集合完全相同。顺序可不同，禁止跨类、重复、额外库或禁用库。匹配只能证明两份清单一致。
-2. `--routes` 可单独使用。输入为 `{"http":200,"published_post":{"/chat":true,"/chat/stream":true,"/api/control/proactive-mute":false,"/api/event/checkin_fsm":false,"/api/event/service_completed":false}}`。只记录这五项 POST 是否列出。缺项或 `false` 均不能证明该回调可用。
-3. 退出码 `0` 表示本机演练和所给材料符合要求，`1` 表示有缺口或检查失败，`2` 表示参数错误。本轮默认演练返回 `0`，使用 16:19 回调清单时返回 `1`，明确列出三条缺失路径。`permissions_verified`、`remote_callbacks_verified`、`voice_ownership_verified`、`production_ready` 均为 `false`。
+- 公司服务器上的既有服务 `a3u-linksoul`、`a3u-rag`、`a3u-bridge`、`a3u-ollama`、`a3u-rerank` 及公司 RAGFlow 团队数据**严禁修改、重启、切换或接管**。
+- 酒店赛题已彻底不再使用公司 4090 服务器。
 
-| 本机演练 | 结果 |
-|---|---|
-| 主动问候 | 两次静音和两次恢复，4 次均校对布尔值、节目编号和 GET 回读。重复请求没有多切换一次状态 |
-| 中英日韩入住 | 对照[入住契约](../contracts/checkin_fsm.schema.json)逐条核对 10 个状态，共 40 次。检查请求归属、对应语言话术、手势标识、人工升级和 OTA 标志。未执行实体手势、入住或支付 |
-| 服务完成 | `nav_arrived`、`checkin_done` 各 4 次，加上入住 `DONE` 的 4 次，共触发 12 次本地 OTA 状态。没有外部 Webhook 或真实播音 |
-| 酒店知识库 | 模拟 FAQ 和文档各 120 次、重排 90 次。真实作答 0 题。未创建酒店库、核实权限或改造现有 Bridge |
+## 3. 云端共享站现网概况
 
-## M8.24 · 酒店语音入口与当前缺口
-
-2026 年 12 月 18 日曾按复用受管实例评估。M8.31 已取消该方案。原 `a3u-linksoul` 保持原状，比赛 D 使用独立应用和服务。历史 `ai` 命令保留 `voice_ownership_verified=false`。
-
-北京时间 17:36 只读复核了上述五个服务、仓库版本和回环接口。五个服务均为 `active/running`，`NRestarts` 均为 0。服务器仓库与本机 `a3u-rag` 的 HEAD 均为 `89743c9fc90e`。Bridge、RAGFlow、Rerank 健康端点均返回 HTTP 200，Rerank 报告 CUDA。Ollama 列出预期的三个模型，瞬时驻留数为 0。未触发加载、检索、推理或播音。
-
-| 检查 | 本次可确认的范围 |
-|---|---|
-| Bridge 的 OpenAPI | 问答和流式问答两个 POST 在列。主动静音、入住状态和服务完成三个 POST 未列出。将本次脱敏清单交给 `ai --routes` 返回 1。仅凭清单无法排除另有适配层 |
-| 本机 `ai` | 合成检索 120 题，真实模型作答 0 题。4 次静音与恢复、40 次入住状态、8 次服务完成回调、12 次 OTA 触发均在本机验证 |
-| A3U 的[语音接口](14-VOICE-PROBE.md) | 开关为关。设备开关、D 主动迎宾静音、LinkSoul 连接和声学首音各自独立。没有切换任一开关 |
-
-历史 Bridge 的 `/chat` 无法证明新应用语音回调可用。后续以[声学记录](16-AUDIO-EVIDENCE.md)核算首音，真实问答准确率另按[评测集](11-HOTEL-QA.md)计分。
-
-## 本轮酒店智能体核对
-
-2026 年 12 月 18 日，北京时间 18:05 至 18:12，在 4090 只读核查酒店受管服务状态、当前授权标记是否与旧手册列出的应用一致，以及近期日志中的连接事件。未读取密钥或问答原文，未运行额外 SDK，未改变服务、平台绑定或选库。
-
-- `a3u-linksoul` 持续运行，重启计数 0。最近可见的连接成功事件为 17:15:40。当前日志末段显示同一智能体在 18:04:37 上线、18:04:40 离线。该段只见一个智能体代码，已向项目负责人提供。此类事件可能来自平台调试，无法用于确认具体机器的绑定。负责人确认现场 A3U 尚未绑定。
-- 按现有宿主的 `ops_guard.marker_value` 规则在服务器内存比对，旧交付手册所列应用与当时授权标记不匹配。该手册仅作历史线索。M8.31 独立应用保留原始音频输入，关闭迎宾挥手，禁止据旧手册绑定或切换应用。
-- 已有受管服务只注册 `Asr2LlmCallback`，历史记录针对该应用。比赛 D 采用独立应用与原始音频回调。单个回调事件不能证明四语能力或专库授权。
-- [单句听测](20-TTS-TRIAL.md)已在未绑定时由现场确认可听。它与酒店 SDK 语音链路分别验收。[回调适配器](17-BRIDGE-CALLBACKS.md)仅在本地合成宿主完成测试。[四语评测工具](18-QA-WINDOW.md)仍需酒店及 Bridge 两份独立的选库声明。
-
-## 建议的双机分工
-
-本节是设计提案。上方的服务盘点提供了复用依据，跨机业务通道与语音适配仍待实施。
-
-1. **公司云主机继续负责酒店业务。** 保持 C + Hub、B、现有入口及项目目录。仅由 Hub 领取酒店任务。A 在合规节点出站连接受保护的 `/hotel/ws/robot`。现场须验证实际路径和鉴权，连接中断时 A 在本机安全停止，恢复后先同步状态和白名单，旧运动单不自动重发。
-2. **4090 承载独立酒店 D。** 沿用本页首节的独立应用与专库边界，通过本机 HTTP 复用三项 AI 服务。酒店事件由酒店 D 处理。
-3. **双向链路经过专用受控通道。** 建议用公司批准的私网互联及带双向证书校验的受限代理。两端业务进程继续只监听回环。4090 到 Hub 只允许脱敏对话、OTA 与带路三类上报，校验 `X-Hub-Token`、时间与重复事件。Hub 到语音端只允许主动静音、入住引导和服务完成回调。反向控制需要单独的身份校验，不能仅靠上报令牌。禁止把知识库管理端、模型端口或 D 控制端口直接开放到公网。
-4. **异常时保守处理。** 链路断开后不缓存待重放的运动申请，禁止用静音失败的节目继续演出。恢复时先确认语音单实例、静音状态、任务终态与设备状态。已完成的节目与静音恢复结果分开记录，失败需人工核对。声学表现和现场动作按验收单签收。
-
-Hub 的模板仍保留同机仿真地址，独立 D 的模板默认禁用跨机上报。跨主机互联、真实语音联调及业务数据隔离仍待现场核验。若需调整字段、事件、身份校验或状态流，先更新 `contracts/` 与 `.env.example`，再开展隔离联调。
-
-## 下一次发布前的顺序
-
-1. 由项目负责人确认云端现用服务、包摘要、数据归属、恢复版本和可用维护窗口，按公司流程补登记酒店项目卡。公司规范要求 PostgreSQL，本仓库 Hub 使用 SQLite。现网仅核实健康状态，未读取生产库及私有配置。先确认现状、适用范围和授权，数据库迁移独立评审，不复用魔仔库或角色。
-2. 用隔离的 Nginx 副本复测本机通过的场景。按最小权限核对管理接口、事件上报和健康信息的公开范围。补测活动通知、实际节目单大小、超时与重连，保留魔仔原有行为。
-3. 核对比赛独立应用与设备绑定、平台连接、酒店资料许可和并发容量。先用模拟双向回调验证断网、重复、拒绝、超时和静音恢复，再单独申请语音联调。同一比赛应用禁止重复登录。
-4. 另行批准发布后，按清单只更新酒店文件，服务、数据库与代理变更分别审查。先回环、再项目代理、最后外网，核对酒店和魔仔两边的健康状态。如需恢复，使用已确认与当前数据库兼容的酒店交付版本。禁止直接覆盖整目录、替换共享代理或重启其他业务。
+- **公网入口**：`https://mozai.sparkrobot.cloud/hotel/`（由系统 Nginx 443 → `x2-nginx.service` 回环 `18767` 剥离一次 `/hotel`）。
+- **部署目录与服务**：`/opt/white-dew/hotel-competition`，用户级 `hotel-hub-c.service`（`127.0.0.1:8080`）与 `hotel-pms-server.service`（`127.0.0.1:8082`，禁 `receiver`）。
+- **路由分工**：
+  - `/hotel/`、`/hotel/lobby`、`/hotel/dispatch`、`/hotel/programs`：店长登录，管理 API 用 Bearer，`/hotel/ws/dashboard` 校验同源和首帧身份。
+  - `/hotel/pms/`：经 C 转发 Hub 访问 B，员工 Cookie 限 `/hotel/pms/api`。
+  - `/hotel/screen`、`/hotel/api/health`：活动展示 SSE 与匿名健康检查；项目代理拒绝外部 `/hotel/api/hub/events`。
+- **边界**：云主机不运行比赛 D；本机模块 D 通过双向 SSH 隧道接入云端 Hub 回环（`18080→8080` 与 `18765→8765`）。历史发布记录见 [13-HOTEL-RELEASE.md](archive/13-HOTEL-RELEASE.md)。

@@ -1,22 +1,20 @@
 <script setup lang="ts">
 import {
-  AlertOctagon,
   AlertTriangle,
   BatteryCharging,
   Bell,
   CheckCircle2,
   Compass,
   Home,
+  Info,
   MapPin,
   Navigation,
+  ShieldAlert,
   ShieldCheck,
   XCircle,
   Zap
 } from 'lucide-vue-next'
 import { computed, ref } from 'vue'
-import AlertBellDrawer from '@/components/AlertBellDrawer.vue'
-import AppShell from '@/components/AppShell.vue'
-import EstopModal from '@/components/EstopModal.vue'
 import FloorWhitelistPanel from '@/components/FloorWhitelistPanel.vue'
 import { useHotelWorkspace } from '@/composables/useHotelWorkspace'
 import { formatAlertCode, formatAlertLocation, formatRobotMode, formatSourceModule, HOTEL_POIS } from '@/data/hotelCatalog'
@@ -45,22 +43,16 @@ const {
   activeSummary,
   alerts,
   alertNotice,
-  estopNotice,
+  observeOnly,
   estopPending,
   mergedEvents,
   unackedCount,
   wsConnected,
-  lastUpdatedAt,
-  alertDrawerOpen,
-  estopModalOpen,
-  estopLoading,
   ackingId,
-  toastMsg,
   showToast,
   refreshBase,
   requestRefresh,
-  handleAcknowledge,
-  handleEstopConfirm
+  handleAcknowledge
 } = useHotelWorkspace({
   eventLimit: 18,
   onRefresh: loadWhitelist,
@@ -71,12 +63,46 @@ const {
   }
 })
 
+function elevatorPermission(id: string) {
+  const floor = id === 'restaurant' ? 13 : id === 'meeting_stairs' ? 2 : null
+  if (!floor) return ''
+  const wl = whitelistData.value?.whitelist
+  if (!wl) return `${floor}F 乘梯权限待查询`
+  if (!wl.guest_floors.includes(floor)) return `${floor}F 未列入宾客乘梯权限${wl.synced_to_robot ? '' : ' · 配置待同步'}`
+  if (!wl.synced_to_robot) return `${floor}F 权限待机器人确认`
+  return `${floor}F 已同步 · 乘梯前由机器人复核`
+}
+
 const robot = computed(() => activeSummary.value?.robot)
-const observing = computed(() => robot.value?.alerts?.some(item => item.code === 'OBSERVE_ONLY'))
+const observing = computed(() => observeOnly.value)
 const isRobotReady = computed(
   () => wsConnected.value && robot.value?.online && robot.value.estop === false && !estopPending.value && !observing.value
     && robot.value.active_mode === 'IDLE' && robot.value.localization_ok && activeSummary.value?.mutex.idle
 )
+const dispatchHint = computed(() => {
+  if (isRobotReady.value) return null
+  if (robot.value?.estop || estopPending.value) {
+    return { tone: 'danger' as const, title: '安全急停锁定中', desc: '请先现场确认机器人停稳并解除安全锁定后再派发带路任务。' }
+  }
+  if (observing.value) {
+    return robot.value?.online
+      ? { tone: 'warn' as const, title: '安全只读观察模式', desc: '当前仅同步设备状态，带路派发暂未开放；管理员仍可编辑楼层权限并处理告警。' }
+      : { tone: 'warn' as const, title: '安全保护锁定（机器人离线）', desc: '设备尚未上线，暂未开放带路派发；管理员仍可编辑楼层权限并处理告警。' }
+  }
+  if (!wsConnected.value) {
+    return { tone: 'neutral' as const, title: '正在建立实时连接', desc: '连接恢复并确认机器人状态后即可派发大堂带路任务。' }
+  }
+  if (!robot.value?.online) {
+    return { tone: 'neutral' as const, title: '机器人当前离线', desc: '待 A3-Ultra 上线且定位就绪后，方可点击下方点位发起引领。' }
+  }
+  if (isNavigating.value) {
+    return { tone: 'info' as const, title: '正在执行带路任务', desc: '机器人完成当前引领或取消任务后，即可接受新的派发指令。' }
+  }
+  if (!robot.value.localization_ok) {
+    return { tone: 'warn' as const, title: '定位状态待确认', desc: '需等待机器人完成定位校准后开放自动带路派发。' }
+  }
+  return { tone: 'neutral' as const, title: '机器人暂不可派发', desc: '请确认设备处于大堂待命状态且无占用中的任务。' }
+})
 const isNavigating = computed(
   () =>
     robot.value?.active_mode === 'NAVIGATING' ||
@@ -125,7 +151,7 @@ async function handleDispatchPoi(poiId: string, poiName: string) {
     const shouldReturn = poiId !== 'welcome_origin' && poiId !== 'charging_station' && autoReturnOrigin.value
     const res = await api.dispatchGotoPoi(poiId, shouldReturn)
     if (!res.ok || res.ack?.accepted !== true) throw new Error('带路指令未获机器人受理')
-    showToast(true, `已派发机器人前往「${res.poi_name || poiName}」`)
+    showToast(true, `已派发机器人前往「${poiId === 'restaurant' ? '1F 餐厅乘梯指引点' : res.poi_name || poiName}」`)
     requestRefresh()
   } catch (err) {
     showToast(false, (err as Error).message)
@@ -150,32 +176,10 @@ async function handleCancelNav() {
 </script>
 
 <template>
-  <AppShell
-    :estop-notice="estopNotice"
-    :ws-connected="wsConnected"
-    :robot-online="Boolean(activeSummary?.robot.online)"
-    :unacked-count="unackedCount"
-    :last-updated-at="activeSummary?.generated_at || lastUpdatedAt"
-    @open-alerts="alertDrawerOpen = true"
-    @open-estop="estopModalOpen = true"
-    @refresh="refreshBase"
-  >
-    <div
-      v-if="toastMsg"
-      class="mb-3 rounded-xl border px-4 py-2 text-xs font-medium shadow-sm"
-      :class="
-        toastMsg.ok
-          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-          : 'border-nanhu-cinnabar/30 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
-      "
-    >
-      {{ toastMsg.text }}
-    </div>
-
-    <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
+  <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
       <!-- Left 7 cols: Interactive 11-Point Lobby Navigation Dispatch -->
       <div class="space-y-4 lg:col-span-7">
-        <section class="nanhu-card p-4 sm:p-5">
+        <section class="nanhu-card p-5 sm:p-6">
           <!-- Top Robot Status & Quick Actions -->
           <div class="flex flex-wrap items-center justify-between gap-3 border-b border-nanhu-border pb-4">
             <div>
@@ -183,19 +187,19 @@ async function handleCancelNav() {
                 <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-nanhu-gold-wash text-nanhu-gold-dark">
                   <Compass class="h-4 w-4" />
                 </span>
-                <h2 class="panel-heading">大堂 11 点位带路调度台</h2>
+                <h2 class="panel-heading">大堂礼宾带路调度</h2>
               </div>
               <div class="mt-1.5 flex flex-wrap items-center gap-2.5 text-xs text-nanhu-ink-muted">
                 <span class="inline-flex items-center gap-1.5 font-medium text-nanhu-jade">
                   <span
                     class="h-2 w-2 rounded-full"
-                    :class="isRobotReady ? 'bg-emerald-500' : 'bg-nanhu-cinnabar'"
+                    :class="isRobotReady ? 'bg-emerald-500' : observing ? 'bg-amber-500' : 'bg-nanhu-cinnabar'"
                   />
                   {{
                     !wsConnected ? '等待实时状态' : robot?.estop
                       ? '安全急停中'
                       : robot?.online
-                          ? (observing ? '只读联调' : formatRobotMode(robot.active_mode))
+                          ? (observing ? '只读观察' : formatRobotMode(robot.active_mode))
                         : '机器人离线'
                   }}
                 </span>
@@ -239,31 +243,61 @@ async function handleCancelNav() {
             </div>
           </div>
 
-          <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-nanhu-ink-muted">
-            <span>点击任一大堂服务点位，立即派发 A3-Ultra 前往引领宾客</span>
-            <label class="inline-flex items-center gap-1.5 font-medium text-nanhu-jade">
+          <div
+            v-if="dispatchHint"
+            class="mt-4 flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs"
+            :class="
+              dispatchHint.tone === 'danger'
+                ? 'border-red-200 bg-red-50/85 text-red-900'
+                : dispatchHint.tone === 'warn'
+                  ? 'border-amber-200/90 bg-amber-50/85 text-amber-900'
+                  : dispatchHint.tone === 'info'
+                    ? 'border-nanhu-jade/20 bg-nanhu-mist/70 text-nanhu-jade'
+                    : 'border-nanhu-border bg-[#f8faf9] text-nanhu-ink-muted'
+            "
+          >
+            <component
+              :is="dispatchHint.tone === 'warn' || dispatchHint.tone === 'danger' ? ShieldAlert : Info"
+              class="mt-0.5 h-4 w-4 shrink-0"
+            />
+            <div class="min-w-0 leading-relaxed">
+              <strong class="font-semibold">{{ dispatchHint.title }}：</strong>
+              <span>{{ dispatchHint.desc }}</span>
+            </div>
+          </div>
+
+          <div class="mt-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-nanhu-ink-muted">
+            <span>点击任一大堂服务点位，派发 A3-Ultra 前往引领宾客</span>
+            <label class="inline-flex cursor-pointer items-center gap-1.5 font-medium text-nanhu-jade">
               <input v-model="autoReturnOrigin" type="checkbox" class="rounded text-nanhu-jade" />
               到达后自动返回迎宾原点
             </label>
           </div>
 
-          <p v-if="poiName(destination)" class="mt-3 text-sm font-medium text-nanhu-jade">正在前往 · {{ poiName(destination) }}</p>
+          <p v-if="poiName(destination)" class="mt-3 inline-flex items-center gap-2 rounded-lg bg-nanhu-mist px-3 py-1.5 text-xs font-semibold text-nanhu-jade">
+            <span class="h-2 w-2 animate-pulse rounded-full bg-nanhu-jade" />
+            正在前往 · {{ poiName(destination) }}
+          </p>
           <!-- 3-Zone 11 POI Grid -->
-          <div class="mt-4 space-y-4">
+          <div class="mt-4 space-y-5">
             <div v-for="group in poiGroups" :key="group.zone">
-              <p class="mb-2 text-xs font-semibold tracking-wider text-nanhu-gold-dark">
-                {{ group.zone }}
-              </p>
+              <div class="mb-2.5 flex items-center gap-2">
+                <p class="text-xs font-semibold tracking-wider text-nanhu-gold-dark">{{ group.zone }}</p>
+                <span class="rounded-full bg-[#f4f7f6] px-2 py-0.5 text-[10px] font-medium tabular-nums text-nanhu-ink-muted">
+                  {{ group.items.length }} 点位
+                </span>
+              </div>
               <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <div
                   v-for="poi in group.items"
                   :key="poi.poi_id"
-                  class="flex items-center justify-between gap-3 rounded-xl border p-3 transition"
+                  class="flex items-center justify-between gap-3 rounded-xl border p-3.5 transition"
                   :class="
-                    destination === poi.poi_id ? 'border-nanhu-jade bg-nanhu-mist'
+                    destination === poi.poi_id
+                      ? 'border-nanhu-jade bg-nanhu-mist shadow-sm'
                       : recentVisitedPois.has(poi.poi_id)
-                      ? 'border-nanhu-gold bg-nanhu-gold-wash/55'
-                      : 'border-nanhu-border bg-nanhu-paper/45 hover:border-nanhu-gold/55'
+                        ? 'border-nanhu-gold/70 bg-nanhu-gold-wash/40'
+                        : 'border-nanhu-border bg-[#fbfcfc] hover:border-nanhu-jade/35 hover:bg-white'
                   "
                 >
                   <div class="min-w-0">
@@ -274,6 +308,7 @@ async function handleCancelNav() {
                       </span>
                     </div>
                     <p class="mt-1 text-xs leading-snug text-nanhu-ink-muted">{{ poi.note }}</p>
+                    <p v-if="elevatorPermission(poi.poi_id)" class="mt-1 text-xs text-nanhu-gold-dark">{{ elevatorPermission(poi.poi_id) }}</p>
                     <p v-if="destination === poi.poi_id" class="mt-1 text-xs font-medium text-nanhu-jade">当前目的地</p>
                     <p v-else-if="recentVisitedPois.has(poi.poi_id)" class="mt-1 text-xs font-medium text-nanhu-gold-dark">近期已到达</p>
                   </div>
@@ -282,6 +317,7 @@ async function handleCancelNav() {
                     type="button"
                     class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-nanhu-jade px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-nanhu-jade-mid disabled:cursor-not-allowed disabled:opacity-45"
                     :disabled="!isRobotReady || dispatchingPoiId !== null"
+                    :aria-label="`派往${poi.name_zh} · ${poi.floor}`"
                     @click="handleDispatchPoi(poi.poi_id, poi.name_zh)"
                   >
                     <Navigation class="h-3 w-3" />
@@ -296,43 +332,32 @@ async function handleCancelNav() {
 
       <!-- Right 5 cols: Elevator Whitelist & Front Desk Alerts -->
       <aside class="space-y-4 lg:col-span-5">
-        <!-- Safety Status Strip + Tab Switcher -->
-        <section class="nanhu-card p-3.5">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="grid flex-1 grid-cols-2 gap-1 rounded-xl border border-nanhu-border bg-nanhu-paper p-1 text-xs">
-              <button
-                type="button"
-                class="inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-semibold transition"
-                :class="rightTab === 'whitelist' ? 'bg-nanhu-jade text-white' : 'text-nanhu-ink-muted'"
-                @click="rightTab = 'whitelist'"
-              >
-                <ShieldCheck class="h-3.5 w-3.5" />
-                <span>梯控权限白名单</span>
-              </button>
-              <button
-                type="button"
-                class="inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-semibold transition"
-                :class="rightTab === 'alerts' ? 'bg-nanhu-jade text-white' : 'text-nanhu-ink-muted'"
-                @click="rightTab = 'alerts'"
-              >
-                <Bell class="h-3.5 w-3.5" />
-                <span>人工接手告警</span>
-                <span
-                  v-if="unackedCount > 0"
-                  class="rounded-full bg-nanhu-cinnabar px-1.5 py-0.2 text-[10px] font-bold text-white"
-                >
-                  {{ unackedCount }}
-                </span>
-              </button>
-            </div>
-
+        <!-- Tab Switcher -->
+        <section class="nanhu-card p-2">
+          <div class="grid grid-cols-2 gap-1 rounded-xl bg-[#f4f7f6] p-1 text-xs">
             <button
               type="button"
-              class="inline-flex items-center gap-1 rounded-xl bg-nanhu-cinnabar px-3 py-2 text-xs font-bold text-white hover:bg-red-700"
-              @click="estopModalOpen = true"
+              class="inline-flex items-center justify-center gap-1.5 rounded-lg py-2 font-semibold transition"
+              :class="rightTab === 'whitelist' ? 'bg-nanhu-jade text-white shadow-sm' : 'text-nanhu-ink-muted hover:text-nanhu-jade'"
+              @click="rightTab = 'whitelist'"
             >
-              <AlertOctagon class="h-3.5 w-3.5" />
-              <span>软急停</span>
+              <ShieldCheck class="h-3.5 w-3.5" />
+              <span>梯控权限白名单</span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center justify-center gap-1.5 rounded-lg py-2 font-semibold transition"
+              :class="rightTab === 'alerts' ? 'bg-nanhu-jade text-white shadow-sm' : 'text-nanhu-ink-muted hover:text-nanhu-jade'"
+              @click="rightTab = 'alerts'"
+            >
+              <Bell class="h-3.5 w-3.5" />
+              <span>人工接手告警</span>
+              <span
+                v-if="unackedCount > 0"
+                class="rounded-full bg-nanhu-cinnabar px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+              >
+                {{ unackedCount }}
+              </span>
             </button>
           </div>
         </section>
@@ -342,6 +367,7 @@ async function handleCancelNav() {
           v-show="rightTab === 'whitelist'"
           :whitelist="whitelistData?.whitelist ?? null"
           :elevator-events="whitelistData?.elevator_events ?? []"
+          :robot-online="Boolean(robot?.online)"
           @updated="loadWhitelist"
         />
 
@@ -431,22 +457,4 @@ async function handleCancelNav() {
         </section>
       </aside>
     </div>
-
-    <AlertBellDrawer
-      :notice="alertNotice"
-      :unacked-count="unackedCount"
-      :open="alertDrawerOpen"
-      :alerts="alerts"
-      :acking-id="ackingId"
-      @close="alertDrawerOpen = false"
-      @acknowledge="handleAcknowledge"
-    />
-
-    <EstopModal
-      :open="estopModalOpen"
-      :loading="estopLoading"
-      @close="estopModalOpen = false"
-      @confirm="handleEstopConfirm"
-    />
-  </AppShell>
 </template>

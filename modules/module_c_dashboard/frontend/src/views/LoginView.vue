@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowRight, Eye, EyeOff, LockKeyhole, MonitorPlay, UserRound } from 'lucide-vue-next'
+import { ArrowRight, Eye, EyeOff, LockKeyhole, UserRound } from 'lucide-vue-next'
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import pagoda from '@/assets/nanhu-pagoda.svg'
@@ -41,7 +41,7 @@ async function handleSubmit() {
 
 <template>
   <main class="login-page flex min-h-screen items-center justify-center px-4 py-6 sm:p-8">
-    <div class="grid w-full max-w-[440px] overflow-hidden rounded-3xl border border-nanhu-border bg-white shadow-[0_24px_80px_-28px_#123e3940] lg:max-w-[1020px] lg:grid-cols-[1.2fr_1fr]">
+    <div class="grid w-full max-w-[440px] overflow-hidden rounded-3xl border border-[#dfe7e4] bg-white shadow-[0_28px_80px_-32px_rgba(11,60,57,0.34)] lg:max-w-[1020px] lg:grid-cols-[1.2fr_1fr]">
       <section class="relative isolate overflow-hidden bg-gradient-to-br from-nanhu-jade-deep to-nanhu-jade px-6 py-6 text-white sm:px-10 sm:py-8 lg:p-12">
         <img :src="pagoda" alt="" class="pointer-events-none absolute bottom-0 right-0 -z-10 h-[95%] max-w-none opacity-75 lg:h-[44%] lg:opacity-100" />
         <HotelBrand light class="max-lg:[&_.hotel-brand-en]:hidden" />
@@ -77,11 +77,6 @@ async function handleSubmit() {
             {{ loading ? '登录中…' : '登录运营看板' }}<ArrowRight class="h-4 w-4" />
           </button>
         </form>
-        <div class="mt-7 flex justify-center border-t border-nanhu-border pt-5">
-          <RouterLink to="/screen" target="_blank" rel="noopener" class="inline-flex items-center gap-2 text-sm font-medium text-nanhu-jade-soft hover:underline">
-            <MonitorPlay class="h-4 w-4" />打开大堂公屏
-          </RouterLink>
-        </div>
       </section>
     </div>
   </main>
