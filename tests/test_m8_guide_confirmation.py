@@ -76,7 +76,7 @@ def test_official_audio_route_allows_named_front_desk_only_after_correct_reply(t
 def test_review_messages_never_depend_on_a_screen_or_promise_a_reward():
     from hub_bridge import OTA_SPOKEN_SUFFIX
 
-    for lang, word in {"zh": "原预订平台", "en": "original booking platform", "ja": "ごよやく", "ko": "예약하신"}.items():
+    for lang, word in {"zh": "原预订平台", "en": "original booking platform", "ja": "ご予約", "ko": "예약하신"}.items():
         text = OTA_SPOKEN_SUFFIX[lang]
         assert word in text
         assert all(term not in text.lower() for term in ("扫码", "五星", "礼品", "gift", "scan", "qr", "特典をプレゼント", "선물"))

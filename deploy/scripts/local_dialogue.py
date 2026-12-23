@@ -51,7 +51,7 @@ DEFAULT_ENV_ENTRIES: list[tuple[str, str]] = [
     ("AGIBOT_AGENT_CODE", COMPETITION_AGENT_CODE),
     ("HOTEL_INPUT_MODE", "audio2llm"),
     ("VOLC_ASR_API_KEY", ""),
-    ("VOLC_ASR_URL", "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream"),
+    ("VOLC_ASR_URL", "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"),
     ("HOTEL_IGNORE_WHILE_SPEAKING", "false"),
     ("HOTEL_FAST_ROUTE", "true"),
     ("HOTEL_SKILL_ISOLATION", "true"),

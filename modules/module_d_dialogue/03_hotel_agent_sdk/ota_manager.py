@@ -120,13 +120,13 @@ _REPLY_HAS_OTA_KEYWORDS: tuple[str, ...] = (
     "큐알",
 )
 
-# 确定性兜底口播话术（日语 100% 纯假名零汉字防 TTS 串中文，韩语零汉字）
+# 确定性兜底口播话术（日语使用自然标准日语，韩语零汉字）
 SERVICE_COMPLETE_SPEECH = {
     "checkin_done": CHECKIN_COMPLETE_SPEECH,
     "nav_arrived": {
         "zh": "已到达引导终点。" + OTA_SPOKEN_SUFFIX["zh"],
         "en": "We have reached the guide point. " + OTA_SPOKEN_SUFFIX["en"],
-        "ja": "もくてきちに とうちゃくいたしました。" + OTA_SPOKEN_SUFFIX["ja"],
+        "ja": "目的地に到着いたしました。" + OTA_SPOKEN_SUFFIX["ja"],
         "ko": "안내 지점에 도착했습니다. " + OTA_SPOKEN_SUFFIX["ko"],
     },
 }

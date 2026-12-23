@@ -6,7 +6,7 @@
 
 ### 架构与关键开关
 - **独立环境**：`modules/module_d_dialogue/03_hotel_agent_sdk/.venv`（原生 Windows Python 3.12），安装本地纯 Python `linksoul_agentsdk-1.5.0a1` wheel 与 `openai==2.48.0`、`websocket-client>=1.7.0`、`PyJWT>=2.8.0`。
-- **正式语音链路**：灵心「嘉兴雷迪森酒店SDK_新」`AI_AGENT_4d183159` 原始音频 → 本机 D `audio2llm`（`HOTEL_INPUT_MODE=audio2llm`）→ 火山 2.0 SAUC（`volc.seedasr.sauc.duration`）→ 专名纠错 → 纯云端 CAG（`HOTEL_KB_PROVIDER=inline_context`，全量知识 [`config/hotel_knowledge_full.md`](../modules/module_d_dialogue/03_hotel_agent_sdk/config/hotel_knowledge_full.md)）→ 火山方舟 `deepseek-v4-1-flash-261214`（关闭深度思考，HTTPS 强制）→ 多语言音色 `zh-CN-YunxiaoMultilingualNeural` 语速 `1.0`。
+- **正式语音链路**：灵心「嘉兴雷迪森酒店SDK_新」`AI_AGENT_4d183159` 原始音频 → 本机 D `audio2llm`（`HOTEL_INPUT_MODE=audio2llm`）→ 火山 2.0 SAUC（`volc.seedasr.sauc.duration`，`bigmodel_async`）→ 专名纠错 → 纯云端 CAG（`HOTEL_KB_PROVIDER=inline_context`，全量知识 [`config/hotel_knowledge_full.md`](../modules/module_d_dialogue/03_hotel_agent_sdk/config/hotel_knowledge_full.md)）→ 火山方舟 `deepseek-v4-1-flash-261214`（关闭深度思考，HTTPS 强制，启动异步预热与分句流式输出）→ 灵心国内高速多语言音色（已替换原海外 Azure `zh-CN-YunxiaoMultilingualNeural`，语速 `1.0`）。
 - **隔离与并发**：保持 `HOTEL_SKILL_ISOLATION=true`、`HOTEL_FAST_ROUTE=true`、`HOTEL_IGNORE_WHILE_SPEAKING=false`、`OTA_SCREEN_HOST=127.0.0.1`、`OTA_SCREEN_PORT=8765`。同一 `AGIBOT_APP_ID` 全网仅允许 **1 个**实例。
 
 ### 云端共享站双向 SSH 隧道（零云端改动）

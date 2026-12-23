@@ -25,13 +25,13 @@ DEFAULT_NAV_REQUEST_URL = "http://127.0.0.1:8080/api/hub/events/nav-request"
 OTA_SPOKEN_SUFFIX = {
     "zh": "离店后，欢迎在原预订平台分享真实入住体验。酒店礼遇详情请咨询前台。",
     "en": "After checkout, you can share an honest review on your original booking platform. Ask the front desk about guest benefits.",
-    "ja": "チェックアウトのあと、ごよやくのサイトで そっちょくな ごかんそうを おきかせください。とくてんは フロントに おといあわせください。",
+    "ja": "チェックアウト後は、ご予約のサイトにて率直なご感想をお聞かせください。特典についてはフロントまでお問い合わせください。",
     "ko": "체크아웃 후 예약하신 플랫폼에서 솔직한 투숙 후기를 남겨 주세요. 혜택은 프런트 데스크에 문의해 주세요.",
 }
 CHECKIN_COMPLETE_SPEECH = {
     "zh": "房卡已顺利办好，祝您入住愉快！" + OTA_SPOKEN_SUFFIX["zh"],
     "en": "Your room card is ready. Enjoy your stay! " + OTA_SPOKEN_SUFFIX["en"],
-    "ja": "ルームキーの おうけとりが かんりょういたしました。" + OTA_SPOKEN_SUFFIX["ja"],
+    "ja": "ルームキーのお受け取りが完了いたしました。" + OTA_SPOKEN_SUFFIX["ja"],
     "ko": "객실 카드 발급이 완료되었습니다! " + OTA_SPOKEN_SUFFIX["ko"],
 }
 

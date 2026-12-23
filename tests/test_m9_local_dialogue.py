@@ -27,6 +27,7 @@ def test_init_env_and_merge_preserve_existing_secrets(tmp_path, monkeypatch):
     assert changed and locked
     created = ld.read_env_file(env_file)
     assert created["HOTEL_INPUT_MODE"] == "audio2llm"
+    assert created["VOLC_ASR_URL"] == "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
     assert created["HOTEL_KB_PROVIDER"] == "inline_context"
     assert created["HOTEL_KB_INLINE_PATH"] == "config/hotel_knowledge_full.md"
     assert created["HOTEL_IGNORE_WHILE_SPEAKING"] == "false"

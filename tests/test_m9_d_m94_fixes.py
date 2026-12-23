@@ -445,9 +445,25 @@ def test_iter_smooth_tts_chunks_and_ja_glossary_zero_kanji(monkeypatch):
             parts = line.split("｜")
             assert len(parts) == 3, line
 
+    from hub_bridge import CHECKIN_COMPLETE_SPEECH, OTA_SPOKEN_SUFFIX
+    from ota_manager import SERVICE_COMPLETE_SPEECH
+
+    assert "ご予約" in OTA_SPOKEN_SUFFIX["ja"] and "ご感想" in OTA_SPOKEN_SUFFIX["ja"]
+    assert "お受け取りが完了" in CHECKIN_COMPLETE_SPEECH["ja"]
+    assert "目的地に到着" in SERVICE_COMPLETE_SPEECH["nav_arrived"]["ja"]
+    for ja_text in (
+        OTA_SPOKEN_SUFFIX["ja"],
+        CHECKIN_COMPLETE_SPEECH["ja"],
+        SERVICE_COMPLETE_SPEECH["nav_arrived"]["ja"],
+    ):
+        for legacy in ("ごよやく", "おうけとり", "もくてきち", "そっちょく"):
+            assert legacy not in ja_text
+
     for rel in (
         "controlled_policy.py",
         "hotel_extensions.py",
+        "hub_bridge.py",
+        "ota_manager.py",
         "handlers/business_handler.py",
         "handlers/general_chat_handler.py",
         "config/locales/zh-CN.json",
