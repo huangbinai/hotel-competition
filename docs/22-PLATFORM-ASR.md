@@ -11,7 +11,7 @@
 
 ## 2. 专名与后置纠错
 
-[酒店 D 纠错表](../modules/module_d_dialogue/03_hotel_agent_sdk/config/asr_confusion_map.json)维护「可小馆 → 禾小馆」「油钱包厢 → 由拳包厢」「科盛厅 → 科圣厅」和 `london room → laundry room` 等映射。[语境规则](../modules/module_d_dialogue/03_hotel_agent_sdk/hotel_extensions.py)处理 `VIP12全包厢` 和韩语问路中的 `트럼프`。缺少 VIP12 等证据时，保留泛指「全包厢」。不改写楼层数字，不把「医院」「龙泉」直接改成店内地点。灵心平台热词只作词表参考，正式方案不依赖平台热词。
+[酒店 D 纠错表](../modules/module_d_dialogue/03_hotel_agent_sdk/config/asr_confusion_map.json)已于 2026-12-23 精简，仅保留跨楼层/生僻中文专名（如「可小馆 → 禾小馆」「科盛厅 → 科圣厅」「槜李湖」「菱舟会客厅/菱洲映月」等）；[语境规则](../modules/module_d_dialogue/03_hotel_agent_sdk/hotel_extensions.py)仅保留「邮箱/VIP12全包厢 → 由拳包厢」，已移除旧灵心 ASR 的 `london room`、`트럼프` 规则。不改写楼层数字，不把「医院」「龙泉」直接改成店内地点。灵心平台热词只作词表参考，正式方案不依赖平台热词。
 
 | 官方 FAQ 正文序号 | 专名与原始楼层 | 正式题关联 |
 | --- | --- | --- |

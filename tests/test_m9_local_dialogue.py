@@ -190,13 +190,16 @@ def test_business_handler_streams_internally_and_emits_single_frame(monkeypatch)
     reply = handler.handle(ctx)
     expected = "早餐在13楼，周一至周五07:00-10:00。"
     assert reply == expected
-    assert resp.on_vlm_item_delta.call_count == 1
-    assert resp.on_vlm_item_delta.call_args.args == ("e1", "i1", expected)
+    emitted = [c.args[2] for c in resp.on_vlm_item_delta.call_args_list]
+    assert len(emitted) >= 2
+    assert emitted[0] == "早餐在13楼，"
+    assert "".join(emitted) == expected
+    assert all("\n" not in c for c in emitted)
     resp.on_vlm_item_done.assert_called_once_with("e1", "i1")
     resp.on_vlm_done.assert_called_once_with("e1")
 
 
-def test_general_handler_streams_internally_and_emits_single_frame(monkeypatch):
+def test_general_handler_streams_smooth_clause_chunks(monkeypatch):
     monkeypatch.syspath_prepend(str(SDK_DIR))
     from base_handler import HandlerContext
     from handlers.general_chat_handler import GeneralChatHandler
@@ -208,7 +211,7 @@ def test_general_handler_streams_internally_and_emits_single_frame(monkeypatch):
             return [{"role": "system", "content": "SYS"}, {"role": "user", "content": text}]
 
         def stream_messages(self, _messages):
-            for part in ("您好，", "欢迎光临\n", "嘉兴南湖雷迪森酒店！"):
+            for part in ("您好呀，", "欢迎光临\n", "嘉兴南湖雷迪森酒店！"):
                 yield part
 
     handler = GeneralChatHandler.__new__(GeneralChatHandler)
@@ -218,16 +221,18 @@ def test_general_handler_streams_internally_and_emits_single_frame(monkeypatch):
     resp = Mock()
     ctx = HandlerContext("你好", "s2", None, "e2", resp, "i2", [])
     reply = handler.handle(ctx)
-    expected = "您好，欢迎光临嘉兴南湖雷迪森酒店！"
+    expected = "您好呀，欢迎光临嘉兴南湖雷迪森酒店！"
     assert reply == expected
-    assert resp.on_vlm_item_delta.call_count == 1
-    assert resp.on_vlm_item_delta.call_args.args == ("e2", "i2", expected)
+    emitted = [c.args[2] for c in resp.on_vlm_item_delta.call_args_list]
+    assert len(emitted) >= 2
+    assert "".join(emitted) == expected
+    assert all("\n" not in c for c in emitted)
     resp.on_vlm_item_done.assert_called_once_with("e2", "i2")
     resp.on_vlm_done.assert_called_once_with("e2")
 
 
 @pytest.mark.parametrize("mode", ["empty", "error"])
-def test_single_frame_handlers_emit_only_fallback_on_empty_or_interrupted_stream(monkeypatch, mode):
+def test_stream_handlers_handle_empty_and_interrupted_stream(monkeypatch, mode):
     monkeypatch.syspath_prepend(str(SDK_DIR))
     from base_handler import HandlerContext
     from handlers.business_handler import BusinessHandler
@@ -255,9 +260,11 @@ def test_single_frame_handlers_emit_only_fallback_on_empty_or_interrupted_stream
         resp = Mock()
         ctx = HandlerContext("测试", "s3", None, "e3", resp, "i3", [])
         reply = handler.handle(ctx)
-        assert reply == "兜底回复。"
-        assert resp.on_vlm_item_delta.call_count == 1
-        assert resp.on_vlm_item_delta.call_args.args == ("e3", "i3", "兜底回复。")
+        if mode == "empty":
+            assert reply == "兜底回复。"
+            assert resp.on_vlm_item_delta.call_count == 1
+        else:
+            assert "前半句，" in reply
         resp.on_vlm_item_done.assert_called_once_with("e3", "i3")
         resp.on_vlm_done.assert_called_once_with("e3")
 
@@ -356,6 +363,79 @@ def test_update_state_preserves_supervisor_fields(tmp_path, monkeypatch):
     assert saved["reverse_port"] == 18765
     assert saved["tunnel_pid"] == 5678
     assert saved["tunnel_state"] == "connected"
+
+
+def test_llm_stream_captures_cached_tokens_usage_and_gates_stream_options(monkeypatch):
+    monkeypatch.syspath_prepend(str(SDK_DIR))
+    from types import ModuleType
+    from llm_client import LlmClient
+
+    api = ModuleType("openai")
+    api.APITimeoutError = TimeoutError
+    monkeypatch.setitem(sys.modules, "openai", api)
+
+    calls = []
+
+    def make_create(stream_items):
+        def _create(**kwargs):
+            calls.append(kwargs)
+            return iter(stream_items)
+        return _create
+
+    def chunk(content=None, reason=None, usage=None, choices_empty=False):
+        choices = [] if choices_empty else [SimpleNamespace(index=0, delta=SimpleNamespace(content=content), finish_reason=reason)]
+        return SimpleNamespace(id="r1", choices=choices, usage=usage, error=None)
+
+    usage_obj = SimpleNamespace(
+        prompt_tokens=5017,
+        completion_tokens=46,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=4992),
+    )
+    items = [chunk("hi", None), chunk(None, "stop"), chunk(usage=usage_obj, choices_empty=True)]
+
+    client_https = LlmClient(
+        "k", "m", "https://ark.cn-beijing.volces.com/api/v3",
+        "sys", "", {"user_input_label": ""}, {"user_message": "{text}"},
+        stream_enabled=True,
+    )
+    monkeypatch.setattr(
+        LlmClient, "_get_client",
+        lambda self: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=make_create(items)))),
+    )
+    assert "".join(client_https.stream_messages([{"role": "user", "content": "q"}])) == "hi"
+    assert calls[-1]["stream_options"] == {"include_usage": True}
+    assert client_https.last_usage == {"prompt_tokens": 5017, "completion_tokens": 46, "cached_tokens": 4992}
+
+    client_mem = LlmClient(
+        "k", "m", "memory://test",
+        "sys", "", {"user_input_label": ""}, {"user_message": "{text}"},
+        stream_enabled=True,
+    )
+    monkeypatch.setattr(
+        LlmClient, "_get_client",
+        lambda self: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=make_create([chunk("ok", "stop")])))),
+    )
+    assert "".join(client_mem.stream_messages([{"role": "user", "content": "q"}])) == "ok"
+    assert "stream_options" not in calls[-1]
+
+
+def test_volc_close_ws_fast_prefers_zero_timeout_and_falls_back(monkeypatch):
+    monkeypatch.syspath_prepend(str(SDK_DIR))
+    import volc_asr
+
+    seen = []
+
+    class ModernWs:
+        def close(self, timeout=3):
+            seen.append(("modern", timeout))
+
+    class LegacyWs:
+        def close(self):
+            seen.append(("legacy", None))
+
+    volc_asr._close_ws_fast(ModernWs())
+    volc_asr._close_ws_fast(LegacyWs())
+    assert seen == [("modern", 0), ("legacy", None)]
 
 
 def test_ota_trigger_dismiss_and_launcher_cmd(tmp_path, monkeypatch, capsys):

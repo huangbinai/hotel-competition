@@ -21,30 +21,6 @@ PROMPT_LAYOUT_FIELDS = {
             "text",
         },
     },
-    "knowledge": {
-        "qa_item": {
-            "index",
-            "type",
-            "question_label",
-            "question",
-            "answer_label",
-            "answer",
-            "source_label",
-            "source",
-            "score_label",
-            "score",
-        },
-        "chunk_item": {
-            "index",
-            "type",
-            "content_label",
-            "content",
-            "source_label",
-            "source",
-            "score_label",
-            "score",
-        },
-    },
 }
 
 
@@ -137,9 +113,6 @@ class KnowledgeBaseConfig:
     enabled: bool = False
     timeout_seconds: float = 5.0
     business_timeout_seconds: float = 5.0
-    context_prompt: str | None = None
-    empty_result: str | None = None
-    error_result: str | None = None
     provider: str = "inline_context"
     inline_knowledge_path: str | None = None
 
@@ -152,17 +125,10 @@ class KnowledgeBaseConfig:
             raise ValueError(
                 "knowledge_base.business_timeout_seconds must be greater than 0"
             )
-        if self.enabled:
-            if not self.context_prompt:
-                raise ValueError("knowledge_base.context_prompt is required when enabled")
-            if not self.empty_result:
-                raise ValueError("knowledge_base.empty_result is required when enabled")
-            if not self.error_result:
-                raise ValueError("knowledge_base.error_result is required when enabled")
-            if not self.inline_knowledge_path:
-                raise ValueError(
-                    "HOTEL_KB_INLINE_PATH is required when provider is inline_context"
-                )
+        if self.enabled and not self.inline_knowledge_path:
+            raise ValueError(
+                "HOTEL_KB_INLINE_PATH is required when provider is inline_context"
+            )
 
     @classmethod
     def disabled(cls) -> "KnowledgeBaseConfig":
@@ -189,9 +155,6 @@ class KnowledgeBaseConfig:
                 "business_timeout_seconds",
                 timeout_seconds,
             ),
-            context_prompt=get_optional_str(payload, "context_prompt"),
-            empty_result=get_optional_str(payload, "empty_result"),
-            error_result=get_optional_str(payload, "error_result"),
             provider=provider,
             inline_knowledge_path=inline_knowledge_path,
         )
@@ -203,8 +166,6 @@ class LanguageConfig:
 
     skill_messages: dict[str, str]
     llm_texts: dict[str, str]
-    knowledge_texts: dict[str, str]
-    knowledge_query_texts: dict[str, str]
 
     @classmethod
     def from_project_config(cls, payload: dict[str, Any]) -> "LanguageConfig":
@@ -215,14 +176,6 @@ class LanguageConfig:
                 language,
                 "llm_texts",
             ),
-            knowledge_texts=require_str_dict(
-                language,
-                "knowledge_texts",
-            ),
-            knowledge_query_texts=require_str_dict(
-                language,
-                "knowledge_query_texts",
-            ),
         )
 
 
@@ -231,14 +184,12 @@ class PromptLayoutConfig:
     """Developer-controlled layouts used to compose localized prompt text."""
 
     llm: dict[str, str]
-    knowledge: dict[str, str]
 
     @classmethod
     def from_project_config(cls, payload: dict[str, Any]) -> "PromptLayoutConfig":
         layout = require_dict(payload, "prompt_layout")
         return cls(
             llm=_require_layout_section(layout, "llm"),
-            knowledge=_require_layout_section(layout, "knowledge"),
         )
 
 

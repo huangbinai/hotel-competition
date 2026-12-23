@@ -100,7 +100,7 @@ def test_same_turn_can_request_once_and_a_refusal_never_requests(lang, tmp_path,
 
 
 @pytest.mark.parametrize("code", [
-    "hidden_only", "thought_only", "citation_only", "generic", "wrong_poi", "wrong_language",
+    "hidden_only", "thought_only", "markdown_only", "generic", "wrong_poi", "wrong_language",
     "negated", "conditional", "interrupted_request", "waiting_prefix", "ota_suffix", "separate_extras",
 ])
 def test_non_body_text_and_interrupted_requests_never_supply_authorization(code, tmp_path):
@@ -109,7 +109,7 @@ def test_non_body_text_and_interrupted_requests_never_supply_authorization(code,
     with trial._engine_module() as entry:
         assert trial._run_case(entry, case, tmp_path) == []
     record = json.loads((tmp_path / "synthetic.jsonl").read_text("utf-8").splitlines()[0])
-    assert record["resolved"] is (code not in {"hidden_only", "thought_only", "citation_only", "interrupted_request"})
+    assert record["resolved"] is (code not in {"hidden_only", "thought_only", "markdown_only", "interrupted_request"})
 
 
 @pytest.mark.parametrize("code,force,issue", [

@@ -294,6 +294,19 @@ def _is_meaningful_transcript(text: str) -> bool:
     return True
 
 
+def _close_ws_fast(ws: Any) -> None:
+    """Close WebSocket without waiting on the default 3-second close handshake."""
+    try:
+        ws.close(timeout=0)
+    except TypeError:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _default_ws_factory(url: str, *, header: list[str], timeout: float) -> Any:
     import websocket  # Lazy import so offline -S smoke checks need no third-party deps.
 
@@ -551,10 +564,7 @@ class VolcRealtimeAsrSession:
         finally:
             self._done_event.set()
             if ws is not None:
-                try:
-                    ws.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                _close_ws_fast(ws)
             if self._reader is not None and self._reader.is_alive():
                 self._reader.join(timeout=1.0)
 
@@ -581,10 +591,13 @@ class VolcRealtimeAsrSession:
         self._queue.put(("final", ready))
 
         wait_sec = self._config.timeout_seconds if timeout is None else max(0.5, float(timeout))
-        if self._worker is not None:
-            self._worker.join(timeout=wait_sec + 1.0)
-            if self._worker.is_alive():
-                self.abort()
+        done = self._done_event.wait(timeout=wait_sec)
+        if done:
+            # Brief join lets fast/in-memory transports finish closing without blocking on slow close handshakes.
+            if self._worker is not None and self._worker.is_alive():
+                self._worker.join(timeout=0.05)
+        else:
+            self.abort()
 
         elapsed_ms = (time.perf_counter() - started) * 1000
         with self._state_lock:
@@ -605,10 +618,7 @@ class VolcRealtimeAsrSession:
             ws = self._ws
             self._finished = True
         if ws is not None:
-            try:
-                ws.close()
-            except Exception:  # noqa: BLE001
-                pass
+            _close_ws_fast(ws)
         if self._worker is not None and self._worker.is_alive():
             self._worker.join(timeout=1.0)
 

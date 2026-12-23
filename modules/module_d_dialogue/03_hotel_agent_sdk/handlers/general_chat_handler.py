@@ -35,15 +35,20 @@ class GeneralChatHandler(BaseHandler):
                     "content": f"{messages[0]['content']}\n{lang_lock}",
                 }
             if self.llm.stream_enabled:
+                chunks: list[str] = []
                 stream_iter = (
                     self.llm.stream_messages(messages)
                     if messages is not None and callable(getattr(self.llm, "stream_messages", None))
                     else self.llm.stream(text, history=context.history)
                 )
-                reply_text = "".join(iter_smooth_tts_chunks(stream_iter)).strip()
+                for chunk in iter_smooth_tts_chunks(stream_iter):
+                    if not chunk or not chunk.strip():
+                        continue
+                    send_content(chunk)
+                    chunks.append(chunk)
+                reply_text = "".join(chunks).strip()
                 if not reply_text:
                     raise RuntimeError("general chat handler returned empty reply")
-                send_content(reply_text)
             else:
                 if messages is not None and callable(getattr(self.llm, "complete_message", None)):
                     message = self.llm.complete_message(messages)

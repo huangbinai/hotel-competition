@@ -91,7 +91,7 @@ def test_default_cag_config_is_pure_inline_context(entry, monkeypatch):
 
     monkeypatch.setenv("HOTEL_KB_PROVIDER", "ragflow_local")
     with pytest.raises(ValueError, match="inline_context"):
-        KnowledgeBaseConfig.from_dict({"enabled": True, "context_prompt": "ctx", "empty_result": "e", "error_result": "err"})
+        KnowledgeBaseConfig.from_dict({"enabled": True})
 
     monkeypatch.setenv("HOTEL_LLM_THINK_MODE", "ollama")
     with pytest.raises(ValueError, match="HOTEL_LLM_THINK_MODE"):
@@ -184,7 +184,7 @@ def test_explicit_opt_out_preserves_original_skill_path_with_fake_sdk(entry):
         handler.close()
 
 
-def test_unified_response_adapter_strips_split_think_citations_and_markdown(entry):
+def test_unified_response_adapter_strips_split_think_and_markdown(entry):
     from hotel_extensions import UnifiedResponseAdapter
 
     class _FakeRawResponse:
@@ -207,15 +207,14 @@ def test_unified_response_adapter_strips_split_think_citations_and_markdown(entr
 
     raw = _FakeRawResponse()
     adapter = UnifiedResponseAdapter(raw, mode="llm")
-    adapter.set_before_done_hook(lambda text: f" **欢迎好评** [ID:1] ({len(text)})")
+    adapter.set_before_done_hook(lambda text: f" **欢迎好评** `ok` ({len(text)})")
 
     chunks = [
         "<th",
         "ink>内部推理不应播报</thi",
         "nk>早餐在",
-        "**13楼**嘉咖啡##0$$",
-        "西餐厅，[ID:",
-        "2]时间是07:00",
+        "**13楼**嘉咖啡#西餐厅，",
+        "时间是07:00",
         "-10:00。",
     ]
     for c in chunks:
@@ -226,10 +225,9 @@ def test_unified_response_adapter_strips_split_think_citations_and_markdown(entr
     emitted = "".join(raw.deltas)
     assert "<think>" not in emitted
     assert "内部推理" not in emitted
-    assert "##0$$" not in emitted
-    assert "[ID:" not in emitted
     assert "*" not in emitted
     assert "#" not in emitted
+    assert "`" not in emitted
     assert "早餐在13楼嘉咖啡西餐厅，时间是07:00-10:00。" in emitted
     assert "欢迎好评" in emitted
     assert raw.item_done and raw.done

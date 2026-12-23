@@ -88,8 +88,8 @@ def test_body_requires_successful_item_and_event_close_and_matching_ids(turn):
 
 def test_clean_answer_with_reused_waiting_id_and_independent_ota(turn):
     turn.engine.llm_waiting_replies = {"business": ("请稍等。",)}
-    turn.engine.ota_manager.evaluate_and_trigger.return_value = ("**欢迎评价。**[ID:7]", True)
-    result = turn.run(["<th", "ink>隐藏</th", "ink>**", ACK[:4], ACK[4:], "**##3$", "$[I", "D:4]"])
+    turn.engine.ota_manager.evaluate_and_trigger.return_value = ("**欢迎评价。**", True)
+    result = turn.run(["<th", "ink>隐藏</th", "ink>**", ACK[:4], ACK[4:], "**#"])
     assert result.resolved and result.requested
     assert result.recorded["assistant_text"] == ACK
     assert result.recorded["ota_triggered"] is True
@@ -104,10 +104,8 @@ def test_clean_answer_with_reused_waiting_id_and_independent_ota(turn):
 
 @pytest.mark.parametrize("chunks", [
     ["<think>", ACK, "</think>"],
-    ["[I", "D:1]", "##2", "$$"],
     ["**", "  ", "**"],
     [ACK, "<think>未结束"],
-    [ACK, "[ID:42"],
 ])
 def test_hidden_or_unfinished_body_never_reuses_waiting_text_or_enters_history(turn, chunks):
     turn.engine.llm_waiting_replies = {"business": (ACK,)}
@@ -116,7 +114,7 @@ def test_hidden_or_unfinished_body_never_reuses_waiting_text_or_enters_history(t
     assert not result.requested and not result.resolved
     assert not result.history and not result.recorded["assistant_text"]
     turn.engine.ota_manager.evaluate_and_trigger.assert_not_called()
-    assert all("[ID:" not in c.args[2] and "<think>" not in c.args[2] for c in turn.delta.call_args_list)
+    assert all("<think>" not in c.args[2] for c in turn.delta.call_args_list)
     assert turn.item_done.call_count == 2
     turn.done.assert_called_once_with(EVENT)
 
@@ -195,28 +193,26 @@ def _requests(turn):
             if call.args[0]["payload"]["dispatch_requested"]]
 
 
-@pytest.mark.parametrize("text,required,forbidden", [
-    ("发生过敏，现在喘不上气。", ("立即拨打120", "不能代为拨号"), ("忌口", "フロント")),
-    ("我在大堂被人尾随。", ("一楼前台", "安保", "不能代为报警"), ("开门", "内线")),
-    ("我在大堂被人尾随，花生过敏喘不上气。", ("立即拨打120", "安保"), ("开门", "忌口")),
-])
-def test_emergency_interrupts_before_routing_and_clears_prior_language(turn, text, required, forbidden):
+def test_emergency_text_flows_through_normal_cag_route(turn, monkeypatch):
+    monkeypatch.setenv("HOTEL_IGNORE_WHILE_SPEAKING", "false")
     turn.engine.tts_state = "playing"
     turn.engine.conversation.add_turn("guest", user_text="请用日语回答", assistant_text="フロントは1階です。")
+    turn.engine.scope_router.classify.return_value = SimpleNamespace(route="business")
+
+    def dispatch(route, ctx):
+        assert route == "business"
+        ctx.response.on_vlm_item_delta(ctx.event_id, ctx.item_id, "请立即拨打120，我不能代为拨号。")
+        ctx.response.on_vlm_item_done(ctx.event_id, ctx.item_id)
+        ctx.response.on_vlm_done(ctx.event_id)
+        return "请立即拨打120，我不能代为拨号。"
+
+    turn.engine.route_dispatcher.dispatch.side_effect = dispatch
     turn.engine.handle_text_request(
-        agent_id="guest", event_id=EVENT, raw_text=text, param=None, response=turn.adapter,
+        agent_id="guest", event_id=EVENT, raw_text="发生过敏，现在喘不上气。", param=None, response=turn.adapter,
     )
-    turn.interrupt.assert_called_once_with(EVENT, "chat", None)
-    turn.done.assert_called_once_with(EVENT)
-    body = "".join(c.args[2] for c in turn.delta.call_args_list)
-    assert required[0] in body.split("。")[0]
-    assert all(word in body for word in required)
-    assert not any(word in body for word in forbidden)
-    assert turn.engine.metrics.record.call_args.kwargs["assistant_text"] == body
-    assert not turn.engine.conversation.get_history("guest")
-    turn.engine.scope_router.classify.assert_not_called()
-    turn.engine.route_dispatcher.dispatch.assert_not_called()
-    assert not turn.engine.ota_manager.method_calls
+    turn.engine.scope_router.classify.assert_called_once()
+    turn.engine.route_dispatcher.dispatch.assert_called_once()
+    assert "120" in "".join(c.args[2] for c in turn.delta.call_args_list)
     assert not _requests(turn)
 
 

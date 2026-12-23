@@ -284,8 +284,7 @@ def test_partial_or_fallback_model_reply_never_authorizes_a_direct_command(engin
 
     handler.llm.stream_messages.side_effect = partial
     eng.route_dispatcher.dispatch.side_effect = lambda route, ctx: handler.handle(ctx)
-    reply = speak("a", "带我去前台")
-    assert "稍等" not in reply and reply == "请稍后重试"
+    assert speak("a", "带我去前台") == "请稍后重试"
     assert not requests(turns)
     assert turns.hub_bridge.push_dialogue_metrics.call_args.args[0]["payload"]["resolved"] is False
     handler.llm.stream_messages.side_effect = lambda *args: iter(["收到"])

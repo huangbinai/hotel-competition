@@ -37,12 +37,17 @@ class LlmClient:
     stream_enabled: bool = False
     extra_body: dict[str, Any] | None = None
     _client: Any | None = field(default=None, init=False, repr=False, compare=False)
+    _last_usage: dict[str, int] | None = field(default=None, init=False, repr=False, compare=False)
     _client_lock: threading.Lock = field(
         default_factory=threading.Lock,
         init=False,
         repr=False,
         compare=False,
     )
+
+    @property
+    def last_usage(self) -> dict[str, int] | None:
+        return self._last_usage
 
     @classmethod
     def from_config(cls, config: Any) -> "LlmClient":
@@ -138,6 +143,7 @@ class LlmClient:
             ) from exc
 
         client = self._get_client()
+        object.__setattr__(self, "_last_usage", None)
         try:
             self._log_request_messages(messages, stream=True)
             request_started_at = time.perf_counter()
@@ -168,6 +174,9 @@ class LlmClient:
 
                 if kind == "done":
                     break
+                if kind == "usage":
+                    object.__setattr__(self, "_last_usage", payload)
+                    continue
                 if kind == "error":
                     raise payload
 
@@ -349,6 +358,8 @@ class LlmClient:
                 }
                 if self.extra_body is not None:
                     request["extra_body"] = self.extra_body
+                if self.base_url.startswith("https://"):
+                    request["stream_options"] = {"include_usage": True}
                 stream = client.chat.completions.create(**request)
                 try:
                     _read_text_stream(stream, events)
@@ -535,7 +546,15 @@ def _read_text_stream(stream: Any, events: _StreamEvents) -> None:
             return
         if (getattr(chunk, "choices", None) == [] and getattr(chunk, "usage", None) is not None
                 and getattr(chunk, "error", None) is None):
+            usage_info = _extract_usage_counts(chunk.usage)
+            if usage_info:
+                events.put("usage", usage_info)
             continue
+        usage_obj = getattr(chunk, "usage", None)
+        if usage_obj is not None and getattr(chunk, "error", None) is None:
+            usage_info = _extract_usage_counts(usage_obj)
+            if usage_info:
+                events.put("usage", usage_info)
         choice = _text_choice(chunk)
         chunk_id = getattr(chunk, "id", None)
         if chunk_id is not None:
@@ -551,6 +570,25 @@ def _read_text_stream(stream: Any, events: _StreamEvents) -> None:
             events.put("content", content)
     if not finished:
         raise RuntimeError("Model reply ended without a completion marker")
+
+
+def _extract_usage_counts(usage: Any) -> dict[str, int]:
+    """Safely extract token counts (including cached_tokens) from object or dict usage."""
+    def _get(obj: Any, key: str) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(key)
+        return getattr(obj, key, None)
+
+    out: dict[str, int] = {}
+    for key in ("prompt_tokens", "completion_tokens"):
+        val = _get(usage, key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            out[key] = val
+    details = _get(usage, "prompt_tokens_details")
+    cached = _get(details, "cached_tokens") if details is not None else None
+    if isinstance(cached, int) and not isinstance(cached, bool):
+        out["cached_tokens"] = cached
+    return out
 
 
 def _message_to_dict(message: Any) -> dict[str, Any]:

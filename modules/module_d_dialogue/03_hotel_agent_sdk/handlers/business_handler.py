@@ -6,13 +6,7 @@ from typing import Any, Callable
 
 from app_config import ReplyRouteConfig
 from base_handler import BaseHandler, HandlerContext
-from controlled_policy import (
-    build_controlled_system_appendix,
-    build_language_lock_directive,
-    fallback_reply_for_policies,
-    has_emergency_policy,
-    match_controlled_policies,
-)
+from controlled_policy import build_language_lock_directive
 from hotel_extensions import iter_smooth_tts_chunks
 from llm_client import LlmClient
 
@@ -70,7 +64,6 @@ class BusinessHandler(BaseHandler):
 
     def handle(self, context: HandlerContext) -> str:
         text = context.user_text.strip()
-        matched_policies = match_controlled_policies(text)
         sent_chunks: list[str] = []
 
         def send_content(content: str) -> None:
@@ -84,9 +77,7 @@ class BusinessHandler(BaseHandler):
         try:
             messages = self.llm.build_messages(text, history=context.history)
             dynamic_additions = [build_language_lock_directive(text)]
-            if matched_policies:
-                dynamic_additions.append(build_controlled_system_appendix(matched_policies))
-            if context.guide_ack and not has_emergency_policy(matched_policies):
+            if context.guide_ack:
                 # This optional wording comes from D's POI catalog, never from a guest or a knowledge file.
                 dynamic_additions.append(
                     "仅当本轮可以为客人申请带路时，完整回复以下原句，不加其他正文。"
@@ -130,8 +121,7 @@ class BusinessHandler(BaseHandler):
                 context.event_id,
                 exc,
             )
-            fallback_text = fallback_reply_for_policies(matched_policies, text) or self.config.timeout_reply_text
-            send_content(fallback_text)
+            send_content(self.config.timeout_reply_text)
             context.response.on_vlm_item_done(context.event_id, context.item_id)
             context.response.on_vlm_done(context.event_id)
             return "".join(sent_chunks).strip()
@@ -145,8 +135,7 @@ class BusinessHandler(BaseHandler):
                 exc,
             )
             if not sent_chunks:
-                fallback_text = fallback_reply_for_policies(matched_policies, text) or self.config.timeout_reply_text
-                send_content(fallback_text)
+                send_content(self.config.timeout_reply_text)
             context.response.on_vlm_item_done(context.event_id, context.item_id)
             context.response.on_vlm_done(context.event_id)
             return "".join(sent_chunks).strip()
@@ -159,14 +148,18 @@ class BusinessHandler(BaseHandler):
     ) -> str:
         del context
         if self.llm.stream_enabled:
-            reply_text = "".join(
-                iter_smooth_tts_chunks(self.llm.stream_messages(messages))
-            ).strip()
+            chunks: list[str] = []
+            for chunk in iter_smooth_tts_chunks(self.llm.stream_messages(messages)):
+                if not chunk or not chunk.strip():
+                    continue
+                send_content(chunk)
+                chunks.append(chunk)
+            reply_text = "".join(chunks).strip()
         else:
             reply_text = _message_content(self.llm.complete_message(messages))
+            send_content(reply_text)
         if not reply_text:
             raise RuntimeError("business handler returned empty reply")
-        send_content(reply_text)
         return reply_text
 
 

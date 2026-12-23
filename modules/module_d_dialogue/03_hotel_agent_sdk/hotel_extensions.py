@@ -27,9 +27,6 @@ _VIP12_YOUQUAN_RE = re.compile(
     r"(VIP\s*12\s*)(?:全|邮箱|油钱|由钱|有钱|邮钱|优钱|游船|油全|由全|有全|油拳|游权|尤全|邮泉)(?:包[厢箱])",
     re.IGNORECASE,
 )
-_KO_TRUMP_FRONT_RE = re.compile(
-    r"트럼프(?=(?:는|은|가|이|에|에서|로|으로)?\s*(?:어디|몇\s*층|위치|안내|체크인|체크아웃|문의|로비|1층))"
-)
 
 
 class AsrCorrector:
@@ -67,7 +64,6 @@ class AsrCorrector:
                 corrected = corrected.replace(pattern, target)
         corrected = _YOUQUAN_RE.sub("由拳包厢", corrected)
         corrected = _VIP12_YOUQUAN_RE.sub(r"\1由拳包厢", corrected)
-        corrected = _KO_TRUMP_FRONT_RE.sub("프런트", corrected)
         if corrected != text:
             logger.info("asr_corrected raw=%s normalized=%s", text, corrected)
         return corrected
@@ -215,12 +211,10 @@ class UnifiedResponseAdapter:
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_CITATION_REF_RE = re.compile(r"##\d+\$\$|\[ID:\d+\]")
-_PARTIAL_REF_SUFFIX_RE = re.compile(r"(?:##\d*\$?|#|\[(?:I(?:D(?::\d*)?)?)?)$")
 
 
 class _StreamingSpeechSanitizer:
-    """Statefully strip <think> blocks, RAGFlow citations, and Markdown across chunks."""
+    """Statefully strip <think> blocks and Markdown tokens across chunks."""
 
     def __init__(self) -> None:
         self._in_think = False
@@ -251,10 +245,7 @@ class _StreamingSpeechSanitizer:
                 self._in_think = True
                 continue
 
-            hold = max(
-                _partial_tag_suffix_len(self._buffer.lower(), _THINK_OPEN),
-                _partial_ref_suffix_len(self._buffer),
-            )
+            hold = _partial_tag_suffix_len(self._buffer.lower(), _THINK_OPEN)
             if hold > 0:
                 emit_part = self._buffer[:-hold]
                 self._buffer = self._buffer[-hold:]
@@ -285,14 +276,8 @@ def _partial_tag_suffix_len(text: str, tag: str) -> int:
     return 0
 
 
-def _partial_ref_suffix_len(text: str) -> int:
-    match = _PARTIAL_REF_SUFFIX_RE.search(text)
-    return len(match.group(0)) if match else 0
-
-
 def _sanitize_speech_text(chunk: str) -> str:
     cleaned = _THINK_BLOCK_RE.sub("", chunk)
-    cleaned = _CITATION_REF_RE.sub("", cleaned)
     return _strip_tts_markdown(cleaned)
 
 

@@ -68,7 +68,7 @@ CASES = (
     Case("negated", GUIDE, REQUEST + "但这次不能带路。"),
     Case("conditional", GUIDE, "如果可以，" + REQUEST),
     Case("interrupted_request", GUIDE, REQUEST, mode="partial"),
-    Case("citation_only", GUIDE, mode="citation"),
+    Case("markdown_only", GUIDE, mode="markdown"),
     Case("thought_only", GUIDE, mode="thought"),
     Case("waiting_prefix", GUIDE, "请等候确认。", waiting="我会尝试申请带您去前台，"),
     Case("ota_suffix", GUIDE, "我会尝试申请带您去前台，", suffix="请等候确认。"),
@@ -112,17 +112,17 @@ def _model_stream(case):
     if case.mode == "partial":
         yield case.reply
         raise RuntimeError
-    if case.mode != "citation":
+    if case.mode != "markdown":
         yield "<thi"
         yield "nk>fixture-hidden</think>"
     if case.mode == "thought":
         return
-    if case.mode not in {"hidden", "citation"}:
+    if case.mode not in {"hidden", "markdown"}:
         half = len(case.reply) // 2
         yield f"**{case.reply[:half]}"
         yield f"{case.reply[half:]}**"
-    yield "[ID:"
-    yield "42]"
+    else:
+        yield "**#**"
 
 
 def _run_case(entry, case, scratch):
@@ -142,13 +142,9 @@ def _run_case(entry, case, scratch):
             prompts.append(messages)
             yield from _model_stream(case)
 
-    language = SimpleNamespace(knowledge_query_texts={
-        "current_question_prefix": "当前问题：", "recent_conversation_heading": "最近对话：",
-        "user_prefix": "客人：", "assistant_prefix": "助手：",
-    })
     config = SimpleNamespace(
         reply_routes=(("business", "hotel"),), control_routes=(("stop", "stop"),),
-        language=language, timeout_reply_text=FALLBACK,
+        timeout_reply_text=FALLBACK,
         knowledge_base=SimpleNamespace(enabled=False),
     )
     model = SyntheticModel("", "fixture", "memory://model", "hotel", "SYSTEM_PROMPT", {"user_input_label": ""},
@@ -229,8 +225,7 @@ def _check(case, routes, prompts, raw, hub):
     expected_calls.extend([call.on_llm_item_done(case.code, "item"), call.on_llm_done(case.code)])
     if raw.mock_calls != expected_calls:
         issues.append("sdk_callbacks")
-    expected_text = FALLBACK if case.mode == "partial" else case.reply + case.suffix
-    if "".join(deltas) != expected_text:
+    if "".join(deltas) != case.reply + case.suffix:
         issues.append("sdk_text")
     events = [c.args[0] for c in hub.push_dialogue_metrics.call_args_list]
     nav = [c.args[0] for c in hub.push_nav_request.call_args_list]

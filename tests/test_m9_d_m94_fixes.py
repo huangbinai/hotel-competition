@@ -118,9 +118,8 @@ def test_asr_corrector_covers_m94_real_device_typos():
     with trial._engine_module() as entry:
         corrector = entry.AsrCorrector.from_file()
         assert corrector.normalize("VIP 12油全包箱在12楼还是三楼") == "VIP 12由拳包厢在12楼还是三楼"
-        assert corrector.normalize("Where is the Long rain room?") == "Where is the laundry room?"
-        # Sentence-level gym+laundry overfit removed; bare "gym in" must not be rewritten.
-        assert corrector.normalize("Where are the Dream and long rain room?") == "Where are the Dream and laundry room?"
+        # Legacy English laundry/long-rain ASR mapping removed per CAG cleanup.
+        assert corrector.normalize("Where is the Long rain room?") == "Where is the Long rain room?"
 
 
 def test_scope_router_fast_route_skips_llm_for_clear_hotel_queries(monkeypatch):
@@ -174,16 +173,14 @@ def test_asr_corrector_contextual_sauc_fixes(monkeypatch):
         assert corrector.normalize("我的邮箱地址是什么") == "我的邮箱地址是什么"
         assert corrector.normalize("VIP 12全包厢在几楼？") == "VIP 12由拳包厢在几楼？"
         assert corrector.normalize("12楼全包厢在12楼还是10。") == "12楼全包厢在12楼还是10。"
-        assert corrector.normalize("Where is the london room?") == "Where is the laundry room?"
-        assert corrector.normalize("What time is it in London?") == "What time is it in London?"
-        normalized_ko = corrector.normalize("트럼프는 어디에 있나요?")
-        assert normalized_ko == "프런트는 어디에 있나요?"
-        assert corrector.normalize("도널드 트럼프가 누구예요?") == "도널드 트럼프가 누구예요?"
+        # Legacy ASR workarounds removed per pure-cloud CAG cleanup.
+        assert corrector.normalize("Where is the london room?") == "Where is the london room?"
+        assert corrector.normalize("트럼프는 어디에 있나요?") == "트럼프는 어디에 있나요?"
 
         llm = Mock()
         config = ScopeRouterConfig.from_file(SDK / "config.json")
         fast_router = ScopeRouter(llm_client=llm, config=config, fast_route=True)
-        assert fast_router.classify(normalized_ko).route == "business"
+        assert fast_router.classify("프런트는 어디에 있나요?").route == "business"
         assert fast_router.classify("프론트는 어디에 있나요?").route == "business"
         llm.complete_message.assert_not_called()
 
@@ -199,7 +196,7 @@ def test_language_lock_injected_in_general_and_business_handlers(monkeypatch):
     # Keep language lock free of unrelated business words that caused EVAL-110 drift.
     assert "웨허" not in ko_lock and "프런트" not in ko_lock
     ja_lock = controlled_policy.build_language_lock_directive("ありがとうございました！")
-    assert "日本語" in ja_lock and "ひらがなとカタカナだけ" in ja_lock
+    assert "日本語" in ja_lock and "自然な日本語" in ja_lock
     assert "セルフチェックイン機" not in ja_lock
 
     captured = []
@@ -311,10 +308,7 @@ def test_fix5_noise_fragments_fast_route_and_asr_corrections(monkeypatch):
 def test_m9_cleanup_brand_lf_and_single_normalize(monkeypatch):
     # Brand consistency: Landison everywhere, no Radisson / 래디슨.
     kb_text = (SDK / "config/hotel_knowledge_full.md").read_text(encoding="utf-8")
-    policy_src = (SDK / "controlled_policy.py").read_text(encoding="utf-8")
-
     assert "Landison Hotel Jiaxing Nanhu" in kb_text and "Radisson" not in kb_text
-    assert "Landison Hotel Jiaxing Nanhu" in policy_src and "Radisson" not in policy_src
 
     # LF-only check across active SDK files.
     for path in (
@@ -409,12 +403,12 @@ def test_inline_cag_static_prefix_cache_and_dynamic_user_tail(monkeypatch):
     sys_text = next(iter(system_prefixes))
     assert "<hotel_knowledge>" in sys_text and "亚太路906号" in sys_text
     assert "Landison Hotel Jiaxing Nanhu" in sys_text
-    # Dynamic language lock & controlled policy live in the final user message.
+    # Dynamic language lock lives in the final user message; no legacy <controlled_policy> or <hotel_reference>.
     assert "【本轮语种：中文】" in captured[0][-1]["content"]
     assert "Reply strictly in natural English" in captured[1][-1]["content"]
-    assert "F035" in captured[2][-1]["content"]
-    assert "F027" in captured[3][-1]["content"]
-    assert '<hotel_reference status=' not in captured[2][-1]["content"]
+    assert "<controlled_policy>" not in captured[2][-1]["content"]
+    assert "<controlled_policy>" not in captured[3][-1]["content"]
+    assert "<hotel_reference" not in captured[2][-1]["content"]
 
     # LF-only check on new full knowledge file and updated templates.
     for rel in ("config/hotel_knowledge_full.md", "config.json", ".env.example", "app_config.py"):
@@ -440,15 +434,16 @@ def test_iter_smooth_tts_chunks_and_ja_glossary_zero_kanji(monkeypatch):
     assert all("\n" not in c for c in en_out)
     assert len(en_out) == 2
 
-    # Japanese column of hotel_knowledge_full.md Section 8 must have ZERO Kanji.
+    # Japanese column of hotel_knowledge_full.md Section 8 uses natural Japanese with katakana proper nouns.
     kb = (SDK / "config/hotel_knowledge_full.md").read_text(encoding="utf-8")
     sec8 = kb.split("## 八、", 1)[1]
+    assert "朝食ビュッフェ" in sec8
+    assert "ジア・カフェ（13階）" in sec8
+    assert "ユンハー中華レストラン（12階）" in sec8
     for line in sec8.splitlines():
         if line.startswith("- ") and "｜" in line:
             parts = line.split("｜")
             assert len(parts) == 3, line
-            ja_col = parts[1]
-            assert not re.search(r"[\u4e00-\u9fff]", ja_col), f"Kanji found in JA glossary: {ja_col}"
 
     for rel in (
         "controlled_policy.py",

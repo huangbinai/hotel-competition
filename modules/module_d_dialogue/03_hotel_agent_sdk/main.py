@@ -33,7 +33,6 @@ except ImportError:  # Offline synthetic SDK stubs omit audio2llm unless explici
 
 from app_config import load_agent_config, load_reply_route_configs
 from base_handler import HandlerContext
-from controlled_policy import emergency_reply_for_text
 from conversation_manager import ConversationManager
 from hotel_extensions import AsrCorrector, UnifiedResponseAdapter
 from hub_bridge import DialogueControlState, HubBridge
@@ -109,6 +108,8 @@ def log_conversation(
     route_ms: float | None = None,
     first_delta_ms: float | None = None,
     asr_ms: float | None = None,
+    prompt_tokens: int | None = None,
+    cached_tokens: int | None = None,
 ) -> None:
     parts = [f"conversation_turn intent={intent} elapsed_ms={elapsed_ms:.1f} reply_chars={len(assistant_text)}"]
     if asr_ms is not None:
@@ -117,6 +118,10 @@ def log_conversation(
         parts.append(f"route_ms={route_ms:.1f}")
     if first_delta_ms is not None:
         parts.append(f"first_delta_ms={first_delta_ms:.1f}")
+    if prompt_tokens is not None:
+        parts.append(f"prompt_tokens={prompt_tokens}")
+    if cached_tokens is not None:
+        parts.append(f"cached_tokens={cached_tokens}")
     logger.info(" ".join(parts))
 
 
@@ -290,34 +295,6 @@ class HotelDialogueEngine:
 
         started_at = time.perf_counter()
         text = normalized_text if normalized_text is not None else self.asr_corrector.normalize(raw_text.strip())
-        emergency_reply = emergency_reply_for_text(text) if trigger_type in {"asr2llm", "audio2llm"} else ""
-        if emergency_reply:
-            # Interrupt even during playback. Do not feed a distress call into later prompts.
-            self.metrics.clear_guide()
-            self.conversation.clear()
-            item_id = IdGenerator.generate_item_id()
-            response.on_interrupt(event_id, "chat", None)
-            response.on_vlm_item_delta(event_id, item_id, emergency_reply)
-            response.on_vlm_item_done(event_id, item_id)
-            response.on_vlm_done(event_id)
-            body = response.completed_body(event_id, item_id)
-            if body:
-                self._last_reply_chars = len(body)
-            elapsed_ms = (time.perf_counter() - started_at) * 1000
-            first_delta_at = getattr(response, "first_delta_at", None)
-            first_delta_ms = (first_delta_at - started_at) * 1000 if first_delta_at is not None else None
-            logger.info("controlled_emergency_reply completed=%s", bool(body))
-            log_conversation(
-                agent_id=agent_id, event_id=event_id, user_text=text, intent="business",
-                assistant_text=body, elapsed_ms=elapsed_ms, first_delta_ms=first_delta_ms,
-                asr_ms=asr_ms,
-            )
-            self.metrics.record(
-                session_id=agent_id, event_id=event_id, user_text=raw_text, normalized_text=text,
-                route="business", assistant_text=body, elapsed_ms=elapsed_ms,
-                reply_succeeded=bool(body), trigger_type=trigger_type, ota_triggered=False,
-            )
-            return
 
         guide = self.metrics.begin_guide(
             session_id=agent_id, event_id=event_id, user_text=raw_text, normalized_text=text,
@@ -498,6 +475,9 @@ class HotelDialogueEngine:
         elapsed_ms = (time.perf_counter() - started_at) * 1000
         first_delta_at = getattr(response, "first_delta_at", None)
         first_delta_ms = (first_delta_at - started_at) * 1000 if first_delta_at is not None else None
+        handler_obj = (getattr(self.route_dispatcher, "_handlers", None) or {}).get(current_route)
+        llm_usage = getattr(getattr(handler_obj, "llm", None), "last_usage", None)
+        usage_dict = llm_usage if isinstance(llm_usage, dict) else {}
         log_conversation(
             agent_id=agent_id,
             event_id=event_id,
@@ -508,6 +488,8 @@ class HotelDialogueEngine:
             route_ms=route_ms,
             first_delta_ms=first_delta_ms,
             asr_ms=asr_ms,
+            prompt_tokens=usage_dict.get("prompt_tokens"),
+            cached_tokens=usage_dict.get("cached_tokens"),
         )
         self.metrics.record(
             session_id=agent_id,

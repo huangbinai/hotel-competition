@@ -281,7 +281,7 @@ def test_server_error_response_degrades_gracefully(monkeypatch):
     assert total_bytes > 0
 
 
-def test_audio2llm_callback_and_emergency_shortcut(monkeypatch):
+def test_audio2llm_callback_routes_to_cag_pipeline(monkeypatch):
     monkeypatch.chdir(SDK)
     with _engine_module() as entry:
         import volc_asr
@@ -293,10 +293,25 @@ def test_audio2llm_callback_and_emergency_shortcut(monkeypatch):
         engine.asr_corrector = entry.AsrCorrector.from_file()
         engine.control_state = SimpleNamespace(proactive_muted=False, guide_mute_state=None)
         engine.metrics = Mock()
+        engine.metrics.begin_guide.return_value = SimpleNamespace(reply="", direct_allowed=False)
         engine.conversation = Mock()
+        engine.conversation.get_history.return_value = []
         engine.scope_router = Mock()
+        engine.scope_router.classify.return_value = SimpleNamespace(route="business")
+        engine.llm_waiting_replies = {}
+        engine.llm_timeout_replies = {"business": "请稍后再试。"}
         engine.route_dispatcher = Mock()
+
+        def dispatch(route, ctx):
+            assert route == "business"
+            ctx.response.on_vlm_item_delta(ctx.event_id, ctx.item_id, "すぐに120番へ連絡してください。")
+            ctx.response.on_vlm_item_done(ctx.event_id, ctx.item_id)
+            ctx.response.on_vlm_done(ctx.event_id)
+            return "すぐに120番へ連絡してください。"
+
+        engine.route_dispatcher.dispatch.side_effect = dispatch
         engine.ota_manager = Mock()
+        engine.ota_manager.evaluate_and_trigger.return_value = (None, False)
 
         def factory(url, *, header, timeout):
             return _FakeVolcWs("アレルギーで息ができません")
@@ -319,8 +334,8 @@ def test_audio2llm_callback_and_emergency_shortcut(monkeypatch):
         sink.on_llm_done.assert_called_once_with("ev-ja-emerg")
         emitted = "".join(c.args[2] for c in sink.on_llm_item_delta.call_args_list)
         assert "120番" in emitted
-        engine.scope_router.classify.assert_not_called()
-        engine.route_dispatcher.dispatch.assert_not_called()
+        engine.scope_router.classify.assert_called_once()
+        engine.route_dispatcher.dispatch.assert_called_once()
 
 
 def test_validate_competition_config_and_main_registration(monkeypatch):
