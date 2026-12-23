@@ -14,7 +14,6 @@
 
 - **正式语音入口**：公司组织下独立应用与模板的「嘉兴雷迪森酒店SDK_新」`AI_AGENT_4d183159`，采用 **灵心原始音频 → 本机模块 D `audio2llm` → 火山 2.0 SAUC 一句话识别（`volc.seedasr.sauc.duration`）→ 专名纠错 → 纯云端 CAG（`inline_context` + `config/hotel_knowledge_full.md` + 火山方舟 `deepseek-v4-1-flash-261214`）→ 多语言 TTS 播报**。
 - **推进目标**：M9.1–M9.2 接通与动作隔离（已完成） → M9.3 纯云端 CAG 全量知识汇编（已完成） → M9.4 中英日韩与专名纠错（阶段通过 5/5） → 本机纯云端 CAG 迁移与旧依赖彻底移除（已完成） → M9.5 唤醒至扬声器首音 ≤ 2 秒 → M9.6 正式 120 题实测正确率 ≥ 90%（至少 108/120）。
-- **知识审核目录边界**：`runtime/reports/parallel-knowledge/` 由独立知识审核会话维护，主会话只读。
 
 ## 3. 5 条硬红线
 
