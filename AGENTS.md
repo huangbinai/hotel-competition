@@ -10,10 +10,10 @@
 - **仅在以下 3 类高危动作前主动确认**：① 机器人物理移动/动作使能；② 修改机器人或服务器系统级配置；③ 触碰公司既有服务或业务数据。其余酒店独立环境调试可直接推进。
 - **实测与回归各司其职**：`hotelctl test` 用于防止代码回归，不替代真机验收；真机跑通了就报真机结果，没跑过明确标注。
 
-## 2. 当前主线 · M9 真机语音与酒店知识库
+## 2. 阶段状态 · M9 已收口，当前主线转入 M10
 
-- **正式语音入口**：公司组织下独立应用与模板的「嘉兴雷迪森酒店SDK_新」`AI_AGENT_4d183159`，采用 **灵心原始音频 → 本机模块 D `audio2llm` → 火山 2.0 SAUC 一句话识别（`volc.seedasr.sauc.duration`）→ 专名纠错 → 纯云端 CAG（`inline_context` + `config/hotel_knowledge_full.md` + 火山方舟 `deepseek-v4-1-flash-261214`）→ 多语言 TTS 播报**。
-- **推进目标**：M9.1–M9.2 接通与动作隔离（已完成） → M9.3 纯云端 CAG 全量知识汇编（已完成） → M9.4 中英日韩与专名纠错（阶段通过 5/5） → 本机纯云端 CAG 迁移与旧依赖彻底移除（已完成） → M9.5 唤醒至扬声器首音 ≤ 2 秒 → M9.6 正式 120 题实测正确率 ≥ 90%（至少 108/120）。
+- **正式语音入口**：公司组织下独立应用与模板的「嘉兴雷迪森酒店SDK_新」`AI_AGENT_4d183159`，采用 **灵心原始音频 → 本机模块 D `audio2llm` → 火山 2.0 SAUC 一句话识别（`volc.seedasr.sauc.duration`，`bigmodel_async`）→ 专名纠错 → 纯云端 CAG（`inline_context` + `config/hotel_knowledge_full.md` + 火山方舟 `deepseek-v4-1-flash-261214`）→ 国内高速多语言 TTS 播报**。
+- **阶段进展**：M9 已正式收口（M9.1–M9.4 完成、本机 Windows 纯云端 CAG 迁移完成、M9.5 真机首音 ≤ 2 秒达标、M9.6 按官方 120 题 `118/120` + 全新 60 题 `54/60` + 四语均衡 120 题语义 `120/120` 纯文本全量与真机抽测收口，详见 [docs/22-PLATFORM-ASR.md](docs/22-PLATFORM-ASR.md)）；当前主线转入 **M10（A 模块真机执行能力补齐与现场监护分级验收）**，详见 [docs/04-TASK-BOARD.md](docs/04-TASK-BOARD.md)。
 
 ## 3. 5 条硬红线
 
@@ -28,7 +28,7 @@
 - [01-ARCHITECTURE.md](docs/01-ARCHITECTURE.md)：系统架构、端口、互斥锁与数据库
 - [02-CONTRACTS-GUIDE.md](docs/02-CONTRACTS-GUIDE.md)：A/B/C/D 模块接口指南（协议正文见 [contracts/](contracts/)）
 - [03-DEPLOYMENT-AND-OPS.md](docs/03-DEPLOYMENT-AND-OPS.md)：Nginx HTTPS/WSS 部署与运维排查
-- [04-TASK-BOARD.md](docs/04-TASK-BOARD.md)：M9 当前任务板与进度
+- [04-TASK-BOARD.md](docs/04-TASK-BOARD.md)：M9 收口与 M10 当前任务板与进度
 - [05-REHEARSAL-CHECKLIST.md](docs/05-REHEARSAL-CHECKLIST.md)：6 主线赛前彩排与现场签收清单
 - [09-CLOUD-AND-AI.md](docs/09-CLOUD-AND-AI.md)：本机模块 D 运行配置与云端共享站概况
 - [20-HOTEL-CONTENT.md](docs/20-HOTEL-CONTENT.md)：酒店资料维护与速查版本管理

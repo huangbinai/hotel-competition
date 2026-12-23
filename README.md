@@ -6,7 +6,7 @@
 
 项目由用户本人独立负责开发、运维与验收。A/B/C/D 表示功能边界。统一从 `hotelctl.cmd` 管理仿真、回归和[酒店资料](docs/20-HOTEL-CONTENT.md)。`/screen` 仅用于可选的活动与评价演示。
 
-当前按 [M9 真机语音与酒店知识库任务板](docs/04-TASK-BOARD.md)推进。模块 D 运行于本机 Windows 独立 `.venv`（`.\hotelctl.cmd local-d`），采用**灵心原始音频 → `audio2llm` → 火山 2.0 SAUC → 专名纠错 → 纯云端 CAG（`inline_context` + `config/hotel_knowledge_full.md` + 火山方舟）**。详情见[本机模块 D 与云端共享站](docs/09-CLOUD-AND-AI.md)及[真机记录与四语验收](docs/22-PLATFORM-ASR.md)。
+M9 语音与纯云端 CAG 知识库已收口，当前按 [M9/M10 任务板](docs/04-TASK-BOARD.md)推进 M10 真机执行联调。模块 D 运行于本机 Windows 独立 `.venv`（`.\hotelctl.cmd local-d`），采用**灵心原始音频 → `audio2llm` → 火山 2.0 SAUC（`bigmodel_async`）→ 专名纠错 → 纯云端 CAG（`inline_context` + `config/hotel_knowledge_full.md` + 火山方舟）**。详情见[本机模块 D 与云端共享站](docs/09-CLOUD-AND-AI.md)及[真机记录与四语验收](docs/22-PLATFORM-ASR.md)。
 
 Windows 双击 [hotelctl.cmd](hotelctl.cmd)，先选 `1` 检查依赖，再选 `2` 启动本机仿真并打开看板。店长账号为 `manager`，本次临时口令文件位置由菜单 `3` 显示。选 `9` 停止并释放临时数据库，选 `0` 仅退出菜单。命令行也可以在仓库根目录执行以下命令。
 
@@ -33,7 +33,7 @@ D:/esp/python.exe deploy/scripts/hotelctl.py preflight --root "$env:HOTEL_STAGED
 | 要处理的事 | 从哪里开始 |
 |---|---|
 | 查酒店资料或修订问答 | 店长登录后打开「房态与业务 → 酒店速查」。菜单 `19` 查看资料版本，按[资料维护流程](docs/20-HOTEL-CONTENT.md)更新和回退 |
-| 启停或检查本机模块 D | 使用 `.\hotelctl.cmd local-d check/start/status/stop`（默认维护云端共享站双向 SSH 隧道）。详见[本机运行环境](docs/21-DIALOGUE-PACKAGE.md) |
+| 启停或检查本机模块 D | 双击 [本机语音与OTA控制.cmd](本机语音与OTA控制.cmd)，或执行 `.\hotelctl.cmd local-d check/start/status/stop`（默认维护云端共享站双向 SSH 隧道）。详见[本机运行环境](docs/21-DIALOGUE-PACKAGE.md) |
 | 核对纯云端 CAG 知识与 120 题评测 | `.\hotelctl.cmd ai` 校验全量知识与四语回环钩子；`.\hotelctl.cmd qa` / `qa-window` 管理 120 题评测与评分 |
 | 看服务状态、处理告警、派发带路和编排节目 | C 看板与 `/api/health`。C 和 Hub 由同一 FastAPI 应用装配 |
 | 排查接待单 | 从 `pms_task_id` 查接单与执行终态，再用 `pms_<pms_task_id>` 查播报和往返。对接逻辑在 `hub/` |
@@ -57,8 +57,9 @@ hotel-competition/
 ├── AGENTS.md                  # AI 协作规范、安全红线与工程纪律
 ├── .env.example               # 统一环境变量模板（公网 Nginx / 现场局域网切换）
 ├── contracts/                 # 唯一事实来源：POI、事件、WSS、节目单、入住状态机契约
-├── docs/                      # 架构、联调指南、部署运维 SOP、M0~M9 任务板
+├── docs/                      # 架构、联调指南、部署运维 SOP、M9/M10 任务板
 ├── hotelctl.cmd               # Windows 单人运维入口
+├── 本机语音与OTA控制.cmd        # 双击打开 local-d 交互菜单（模块 D 启停与状态）
 ├── hub/                       # 联调中枢（运行期与 C 合并，代码层严格解耦）
 ├── modules/
 │   ├── module_a_nav/          # A 接入说明与 Mock A 仿真器
@@ -74,7 +75,7 @@ hotel-competition/
 - **架构设计**：[docs/01-ARCHITECTURE.md](docs/01-ARCHITECTURE.md)
 - **模块接口**：[docs/02-CONTRACTS-GUIDE.md](docs/02-CONTRACTS-GUIDE.md) · [contracts/robot_ws_protocol.md](contracts/robot_ws_protocol.md)
 - **部署与运维**：[docs/03-DEPLOYMENT-AND-OPS.md](docs/03-DEPLOYMENT-AND-OPS.md)
-- **当前任务板（M9）**：[docs/04-TASK-BOARD.md](docs/04-TASK-BOARD.md)
+- **当前任务板（M9/M10）**：[docs/04-TASK-BOARD.md](docs/04-TASK-BOARD.md)
 - **彩排与现场签收**：[docs/05-REHEARSAL-CHECKLIST.md](docs/05-REHEARSAL-CHECKLIST.md)
 - **本机模块 D 与云端共享站**：[docs/09-CLOUD-AND-AI.md](docs/09-CLOUD-AND-AI.md)
 - **酒店资料维护**：[docs/20-HOTEL-CONTENT.md](docs/20-HOTEL-CONTENT.md)
