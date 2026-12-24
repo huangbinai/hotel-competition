@@ -695,6 +695,8 @@ def test_unmapped_resources_and_required_clearance_never_forwarded():
 
 
 HEART = dict(cmd_id="heart", kind="action", action_id="hand_heart", resource_id="v31_heart_pose")
+WAVE_GESTURE = dict(cmd_id="wave-gesture", kind="checkin_gesture", gesture_target="wave_hands",
+                    resource_id="v32_danhui_Skeleton0_ta")
 SHORT_DANCE = dict(cmd_id="dance", kind="dance", dance_id="short", resource_id="灵创-简单动作")
 
 
@@ -781,6 +783,7 @@ def motion_bridge(monkeypatch, routes=None):
     monkeypatch.setattr(rpc, "call", adapter.call)
     bridge = live(rpc=rpc)
     bridge.resources = {"action": {"hand_heart": "v31_heart_pose", "wave": 10},
+                        "checkin_gesture": {"wave_hands": WAVE_GESTURE["resource_id"]},
                         "dance": {"short": "灵创-简单动作"}}
     bridge.sensor.update("scan", SimpleNamespace(ranges=[2.0]))
     mc_update(bridge, 0)
@@ -855,6 +858,7 @@ def test_dance_stop_needs_ack_and_new_idle_and_never_replays(monkeypatch, receip
 
 @pytest.mark.parametrize("request_data,method,payload", [
     (HEART, "PlayMotion", {"motion_name": "v31_heart_pose"}),
+    (WAVE_GESTURE, "PlayMotion", {"motion_name": "v32_danhui_Skeleton0_ta"}),
     (SHORT_DANCE, "SelectDanceType", {"dance_name": "灵创-简单动作", "disable_walk_after_dance": True}),
 ])
 def test_native_motion_wire_get_action_is_not_completion_and_stop_is_global(monkeypatch, request_data, method, payload):
@@ -877,6 +881,9 @@ def test_native_motion_wire_get_action_is_not_completion_and_stop_is_global(monk
     if method == "SelectDanceType":
         mc_update(bridge, dancing=True)
         monkeypatch.setattr(bridge.rpc, "call", ack_interrupt(bridge, rpc))
+    else:
+        mc_update(bridge, running=True, motion_name=payload["motion_name"])
+        assert get(bridge, path)[1]["reply"]["info"]["resource_matched"]
     stop = post(bridge, "aimdk/stop", reason="operator")[1]
     assert stop["stopped_action"] and stop["motion_reply"] == {"header": {"code": "0"}, "state": "CommonState_SUCCESS"}
     assert rpc.calls[-1] == (stop_method, {})
@@ -886,17 +893,19 @@ def test_native_motion_wire_get_action_is_not_completion_and_stop_is_global(monk
     assert rpc.methods.count(stop_method) == 1
 
 
-@pytest.mark.parametrize("data", [HEART, SHORT_DANCE])
+@pytest.mark.parametrize("data", [HEART, WAVE_GESTURE, SHORT_DANCE])
 def test_motion_done_requires_fresh_local_running_transition_without_status_poll(monkeypatch, data):
     bridge, rpc = motion_bridge(monkeypatch)
     path = "aimdk/action/status?cmd_id=" + data["cmd_id"]
-    method = "PlayMotion" if data == HEART else "SelectDanceType"
+    dance = data["kind"] == "dance"
+    method = "SelectDanceType" if dance else "PlayMotion"
     rpc.replies[method] = {"ok": True, "status": "COMPLETED"}
     assert post(bridge, "aimdk/action", **data)[1]["status"] == "STARTED"
     mc_update(bridge)
     assert get(bridge, path)[1]["status"] == "STARTED"
-    mc_update(bridge, running=data == HEART, dancing=data == SHORT_DANCE, progress=.65)
-    if data == HEART:
+    mc_update(bridge, running=not dance, dancing=dance, progress=.65,
+              motion_name="" if dance else data["resource_id"])
+    if not dance:
         mc_update(bridge, paused=True)
         assert get(bridge, path)[1]["status"] == "STARTED"
     mc_update(bridge)
@@ -920,7 +929,7 @@ def test_motion_telemetry_gate_fails_closed(monkeypatch, change):
     assert rpc.methods == ["Telemetry"]
 
 
-@pytest.mark.parametrize("data", [HEART, SHORT_DANCE])
+@pytest.mark.parametrize("data", [HEART, WAVE_GESTURE, SHORT_DANCE])
 def test_motion_clearance_is_mandatory_and_rechecked_after_telemetry(monkeypatch, data):
     bridge, rpc = motion_bridge(monkeypatch)
     bridge.sensor.update("scan", SimpleNamespace(ranges=[1.99]))
@@ -932,6 +941,18 @@ def test_motion_clearance_is_mandatory_and_rechecked_after_telemetry(monkeypatch
         return rpc.replies["Telemetry"]
     monkeypatch.setattr(bridge, "telemetry", slow_telemetry)
     assert post(bridge, "aimdk/action", **data) == error(409, "CLEARANCE_UNAVAILABLE")
+    assert not rpc.calls
+
+
+@pytest.mark.parametrize("target,resource", [
+    ("step_back_privacy", "v32_danhui_Skeleton0_ta"), ("step_back_privacy", 114),
+    ("wave_hands", "161"), ("wave_hands", "162"),
+])
+def test_forbidden_gesture_mapping_never_dispatches(monkeypatch, target, resource):
+    bridge, rpc = motion_bridge(monkeypatch)
+    bridge.resources["checkin_gesture"][target] = resource
+    data = dict(WAVE_GESTURE, gesture_target=target, resource_id=resource)
+    assert post(bridge, "aimdk/action", **data) == error(409, "RESOURCE_UNMAPPED")
     assert not rpc.calls
 
 
@@ -1772,14 +1793,19 @@ def test_zipapp_runs_offline_without_ros_or_token(tmp_path):
                 pytest.fail(process.communicate()[1].decode(errors="replace"))
             conn = HTTPConnection(*hdu.ADDRESS, timeout=1)
             try:
+                # Windows can time out instead of refusing a loopback connect
+                # while the child imports the zipapp. Only retry the connect.
+                try:
+                    conn.connect()
+                except (ConnectionRefusedError, TimeoutError):
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.05)
+                    continue
                 conn.request("GET", BASE + "clearance")
                 response = conn.getresponse()
                 assert response.status == 200 and json.loads(response.read()) == UNAVAILABLE
                 break
-            except ConnectionRefusedError:
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(0.05)
             finally:
                 conn.close()
         assert process.poll() is None

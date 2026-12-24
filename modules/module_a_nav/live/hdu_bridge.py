@@ -1606,6 +1606,10 @@ class Bridge:
         method, field = ACTION_METHODS[kind]
         logical = data.get(field)
         require(type(logical) in (str, int) and logical != "")
+        if kind == "checkin_gesture" and logical == "step_back_privacy":
+            # The driver verifies stationary telemetry. Never turn this hold
+            # into a motion, even if a deployment accidentally maps it.
+            raise BridgeError(409, "RESOURCE_UNMAPPED")
         resource = self.resources.get(kind, {}).get(str(logical))
         if (type(resource) not in (str, int) or not str(resource).strip()
                 or type(resource) is int and not 0 < resource < 2**32
@@ -1617,7 +1621,8 @@ class Bridge:
         if http:
             if kind == "dance" and "SelectDanceType" in self.rpc.routes:
                 method = "SelectDanceType"
-            elif kind == "action" and isinstance(resource, str) and "PlayMotion" in self.rpc.routes:
+            elif (kind in ("action", "checkin_gesture") and isinstance(resource, str)
+                  and "PlayMotion" in self.rpc.routes):
                 method = "PlayMotion"
         if type(resource) is int and kind in ROS_PLAYERS:
             # Explicit legacy routes (including null disables) take priority.

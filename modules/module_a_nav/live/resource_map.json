@@ -7,8 +7,8 @@
     "neutral": 3
   },
   "actions": {
-    "wave_hands": 5,
-    "bow_welcome": 3,
+    "wave_hands": "v32_danhui_Skeleton0_ta",
+    "bow_welcome": "v31_jugongzhixie2_Skeleton1",
     "hand_heart": "v31_heart_pose",
     "point_left": 116,
     "point_right": 119,
@@ -26,8 +26,8 @@
     "camera": 14,
     "card_slot": 114,
     "step_back_privacy": null,
-    "wave_hands": 5,
-    "apology": 3,
+    "wave_hands": "v32_danhui_Skeleton0_ta",
+    "apology": "v31_jugongzhixie2_Skeleton1",
     "point_front_desk": 114
   }
 }

@@ -448,16 +448,65 @@ def test_e2e_native_tts_one_submit_and_terminal_cleanup(tmp_path, sequence, term
         stop()
 
 
-def _mc_sample(bridge, clock, *, running=False, dancing=False):
+def _mc_sample(bridge, clock, *, running=False, dancing=False, motion_name=""):
     clock.advance(.05)
     stamp = b"\x18" + hdu_bridge.ros_rpc._varint(clock.ms())
     header = b"\x12" + bytes([len(stamp)]) + stamp
     dance = (b"\x08\x01" if dancing else b"") + b"\x12\x13babyshark6_finetune"
     motion = b"\x08\x01" if running else b""
+    if motion_name:
+        name = motion_name.encode()
+        motion += b"\x1a" + bytes([len(name)]) + name
     data = (b"\x0a" + bytes([len(header)]) + header + b"\x1a" + bytes([len(dance)]) + dance
             + b"\x42" + bytes([len(motion)]) + motion)
     bridge.ros.receive(hdu_bridge.MOTION_TOPIC, SimpleNamespace(serialization_type="pb", data=data),
                        clock.ms() * 10**6)
+
+
+@pytest.mark.parametrize("target,name", [
+    ("wave_hands", "v32_danhui_Skeleton0_ta"),
+    ("apology", "v31_jugongzhixie2_Skeleton1"),
+])
+def test_e2e_checkin_named_gesture_uses_native_motion_and_stop(monkeypatch, tmp_path, target, name):
+    clock = _Clock()
+    adapter = _FakeRobotRpc()
+    rpc = hdu_bridge.HttpRpc({"Telemetry": "http://10.42.10.12:56322/test"})
+
+    def call(method, payload):
+        if method == "Telemetry":
+            return adapter.call(method, payload)
+        adapter.calls.append((method, payload))
+        assert method in ("PlayMotion", "StopMotion")
+        return {"header": {"code": "0"}, "state": "CommonState_SUCCESS"}
+
+    monkeypatch.setattr(rpc, "call", call)
+    _, sensor, bridge, stop = _make_server(rpc, clock, allow_motion=True)
+    try:
+        client = BridgeClient(timeout=1.0)
+        with LiveController(DEVICE_ID, tmp_path / "checkin.sqlite", client, mode="live",
+                            bindings=_bindings(), clock=clock.seconds) as ctrl:
+            _handshake(ctrl, clock)
+            sensor.update("pointcloud", _cloud([(2.5, 0., .5)]))
+            _mc_sample(bridge, clock)
+            state = next(k for k, v in protocol.CHECKIN_GESTURES.items() if v == target)
+            ack = ctrl.receive(_cmd("gesture", "checkin_gesture", {
+                "cmd_id": "cue", "session_id": "checkin", "state": state, "gesture_target": target}))
+            assert ack["payload"]["accepted"] is True
+            assert _drain(ctrl)[0]["payload"]["status"] == "STARTED"
+            _mc_sample(bridge, clock, running=True, motion_name=name)
+            assert client.aimdk_action_status("cue")["reply"]["info"]["resource_matched"]
+            expected = [("PlayMotion", {"motion_name": name})]
+            if target == "wave_hands":
+                assert client.aimdk_stop("operator")["stopped_action"] is True
+                expected.append(("StopMotion", {}))
+            _mc_sample(bridge, clock)
+            assert client.aimdk_action_status("cue")["status"] == (
+                "ABORTED" if target == "wave_hands" else "COMPLETED")
+            ctrl.tick()
+            assert client.health()["active_action_cmd_id"] is None
+            assert [(m, p) for m, p in adapter.calls if m != "Telemetry"] == expected
+    finally:
+        stop()
 
 
 def test_e2e_native_motion_and_dance_guard_through_http_and_lease(monkeypatch, tmp_path):

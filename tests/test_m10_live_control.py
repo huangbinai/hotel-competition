@@ -476,7 +476,7 @@ def test_driver_start_busy_and_complete(kind, method):
     request, = b.records(method)
     assert "path" not in request and request.get("resource_id") != "untrusted"
     assert request.get("resource_id") == {
-        "play_action": 5, "set_expression": 3, "play_dance": "放克派对", "play_tts": None,
+        "play_action": "v32_danhui_Skeleton0_ta", "set_expression": 3, "play_dance": "放克派对", "play_tts": None,
     }[kind]
     if kind in ("play_action", "play_dance"):
         assert b.calls[0] == ("scan", 2.0) and request["require_clearance_2m"] is True
@@ -586,7 +586,8 @@ def test_all_checkin_states_and_static_privacy(state):
     assert not b.records("navigate")
 
 
-@pytest.mark.parametrize("mapping", [{}, {"gestures": {"step_back_privacy": 114}}])
+@pytest.mark.parametrize("mapping", [{}, {"gestures": {"step_back_privacy": 114}},
+                                     {"gestures": {"step_back_privacy": "v32_danhui_Skeleton0_ta"}}])
 def test_privacy_always_reads_telemetry_and_never_dispatches(mapping):
     b = FakeBridge()
     driver = AimdkActionDriver(b, mapping)
@@ -607,13 +608,15 @@ def test_probe_resource_map_and_unmapped_apology_expression():
     driver = AimdkActionDriver(b)
     raw = json.loads(RESOURCE_MAP.read_text(encoding="utf-8"))
     assert driver.resources == raw == {
-        "actions": dict(bow_welcome=3, wave_hands=5, photo_pose=11, hand_heart="v31_heart_pose",
+        "actions": dict(bow_welcome="v31_jugongzhixie2_Skeleton1", wave_hands="v32_danhui_Skeleton0_ta",
+                        photo_pose=11, hand_heart="v31_heart_pose",
                         point_front=114, point_left=116, point_right=119),
         "dances": dict(welcome_dance_01="放克派对", wedding_celebration_01="babyshark6_finetune",
                        festival_dance_01="灵创-太极"),
         "expressions": dict(neutral=3, smile=3, welcome=11, happy=12, apology=None),
         "gestures": dict(kiosk_screen=14, id_reader=114, camera=14, card_slot=114,
-                         step_back_privacy=None, wave_hands=5, apology=3, point_front_desk=114),
+                         step_back_privacy=None, wave_hands="v32_danhui_Skeleton0_ta",
+                         apology="v31_jugongzhixie2_Skeleton1", point_front_desk=114),
     }
     for key, expected in (("expressions", protocol.EXPRESSIONS), ("actions", protocol.ACTIONS),
                           ("dances", protocol.DANCES), ("gestures", protocol.TARGETS)):
