@@ -160,12 +160,18 @@ async function handleDispatchPoi(poiId: string, poiName: string) {
   }
 }
 
-async function handleCancelNav() {
+async function handleCancelNav(returnOrigin: boolean) {
   cancellingNav.value = true
   try {
-    const result = await api.cancelRobotNav('manager_cancel_nav')
+    const reason = returnOrigin ? 'manager_cancel_and_return' : 'manager_stop_hold'
+    const result = await api.cancelRobotNav(reason, returnOrigin)
     if (!result.ok || !result.robot_notified) throw new Error('取消请求未获机器人确认，请现场核实')
-    showToast(true, '机器人已受理取消请求，请核对带路终态')
+    showToast(
+      true,
+      returnOrigin
+        ? '已受理取消带路，机器人停稳播报后将返回迎宾原点'
+        : '机器人已受理原地停稳请求，请核对带路终态'
+    )
     await refreshBase()
   } catch (err) {
     showToast(false, (err as Error).message)
@@ -230,16 +236,26 @@ async function handleCancelNav() {
                 <Zap class="h-3.5 w-3.5 text-emerald-600" />
                 <span>去充电桩</span>
               </button>
-              <button
-                v-if="isNavigating"
-                type="button"
-                class="inline-flex items-center gap-1 rounded-xl bg-nanhu-cinnabar px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
-                :disabled="cancellingNav"
-                @click="handleCancelNav"
-              >
-                <XCircle class="h-3.5 w-3.5" />
-                <span>{{ cancellingNav ? '取消中...' : '取消带路' }}</span>
-              </button>
+              <template v-if="isNavigating">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-xl bg-nanhu-cinnabar px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                  :disabled="cancellingNav"
+                  @click="handleCancelNav(true)"
+                >
+                  <Home class="h-3.5 w-3.5" />
+                  <span>{{ cancellingNav ? '处理中...' : '取消并返航' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-xl border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                  :disabled="cancellingNav"
+                  @click="handleCancelNav(false)"
+                >
+                  <XCircle class="h-3.5 w-3.5" />
+                  <span>{{ cancellingNav ? '处理中...' : '仅原地停住' }}</span>
+                </button>
+              </template>
             </div>
           </div>
 

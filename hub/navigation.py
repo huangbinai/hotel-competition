@@ -17,24 +17,29 @@ class GuideRejected(RuntimeError):
 async def dispatch_guide(
     gateway: RobotWSGateway, *, task_id: str, poi_id: str, auto_return_origin: bool = True,
     manager: str | None = None, spoken_intro: str = "",
+    lang: str = "zh", origin_return_confirmed: bool = False,
 ) -> dict[str, Any]:
     poi = get_poi_map()[poi_id]
     poi_name = poi["name_zh"]
     guide_name = poi.get("guide_name_zh") or poi_name
+    norm_lang = lang if lang in {"zh", "en", "ja", "ko"} else "zh"
     mutex = gateway.mutex_lock
     if not gateway.is_online:
         raise GuideRejected("robot_offline")
     if gateway.state.estop or gateway.state.active_mode in {"ESTOP", "FAULT"}:
         raise GuideRejected("robot_locked")
     if manager is None:
-        if poi_id in {"welcome_origin", "charging_station"}:
+        if poi_id == "charging_station":
+            raise GuideRejected("operator_only")
+        if poi_id == "welcome_origin" and origin_return_confirmed is not True:
             raise GuideRejected("operator_only")
         if not mutex.is_idle or gateway.state.active_mode != "IDLE" or gateway.state.estop is not False:
             raise GuideRejected("robot_busy")
+    effective_auto_return = False if poi_id in {"welcome_origin", "charging_station"} else bool(auto_return_origin)
     acq = await mutex.acquire(
         task_id, TaskPriority.NAV_GOTO, "module_c" if manager else "module_d",
         "nav_guide", atomic=False,
-        metadata={"poi_id": poi_id, "poi_name": poi_name, "manager": manager},
+        metadata={"poi_id": poi_id, "poi_name": poi_name, "manager": manager, "lang": norm_lang},
     )
     if not acq.acquired:
         raise GuideRejected(acq.reason)
@@ -42,8 +47,9 @@ async def dispatch_guide(
         raise GuideRejected("preempted")
     try:
         ack = await gateway.goto_poi(
-            poi_id, task_id=task_id, auto_return_origin=auto_return_origin,
-            spoken_intro=spoken_intro.strip() or f"请随我前往{guide_name}", wait_ack=True,
+            poi_id, task_id=task_id, auto_return_origin=effective_auto_return,
+            spoken_intro=spoken_intro.strip() or f"请随我前往{guide_name}",
+            lang=norm_lang, wait_ack=True,
         )
     except (TimeoutError, asyncio.CancelledError) as exc:
         # The command may be running even without an ACK. Cancel by the exact

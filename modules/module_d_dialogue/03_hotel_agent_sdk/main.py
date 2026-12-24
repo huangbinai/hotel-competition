@@ -348,6 +348,23 @@ class HotelDialogueEngine:
             logger.info("noise_input_ignored")
             return
 
+        if getattr(guide, "nav_control", None) is not None:
+            response.on_interrupt(event_id, "chat", None)
+            response.on_vlm_item_delta(event_id, item_id, guide.reply)
+            response.on_vlm_item_done(event_id, item_id)
+            response.on_vlm_done(event_id)
+            body = response.completed_body(event_id, item_id)
+            if body:
+                self._last_reply_chars = len(body)
+                self.conversation.add_turn(agent_id, user_text=text, assistant_text=body)
+            self.metrics.record(
+                session_id=agent_id, event_id=event_id, user_text=raw_text, normalized_text=text,
+                route="business", assistant_text=body, elapsed_ms=(time.perf_counter() - started_at) * 1000,
+                reply_succeeded=bool(body),
+                trigger_type=trigger_type, guide_turn=guide, mute=self.control_state.guide_mute_state,
+            )
+            return
+
         if route_result.route is ScopeRoute.STOP:
             logger.info("stop_intent_received")
             response.on_interrupt(event_id, "chat", None)

@@ -204,10 +204,25 @@ def test_live_controller_plays_arrival_tts_prompt_without_emitting_action_progre
         assert len(bridge.tts_calls) == 1
         assert "前台" in bridge.tts_calls[0]["text"]
         assert ctrl._prompt_id == "c1:arrived"
-        clock.now = 9.7
-        bridge.sample = _sample(1400)
+        # Wait for TTS timeout fallback (>10s) + dwell (4s) while keeping hub.pong fresh (<5s).
+        for seq, (ts, t_now) in enumerate(((1400, 8.0), (1500, 10.5), (1600, 13.0), (1700, 16.0)), 6):
+            clock.now = t_now
+            bridge.sample = _sample(ts)
+            ctrl.receive({
+                "msg_id": f"p{seq}",
+                "type": "hub.pong",
+                "device_id": "a3u-nanhu-01",
+                "timestamp": f"2026-12-24T08:00:{seq:02d}+00:00",
+                "payload": {"server_time": f"2026-12-24T08:00:{seq:02d}.000+00:00"},
+            })
+            if ctrl.lease:
+                ctrl.lease.renew()
+            ctrl.tick()
+        assert len(bridge.nav_calls) == 1
+        clock.now = 20.1
+        bridge.sample = _sample(1800)
         ctrl.receive({
-            "msg_id": "p9",
+            "msg_id": "p10",
             "type": "hub.pong",
             "device_id": "a3u-nanhu-01",
             "timestamp": "2026-12-24T08:00:10+00:00",

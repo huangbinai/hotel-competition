@@ -258,6 +258,7 @@ export interface ScreenState {
   title: string | null
   subtitle: string | null
   countdown_sec: number | null
+  expression_id?: string | null
   trigger_source?: string
   timestamp?: string
 }

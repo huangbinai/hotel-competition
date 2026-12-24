@@ -649,12 +649,19 @@ it('keeps saved floors pending until A confirms the same version', async () => {
   expect(page.text()).not.toContain('同步待执行')
 })
 
-it('treats a navigation cancellation ACK as pending and never as a terminal', async () => {
+it('treats navigation cancellation ACKs as pending with dual return/hold controls', async () => {
   mocks.getDashboardSummary.mockResolvedValue({ ...summary, robot: { online: true, active_mode: 'NAVIGATING' } })
-  mocks.cancelRobotNav.mockResolvedValue({ ok: true, robot_notified: true, task_id: 'guide', lock_released: false })
+  mocks.cancelRobotNav.mockResolvedValue({ ok: true, robot_notified: true, task_id: 'guide', lock_released: false, return_origin: false })
   const { page, button } = await open('/dispatch')
-  await button('取消带路').trigger('click')
+  await button('仅原地停住').trigger('click')
   await flushPromises()
-  expect(page.text()).toContain('已受理取消请求，请核对带路终态')
+  expect(mocks.cancelRobotNav).toHaveBeenCalledWith('manager_stop_hold', false)
+  expect(page.text()).toContain('已受理原地停稳请求，请核对带路终态')
   expect(page.text()).not.toContain('已取消带路')
+
+  mocks.cancelRobotNav.mockResolvedValue({ ok: true, robot_notified: true, task_id: 'guide', lock_released: false, return_origin: true })
+  await button('取消并返航').trigger('click')
+  await flushPromises()
+  expect(mocks.cancelRobotNav).toHaveBeenCalledWith('manager_cancel_and_return', true)
+  expect(page.text()).toContain('停稳播报后将返回迎宾原点')
 })

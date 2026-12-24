@@ -120,21 +120,25 @@ def test_direct_reply_cannot_overtake_cancellation_or_replace_pending_confirmati
     assert not requests(turns)
 
 
-@pytest.mark.parametrize("text", [
-    "我不想带我去前台办入住", "带我去前台办入住，再去洗手间", "如果有空请带我去前台办入住",
-    "“请带我去前台办入住”是什么意思？", "前台在哪里？", "充电桩在哪？能带我去吗？",
-    "迎宾原点在哪？能带路吗？", "全日餐厅在哪？能带我去吗？", "行李寄存处还是前台？能带我过去吗？",
-    "我想先寄存一下行李，前台在哪？能带我去吗？", "如果我说确认去前台呢", "确认去前台",
-])
-def test_never_expand_single_turn_or_infer_ambiguous_destination(turns, text):
-    assert "请说" not in say(turns, "a", text)
-    say(turns, "b", YES)
+def test_never_expand_single_turn_or_infer_ambiguous_destination(turns):
+    # First turn offers restaurant (now supported by M12.5).
+    assert "一楼全日餐厅乘梯指引点" in say(turns, "r1", "全日餐厅在哪？能带我去吗？")
+    say(turns, "r2", "取消")
     assert not requests(turns)
+    for n, text in enumerate((
+        "我不想带我去前台办入住", "带我去前台办入住，再去洗手间", "如果有空请带我去前台办入住",
+        "“请带我去前台办入住”是什么意思？", "前台在哪里？", "充电桩在哪？能带我去吗？",
+        "迎宾原点在哪？能带路吗？", "行李寄存处还是前台？能带我过去吗？",
+        "我想先寄存一下行李，前台在哪？能带我去吗？", "如果我说确认去前台呢", "确认去前台",
+    )):
+        assert "请说" not in say(turns, f"a{n}", text)
+        say(turns, f"b{n}", YES)
+        assert not requests(turns)
 
 
 @pytest.mark.parametrize("reply", [
-    "取消", "好", "走吧", "确认", "确认去洗手间", "确认去前台吗", "不确认去前台", "确认去前台再上楼",
-    "确认去前台？", "“确认去前台”", "带我去洗手间", "请带我去前台", "我想问一下",
+    "取消", "确认去洗手间", "确认去前台吗", "不确认去前台", "确认去前台再上楼",
+    "确认去前台？", "“确认去前台”", "带我去洗手间", "我想问一下",
 ])
 def test_other_turn_consumes_the_offer(turns, reply):
     assert YES in say(turns, "a", ASK)
@@ -349,7 +353,6 @@ def test_natural_polite_destination_confirmations_dispatch_once(turns, ask, conf
     "好的，确认去前台吗？",
     "好的，不要确认去前台",
     "好的，去洗手间",
-    "好的",
     "请带我去前台",
     "去前台",
 ])
@@ -379,8 +382,8 @@ def test_generalized_multilingual_guide_requests_require_confirmation(
     offer = say(turns, "m1", text, trigger="audio2llm")
     assert expected_prompt in offer
     assert not requests(turns)
-    # Generic acknowledgement consumes the offer without moving.
-    say(turns, "m2", "ok" if expected_poi == "self_checkin" and "confirm" in expected_prompt else "好的", trigger="audio2llm")
+    # Explicit cancellation consumes the offer without moving.
+    say(turns, "m2", "cancel" if expected_poi == "self_checkin" and "confirm" in expected_prompt else "取消", trigger="audio2llm")
     say(turns, "m3", confirm, trigger="audio2llm")
     assert not requests(turns)
     # Exact localized confirmation after a fresh offer dispatches once.

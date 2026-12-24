@@ -78,6 +78,17 @@ const formattedDate = computed(() =>
 )
 
 const isSafetyWarning = computed(() => (state.value.title || '').includes('净空'))
+const activeExpression = computed(() => {
+  const id = state.value.expression_id
+  return id && ['smile', 'welcome', 'happy', 'apology', 'neutral'].includes(id) ? id : null
+})
+const EXPRESSION_META: Record<string, { label: string; color: string }> = {
+  smile: { label: '礼貌微笑 · Warm Smile', color: 'border-emerald-300/60 bg-emerald-500/20 text-emerald-100' },
+  welcome: { label: '热情迎宾 · Welcome', color: 'border-nanhu-gold/70 bg-nanhu-gold/20 text-nanhu-gold-light' },
+  happy: { label: '开心庆祝 · Joyful', color: 'border-amber-300/70 bg-amber-400/20 text-amber-100' },
+  apology: { label: '安抚致歉 · Apology', color: 'border-sky-300/60 bg-sky-500/20 text-sky-100' },
+  neutral: { label: '待机守候 · Standby', color: 'border-nanhu-celadon/60 bg-nanhu-jade/60 text-nanhu-celadon' }
+}
 
 const otaDurationSec = computed(() => Math.max(1, Number(state.value.duration_sec) || 30))
 const otaProgressPct = computed(() => Math.min(100, otaRemainingSec.value / otaDurationSec.value * 100))
@@ -285,6 +296,43 @@ onBeforeUnmount(() => {
           "
         >
           <div
+            v-if="activeExpression"
+            class="expr-face mx-auto flex h-36 w-56 items-center justify-center rounded-[2.5rem] border-2 shadow-inner sm:h-44 sm:w-64"
+            :class="EXPRESSION_META[activeExpression]?.color"
+            :data-expression="activeExpression"
+          >
+            <svg viewBox="0 0 220 120" class="h-full w-full p-5" aria-hidden="true">
+              <template v-if="activeExpression === 'happy'">
+                <path d="M52 54 Q70 30 88 54" fill="none" stroke="currentColor" stroke-width="10" stroke-linecap="round" />
+                <path d="M132 54 Q150 30 168 54" fill="none" stroke="currentColor" stroke-width="10" stroke-linecap="round" />
+                <path d="M76 76 Q110 108 144 76" fill="none" stroke="currentColor" stroke-width="9" stroke-linecap="round" />
+              </template>
+              <template v-else-if="activeExpression === 'welcome'">
+                <circle cx="72" cy="48" r="13" fill="currentColor" />
+                <circle cx="148" cy="48" r="13" fill="currentColor" />
+                <path d="M78 78 Q110 102 142 78" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" />
+              </template>
+              <template v-else-if="activeExpression === 'smile'">
+                <path d="M56 50 Q72 38 88 50" fill="none" stroke="currentColor" stroke-width="9" stroke-linecap="round" />
+                <path d="M132 50 Q148 38 164 50" fill="none" stroke="currentColor" stroke-width="9" stroke-linecap="round" />
+                <path d="M84 78 Q110 96 136 78" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" />
+              </template>
+              <template v-else-if="activeExpression === 'apology'">
+                <path d="M54 44 L86 52" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" />
+                <path d="M166 44 L134 52" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" />
+                <circle cx="72" cy="60" r="8" fill="currentColor" />
+                <circle cx="148" cy="60" r="8" fill="currentColor" />
+                <path d="M88 90 Q110 78 132 90" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" />
+              </template>
+              <template v-else>
+                <rect x="60" y="40" width="24" height="16" rx="8" fill="currentColor" />
+                <rect x="136" y="40" width="24" height="16" rx="8" fill="currentColor" />
+                <line x1="88" y1="82" x2="132" y2="82" stroke="currentColor" stroke-width="7" stroke-linecap="round" />
+              </template>
+            </svg>
+          </div>
+          <div
+            v-else
             class="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl border"
             :class="
               isSafetyWarning
@@ -300,7 +348,13 @@ onBeforeUnmount(() => {
             class="mt-4 text-xs font-semibold uppercase tracking-[0.25em]"
             :class="isSafetyWarning ? 'text-red-300' : 'text-nanhu-gold-light'"
           >
-            {{ isSafetyWarning ? 'Safety Clearance Notice' : 'Lobby Live Event' }}
+            {{
+              isSafetyWarning
+                ? 'Safety Clearance Notice'
+                : activeExpression
+                  ? EXPRESSION_META[activeExpression]?.label
+                  : 'Lobby Live Event'
+            }}
           </p>
 
           <h1 class="mt-3 font-serif text-3xl font-bold text-white sm:text-5xl">
@@ -359,5 +413,12 @@ onBeforeUnmount(() => {
 .screen-fade-leave-to {
   opacity: 0;
   transform: translateY(-10px) scale(0.99);
+}
+.expr-face {
+  animation: expr-float 2.6s ease-in-out infinite;
+}
+@keyframes expr-float {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-6px) scale(1.02); }
 }
 </style>

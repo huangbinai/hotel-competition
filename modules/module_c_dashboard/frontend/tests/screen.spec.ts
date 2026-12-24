@@ -87,3 +87,15 @@ it('gives a fresh stream event priority over a delayed HTTP snapshot, even for a
   expect(ScreenStream.current.close).toHaveBeenCalledOnce()
   expect(vi.getTimerCount()).toBe(0)
 })
+
+it('renders dynamic SVG expression fallback on SHOW_EVENT_BANNER with expression_id', async () => {
+  const page = mount(ScreenView)
+  await flushPromises()
+  await ScreenStream.current.send({
+    action: 'SHOW_EVENT_BANNER', lang: 'zh', duration_sec: 3,
+    title: '开心庆祝', subtitle: '欢聚南湖盛典', expression_id: 'happy'
+  })
+  expect(page.find('[data-expression="happy"]').exists()).toBe(true)
+  expect(page.text()).toContain('Joyful')
+  expect(page.text()).toContain('欢聚南湖盛典')
+})

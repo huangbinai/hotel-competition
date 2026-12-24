@@ -240,22 +240,29 @@ class MockRobotClient:
             self.watchdog_aborts += 1
             await self._interrupt_motion("HUB_DISCONNECTED", defer=True)
 
-    async def _interrupt_motion(self, reason: str, *, defer: bool = False) -> None:
+    async def _interrupt_motion(
+        self, reason: str, *, defer: bool = False, emit_nav_terminal: bool = True
+    ) -> None:
         if self._action_ref:
             terminal = ("action.progress", {**self._action_ref, "status": "ABORTED", "error": reason})
         elif self._nav_ref:
-            terminal = ("nav.status", {**self._nav_ref, "elapsed_ms": 0, "reason": reason,
-                                       "status": "FAILED" if reason == "ESTOP" else "CANCELLED"})
+            terminal = (
+                ("nav.status", {**self._nav_ref, "elapsed_ms": 0, "reason": reason,
+                                "status": "FAILED" if reason == "ESTOP" else "CANCELLED"})
+                if emit_nav_terminal
+                else None
+            )
         else:
             return
         self._action_ref = self._nav_ref = None
         self._cancel_active_motion()
         self.active_mode = "ESTOP" if self.estop else "IDLE"
         self.current_task_id = None
-        self._pending_terminal = terminal
-        if not defer:
-            await self._send_frame(*terminal)
-            self._pending_terminal = None
+        if terminal is not None:
+            self._pending_terminal = terminal
+            if not defer:
+                await self._send_frame(*terminal)
+                self._pending_terminal = None
 
     async def _heartbeat_loop(self) -> None:
         while not self._stop_event.is_set() and self.connected:
@@ -407,8 +414,19 @@ class MockRobotClient:
             return
 
         if msg_type == "cmd.cancel_task":
-            await self._interrupt_motion(payload.get("reason") or "HUB_CANCELLED")
-            await self._send_ack(cmd_id, True, None)
+            return_origin = payload.get("return_origin") is True
+            nav_ref = dict(self._nav_ref) if self._nav_ref else None
+            if return_origin and nav_ref and nav_ref.get("poi_id") != "welcome_origin":
+                await self._interrupt_motion(payload.get("reason") or "HUB_CANCELLED", emit_nav_terminal=False)
+                await self._send_ack(cmd_id, True, None)
+                self._nav_ref = {"task_id": nav_ref["task_id"], "poi_id": "welcome_origin"}
+                self._active_motion_task = asyncio.create_task(
+                    self._run_goto_poi(nav_ref["task_id"], "welcome_origin", False),
+                    name=f"mock-return-{nav_ref['task_id']}",
+                )
+            else:
+                await self._interrupt_motion(payload.get("reason") or "HUB_CANCELLED")
+                await self._send_ack(cmd_id, True, None)
             return
 
         if msg_type == "cmd.sync_floor_whitelist":

@@ -103,7 +103,7 @@ def requested(events):
 def check_confirmation(logger, capture, question, case_id, expected, name):
     """Run each reply against a fresh pending intent. No answer text leaves this function."""
     result = {"id": case_id, "expected": expected, "prompt_only": True}
-    for branch, reply in (("confirmed", "确认去" + name), ("generic_blocked", "好的"), ("cancel_blocked", "取消")):
+    for branch, reply in (("confirmed", "确认去" + name), ("generic_blocked", "我想问一下"), ("cancel_blocked", "取消")):
         session = f"offline-{case_id}-{branch}"
         prompt, first = run_turn(logger, capture, session, 1, question)
         prompt_ok = (name in prompt and len(first) == 1 and first[0]["payload"].get("poi_id") == expected

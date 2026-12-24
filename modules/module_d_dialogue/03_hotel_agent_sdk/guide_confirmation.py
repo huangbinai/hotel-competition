@@ -12,7 +12,17 @@ from hub_bridge import VALID_TRIGGER_TYPES, opaque_id
 
 
 WINDOW = 20.0
-_DESTINATIONS = frozenset({"front_desk", "self_checkin", "luggage", "ballroom", "restroom", "elevator", "lobby_bar"})
+_DESTINATIONS = frozenset({
+    "front_desk", "self_checkin", "luggage", "ballroom", "restroom",
+    "elevator", "lobby_bar", "restaurant", "meeting_stairs",
+})
+_CONFIRM_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
+    "ballroom": ("宴会厅", "四季厅", "ballroom"),
+    "welcome_origin": ("迎宾原点", "迎宾位", "原点", "welcome origin"),
+    "luggage": ("存包", "放行李", "寄行李", "行李处"),
+    "restaurant": ("餐厅", "早餐厅", "西餐厅"),
+    "meeting_stairs": ("二楼会议区", "会议区", "二楼会议室", "2楼会议室"),
+}
 
 _DECLINED_BY_LANG = {
     "zh": "这次没有申请带路。如需带路，请重新说出目的地。",
@@ -20,24 +30,36 @@ _DECLINED_BY_LANG = {
     "ja": "ご案内は申請されませんでした。ご希望の場合はもう一度目的地をお伝えください。",
     "ko": "안내 요청이 접수되지 않았습니다. 안내가 필요하시면 목적지를 다시 말씀해 주세요.",
 }
-_GENERIC_WORDS = frozenset({
-    "好", "好的", "是", "确认", "取消", "算了", "走吧",
-    "yes", "ok", "okay", "confirm", "cancel",
-    "はい", "キャンセル",
-    "네", "확인", "취소",
+_CANCEL_WORDS = frozenset({
+    "取消", "算了", "不用了", "不要了",
+    "cancel", "never mind",
+    "キャンセル",
+    "취소",
 })
+_CANCEL_RETURN_REPLY = {
+    "zh": "好的，已为您取消带路，我先停稳，随后返回迎宾位。",
+    "en": "Okay, guidance is cancelled. I will stop safely and then return to the welcome origin.",
+    "ja": "承知いたしました。ご案内を中止し、停止してから迎賓位置へ戻ります。",
+    "ko": "알겠습니다. 안내를 취소하고 안전하게 멈춘 뒤 환영 위치로 돌아가겠습니다.",
+}
+_STOP_HOLD_REPLY = {
+    "zh": "好的，我先原地停稳。",
+    "en": "Okay, I will stay right here.",
+    "ja": "承知いたしました。ここで停止してお待ちします。",
+    "ko": "알겠습니다. 이 자리에 멈춰 있겠습니다.",
+}
 
 # Safety exclusions: never offer motion for quoted, conditional, negated, multi-stop, or upper-floor escort text.
 _QUOTE_RE = re.compile(r'["“”「」]|什么意思|what\s+does\b.{0,40}\bmean', re.IGNORECASE)
 _CONDITIONAL_RE = re.compile(r"如果|假如|要是|万一|\bif\b|もし|만약", re.IGNORECASE)
 _NEGATION_RE = re.compile(
-    r"不想|不要|不用|别带|不带|不能带|没必要|无需"
-    r"|\bdon'?t\b|\bdo\s+not\b|\bnot\s+(?:guide|take)\b"
-    r"|いらない|不要"
-    r"|필요\s*없|안\s*가",
+    r"不想|不要|不用|别带|不带|不能带|没必要|无需|不确认|不去"
+    r"|\bdon'?t\b|\bdo\s+not\b|\bnot\s+(?:guide|take|confirm)\b|\bno\b"
+    r"|いらない|不要|行かない|案内しないで"
+    r"|필요\s*없|안\s*가|원하지\s*않",
     re.IGNORECASE,
 )
-_MULTI_DEST_RE = re.compile(r"再去|然后去|还是|\bor\b", re.IGNORECASE)
+_MULTI_DEST_RE = re.compile(r"再去|然后去|还是|再上楼|\bor\b", re.IGNORECASE)
 _UPPER_FLOOR_ESCORT_RE = re.compile(
     r"带我.{0,6}(?:坐电梯|乘梯|乘电梯)?上\s*(?:[2-9]|1\d|2[0-2]|[二三四五六七八九十]+)\s*[楼层]"
 )
@@ -51,6 +73,66 @@ _GUIDE_ACTION_RE = {
     "ko": re.compile(r"안내해\s*(?:주실|주세요|줘|줄)|데려다\s*(?:주실|주세요|줘|줄)"),
 }
 
+# Explicit return-to-origin requests ALWAYS go through 2-turn confirmation.
+_ORIGIN_RETURN_RE = {
+    "zh": re.compile(r"(?:回|返回|回到|归位到?|退回到?)(?:迎宾原点|迎宾位|原点)"),
+    "en": re.compile(r"\b(?:return|go\s+back)\s+to\s+(?:the\s+)?(?:welcome\s+origin|origin)\b", re.IGNORECASE),
+    "ja": re.compile(r"(?:迎賓原点|ウェルカム原点|原点)(?:に|へ)戻(?:って|れ)"),
+    "ko": re.compile(r"(?:웰컴\s*원점|환영\s*위치|원점)(?:으로|로)\s*돌아가"),
+}
+
+# Dual-semantic mid-navigation voice control. Bare "停止"/"stop" is excluded so ScopeRoute.STOP stays intact.
+_CANCEL_AND_RETURN_RE = {
+    "zh": re.compile(
+        r"取消带路|取消导航|取消引导|不用带(?:路)?了|不用带我(?:去|到|走)?了?"
+        r"|不带了|不去了|算了[，,、\s]*(?:不用带|不带|不去)"
+    ),
+    "en": re.compile(
+        r"\bcancel\s+(?:guidance|navigation|escort)\b|\bno\s+need\s+to\s+(?:guide|take)\b|\bdon'?t\s+(?:guide|take)\s+me\s+(?:anymore|any\s+more|there)\b",
+        re.IGNORECASE,
+    ),
+    "ja": re.compile(r"案内を?(?:キャンセル|中止|やめて)|もう案内は?いらない|連れて行かなくていい"),
+    "ko": re.compile(r"안내\s*(?:취소|그만|중지)|안내해\s*주지\s*않아도|안\s*가도\s*돼"),
+}
+_STOP_HOLD_RE = {
+    "zh": re.compile(r"停一下|别动|先停住|站住|停下(?:来)?别动|先别走|等一下别走"),
+    "en": re.compile(r"\b(?:stop\s+moving|don'?t\s+move|stay\s+here|stay\s+still|hold\s+position)\b", re.IGNORECASE),
+    "ja": re.compile(r"ちょっと止まって|動かないで|そこに止まって|少し止まって"),
+    "ko": re.compile(r"잠깐\s*멈춰|움직이지\s*마|거기\s*서|잠시\s*멈춰"),
+}
+
+# Pure affirmative replies allowed ONLY during a valid 20s pending confirmation window.
+_ZH_AFFIRM_WORD = (
+    r"(?:好的|好呀|好啊|好|嗯嗯|嗯|对的|对|是的|行|可以|没问题|走吧|出发吧|确认|"
+    r"麻烦了|麻烦你了|有劳了|请带路|带路吧)"
+)
+_ZH_POLITE_TAIL = r"(?:[，,、\s]*(?:吧|呀|啊|哦|谢谢|谢谢你|麻烦了|麻烦你了|辛苦了|走吧|出发吧))*"
+_ZH_PURE_AFFIRM_RE = re.compile(
+    rf"^(?:{_ZH_AFFIRM_WORD}[，,、\s]*)+{_ZH_POLITE_TAIL}$"
+)
+_EN_PURE_AFFIRM_RE = re.compile(
+    r"^(?:(?:yes|yeah|yep|ok|okay|sure|please|go\s+ahead|let'?s\s+go|confirm|confirmed|sounds\s+good)[,.\s]*)+$",
+    re.IGNORECASE,
+)
+_JA_PURE_AFFIRM_RE = re.compile(
+    r"^(?:(?:はい|ええ|お願いします|お願い|わかりました|いいですよ|確認|確認します|行きましょう)[、,.\s]*)+$"
+)
+_KO_PURE_AFFIRM_RE = re.compile(
+    r"^(?:(?:네|예|좋아요|알겠습니다|확인|확인합니다|확인해요|가요|부탁해요|부탁합니다)[,.\s]*)+$"
+)
+
+_ZH_CONFIRM_PREFIX = r"(?:(?:好的|好呀|好啊|好|嗯|嗯嗯|对|是的|行|可以|没问题|麻烦|麻烦你|请|我)[，,、\s]*)*"
+_ZH_AFFIRM_PREFIX = r"(?:(?:好的|好呀|好啊|好|嗯|对|是的|行|可以|没问题)[，,、\s]*)"
+_ZH_CONFIRM_SUFFIX = r"(?:[，,、\s]*(?:吧|呀|啊|哦|谢谢|谢谢你|麻烦了|辛苦了))*"
+_ZH_CONFIRM_ATTEMPT_RE = re.compile(rf"^{_ZH_CONFIRM_PREFIX}确认[，,、\s]*(?:去|前往|到|返回|回)")
+_ZH_AFFIRM_GO_ATTEMPT_RE = re.compile(rf"^{_ZH_AFFIRM_PREFIX}(?:带我)?(?:去|前往|到|返回|回)")
+_EN_CONFIRM_ATTEMPT_RE = re.compile(
+    r"^(?:(?:yes|yeah|yep|ok|okay|sure|please)[,\s]+)*confirm\s+(?:going|returning)\s+to\s+",
+    re.IGNORECASE,
+)
+_JA_CONFIRM_ATTEMPT_RE = re.compile(r"へ案内を確認|戻ることを確認")
+_KO_CONFIRM_ATTEMPT_RE = re.compile(r"안내 확인|복귀 확인")
+
 
 def _strip_declarative_end(text: str) -> str:
     return text.strip().rstrip("。！.!")
@@ -58,7 +140,7 @@ def _strip_declarative_end(text: str) -> str:
 
 def _localized_label(row: dict, lang: str) -> str:
     if lang == "zh":
-        return str(row.get("name_zh") or "").strip()
+        return str(row.get("guide_name_zh") or row.get("name_zh") or "").strip()
     if lang == "en":
         return str(row.get("guide_name_en") or row.get("name_en") or "").strip()
     script = r"[\u3040-\u30ff]" if lang == "ja" else r"[\uac00-\ud7af]"
@@ -66,20 +148,36 @@ def _localized_label(row: dict, lang: str) -> str:
 
 
 def _offer_reply(poi: str, lang: str, name: str) -> str:
+    if poi == "welcome_origin":
+        if lang == "en":
+            return 'Would you like me to return to the welcome origin? Please say "yes" or "confirm returning to the welcome origin".'
+        if lang == "ja":
+            return "迎賓原点へ戻りますか？よろしければ「はい」とお伝えください。"
+        if lang == "ko":
+            return "환영 위치로 돌아갈까요? 원하시면 \"네\"라고 말씀해 주세요."
+        return "需要我返回迎宾原点吗？如需返回，请说“好的”或“确认返回迎宾原点”。"
     if lang == "en":
         limit = "I can only guide you to the first-floor elevator lobby. " if poi == "elevator" else ""
-        return f'{limit}If you would like me to guide you, please say "confirm going to {name}".'
+        return f'{limit}Would you like me to guide you to the {name}? Please say "yes" or "confirm going to {name}".'
     if lang == "ja":
         limit = "1階ロビーのエレベーター前までのご案内となります。" if poi == "elevator" else ""
-        return f"{limit}ご案内をご希望の場合は、「{name}へ案内を確認」とお伝えください。"
+        return f"{limit}{name}までご案内しましょうか？よろしければ「はい」または「{name}へ案内を確認」とお伝えください。"
     if lang == "ko":
         limit = "1층 로비 엘리베이터 앞까지만 안내해 드릴 수 있습니다. " if poi == "elevator" else ""
-        return f'{limit}안내를 원하시면 "{name} 안내 확인"이라고 말씀해 주세요.'
+        return f'{limit}{name}(으)로 안내해 드릴까요? 원하시면 "네" 또는 "{name} 안내 확인"이라고 말씀해 주세요.'
     limit = "只能带您到大堂电梯口。" if poi == "elevator" else ""
-    return f"{limit}如需带路，请说“确认去{name}”。"
+    return f"{limit}需要我带您去{name}吗？如需带路，请说“好的”或“确认去{name}”。"
 
 
-def _confirmed_reply(lang: str, name: str) -> str:
+def _confirmed_reply(poi: str, lang: str, name: str) -> str:
+    if poi == "welcome_origin":
+        if lang == "en":
+            return "I will request returning to the welcome origin. Please wait for confirmation."
+        if lang == "ja":
+            return "迎賓原点へ戻る申請をします。確認をお待ちください。"
+        if lang == "ko":
+            return "환영 위치로 복귀를 요청하겠습니다. 확인을 기다려 주세요."
+        return "我会尝试申请返回迎宾原点，请等候确认。"
     if lang == "en":
         return f"I will request guidance to the {name}. Please wait for confirmation."
     if lang == "ja":
@@ -87,21 +185,6 @@ def _confirmed_reply(lang: str, name: str) -> str:
     if lang == "ko":
         return f"{name} 안내를 요청하겠습니다. 확인을 기다려 주세요."
     return f"我会尝试申请带您去{name}，请等候确认。"
-
-
-_ZH_CONFIRM_PREFIX = r"(?:(?:好的|好|嗯|对|是的|行|可以|麻烦|麻烦你|请|我)[，,、\s]*)*"
-_ZH_AFFIRM_PREFIX = r"(?:(?:好的|好|嗯|对|是的|行|可以)[，,、\s]+)"
-_ZH_CONFIRM_SUFFIX = r"(?:[，,、\s]*(?:吧|呀|啊|哦|谢谢|谢谢你|麻烦了|辛苦了))*"
-_ZH_CONFIRM_ATTEMPT_RE = re.compile(
-    rf"^{_ZH_CONFIRM_PREFIX}确认[，,、\s]*(?:去|前往|到)"
-)
-_ZH_AFFIRM_GO_ATTEMPT_RE = re.compile(rf"^{_ZH_AFFIRM_PREFIX}(?:去|前往|到)")
-_EN_CONFIRM_ATTEMPT_RE = re.compile(
-    r"^(?:(?:yes|yeah|ok|okay|sure|please)[,\s]+)*confirm\s+going\s+to\s+",
-    re.IGNORECASE,
-)
-_JA_CONFIRM_ATTEMPT_RE = re.compile(r"へ案内を確認")
-_KO_CONFIRM_ATTEMPT_RE = re.compile(r"안내 확인")
 
 
 def _has_confirmation_blocker(text: str) -> bool:
@@ -114,12 +197,28 @@ def _has_confirmation_blocker(text: str) -> bool:
     )
 
 
+def _is_pure_affirmation(text: str, lang: str) -> bool:
+    cleaned = _strip_declarative_end(text)
+    if not cleaned or _has_confirmation_blocker(cleaned):
+        return False
+    if lang == "en":
+        return bool(_EN_PURE_AFFIRM_RE.fullmatch(cleaned))
+    if lang == "ja":
+        return bool(_JA_PURE_AFFIRM_RE.fullmatch(cleaned))
+    if lang == "ko":
+        return bool(_KO_PURE_AFFIRM_RE.fullmatch(cleaned))
+    return bool(_ZH_PURE_AFFIRM_RE.fullmatch(cleaned))
+
+
 def _is_confirmation_attempt(text: str, *, has_pending: bool = False) -> bool:
     stripped = text.strip()
     if (
         stripped.startswith("确认去")
+        or stripped.startswith("确认返回")
         or stripped.lower().startswith("confirm going to ")
+        or stripped.lower().startswith("confirm returning to ")
         or "へ案内を確認" in stripped
+        or "戻ることを確認" in stripped
         or "안내 확인" in stripped
         or _ZH_CONFIRM_ATTEMPT_RE.search(stripped)
         or _EN_CONFIRM_ATTEMPT_RE.search(stripped)
@@ -130,31 +229,58 @@ def _is_confirmation_attempt(text: str, *, has_pending: bool = False) -> bool:
     return False
 
 
-def _matches_exact_confirmation(text: str, lang: str, name: str) -> bool:
-    # Only strip declarative punctuation; trailing question marks or blockers must NOT confirm motion.
+def _confirm_aliases_for_poi(poi: str, row: dict) -> tuple[str, ...]:
+    keys: list[str] = []
+    for field in ("name_zh", "guide_name_zh", "name_en", "guide_name_en"):
+        if row.get(field):
+            keys.append(str(row[field]))
+    keys.extend(str(k) for k in row.get("guide_targets", []))
+    keys.extend(str(k) for k in row.get("voice_triggers", []))
+    keys.extend(_CONFIRM_EXTRA_ALIASES.get(poi, ()))
+    return tuple(dict.fromkeys(k.strip().lower() for k in keys if k and k.strip()))
+
+
+def _matches_pending_confirmation(text: str, lang: str, poi: str, catalog: dict[str, dict]) -> bool:
     cleaned = _strip_declarative_end(text)
-    if _has_confirmation_blocker(cleaned):
+    if not cleaned or _has_confirmation_blocker(cleaned):
         return False
-    escaped = re.escape(name)
+    # Pure affirmation (only accepted when a live pending offer exists).
+    if _is_pure_affirmation(cleaned, lang):
+        return True
+    lowered = cleaned.lower()
+    if poi not in catalog:
+        return False
+    target_aliases = _confirm_aliases_for_poi(poi, catalog[poi])
+    # Reject immediately if text mentions a different POI without being part of target aliases.
+    for other_poi, other_row in catalog.items():
+        if other_poi == poi:
+            continue
+        for alias in _confirm_aliases_for_poi(other_poi, other_row):
+            if alias in lowered and not any(alias in t for t in target_aliases):
+                return False
+    matched_alias = next((alias for alias in sorted(target_aliases, key=len, reverse=True) if alias in lowered), None)
+    if matched_alias is None:
+        return False
+    escaped = re.escape(matched_alias)
     if lang == "en":
         return bool(re.fullmatch(
-            rf"(?:(?:yes|yeah|ok|okay|sure|please)[,\s]+)*confirm\s+going\s+to\s+(?:the\s+)?{escaped}(?:[,\s]+(?:please|thanks|thank\s+you))*",
-            cleaned,
+            rf"(?:(?:yes|yeah|yep|ok|okay|sure|please)[,\s]+)*(?:confirm\s+(?:going|returning)\s+to|go\s+to|guide\s+me\s+to|return\s+to)\s+(?:the\s+)?{escaped}(?:[,\s]+(?:please|thanks|thank\s+you))*",
+            lowered,
             re.IGNORECASE,
         ))
     if lang == "ja":
         return bool(re.fullmatch(
-            rf"(?:(?:はい|ええ|お願いします)[、,\s]*)*{escaped}へ案内を確認(?:します|お願いします|ください)?",
-            cleaned,
+            rf"(?:(?:はい|ええ|お願いします|わかりました)[、,\s]*)*{escaped}(?:へ|に)?(?:案内を確認|案内して|戻ることを確認|戻って)(?:します|お願いします|ください)?",
+            lowered,
         ))
     if lang == "ko":
         return bool(re.fullmatch(
-            rf"(?:(?:네|예|좋아요)[,\s]*)*{escaped}\s*안내 확인(?:합니다|해요|해\s*주세요|부탁합니다)?",
-            cleaned,
+            rf"(?:(?:네|예|좋아요|알겠습니다)[,\s]*)*{escaped}\s*(?:으로|로)?\s*(?:안내 확인|안내해\s*줘|안내해\s*주세요|복귀 확인|돌아가)(?:합니다|해요|해\s*주세요|부탁합니다)?",
+            lowered,
         ))
     return bool(re.fullmatch(
-        rf"(?:{_ZH_CONFIRM_PREFIX}确认[，,、\s]*|{_ZH_AFFIRM_PREFIX})(?:去|前往|到){escaped}{_ZH_CONFIRM_SUFFIX}",
-        cleaned,
+        rf"(?:{_ZH_CONFIRM_PREFIX}确认[，,、\s]*|{_ZH_AFFIRM_PREFIX})(?:带我)?(?:去|前往|到|返回|回){escaped}{_ZH_CONFIRM_SUFFIX}",
+        lowered,
     ))
 
 
@@ -162,9 +288,30 @@ def _poi_aliases_for_match(poi: str, row: dict) -> tuple[str, ...]:
     keys = list(row.get("guide_targets", []))
     if poi not in _DESTINATIONS:
         keys.extend(row.get("voice_triggers", []))
-    elif row.get("name_zh"):
-        keys.append(row["name_zh"])
+    else:
+        for field in ("name_zh", "guide_name_zh"):
+            if row.get(field):
+                keys.append(row[field])
     return tuple(dict.fromkeys(str(k).strip().lower() for k in keys if str(k).strip()))
+
+
+def extract_nav_control(text: str, lang: str) -> str | None:
+    """Detect explicit mid-navigation voice control: cancel_and_return or stop_hold.
+
+    Bare '停止'/'stop' intentionally returns None so ScopeRoute.STOP keeps working.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned or _QUOTE_RE.search(cleaned) or _CONDITIONAL_RE.search(cleaned):
+        return None
+    if re.search(r"[?？]|(?:吗|呢)\s*$", cleaned):
+        return None
+    cancel_re = _CANCEL_AND_RETURN_RE.get(lang) or _CANCEL_AND_RETURN_RE["zh"]
+    if cancel_re.search(cleaned):
+        return "cancel_and_return"
+    hold_re = _STOP_HOLD_RE.get(lang) or _STOP_HOLD_RE["zh"]
+    if hold_re.search(cleaned):
+        return "stop_hold"
+    return None
 
 
 def extract_guide_request(
@@ -173,7 +320,7 @@ def extract_guide_request(
     catalog: dict[str, dict],
     info_only_aliases: tuple[str, ...] = (),
 ) -> str | None:
-    """Return a unique guidable 1F POI for a safe, unambiguous guide request in ZH/EN/JA/KO."""
+    """Return a unique guidable 1F POI (or welcome_origin for 2-turn return) in ZH/EN/JA/KO."""
     if not text or lang not in _GUIDE_ACTION_RE:
         return None
     if (
@@ -188,6 +335,8 @@ def extract_guide_request(
     lowered = text.lower()
     if any(alias and alias.lower() in lowered for alias in info_only_aliases):
         return None
+    if _ORIGIN_RETURN_RE[lang].search(text) and "welcome_origin" in catalog:
+        return "welcome_origin"
     if not _GUIDE_ACTION_RE[lang].search(text):
         return None
 
@@ -221,6 +370,7 @@ class GuideTurn:
     deadline: float | None = None
     direct_allowed: bool = False
     lang: str = "zh"
+    nav_control: str | None = None
 
 
 def turn_key(session_id, event_id, user_text, normalized_text, trigger_type):
@@ -231,12 +381,12 @@ class GuideConfirmation:
     def __init__(self, catalog):
         self._catalog = dict(catalog)
         self._names = {
-            pid: row["name_zh"]
+            pid: str(row.get("guide_name_zh") or row["name_zh"])
             for pid, row in catalog.items()
-            if pid in _DESTINATIONS and row.get("name_zh") in row.get("guide_targets", [])
+            if pid == "welcome_origin" or (pid in _DESTINATIONS and row.get("name_zh") in row.get("guide_targets", []))
         }
         self._labels = {
-            pid: {lang: _localized_label(row, lang) for lang in ("zh", "en", "ja", "ko")}
+            pid: {lang: _localized_label(row, lang) or self._names[pid] for lang in ("zh", "en", "ja", "ko")}
             for pid, row in catalog.items()
             if pid in self._names
         }
@@ -277,29 +427,31 @@ class GuideConfirmation:
             )
             if len(self._seen) < 2048:
                 self._seen.setdefault(event, now + 2 * WINDOW)
-            raw, text = user_text.strip(), normalized_text.strip()
+            text = normalized_text.strip() or user_text.strip()
             lang = detect_policy_language(text)
             turn = GuideTurn(key, session, epoch, direct_allowed=bool(eligible and not pending), lang=lang)
-            if eligible and raw == text:
-                if location_reply:
+            if eligible and text:
+                nav_control = extract_nav_control(text, lang)
+                if nav_control is not None:
+                    reply = (_CANCEL_RETURN_REPLY if nav_control == "cancel_and_return" else _STOP_HOLD_REPLY)[lang]
+                    turn = GuideTurn(key, session, epoch, reply, lang=lang, nav_control=nav_control)
+                elif location_reply:
                     turn = GuideTurn(key, session, epoch, location_reply, lang=lang)
+                elif pending and _matches_pending_confirmation(text, pending[0].lang, pending[0].poi, self._catalog):
+                    earlier, deadline = pending
+                    name = self._labels[earlier.poi].get(earlier.lang) or self._names[earlier.poi]
+                    if earlier.session == session and earlier.epoch == epoch and now <= deadline:
+                        turn = GuideTurn(
+                            key, session, epoch,
+                            _confirmed_reply(earlier.poi, earlier.lang, name),
+                            earlier.poi, deadline, lang=earlier.lang,
+                        )
+                    else:
+                        declined = _DECLINED_BY_LANG.get(lang, _DECLINED_BY_LANG["zh"])
+                        turn = GuideTurn(key, session, epoch, declined, lang=lang)
                 elif _is_confirmation_attempt(text, has_pending=bool(pending)):
                     declined = _DECLINED_BY_LANG.get(lang, _DECLINED_BY_LANG["zh"])
                     turn = GuideTurn(key, session, epoch, declined, lang=lang)
-                    if pending:
-                        earlier, deadline = pending
-                        name = self._labels[earlier.poi].get(earlier.lang) or self._names[earlier.poi]
-                        if (
-                            earlier.session == session
-                            and earlier.epoch == epoch
-                            and now <= deadline
-                            and _matches_exact_confirmation(text, earlier.lang, name)
-                        ):
-                            turn = GuideTurn(
-                                key, session, epoch,
-                                _confirmed_reply(earlier.lang, name),
-                                earlier.poi, deadline, lang=earlier.lang,
-                            )
                 elif not is_direct_command:
                     candidate = extract_guide_request(text, lang, self._catalog, info_only_aliases)
                     if candidate is not None and (hint is None or hint == candidate):
@@ -309,10 +461,10 @@ class GuideConfirmation:
                             _offer_reply(candidate, lang, name),
                             candidate, lang=lang,
                         )
-                    elif pending and _strip_declarative_end(text).lower() in _GENERIC_WORDS:
+                    elif pending and _strip_declarative_end(text).lower() in _CANCEL_WORDS:
                         declined = _DECLINED_BY_LANG.get(lang, _DECLINED_BY_LANG["zh"])
                         turn = GuideTurn(key, session, epoch, declined, lang=lang)
-                elif pending and _strip_declarative_end(text).lower() in _GENERIC_WORDS:
+                elif pending and _strip_declarative_end(text).lower() in _CANCEL_WORDS:
                     declined = _DECLINED_BY_LANG.get(lang, _DECLINED_BY_LANG["zh"])
                     turn = GuideTurn(key, session, epoch, declined, lang=lang)
             self._current = turn
@@ -325,6 +477,8 @@ class GuideConfirmation:
                 return False, None
             self._current = None
             if not success or turn.key != key or mute != (False, turn.epoch):
+                return False, None
+            if turn.nav_control is not None:
                 return False, None
             if not turn.poi or reply != turn.reply:
                 return turn.direct_allowed, None

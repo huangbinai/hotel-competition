@@ -168,22 +168,26 @@
 | 指令 `type` | 用途 | 核心 `payload` 字段 |
 |---|---|---|
 | `hub.pong` | 心跳回执 | `{"server_time": "..."}` |
-| `cmd.goto_poi` | 启动 `goto(poi)` 引导状态机 | `{"cmd_id", "task_id", "poi_id", "auto_return_origin": true, "spoken_intro"}` |
-| `cmd.cancel_task` | 随时取消当前任务 | `{"cmd_id", "task_id", "reason"}` |
+| `cmd.goto_poi` | 启动 `goto(poi)` 引导状态机 | `{"cmd_id", "task_id", "poi_id", "auto_return_origin": true, "spoken_intro", "lang": "zh\|en\|ja\|ko", "arrival_spoken"}`（`lang` 与 `arrival_spoken` 可选） |
+| `cmd.cancel_task` | 随时取消当前任务 | `{"cmd_id", "task_id", "reason", "return_origin": false, "lang": "zh\|en\|ja\|ko"}`（`return_origin=true` 表示停稳播报后自动返航迎宾原点，`false` 仅原地停稳不返航；`return_origin`/`lang` 可选） |
 | `cmd.estop` | 云端软急停/紧急中止演出 | `{"cmd_id", "reason"}` |
 | `cmd.check_clearance_2m` | 触发周围 2 米净空扫描 | `{"cmd_id", "program_id", "radius_m": 2.0}` |
 | `cmd.play_tts` | 本机播报主持词/提示语 | `{"cmd_id", "program_id", "item_index", "text", "lang": "zh", "speed": 1.0}` |
 | `cmd.set_expression` | 切换机器人面部表情 | `{"cmd_id", "program_id", "item_index", "expression_id", "duration_sec"}` |
 | `cmd.play_action` | 执行礼仪动作/手势 | `{"cmd_id", "program_id", "item_index", "action_id"}` |
-| `cmd.play_dance` | 执行舞蹈动作（A 须先验 2m 净空） | `{"cmd_id", "program_id", "item_index", "dance_id", "require_clearance_2m": true}` |
-| `cmd.checkin_gesture` | 挑战 2 自助入住指路手势 | `{"cmd_id", "session_id", "state", "gesture_target": "kiosk_screen\|id_reader\|camera\|card_slot\|step_back_privacy\|wave_hands\|apology\|point_front_desk"}` |
+| `cmd.play_dance` | 执行舞蹈动作（A 须先验 2m 净空，真机仅支持遥控器硬件急停，须现场监护） | `{"cmd_id", "program_id", "item_index", "dance_id", "require_clearance_2m": true}` |
+| `cmd.checkin_gesture` | 挑战 2 自助入住指路手势（Hub 等待超时放宽至 `25.0s` 以覆盖真机 `PlayMotion` 时长） | `{"cmd_id", "session_id", "state", "gesture_target": "kiosk_screen\|id_reader\|camera\|card_slot\|step_back_privacy\|wave_hands\|apology\|point_front_desk"}` |
 | `cmd.sync_floor_whitelist` | 同步客人/员工楼层白名单 | `{"cmd_id", "guest_floors": [1,2,12,13], "staff_floors": [1,2,12,13,18], "updated_at"}` |
 
 店长端一次急停请求至多下发一条 `cmd.estop`。抢占节目锁时同步中止节目，D 恢复主动问候不得阻塞急停发送。`robot_notified=true` 仅表示 A 已明确接受该命令。离线、超时或拒绝均返回 `false`，实际急停状态以 A 本机遥测为准。未确认时保留人工锁，允许重试，收到本机急停再复位的遥测后才恢复派发。缺失或未知的 `estop` 不能解除 P0，必须收到 `estop=false` 且离开 `ESTOP` / `FAULT`。新连接在第一次有效心跳前不接受自动派发。
 
 带路任务以 `task_id` 关联全部 `nav.status`。启用 `auto_return_origin` 时，目的地到达后继续等待 `welcome_origin` 到达或失败、取消回执。`cmd.ack` 只确认指令受理。失联后独立带路等待 A 补送 `CANCELLED`，接待业务另记 `failed` 并通知前台，重连不重派。取消必须等待 A 的终态，不能仅凭发送成功认定已取消。
 
-`POST /api/hub/events/nav-request` 使用 `event_id` 去重。`ok` 表示事件已接收，`dispatched` 表示本次派发已收到肯定 ACK，`reason` 说明未派发的原因，`task_id` 关联执行结果。未配置令牌、无明确带路请求、重复上报或机器人正忙时均不自动派发。D 可识别 11 个点位，`welcome_origin` 和 `charging_station` 仅用于提示，回原点和回充由运维端控制。
+`POST /api/hub/events/nav-request` 使用 `event_id` 去重。`ok` 表示事件已接收，`dispatched` 表示本次派发已收到肯定 ACK，`reason` 说明未派发的原因，`task_id` 关联执行结果。未配置令牌、无明确带路请求、重复上报或机器人正忙时均不自动派发。D 可识别 11 个点位；其中 9 个对客点位可发起带路，`welcome_origin` 仅允许在二轮确认后携带 `origin_return_confirmed=true` 申请返航（`auto_return_origin=false`），`charging_station` 仍仅限运维端控制。
+
+`POST /api/hub/events/nav-cancel` 供 D 上报语音中途取消意图，复用 `X-Hub-Token` 共享令牌鉴权、10 秒时间窗校验与 `event_id` 去重。`payload.action` 取值：`cancel_and_return`（取消并停稳播报后自动返航迎宾原点，下发 `cmd.cancel_task(return_origin=true)`）或 `stop_hold`（仅原地停稳，不自动返航，下发 `cmd.cancel_task(return_origin=false)`）。无在途带路任务时安全返回 `200 {"ok": true, "cancelled": false, "reason": "no_active_nav"}`。
+
+节目单执行 `cmd.set_expression` 时，若 A 返回硬件无表情服务或未映射错误码（`RESOURCE_UNMAPPED` / `SERVICE_UNAVAILABLE` / `ROS_RPC_UNAVAILABLE` / `ACTION_STATUS_UNAVAILABLE` / `EXPRESSION_UNAVAILABLE`），Hub `program_runner` 优雅降级为推送 `/hotel/screen` `SHOW_EVENT_BANNER`（携带 `expression_id`）展示动态表情并继续后续节目节点，不再中断整场演出；其余故障（`BUSY`、`FAILED`、`ABORTED`、超时、断线、回执不匹配）仍严格 fail-closed。
 
 ### 标准动作与表情枚举建议（A/C 共识）
 - `expression_id`：`smile`（微笑）、`welcome`（热情迎宾）、`happy`（开心庆祝）、`apology`（安抚致歉）、`neutral`（默认待机）

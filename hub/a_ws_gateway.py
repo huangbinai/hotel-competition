@@ -611,11 +611,13 @@ class RobotWSGateway:
         await self.event_bus.publish(event)
 
         if nav_status == "ARRIVED" and poi_id != "welcome_origin" and self.on_nav_arrived is not None:
+            raw_lang = str((lease.metadata.get("lang") if lease else None) or "zh")
+            norm_lang = raw_lang if raw_lang in {"zh", "en", "ja", "ko"} else "zh"
             info = {
                 "task_id": task_id,
                 "poi_id": poi_id,
                 "poi_name": poi_meta.get("name_zh", poi_id),
-                "lang": "zh",
+                "lang": norm_lang,
             }
             async def _notify() -> None:
                 try:
@@ -908,23 +910,35 @@ class RobotWSGateway:
         task_id: str | None = None,
         auto_return_origin: bool = True,
         spoken_intro: str | None = None,
+        lang: str = "zh",
+        arrival_spoken: str | None = None,
         cmd_id: str | None = None,
         wait_ack: bool = True,
     ) -> dict[str, Any]:
         """Dispatch cmd.goto_poi after verifying poi_id exists in contracts/poi_catalog.json."""
         if poi_id not in get_poi_map():
             raise ValueError(f"Unknown poi_id {poi_id!r}; must match contracts/poi_catalog.json")
+        norm_lang = lang if lang in {"zh", "en", "ja", "ko"} else "zh"
         lease = self.mutex_lock.current_lease()
         if lease is not None and lease.task_id == task_id:
-            lease.metadata.update(poi_id=poi_id, auto_return_origin=bool(auto_return_origin), nav_pending=True)
+            lease.metadata.update(
+                poi_id=poi_id,
+                auto_return_origin=bool(auto_return_origin),
+                nav_pending=True,
+                lang=norm_lang,
+            )
+        payload: dict[str, Any] = {
+            "task_id": task_id or f"nav_{uuid4().hex[:10]}",
+            "poi_id": poi_id,
+            "auto_return_origin": bool(auto_return_origin),
+            "spoken_intro": "" if spoken_intro is None else str(spoken_intro),
+            "lang": norm_lang,
+        }
+        if arrival_spoken:
+            payload["arrival_spoken"] = str(arrival_spoken)
         return await self.send_command(
             "cmd.goto_poi",
-            {
-                "task_id": task_id or f"nav_{uuid4().hex[:10]}",
-                "poi_id": poi_id,
-                "auto_return_origin": bool(auto_return_origin),
-                "spoken_intro": "" if spoken_intro is None else str(spoken_intro),
-            },
+            payload,
             cmd_id=cmd_id,
             wait_ack=wait_ack,
         )
@@ -934,12 +948,27 @@ class RobotWSGateway:
         task_id: str,
         *,
         reason: str = "cancelled_by_hub",
+        return_origin: bool = False,
+        lang: str | None = None,
         cmd_id: str | None = None,
         wait_ack: bool = True,
     ) -> dict[str, Any]:
+        if return_origin:
+            lease = self.mutex_lock.current_lease()
+            if lease is not None and lease.task_id == task_id:
+                lease.metadata["auto_return_origin"] = True
+                if lang in {"zh", "en", "ja", "ko"}:
+                    lease.metadata["lang"] = lang
+        payload: dict[str, Any] = {
+            "task_id": task_id,
+            "reason": reason,
+            "return_origin": bool(return_origin),
+        }
+        if lang in {"zh", "en", "ja", "ko"}:
+            payload["lang"] = lang
         return await self.send_command(
             "cmd.cancel_task",
-            {"task_id": task_id, "reason": reason},
+            payload,
             cmd_id=cmd_id,
             wait_ack=wait_ack,
         )

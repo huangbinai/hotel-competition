@@ -26,8 +26,8 @@ def parse_args(argv=None):
     parser.add_argument("--bindings", type=Path, help="本机 JSON，含 map_id 和 11 个 pois 绑定")
     parser.add_argument("--resource-map", type=Path, default=RESOURCE_MAP)
     parser.add_argument("--journal", type=Path, help="设备独占的本地回执及白名单 SQLite 存档")
-    parser.add_argument("--return-dwell-sec", type=float, default=4.0,
-                        help="到达目的地后播报并停顿多少秒再自动返航（默认 4.0s）")
+    parser.add_argument("--return-dwell-sec", type=float, default=3.0,
+                        help="到达目的地播报完成后停顿多少秒再自动返航（默认 3.0s）")
     args = parser.parse_args(argv)
     if args.mode == "live" and not args.allow_live_motion:
         parser.error("--mode live 必须同时显式指定 --allow-live-motion")

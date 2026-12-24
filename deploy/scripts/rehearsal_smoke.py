@@ -438,7 +438,7 @@ async def run_rehearsal() -> list[dict]:
                     return turn.reply
 
                 assert "确认去前台" in await say(1, "带我去前台办入住吧。")
-                await say(2, "好的")
+                await say(2, "取消")
                 await say(3, "确认去前台")
                 assert "确认去前台" in await say(4, "带我去前台办入住吧。")
                 await say(5, "确认去洗手间")

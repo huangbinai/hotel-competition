@@ -85,13 +85,25 @@ def action_valid(kind, data):
     return data.get("dance_id") in DANCES and data.get("require_clearance_2m") is True
 
 
+VALID_LANGS = ("zh", "en", "ja", "ko")
+
+
 def validate(kind, data):
     if kind == "goto_poi":
+        lang = data.get("lang")
+        arrival = data.get("arrival_spoken")
         valid = (identifier(data.get("task_id")) and identifier(data.get("poi_id"))
                  and type(data.get("auto_return_origin")) is bool
-                 and (data.get("spoken_intro") == "" or text(data.get("spoken_intro"), 500)))
+                 and (data.get("spoken_intro") == "" or text(data.get("spoken_intro"), 500))
+                 and (lang is None or lang in VALID_LANGS)
+                 and (arrival is None or arrival == "" or text(arrival, 500)))
     elif kind in ("cancel_task", "estop"):
-        valid = text(data.get("reason"), 500) and (kind == "estop" or identifier(data.get("task_id")))
+        lang = data.get("lang")
+        ret = data.get("return_origin")
+        valid = (text(data.get("reason"), 500)
+                 and (kind == "estop" or (identifier(data.get("task_id"))
+                                          and (ret is None or type(ret) is bool)
+                                          and (lang is None or lang in VALID_LANGS))))
     elif kind == "check_clearance_2m":
         valid = identifier(data.get("program_id")) and data.get("radius_m") == 2
     elif kind in PROGRAM:

@@ -14,6 +14,7 @@ from hub_bridge import (
     HubBridge,
     VALID_TRIGGER_TYPES,
     build_dialogue_metrics_event,
+    build_nav_cancel_event,
     build_nav_request_event,
     measured_first_audio,
     opaque_id,
@@ -258,13 +259,11 @@ def detect_nav_poi(text: str) -> str | None:
 
 
 def direct_guide_reply(raw: str, normalized: str) -> str:
-    """Use only catalog names. Neither free text nor a generic acknowledgement can grant a request."""
+    """Use only catalog names. Allow ASR-corrected normalized text when it names a unique guidable POI."""
     poi = explicit_guide_target(normalized)
-    if not poi or explicit_guide_target(raw) != poi or detect_nav_poi(normalized) != poi:
+    if not poi or detect_nav_poi(normalized) != poi:
         return ""
     lang = detect_language(normalized)
-    if detect_language(raw) != lang:
-        return ""
     entry = _CATALOG[poi]
     if lang == "zh":
         name = entry.get("guide_name_zh") or entry.get("name_zh")
@@ -349,11 +348,15 @@ class MetricsLogger:
             and route in {"business", "rag_llm"} and not mute[0]
         )
         direct, confirmed = False, None
+        nav_control_action = None
         if guide_turn is not None:
+            cand_control = guide_turn.nav_control
             direct, confirmed = self._guide.finish(
                 guide_turn, guide_key(session_id, event_id, user_text, normalized_text, trigger_type),
                 eligible, assistant_text, mute,
             )
+            if cand_control and eligible and assistant_text.strip() == guide_turn.reply and mute == (False, guide_turn.epoch):
+                nav_control_action = cand_control
         else:
             self.clear_guide()
         if confirmed:
@@ -413,15 +416,26 @@ class MetricsLogger:
             )
             self._hub_bridge.push_dialogue_metrics(hub_event)
 
-            if nav_poi_hint is not None:
+            if nav_control_action is not None:
+                cancel_event = build_nav_cancel_event(
+                    action=nav_control_action,
+                    session_id=session_key,
+                    event_id=opaque_id("navcan", session_id, turn_id),
+                    lang=guide_turn.lang if guide_turn is not None else lang,
+                    timestamp=ts,
+                )
+                self._hub_bridge.push_nav_cancel(cancel_event)
+            elif nav_poi_hint is not None:
                 poi_meta = get_poi_catalog_map().get(nav_poi_hint, {})
+                nav_lang = (guide_turn.lang if (confirmed and guide_turn is not None) else lang)
                 nav_event = build_nav_request_event(
                     poi_id=nav_poi_hint,
                     poi_name=str(poi_meta.get("name_zh") or nav_poi_hint),
                     session_id=session_key,
                     event_id=opaque_id("navreq", session_id, turn_id),
                     dispatch_requested=dispatch_requested,
-                    lang=lang,
+                    origin_return_confirmed=(confirmed == "welcome_origin"),
+                    lang=nav_lang,
                     timestamp=ts,
                 )
                 self._hub_bridge.push_nav_request(nav_event)

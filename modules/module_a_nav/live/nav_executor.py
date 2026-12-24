@@ -114,6 +114,9 @@ def protection(sample: dict, map_id, *, starting=False) -> str | None:
     return None
 
 
+VALID_LANGS = frozenset(("zh", "en", "ja", "ko"))
+
+
 @dataclass
 class Leg:
     cmd_id: str
@@ -121,6 +124,8 @@ class Leg:
     poi_id: str
     auto: bool
     started: float
+    lang: str = "zh"
+    arrival_spoken: str = ""
     ticket: int = 0
     arrived: bool = False
     stationary_frames: int = 0
@@ -128,6 +133,9 @@ class Leg:
     avoiding: bool = False
     paused: bool = False
     awaiting_state: bool = False
+    waiting_tts: bool = False
+    tts_deadline: float | None = None
+    cancel_returning: bool = False
     return_at: float | None = None
 
 
@@ -174,9 +182,27 @@ class NavExecutor:
         if reason:
             raise ValueError(reason)
         name = data["poi_id"]
+        raw_lang = data.get("lang")
+        lang = raw_lang if raw_lang in VALID_LANGS else "zh"
+        arrival_spoken = str(data.get("arrival_spoken") or "").strip()
         self.active = Leg(data["cmd_id"], data["task_id"], name,
-                          data["auto_return_origin"] and name != ORIGIN, self.clock())
+                          data["auto_return_origin"] and name != ORIGIN, self.clock(),
+                          lang=lang, arrival_spoken=arrival_spoken)
         return self._launch(sample["timestamp_ms"], "STARTED")
+
+    def begin_tts_wait(self, timeout_sec: float = 10.0) -> None:
+        job = self.active
+        if job and (job.return_at is not None or job.cancel_returning or job.waiting_tts):
+            job.waiting_tts = True
+            job.tts_deadline = self.clock() + max(0.5, float(timeout_sec))
+            job.return_at = None
+
+    def finish_tts_wait(self) -> None:
+        job = self.active
+        if job and job.waiting_tts:
+            job.waiting_tts = False
+            job.tts_deadline = None
+            job.return_at = self.clock() + self.return_dwell_sec
 
     def _launch(self, stamp: int, status: str) -> NavEvent:
         job = self.active
@@ -210,10 +236,34 @@ class NavExecutor:
         except (BridgeError, OSError):
             return False
 
-    def cancel_task(self, task_id: str) -> NavEvent:
+    def cancel_task(self, task_id: str, *, return_origin: bool = False, lang: str | None = None) -> NavEvent:
         if not self.active or task_id != self.active.task_id:
             raise ValueError("TASK_NOT_ACTIVE")
-        return self.abort("HUB_CANCELLED")
+        job = self.active
+        holding = job.return_at is not None or job.waiting_tts or job.cancel_returning
+        if not return_origin:
+            if holding:
+                # Arrival PNC leg already finished; do not cancel an inactive ticket.
+                return self._event("CANCELLED", "HUB_CANCELLED", terminal=True)
+            return self.abort("HUB_CANCELLED")
+        if job.poi_id == ORIGIN:
+            return self._event("RETURNING_ORIGIN", "ALREADY_RETURNING", terminal=False)
+        if not holding:
+            if not self._control("cancel"):
+                self.stop_unconfirmed = True
+                return self._event("FAILED", "CANCEL_UNCONFIRMED", terminal=True)
+        job.auto = True
+        job.arrived = False
+        job.paused = False
+        job.avoiding = False
+        job.stationary_frames = 0
+        job.cancel_returning = True
+        if lang in VALID_LANGS:
+            job.lang = lang
+        job.waiting_tts = False
+        job.tts_deadline = None
+        job.return_at = self.clock() + self.return_dwell_sec
+        return self._event("CANCELLED", "CANCEL_RETURNING_ORIGIN", terminal=False)
 
     def abort(self, reason: str) -> NavEvent:
         confirmed = self._control("cancel")
@@ -245,10 +295,17 @@ class NavExecutor:
             if not self._control("resume"):
                 return [self.abort("RESUME_UNCONFIRMED")]
             job.paused = False
+        if job.waiting_tts:
+            if job.tts_deadline is not None and self.clock() < job.tts_deadline:
+                return []
+            job.waiting_tts = False
+            job.tts_deadline = None
+            job.return_at = self.clock() + self.return_dwell_sec
+            return []
         if job.return_at is not None:
             if self.clock() < job.return_at:
                 return []
-            self.active = Leg(job.cmd_id, job.task_id, ORIGIN, False, job.started)
+            self.active = Leg(job.cmd_id, job.task_id, ORIGIN, False, job.started, lang=job.lang)
             return [self._launch(sample["timestamp_ms"], "RETURNING_ORIGIN")]
         if job.arrived:
             stamp = sample["timestamp_ms"]

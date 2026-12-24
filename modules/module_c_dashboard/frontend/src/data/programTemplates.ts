@@ -104,7 +104,7 @@ export const PRESET_PROGRAMS: ProgramRecord[] = [
         params: {
           countdown_sec: 3,
           prompt_text: '请各位来宾面向大屏微笑，我们一起 3-2-1 合影留念！',
-          pose_action_id: 'photo_pose'
+          pose_action_id: 'hand_heart'
         }
       }
     ]
@@ -180,7 +180,7 @@ export const PRESET_PROGRAMS: ProgramRecord[] = [
         params: {
           countdown_sec: 3,
           prompt_text: '欢迎来到镜头前，3-2-1 留下南湖雷迪森美好瞬间！',
-          pose_action_id: 'photo_pose'
+          pose_action_id: 'wave_hands'
         }
       }
     ]
@@ -256,7 +256,7 @@ export const PRESET_PROGRAMS: ProgramRecord[] = [
         params: {
           countdown_sec: 3,
           prompt_text: '请各位来宾移步镜头前微笑，一起 3-2-1 定格阳光草坪时刻！',
-          pose_action_id: 'photo_pose'
+          pose_action_id: 'wave_hands'
         }
       }
     ]
@@ -332,7 +332,7 @@ export const PRESET_PROGRAMS: ProgramRecord[] = [
         params: {
           countdown_sec: 3,
           prompt_text: '请各位与会嘉宾面向大屏微笑，我们一起 3-2-1 留下会务合影！',
-          pose_action_id: 'photo_pose'
+          pose_action_id: 'hand_heart'
         }
       }
     ]

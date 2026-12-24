@@ -23,6 +23,21 @@ from .mutex_lock import RobotMutexLock, TaskPriority
 
 logger = logging.getLogger(__name__)
 
+_EXPRESSION_UNAVAILABLE_CODES = frozenset({
+    "RESOURCE_UNMAPPED",
+    "SERVICE_UNAVAILABLE",
+    "ROS_RPC_UNAVAILABLE",
+    "ACTION_STATUS_UNAVAILABLE",
+    "EXPRESSION_UNAVAILABLE",
+})
+_EXPRESSION_SCREEN_COPY: dict[str, tuple[str, str]] = {
+    "smile": ("礼貌微笑", "欢迎莅临嘉兴南湖雷迪森酒店，祝您顺心愉快！"),
+    "welcome": ("热情迎宾", "欢迎光临！智能迎宾助手随时为您服务。"),
+    "happy": ("开心庆祝", "欢聚南湖盛典，祝各位来宾幸福美满！"),
+    "apology": ("安抚致歉", "非常抱歉让您久等，我们正在为您尽快处理。"),
+    "neutral": ("默认待机", "嘉兴南湖雷迪森酒店 · 智能迎宾助手为您服务"),
+}
+
 
 class ProgramBusyError(RuntimeError):
     """Raised when a program cannot start because the robot or runner is busy."""
@@ -520,9 +535,54 @@ class ProgramRunner:
 
                 elif item_type == "expression":
                     expr_id = str(params.get("expression_id") or "smile")
-                    _require_completed(
-                        await self.robot_gateway.set_expression(expr_id, duration_sec=duration_sec, **action)
-                    )
+                    expr_res = await self.robot_gateway.set_expression(expr_id, duration_sec=duration_sec, **action)
+                    expr_code = str(expr_res.get("reject_reason") or expr_res.get("error") or "").upper()
+                    if (
+                        (expr_res.get("accepted") is not True or expr_res.get("status") != "COMPLETED")
+                        and expr_code in _EXPRESSION_UNAVAILABLE_CODES
+                    ):
+                        title, subtitle = _EXPRESSION_SCREEN_COPY.get(
+                            expr_id, (program_name, "欢迎莅临嘉兴南湖雷迪森酒店！")
+                        )
+                        await self.event_bus.publish(
+                            make_event(
+                                "ui_screen_action",
+                                "module_c",
+                                {
+                                    "action": "SHOW_EVENT_BANNER",
+                                    "lang": "zh",
+                                    "duration_sec": max(1, int(round(duration_sec))),
+                                    "title": title,
+                                    "subtitle": subtitle,
+                                    "countdown_sec": None,
+                                    "expression_id": expr_id,
+                                },
+                                task_id=lock_task_id,
+                                status="in_progress",
+                            )
+                        )
+                        await self.event_bus.publish(
+                            make_event(
+                                "program_execution_event",
+                                "module_c",
+                                {
+                                    "program_id": program_id,
+                                    "program_name": program_name,
+                                    "phase": "ITEM_DEGRADED",
+                                    "item_index": idx,
+                                    "item_type": item_type,
+                                    "expression_id": expr_id,
+                                    "reason": "expression_screen_fallback",
+                                    "clearance_ok": None,
+                                    "min_obstacle_m": None,
+                                },
+                                task_id=lock_task_id,
+                                status="in_progress",
+                            )
+                        )
+                        await asyncio.sleep(max(0.05, min(duration_sec, 1.5) * time_scale))
+                    else:
+                        _require_completed(expr_res)
 
                 elif item_type == "gesture":
                     action_id = str(params.get("action_id") or "wave_hands")

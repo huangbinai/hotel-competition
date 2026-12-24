@@ -90,7 +90,7 @@ def test_confirmation_needs_a_real_prompt_and_distinct_turns(monkeypatch):
             sessions.add(session)
             return ("" if session.endswith("cancel_blocked") else "请确认去前台"), [event]
         assert session in sessions and number == 2
-        if text in {"确认去前台", "好的"}:
+        if text in {"确认去前台", "我想问一下"}:
             event["payload"]["dispatch_requested"] = True
             return "", [event]
         return "", []

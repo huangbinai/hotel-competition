@@ -230,15 +230,16 @@ export const api = {
     })
   },
 
-  cancelRobotNav(reason = 'manager_cancel_nav') {
+  cancelRobotNav(reason = 'manager_cancel_nav', returnOrigin = false) {
     return requestJson<{
       ok: boolean
       task_id: string | null
       robot_notified: boolean
+      return_origin?: boolean
       lock_released: boolean
     }>('/api/robot/cancel-nav', {
       method: 'POST',
-      body: JSON.stringify({ reason })
+      body: JSON.stringify({ reason, return_origin: returnOrigin })
     })
   },
 

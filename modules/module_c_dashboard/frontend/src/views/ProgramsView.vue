@@ -1083,7 +1083,7 @@ async function handleStopProgram() {
                       </div>
                     </template>
 
-                    <div v-else-if="step.type === 'expression'">
+                    <div v-else-if="step.type === 'expression'" class="space-y-2">
                       <label class="block text-[11px] font-semibold text-nanhu-jade">面部表情</label>
                       <select
                         :value="(step.params.expression_id as string) || 'welcome'"
@@ -1094,6 +1094,9 @@ async function handleStopProgram() {
                           {{ opt.label }}
                         </option>
                       </select>
+                      <p class="rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11px] text-sky-900">
+                        无硬件头屏表情服务时自动切换大屏动态表情呈现
+                      </p>
                     </div>
 
                     <div v-else-if="step.type === 'gesture'">
@@ -1122,9 +1125,9 @@ async function handleStopProgram() {
                           </option>
                         </select>
                       </div>
-                      <p class="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-900">
-                        <ShieldCheck class="h-3.5 w-3.5 text-emerald-600" />
-                        起舞前自动检测周围 2 米安全净空（酒店安全策略锁定开启）
+                      <p class="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900">
+                        <ShieldCheck class="h-3.5 w-3.5 text-amber-600" />
+                        起舞前强制 2m 净空 · 真机舞蹈仅支持遥控器硬件急停，请现场监护
                       </p>
                     </div>
 

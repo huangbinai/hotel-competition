@@ -17,15 +17,48 @@ from .interfaces import ActionDriverProtocol, ActionState, BridgeClientProtocol
 from .nav_executor import CATALOG, NavExecutor, battery_pct, protection
 
 
-def _poi_name_zh(poi_id: str) -> str:
+def _poi_name(poi_id: str, lang: str = "zh") -> str:
     try:
         rows = json.loads(CATALOG.read_text(encoding="utf-8"))["pois"]
         for row in rows:
-            if row.get("poi_id") == poi_id and row.get("name_zh"):
+            if row.get("poi_id") != poi_id:
+                continue
+            if lang == "en" and (row.get("guide_name_en") or row.get("name_en")):
+                return str(row.get("guide_name_en") or row.get("name_en"))
+            if lang in ("ja", "ko"):
+                import re
+                script = r"[\u3040-\u30ff]" if lang == "ja" else r"[\uac00-\ud7af]"
+                hit = next((str(s) for s in row.get("voice_triggers", []) if re.search(script, str(s))), None)
+                if hit:
+                    return hit
+            if row.get("name_zh"):
                 return str(row["name_zh"])
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return poi_id
+
+
+def _arrival_prompt_text(poi_id: str, lang: str, override: str = "") -> str:
+    if override.strip():
+        return override.strip()
+    name = _poi_name(poi_id, lang)
+    if lang == "en":
+        return f"We have arrived at the {name}. Have a wonderful time! I will return to the welcome origin now."
+    if lang == "ja":
+        return f"{name}に到着しました。どうぞごゆっくりお過ごしください。迎賓位置へ戻ります。"
+    if lang == "ko":
+        return f"{name}에 도착했습니다. 즐거운 시간 보내세요. 환영 위치로 돌아가겠습니다."
+    return f"已到达{name}，祝您一切顺利，我先返回迎宾位了。"
+
+
+def _cancel_return_prompt_text(lang: str) -> str:
+    if lang == "en":
+        return "Okay, guidance is cancelled. I am returning to the welcome origin."
+    if lang == "ja":
+        return "承知いたしました。ご案内を中止し、迎賓位置へ戻ります。"
+    if lang == "ko":
+        return "알겠습니다. 안내를 취소하고 환영 위치로 돌아가겠습니다."
+    return "好的，已为您取消带路，我先返回迎宾位了。"
 
 
 class _Lease:
@@ -330,7 +363,14 @@ class LiveController:
                 if kind == "goto_poi":
                     self._navigation(self.nav.start(data, self._sample))
                 elif kind == "cancel_task":
-                    self._navigation(self.nav.cancel_task(data["task_id"]))
+                    return_origin = data.get("return_origin") is True
+                    lang = data.get("lang")
+                    if not return_origin and self._prompt_id is not None:
+                        self.driver.abort("HUB_CANCELLED")
+                        self._prompt_id = None
+                    self._navigation(self.nav.cancel_task(
+                        data["task_id"], return_origin=return_origin, lang=lang,
+                    ))
                 elif kind in protocol.PROGRAM:
                     state = self.driver.start(kind, data)
                     report = getattr(self.driver, "last_clearance", None) or report
@@ -362,24 +402,39 @@ class LiveController:
 
     def _navigation(self, event):
         self._check_stop_receipt()
-        self.journal.emit("nav.status", event.payload, event.cmd_id, active=not event.terminal)
+        status = event.payload.get("status")
+        reason = event.payload.get("reason")
+        cancel_returning = (reason == "CANCEL_RETURNING_ORIGIN" and not event.terminal)
+        if not cancel_returning:
+            self.journal.emit("nav.status", event.payload, event.cmd_id, active=not event.terminal)
         poi_id = event.payload.get("poi_id")
-        if (event.payload.get("status") == "ARRIVED" and poi_id != "welcome_origin"
-                and not event.terminal and self.nav and self.nav.return_dwell_sec > 0
-                and not self.driver.is_busy()):
+        should_arrived_prompt = (
+            status == "ARRIVED" and poi_id != "welcome_origin"
+            and not event.terminal and self.nav and self.nav.return_dwell_sec > 0
+        )
+        if (should_arrived_prompt or cancel_returning) and self.nav and not self.driver.is_busy():
+            active = self.nav.active
+            lang = active.lang if active else "zh"
+            override = active.arrival_spoken if (active and should_arrived_prompt) else ""
+            prompt_text = (
+                _cancel_return_prompt_text(lang)
+                if cancel_returning
+                else _arrival_prompt_text(str(poi_id or ""), lang, override)
+            )
             try:
-                poi_name = _poi_name_zh(str(poi_id or ""))
-                prompt_cmd = f"{event.cmd_id}:arrived"
+                suffix = "cancelret" if cancel_returning else "arrived"
+                prompt_cmd = f"{event.cmd_id}:{suffix}"
                 state = self.driver.start("play_tts", {
                     "cmd_id": prompt_cmd,
                     "program_id": "nav_arrived",
                     "item_index": 0,
-                    "text": f"已到达{poi_name}，祝您一切顺利，我先返回迎宾位了。",
-                    "lang": "zh",
+                    "text": prompt_text,
+                    "lang": lang,
                     "speed": 1.0,
                 })
                 if state and state.status == "STARTED":
                     self._prompt_id = prompt_cmd
+                    self.nav.begin_tts_wait(10.0)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -388,6 +443,8 @@ class LiveController:
         if state.cmd_id == self._prompt_id:
             if state.status != "STARTED":
                 self._prompt_id = None
+                if self.nav is not None:
+                    self.nav.finish_tts_wait()
             return
         self.journal.emit("action.progress", state.to_payload(), state.cmd_id, active=state.status == "STARTED")
 

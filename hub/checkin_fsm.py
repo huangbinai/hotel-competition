@@ -23,6 +23,7 @@ from .mutex_lock import LockLease, RobotMutexLock, TaskPriority
 
 logger = logging.getLogger(__name__)
 VALID_LANGS = ("zh", "en", "ja", "ko")
+CHECKIN_GESTURE_TIMEOUT_SEC = 25.0
 SPEC = checkin_contract()
 Session = dict[str, Any]
 
@@ -262,8 +263,11 @@ class CheckinFsmManager:
             await self._guard(session)
             self._mark(session, key, send_state="sent", gesture_status=None, prompt_status="pending")
             try:
+                gesture_timeout = float(getattr(self.config, "checkin_gesture_timeout_sec", CHECKIN_GESTURE_TIMEOUT_SEC))
                 receipt = await self.robot_gateway.send_checkin_gesture(
-                    sid, state, self.states_spec[state]["a_gesture"], result_timeout_sec=5.0)
+                    sid, state, self.states_spec[state]["a_gesture"],
+                    result_timeout_sec=max(5.0, gesture_timeout),
+                )
             except (OSError, RuntimeError, ValueError, WebSocketDisconnect):
                 receipt = {}
             await self._guard(session)

@@ -21,6 +21,7 @@ CN_TZ = timezone(timedelta(hours=8))
 DEFAULT_DIALOGUE_PUSH_URL = "http://127.0.0.1:8080/api/hub/events/dialogue"
 DEFAULT_OTA_WEBHOOK_URL = ""
 DEFAULT_NAV_REQUEST_URL = "http://127.0.0.1:8080/api/hub/events/nav-request"
+DEFAULT_NAV_CANCEL_URL = "http://127.0.0.1:8080/api/hub/events/nav-cancel"
 
 OTA_SPOKEN_SUFFIX = {
     "zh": "离店后，欢迎在原预订平台分享真实入住体验。酒店礼遇详情请咨询前台。",
@@ -273,10 +274,22 @@ def build_nav_request_event(
     session_id: str,
     lang: str = "zh",
     dispatch_requested: bool = False,
+    origin_return_confirmed: bool = False,
     event_id: str | None = None,
     timestamp: str | None = None,
 ) -> dict[str, Any]:
     """Only an explicit request with a stable turn identifier may request motion."""
+    norm_lang = lang if lang in VALID_LANGS else "zh"
+    payload: dict[str, Any] = {
+        "poi_id": poi_id,
+        "poi_name": poi_name,
+        "nav_status": "STARTED",
+        "dispatch_requested": dispatch_requested is True and bool(event_id),
+        "lang": norm_lang,
+        "reason": f"dialogue_nav_intent:{norm_lang}",
+    }
+    if origin_return_confirmed is True and poi_id == "welcome_origin":
+        payload["origin_return_confirmed"] = True
     return {
         "event_id": event_id or f"navreq_{uuid4().hex[:16]}",
         "event_type": "nav_task_event",
@@ -286,12 +299,34 @@ def build_nav_request_event(
         "task_id": None,
         "status": "started",
         "elapsed_ms": None,
+        "payload": payload,
+    }
+
+
+def build_nav_cancel_event(
+    *,
+    action: str,
+    session_id: str,
+    lang: str = "zh",
+    event_id: str | None = None,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Build a Hub nav-cancel event for dual-semantic voice cancel/hold."""
+    norm_lang = lang if lang in VALID_LANGS else "zh"
+    norm_action = action if action in {"cancel_and_return", "stop_hold"} else "stop_hold"
+    return {
+        "event_id": event_id or f"navcan_{uuid4().hex[:16]}",
+        "event_type": "nav_task_event",
+        "source_module": "module_d",
+        "timestamp": timestamp or now_iso(),
+        "session_id": session_id,
+        "task_id": None,
+        "status": "cancelled",
+        "elapsed_ms": None,
         "payload": {
-            "poi_id": poi_id,
-            "poi_name": poi_name,
-            "nav_status": "STARTED",
-            "dispatch_requested": dispatch_requested is True and bool(event_id),
-            "reason": f"dialogue_nav_intent:{lang}",
+            "action": norm_action,
+            "lang": norm_lang,
+            "reason": f"dialogue_{norm_action}:{norm_lang}",
         },
     }
 
@@ -395,6 +430,15 @@ class DialogueControlState:
         return record
 
 
+def _derive_nav_cancel_url(nav_request_url: str) -> str:
+    url = nav_request_url.strip()
+    if not url:
+        return ""
+    if url.endswith("/nav-request"):
+        return url[: -len("/nav-request")] + "/nav-cancel"
+    return ""
+
+
 class HubBridge:
     """Non-blocking background HTTP dispatcher from Module D to Hub."""
 
@@ -404,6 +448,7 @@ class HubBridge:
         dialogue_push_url: str = DEFAULT_DIALOGUE_PUSH_URL,
         ota_webhook_url: str = DEFAULT_OTA_WEBHOOK_URL,
         nav_request_url: str = DEFAULT_NAV_REQUEST_URL,
+        nav_cancel_url: str | None = None,
         ingest_token: str = "",
         timeout_sec: float = 2.0,
         max_queue_size: int = 256,
@@ -411,6 +456,11 @@ class HubBridge:
         self.dialogue_push_url = dialogue_push_url.strip()
         self.ota_webhook_url = ota_webhook_url.strip()
         self.nav_request_url = nav_request_url.strip()
+        self.nav_cancel_url = (
+            nav_cancel_url.strip()
+            if nav_cancel_url is not None
+            else _derive_nav_cancel_url(self.nav_request_url)
+        )
         self.ingest_token = ingest_token.strip()
         self.timeout_sec = max(0.1, float(timeout_sec))
 
@@ -429,6 +479,8 @@ class HubBridge:
         dialogue_url = os.getenv("DIALOGUE_METRICS_PUSH_URL", DEFAULT_DIALOGUE_PUSH_URL).strip()
         ota_url = os.getenv("OTA_SCREEN_WEBHOOK_URL", DEFAULT_OTA_WEBHOOK_URL).strip()
         nav_url = os.getenv("HUB_NAV_REQUEST_URL", DEFAULT_NAV_REQUEST_URL).strip()
+        raw_cancel = os.getenv("HUB_NAV_CANCEL_URL")
+        nav_cancel_url = raw_cancel.strip() if raw_cancel is not None else None
         ingest_token = os.getenv("HUB_INGEST_TOKEN", "").strip()
         try:
             timeout = float(os.getenv("HUB_PUSH_TIMEOUT_SEC", "2.0"))
@@ -438,6 +490,7 @@ class HubBridge:
             dialogue_push_url=dialogue_url,
             ota_webhook_url=ota_url,
             nav_request_url=nav_url,
+            nav_cancel_url=nav_cancel_url,
             ingest_token=ingest_token,
             timeout_sec=timeout,
         )
@@ -485,6 +538,9 @@ class HubBridge:
 
     def push_nav_request(self, event: dict[str, Any]) -> bool:
         return self._enqueue(self.nav_request_url, event)
+
+    def push_nav_cancel(self, event: dict[str, Any]) -> bool:
+        return self._enqueue(self.nav_cancel_url, event)
 
     def _post_json(self, url: str, payload: dict[str, Any]) -> bool:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")

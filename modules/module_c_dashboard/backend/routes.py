@@ -112,6 +112,7 @@ class GotoPoiBody(BaseModel):
 
 class CancelNavBody(BaseModel):
     reason: str = "manager_cancel_nav"
+    return_origin: bool = False
 
 
 @router.post("/api/auth/login")
@@ -269,8 +270,21 @@ async def ingest_nav_request_event(
         return {**result, "task_id": original["task_id"], "reason": "duplicate"}
     if task_id is None:
         return {**result, "reason": skip_reason}
+    raw_lang = str(data.get("lang") or "")
+    if raw_lang not in {"zh", "en", "ja", "ko"}:
+        raw_reason = str(data.get("reason") or "")
+        suffix = raw_reason.rsplit(":", 1)[-1] if ":" in raw_reason else ""
+        raw_lang = suffix if suffix in {"zh", "en", "ja", "ko"} else "zh"
+    origin_return_confirmed = data.get("origin_return_confirmed") is True
     try:
-        await dispatch_guide(state.robot_gateway, task_id=task_id, poi_id=poi_id)
+        await dispatch_guide(
+            state.robot_gateway,
+            task_id=task_id,
+            poi_id=poi_id,
+            auto_return_origin=(poi_id != "welcome_origin"),
+            lang=raw_lang,
+            origin_return_confirmed=origin_return_confirmed,
+        )
     except GuideRejected as exc:
         await state.event_bus.publish(make_event(
             "nav_task_event", "hub", {"poi_id": poi_id, "nav_status": "FAILED", "reason": str(exc)},
@@ -282,6 +296,87 @@ async def ingest_nav_request_event(
         task_id=task_id, status="started",
     ))
     return {**result, "dispatched": True}
+
+
+@router.post("/api/hub/events/nav-cancel")
+async def ingest_nav_cancel_event(
+    request: Request,
+    _: None = Depends(require_hub_ingest_token),
+) -> dict[str, Any]:
+    """Dual-semantic voice cancel endpoint for Module D: cancel_and_return | stop_hold."""
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="invalid_event_body")
+    state = request.app.state
+    data = body.get("payload", body)
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=422, detail="invalid_nav_cancel")
+    action = str(data.get("action") or "")
+    if action not in {"cancel_and_return", "stop_hold"}:
+        raise HTTPException(status_code=422, detail="invalid_nav_cancel_action")
+    raw_lang = str(data.get("lang") or "zh")
+    lang = raw_lang if raw_lang in {"zh", "en", "ja", "ko"} else "zh"
+    event_id = body.get("event_id")
+    if not isinstance(event_id, str) or not event_id.strip():
+        raise HTTPException(status_code=422, detail="missing_event_id")
+    try:
+        age_sec = (now_shanghai() - datetime.fromisoformat(body.get("timestamp", ""))).total_seconds()
+        if abs(age_sec) > 10:
+            return {"ok": True, "event_id": event_id, "cancelled": False, "reason": "stale_request"}
+    except (ValueError, TypeError, OverflowError):
+        return {"ok": True, "event_id": event_id, "cancelled": False, "reason": "invalid_timestamp"}
+
+    return_origin = action == "cancel_and_return"
+    lease = state.mutex_lock.current_lease()
+    active_task = (
+        lease.task_id
+        if (lease is not None and lease.priority == TaskPriority.NAV_GOTO and lease.metadata.get("nav_pending"))
+        else None
+    )
+    poi_id = str((lease.metadata.get("poi_id") if lease is not None else None) or "welcome_origin")
+    event = make_event(
+        "nav_task_event",
+        "module_d",
+        {
+            "poi_id": poi_id,
+            "nav_status": "CANCELLED",
+            "action": action,
+            "return_origin": return_origin,
+            "lang": lang,
+            "reason": f"dialogue_{action}",
+        },
+        event_id=event_id,
+        session_id=body.get("session_id"),
+        task_id=active_task,
+        status="cancelled",
+    )
+    normalized, is_new = await state.event_bus.publish(event)
+    if not is_new:
+        return {"ok": True, "event_id": normalized["event_id"], "deduplicated": True,
+                "cancelled": False, "reason": "duplicate"}
+    if active_task is None:
+        return {"ok": True, "event_id": normalized["event_id"], "deduplicated": False,
+                "cancelled": False, "return_origin": return_origin, "reason": "no_active_nav"}
+    try:
+        ack = await state.robot_gateway.cancel_task(
+            active_task,
+            reason=f"dialogue_{action}",
+            return_origin=return_origin,
+            lang=lang,
+            wait_ack=True,
+        )
+    except (RobotOfflineError, TimeoutError, OSError):
+        return {"ok": True, "event_id": normalized["event_id"], "task_id": active_task,
+                "cancelled": False, "return_origin": return_origin, "reason": "cancel_unconfirmed"}
+    return {
+        "ok": True,
+        "event_id": normalized["event_id"],
+        "deduplicated": False,
+        "task_id": active_task,
+        "cancelled": ack.get("accepted") is True,
+        "return_origin": return_origin,
+        "reason": ack.get("reject_reason") if ack.get("accepted") is not True else action,
+    }
 
 
 # --- Challenge 4 Dashboard & Alerts ---
@@ -691,8 +786,12 @@ async def cancel_robot_nav(
         run = await request.app.state.reception.cancel(lease.task_id[4:])
         return {"ok": True, "task_id": lease.task_id, "robot_notified": bool(run and run["cancel_status"] in
                 ("sent", "confirmed")), "lock_released": False, "run": run}
+    return_origin = bool(body.return_origin) if body is not None else False
+    reason = (body.reason.strip() if (body is not None and body.reason.strip()) else "manager_cancel_nav")
     try:
-        ack = await gw.cancel_task(lease.task_id, reason="manager_cancel_nav", wait_ack=True)
+        ack = await gw.cancel_task(
+            lease.task_id, reason=reason, return_origin=return_origin, wait_ack=True,
+        )
     except (RobotOfflineError, TimeoutError, OSError):
         raise HTTPException(status_code=409, detail="未收到机器人取消回执，请现场确认") from None
     if ack.get("accepted") is not True:
@@ -701,6 +800,7 @@ async def cancel_robot_nav(
         "ok": True,
         "task_id": lease.task_id,
         "robot_notified": True,
+        "return_origin": return_origin,
         "lock_released": mutex_lock.current_lease() is not lease,
     }
 

@@ -110,7 +110,14 @@
         "poi_name": { "type": "string" },
         "dispatch_requested": {
           "type": "boolean",
-          "description": "D 仅在明确要求带路时传 true。直接请求须有可核对的当轮上下文，原句和纠错后均为同语种、明确指定同一对客点位的独立指令。模型正常结束且回调完成后，清理的正文须逐字匹配同语种、同点位的受控申请话术。等待语与 OTA 附言不参与匹配。泛化应答、空正文、拒绝、条件句、额外正文、缺完成标记、失败或中断均只留提示。复合问句首轮仅提示，D 在同一会话的紧邻下一轮、20 秒内收到带相同目的地的明确确认后，才可用确认轮独立的 event_id 和带时区的 timestamp 申请一次。Hub 只派发已通过共享令牌校验且时间偏差不超过 10 秒的请求。缺省仅记录意图，STARTED 不代表机器人已接受。"
+          "description": "D 仅在明确要求带路或经二轮确认后传 true。直接请求须为同语种、明确指定唯一对客点位的独立指令（允许经 ASR 专名纠错后的规范文本）。复合/自然问句首轮由机器人复述唯一目的地并提示确认；D 在同一会话的紧邻下一轮、20 秒内收到纯肯定确认（如“好的/行/走吧/OK”及四语等价）或含该目的地及其合法别名的肯定确认（错目的地仍拦截）后，才可用确认轮独立的 event_id 和带时区的 timestamp 申请一次。覆盖全部 9 个对客 1F 点位（含 restaurant、meeting_stairs）及仅限二轮确认的 welcome_origin（需 origin_return_confirmed=true）。泛化无待确认应答、空正文、拒绝、条件句、引用、疑问、多目的地或非 1F 护栏均只留提示。Hub 只派发已通过共享令牌校验且时间偏差不超过 10 秒的请求。缺省仅记录意图，STARTED 不代表机器人已接受。"
+        },
+        "lang": {
+          "type": "string",
+          "enum": ["zh", "en", "ja", "ko"]
+        },
+        "origin_return_confirmed": {
+          "type": "boolean"
         },
         "auto_return_origin": {
           "type": "boolean",
@@ -284,7 +291,8 @@
         "duration_sec": { "type": "integer", "minimum": 1 },
         "title": { "type": ["string", "null"] },
         "subtitle": { "type": ["string", "null"] },
-        "countdown_sec": { "type": ["integer", "null"] }
+        "countdown_sec": { "type": ["integer", "null"] },
+        "expression_id": { "type": ["string", "null"] }
       }
     }
   }
