@@ -39,6 +39,11 @@ DEFAULT_LOCAL_PORT = 8765
 DEFAULT_FORWARD_PORT = 18080
 DEFAULT_REVERSE_PORT = 18765
 DEFAULT_CLOUD_HUB_PORT = 8080
+TUNNEL_HEALTH_POLL_SEC = 1.5
+TUNNEL_STALE_FAIL_LIMIT = 4
+TUNNEL_CONNECT_FAIL_LIMIT = 8
+TUNNEL_BACKOFF_INITIAL_SEC = 1.5
+TUNNEL_BACKOFF_MAX_SEC = 15.0
 
 COMPETITION_AGENT_CODE = "AI_AGENT_4d183159"
 DEFAULT_LLM_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
@@ -115,6 +120,7 @@ INSPECTED_KEYS = (
     "HOTEL_CLOUD_REVERSE_PORT",
     "DIALOGUE_METRICS_PUSH_URL",
     "HUB_NAV_REQUEST_URL",
+    "HUB_NAV_CANCEL_URL",
     "OTA_SCREEN_WEBHOOK_URL",
     "HUB_INGEST_TOKEN",
 )
@@ -122,6 +128,7 @@ INSPECTED_KEYS = (
 HUB_HOOK_KEYS = (
     "DIALOGUE_METRICS_PUSH_URL",
     "HUB_NAV_REQUEST_URL",
+    "HUB_NAV_CANCEL_URL",
     "OTA_SCREEN_WEBHOOK_URL",
     "HUB_INGEST_TOKEN",
 )
@@ -321,10 +328,11 @@ def build_tunnel_command(
         "-N",
         "-T",
         "-o", "ExitOnForwardFailure=yes",
-        "-o", "ServerAliveInterval=15",
-        "-o", "ServerAliveCountMax=3",
+        "-o", "TCPKeepAlive=yes",
+        "-o", "ServerAliveInterval=5",
+        "-o", "ServerAliveCountMax=2",
         "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=8",
+        "-o", "ConnectTimeout=5",
         "-L", f"127.0.0.1:{forward_port}:127.0.0.1:{cloud_hub_port}",
         "-R", f"127.0.0.1:{reverse_port}:127.0.0.1:{local_d_port}",
         ssh_host.strip(),
@@ -486,7 +494,8 @@ def _tunnel_supervisor_loop(
     local_port: int,
     stop_event: threading.Event,
 ) -> None:
-    backoff = 2.0
+    backoff = TUNNEL_BACKOFF_INITIAL_SEC
+    reconnects = 0
     ssh = ssh_executable() or "ssh"
     while not stop_event.is_set() and not TUNNEL_STOP_FILE.exists():
         cmd = build_tunnel_command(
@@ -498,6 +507,7 @@ def _tunnel_supervisor_loop(
         )
         _append_log(f"ssh_tunnel_starting forward={forward_port}->{DEFAULT_CLOUD_HUB_PORT} reverse={reverse_port}->{local_port}")
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        last_error: str | None = None
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -508,22 +518,61 @@ def _tunnel_supervisor_loop(
             )
             update_state(tunnel_pid=proc.pid, tunnel_state="connecting")
             started = time.monotonic()
+            was_connected = False
+            consecutive_fails = 0
             while proc.poll() is None and not stop_event.is_set() and not TUNNEL_STOP_FILE.exists():
                 healthy, _ = check_http_health(forward_port, timeout=0.8)
                 cur = read_state()
-                desired = "connected" if healthy else "connecting"
-                if cur.get("tunnel_state") != desired:
-                    update_state(tunnel_state=desired)
-                stop_event.wait(1.5)
+                if healthy:
+                    consecutive_fails = 0
+                    was_connected = True
+                    backoff = TUNNEL_BACKOFF_INITIAL_SEC
+                    if (
+                        cur.get("tunnel_state") != "connected"
+                        or cur.get("last_tunnel_error") is not None
+                        or cur.get("tunnel_reconnects") != reconnects
+                    ):
+                        update_state(
+                            tunnel_state="connected",
+                            last_hub_ok_at=now_iso(),
+                            last_tunnel_error=None,
+                            tunnel_reconnects=reconnects,
+                        )
+                    else:
+                        update_state(last_hub_ok_at=now_iso())
+                else:
+                    consecutive_fails += 1
+                    desired = "connecting" if not was_connected else "reconnecting"
+                    if cur.get("tunnel_state") != desired:
+                        update_state(tunnel_state=desired)
+                    limit = TUNNEL_STALE_FAIL_LIMIT if was_connected else TUNNEL_CONNECT_FAIL_LIMIT
+                    if consecutive_fails >= limit:
+                        last_error = "tunnel_stale_recycled"
+                        _append_log(
+                            f"ssh_tunnel_stale_recycle consecutive_fails={consecutive_fails} was_connected={was_connected}"
+                        )
+                        terminate_pid(proc.pid)
+                        break
+                stop_event.wait(TUNNEL_HEALTH_POLL_SEC)
             if stop_event.is_set() or TUNNEL_STOP_FILE.exists():
                 terminate_pid(proc.pid)
                 break
+            reconnects += 1
             uptime = time.monotonic() - started
-            backoff = 2.0 if uptime > 30.0 else min(30.0, backoff * 1.5)
-            _append_log(f"ssh_tunnel_exited rc={proc.returncode} retry_in={backoff:.1f}s")
+            if last_error is None:
+                last_error = f"ssh_exit_{proc.returncode}"
+                backoff = TUNNEL_BACKOFF_INITIAL_SEC if uptime > 20.0 else min(TUNNEL_BACKOFF_MAX_SEC, backoff * 1.5)
+            _append_log(f"ssh_tunnel_exited rc={proc.returncode} err={last_error} retry_in={backoff:.1f}s")
         except OSError as exc:
+            reconnects += 1
+            last_error = f"ssh_os_error_{type(exc).__name__}"
             _append_log(f"ssh_tunnel_error type={type(exc).__name__} retry_in={backoff:.1f}s")
-        update_state(tunnel_pid=None, tunnel_state="reconnecting")
+        update_state(
+            tunnel_pid=None,
+            tunnel_state="reconnecting",
+            tunnel_reconnects=reconnects,
+            last_tunnel_error=last_error,
+        )
         stop_event.wait(backoff)
 
 
@@ -629,6 +678,9 @@ def _run_supervisor(args: argparse.Namespace) -> int:
         "d_pid": None,
         "tunnel_pid": None,
         "tunnel_state": "disabled" if standalone else "starting",
+        "tunnel_reconnects": 0,
+        "last_tunnel_error": None,
+        "last_hub_ok_at": None,
         "started_at": now_iso(),
     }
     write_state(state)
@@ -754,10 +806,17 @@ def cmd_status(_args: argparse.Namespace) -> int:
     forward_port = state.get("forward_port")
     if forward_port:
         hub_ok, _ = check_http_health(int(forward_port), timeout=1.0)
+        t_state = state.get("tunnel_state", "unknown")
         print(
             f"云端隧道（正向 127.0.0.1:{forward_port}->8080 / 反向 {state.get('reverse_port')}->{local_port}）："
-            f"{state.get('tunnel_state', 'unknown')} · 云端 Hub 健康：{'正常' if hub_ok else '暂不可达（语音不受影响）'}"
+            f"{t_state} · 云端 Hub 健康：{'正常' if hub_ok else '暂不可达（语音不受影响）'}"
         )
+        if t_state != "connected":
+            print(
+                f"  提示：隧道重连次数={state.get('tunnel_reconnects', 0)}，"
+                f"最近异常={state.get('last_tunnel_error') or '无'}；"
+                "若刚切换 Wi-Fi/5G 热点，将在约 5–10 秒内自动重连（本地语音不受影响）。"
+            )
     else:
         print("云端隧道：未启用（standalone 独立模式）")
     return 0 if d_ok else 1

@@ -134,6 +134,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(rpc.WRITE_SERVICES, {
             "/aimdk_2Eprotocol_2ERcEmoticonPlayerService/PlayerEmoticon",
             "/aimdk_2Eprotocol_2ERcMotionPlayerService/PlayerMotion",
+            "/aimdk_2Eprotocol_2EMotionCommandService/SendMotionCommand",
         })
 
     def test_no_arbitrary_service_or_remapping(self):
@@ -391,6 +392,48 @@ class NativeAdapterTest(unittest.TestCase):
         self.client.call_async.assert_not_called()
         self.node.destroy_node.assert_called_once_with()
         self.context.shutdown.assert_called_once_with()
+
+    def test_motion_command_encode_decode_and_allowlist(self):
+        req = rpc.encode_motion_command_request("见面招手.db", rpc.MC_STATUS_START)
+        fields = rpc.decode_wire_fields(req)
+        self.assertEqual(fields, {1: [b""], 2: ["见面招手.db".encode("utf-8")], 4: [rpc.MC_STATUS_START]})
+        req_stop = rpc.encode_motion_command_request("见面招手.db", rpc.MC_STATUS_STOP, 1200)
+        self.assertEqual(rpc.decode_wire_fields(req_stop), {
+            1: [b""], 2: ["见面招手.db".encode("utf-8")], 3: [1200], 4: [rpc.MC_STATUS_STOP],
+        })
+        self.assertTrue(rpc.is_allowed_write_payload(rpc.SEND_MOTION_COMMAND, req, "见面招手.db"))
+        self.assertTrue(rpc.is_allowed_write_payload(rpc.SEND_MOTION_COMMAND, req_stop, "见面招手.db"))
+        self.assertFalse(rpc.is_allowed_write_payload(rpc.SEND_MOTION_COMMAND, req, "摊手.db"))
+        self.assertFalse(rpc.is_allowed_write_payload(rpc.SEND_MOTION_COMMAND, req, 123))
+        for bad_id in ("", "  bad", "bad\n", 123):
+            with self.subTest(bad_id=bad_id), self.assertRaises(ValueError):
+                rpc.encode_motion_command_request(bad_id, rpc.MC_STATUS_START)
+        for bad_status in (rpc.MC_STATUS_IDLE, rpc.MC_STATUS_OPERATING, rpc.MC_STATUS_PAUSE, 9):
+            with self.subTest(bad_status=bad_status), self.assertRaises(ValueError):
+                rpc.encode_motion_command_request("见面招手.db", bad_status)
+        status_raw = b"\x0a\x00\x10\xe8\x07\x18\x02\x20\x01" + rpc.encode_string(5, "见面招手.db")
+        self.assertEqual(rpc.decode_motion_status_response(status_raw), {
+            "time_to_end_ms": 1000,
+            "status": rpc.MC_STATUS_OPERATING,
+            "is_neck_enable": True,
+            "motion_id": "见面招手.db",
+        })
+        self.assertTrue(rpc._is_stop_motion_command(rpc.SEND_MOTION_COMMAND, [bytes((b,)) for b in req_stop]))
+        self.assertFalse(rpc._is_stop_motion_command(rpc.SEND_MOTION_COMMAND, [bytes((b,)) for b in req]))
+
+    def test_stop_motion_command_bypasses_write_guard(self):
+        order = []
+        self.client.service_is_ready.side_effect = lambda: order.append("ready") or True
+        fut = self.future(True)
+        fut.result.return_value = response(b"\x0a\x00")
+        self.client.call_async.return_value = fut
+        guard = lambda: order.append("guard") or False
+        stop_req = rpc.encode_motion_command_request("见面招手.db", rpc.MC_STATUS_STOP)
+        with rpc.RosRpcClient(allow_write=True, write_guard=guard) as client:
+            result = client.call(rpc.SEND_MOTION_COMMAND, stop_req)
+        self.assertTrue(result["ok"])
+        self.assertEqual(order, ["ready"])
+        self.client.call_async.assert_called_once()
 
     def test_partial_initialization_releases_context(self):
         self.create_node.side_effect = RuntimeError("unavailable")

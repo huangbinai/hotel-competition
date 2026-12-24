@@ -1815,3 +1815,72 @@ def test_zipapp_runs_offline_without_ros_or_token(tmp_path):
         if process.poll() is None:
             process.terminate()
         process.communicate(timeout=5)
+
+
+@pytest.mark.parametrize("skew_ms,ok", [(-17, True), (-200, True), (-250, True), (-251, False), (500, True), (501, False)])
+def test_rpc_telemetry_clock_skew_window(monkeypatch, skew_ms, ok):
+    base_ns = 10_000_000_000
+    monkeypatch.setattr(hdu.time, "time_ns", lambda: base_ns)
+    reply = {
+        "header": {"code": 0, "timestamp": {"ms_since_epoch": (base_ns // 10**6) - skew_ms}},
+        "info": {"current_action": "MotionControlAction_MOTION", "status": "MotionControlActionStatus_RUNNING"},
+    }
+    if ok:
+        assert hdu.rpc_telemetry("GetAction", reply)["motion_free"] is True
+    else:
+        with pytest.raises(TimeoutError):
+            hdu.rpc_telemetry("GetAction", reply)
+
+
+def test_motion_command_mc_prefix_start_poll_stop_and_fail_closed():
+    calls = []
+    status_seq = [
+        b"\x0a\x00\x10\xe8\x07\x18\x02\x20\x01" + hdu.ros_rpc.encode_string(5, "见面招手.db"),
+        b"\x0a\x00\x10\x00\x18\x00\x20\x00" + hdu.ros_rpc.encode_string(5, "见面招手.db"),
+    ]
+
+    class FakeRos:
+        def call(self, service, payload=b"", timeout_sec=None):
+            calls.append((service, payload))
+            if service == hdu.ros_rpc.GET_MOTION_STATUS:
+                raw = status_seq.pop(0)
+                return {"ok": True, "error": None, "wrapper_code": 0, "header_code": 0,
+                        "serialization_type": "pb", "data": raw}
+            return {"ok": True, "error": None, "wrapper_code": 0, "header_code": 0,
+                    "serialization_type": "pb", "data": b"\x0a\x00"}
+
+        def close(self):
+            pass
+
+    resources = {"action": {"greet_wave": "mc:见面招手.db"}, "expression": {}, "dance": {}, "checkin_gesture": {}}
+    # Offline (non-HttpRpc) without ros_client must fail closed.
+    no_ros = hdu.Bridge(Rpc(), allow_motion=True, resources=resources, clock=Clock())
+    lease(no_ros)
+    assert post(no_ros, "aimdk/action", cmd_id="gw0", kind="action", action_id="greet_wave",
+                program_id="p", item_index=0) == error(409, "RESOURCE_UNMAPPED")
+
+    rpc = Rpc()
+    rpc.replies["Telemetry"] = {"data": SAFE | {"motion_action": "MotionControlAction_MOTION"}}
+    bridge = hdu.Bridge(rpc, allow_motion=True, resources=resources, clock=Clock(), ros_client=FakeRos())
+    lease(bridge)
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[2.8]))
+    code, started = post(bridge, "aimdk/action", cmd_id="gw1", kind="action", action_id="greet_wave",
+                         program_id="p", item_index=0)
+    assert code == 200 and started["accepted"] is True and started["status"] == "STARTED"
+    assert calls[0] == (hdu.ros_rpc.SEND_MOTION_COMMAND,
+                        hdu.ros_rpc.encode_motion_command_request("见面招手.db", hdu.ros_rpc.MC_STATUS_START))
+
+    # First status poll sees OPERATING -> stays STARTED; second sees IDLE -> COMPLETED.
+    assert get(bridge, "aimdk/action/status?cmd_id=gw1")[1]["status"] == "STARTED"
+    assert get(bridge, "aimdk/action/status?cmd_id=gw1")[1]["status"] == "COMPLETED"
+    assert bridge.health()["active_action_cmd_id"] is None
+
+    # Starting another mc motion and stopping sends MC_STATUS_STOP.
+    calls.clear()
+    status_seq.append(b"\x0a\x00\x10\xe8\x07\x18\x02\x20\x01" + hdu.ros_rpc.encode_string(5, "见面招手.db"))
+    code, started2 = post(bridge, "aimdk/action", cmd_id="gw2", kind="action", action_id="greet_wave",
+                          program_id="p", item_index=1)
+    assert code == 200 and started2["accepted"] is True
+    assert post(bridge, "aimdk/stop", reason="TEST")[1]["stopped_action"] is True
+    assert calls[-1] == (hdu.ros_rpc.SEND_MOTION_COMMAND,
+                         hdu.ros_rpc.encode_motion_command_request("见面招手.db", hdu.ros_rpc.MC_STATUS_STOP))

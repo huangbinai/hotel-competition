@@ -78,14 +78,24 @@ const formattedDate = computed(() =>
 )
 
 const isSafetyWarning = computed(() => (state.value.title || '').includes('净空'))
+const EXPRESSION_IDS = [
+  'smile', 'welcome', 'happy', 'apology', 'neutral',
+  'love', 'celebrate', 'wink', 'guiding', 'listening', 'farewell'
+]
 const activeExpression = computed(() => {
   const id = state.value.expression_id
-  return id && ['smile', 'welcome', 'happy', 'apology', 'neutral'].includes(id) ? id : null
+  return id && EXPRESSION_IDS.includes(id) ? id : null
 })
 const EXPRESSION_META: Record<string, { label: string; color: string }> = {
   smile: { label: '礼貌微笑 · Warm Smile', color: 'border-emerald-300/60 bg-emerald-500/20 text-emerald-100' },
   welcome: { label: '热情迎宾 · Welcome', color: 'border-nanhu-gold/70 bg-nanhu-gold/20 text-nanhu-gold-light' },
   happy: { label: '开心庆祝 · Joyful', color: 'border-amber-300/70 bg-amber-400/20 text-amber-100' },
+  love: { label: '比心祝福 · Warm Love', color: 'border-rose-300/70 bg-rose-500/20 text-rose-100' },
+  celebrate: { label: '盛典欢呼 · Celebrate', color: 'border-yellow-300/80 bg-yellow-400/20 text-yellow-100' },
+  wink: { label: '俏皮眨眼 · Playful Wink', color: 'border-fuchsia-300/60 bg-fuchsia-500/20 text-fuchsia-100' },
+  guiding: { label: '引导指路 · Guiding Way', color: 'border-teal-300/70 bg-teal-500/20 text-teal-100' },
+  listening: { label: '倾听专注 · Listening', color: 'border-cyan-300/70 bg-cyan-500/20 text-cyan-100' },
+  farewell: { label: '礼貌送别 · Farewell', color: 'border-indigo-300/60 bg-indigo-500/20 text-indigo-100' },
   apology: { label: '安抚致歉 · Apology', color: 'border-sky-300/60 bg-sky-500/20 text-sky-100' },
   neutral: { label: '待机守候 · Standby', color: 'border-nanhu-celadon/60 bg-nanhu-jade/60 text-nanhu-celadon' }
 }
@@ -317,6 +327,41 @@ onBeforeUnmount(() => {
                 <path d="M132 50 Q148 38 164 50" fill="none" stroke="currentColor" stroke-width="9" stroke-linecap="round" />
                 <path d="M84 78 Q110 96 136 78" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" />
               </template>
+              <template v-else-if="activeExpression === 'love'">
+                <path d="M72 60 C56 48 56 30 72 40 C88 30 88 48 72 60 Z" fill="currentColor" class="expr-pulse" />
+                <path d="M148 60 C132 48 132 30 148 40 C164 30 164 48 148 60 Z" fill="currentColor" class="expr-pulse" />
+                <path d="M84 80 Q110 100 136 80" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" />
+              </template>
+              <template v-else-if="activeExpression === 'celebrate'">
+                <path d="M72 28 L77 42 L92 42 L80 51 L84 65 L72 56 L60 65 L64 51 L52 42 L67 42 Z" fill="currentColor" class="expr-pulse" />
+                <path d="M148 28 L153 42 L168 42 L156 51 L160 65 L148 56 L136 65 L140 51 L128 42 L143 42 Z" fill="currentColor" class="expr-pulse" />
+                <path d="M74 74 Q110 112 146 74 Z" fill="currentColor" opacity="0.9" />
+              </template>
+              <template v-else-if="activeExpression === 'wink'">
+                <circle cx="72" cy="48" r="12" fill="currentColor" />
+                <path d="M132 48 Q148 38 164 48" fill="none" stroke="currentColor" stroke-width="9" stroke-linecap="round" />
+                <path d="M80 78 Q110 98 142 74" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" />
+                <circle cx="176" cy="30" r="5" fill="currentColor" class="expr-pulse" />
+              </template>
+              <template v-else-if="activeExpression === 'guiding'">
+                <path d="M56 48 Q72 38 88 48" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" />
+                <circle cx="144" cy="48" r="10" fill="currentColor" />
+                <path d="M168 48 L192 48 M182 38 L194 48 L182 58" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" class="expr-nudge" />
+                <path d="M84 80 Q110 94 136 80" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" />
+              </template>
+              <template v-else-if="activeExpression === 'listening'">
+                <circle cx="72" cy="50" r="12" fill="currentColor" />
+                <circle cx="148" cy="50" r="12" fill="currentColor" />
+                <line x1="92" y1="84" x2="128" y2="84" stroke="currentColor" stroke-width="7" stroke-linecap="round" />
+                <path d="M178 38 Q192 50 178 62" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" class="expr-pulse" />
+                <path d="M188 28 Q208 50 188 72" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" opacity="0.65" class="expr-pulse" />
+              </template>
+              <template v-else-if="activeExpression === 'farewell'">
+                <path d="M56 52 Q72 34 88 52" fill="none" stroke="currentColor" stroke-width="9" stroke-linecap="round" />
+                <path d="M132 52 Q148 34 164 52" fill="none" stroke="currentColor" stroke-width="9" stroke-linecap="round" />
+                <path d="M82 78 Q110 96 138 78" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" />
+                <path d="M176 28 Q186 20 194 28 Q202 36 192 46" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round" class="expr-wave" />
+              </template>
               <template v-else-if="activeExpression === 'apology'">
                 <path d="M54 44 L86 52" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" />
                 <path d="M166 44 L134 52" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" />
@@ -417,8 +462,34 @@ onBeforeUnmount(() => {
 .expr-face {
   animation: expr-float 2.6s ease-in-out infinite;
 }
+.expr-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: expr-pulse 1.4s ease-in-out infinite;
+}
+.expr-nudge {
+  animation: expr-nudge 1.2s ease-in-out infinite;
+}
+.expr-wave {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: expr-wave 1.6s ease-in-out infinite;
+}
 @keyframes expr-float {
   0%, 100% { transform: translateY(0) scale(1); }
   50% { transform: translateY(-6px) scale(1.02); }
+}
+@keyframes expr-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.12); opacity: 0.8; }
+}
+@keyframes expr-nudge {
+  0%, 100% { transform: translateX(0); }
+  50% { transform: translateX(6px); }
+}
+@keyframes expr-wave {
+  0%, 100% { transform: rotate(0deg); }
+  25% { transform: rotate(-12deg); }
+  75% { transform: rotate(10deg); }
 }
 </style>

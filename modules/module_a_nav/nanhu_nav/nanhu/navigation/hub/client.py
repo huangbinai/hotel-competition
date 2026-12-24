@@ -3,6 +3,8 @@
 import asyncio
 import logging
 import re
+import socket
+import ssl
 from urllib.parse import urlsplit
 
 from websockets.asyncio.client import connect
@@ -35,6 +37,26 @@ def backoff(attempt):
     return min(10, 2 ** min(4, attempt))
 
 
+def _disconnect_reason(exc):
+    """Map disconnect causes to fixed safe Chinese diagnostics (no URLs or tokens)."""
+    if exc is None:
+        return "心跳超时或对端关闭"
+    if isinstance(exc, asyncio.TimeoutError):
+        return "握手或发送超时"
+    if isinstance(exc, socket.gaierror):
+        return "域名解析失败（请检查网络）"
+    if isinstance(exc, ssl.SSLError):
+        return "TLS 握手失败"
+    if isinstance(exc, OSError):
+        return "网络中断或连接被拒"
+    if isinstance(exc, WebSocketException):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status in (401, 403):
+            return "设备令牌鉴权被拒（401/403）"
+        return "WebSocket 连接断开"
+    return "连接异常"
+
+
 async def session(hub, base, token, *, on_open=lambda: None):
     uri = endpoint(base, hub.device, hub.backend.simulation)
     require(re.fullmatch(r"[!-~]{1,2048}", token), "设备令牌格式无效。")
@@ -55,7 +77,7 @@ async def session(hub, base, token, *, on_open=lambda: None):
             on_open()
             while hub.watchdog():
                 if loop.time() >= due:
-                    due += 1
+                    due = max(due + 1, loop.time() + 1)
                     heartbeat = hub.heartbeat() if hub.backend.simulation else await asyncio.to_thread(hub.heartbeat)
                     await send(heartbeat)
                     # The tick worker may have queued a disconnect while send was suspended.
@@ -94,12 +116,14 @@ async def run(hub, base, token):
             print("Hub 已连接，发送全量心跳。", flush=True)
 
         while True:
+            exc = None
             try:
                 await session(hub, base, token, on_open=opened)
-            except (OSError, WebSocketException, asyncio.TimeoutError):
-                pass
+            except (OSError, WebSocketException, asyncio.TimeoutError) as err:
+                exc = err
             delay = backoff(attempt)
-            print(f"Hub 未连接，{delay} 秒后重试。", flush=True)
+            reason = _disconnect_reason(exc)
+            print(f"Hub 未连接（{reason}），{delay} 秒后重试。", flush=True)
             await asyncio.sleep(delay)
             attempt += 1
 

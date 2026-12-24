@@ -11,9 +11,17 @@ from uuid import uuid4
 from ..model import number, require, text
 
 
-EXPRESSIONS = ("smile", "welcome", "happy", "apology", "neutral")
-ACTIONS = ("wave_hands", "bow_welcome", "hand_heart", "point_left", "point_right", "point_front", "photo_pose")
-DANCES = ("welcome_dance_01", "wedding_celebration_01", "festival_dance_01")
+EXPRESSIONS = (
+    "smile", "welcome", "happy", "apology", "neutral",
+    "love", "celebrate", "wink", "guiding", "listening", "farewell",
+)
+ACTIONS = (
+    "wave_hands", "bow_welcome", "hand_heart", "point_left", "point_right", "point_front", "photo_pose",
+    "greet_wave", "taiji_pose", "shrug_apology", "look_around",
+)
+DANCES = (
+    "simple_action_dance", "solo_dance_01", "welcome_dance_01", "wedding_celebration_01", "festival_dance_01",
+)
 PHASES = ("WHITELIST_BLOCKED", "CALLING_ELEVATOR", "ENTERING_CAR", "PRESSING_FLOOR",
           "ASKING_BYSTANDER", "ARRIVED_FLOOR", "EXITING_RETURNING", "FAILED")
 PROGRAM = ("play_tts", "set_expression", "play_action", "play_dance", "checkin_gesture")

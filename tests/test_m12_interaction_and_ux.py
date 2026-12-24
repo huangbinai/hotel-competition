@@ -444,3 +444,21 @@ async def test_checkin_fsm_uses_extended_gesture_timeout(tmp_path: Path):
     mgr = CheckinFsmManager(cfg, db, bus, mutex, gw, dlg)
     await mgr.start_session(start_request_id="req1", lang="zh", arrival_source="simulated_arrival")
     assert gw.send_checkin_gesture.call_args.kwargs["result_timeout_sec"] >= 20.0
+
+
+def test_expanded_expressions_actions_and_dances_protocol():
+    from modules.module_a_nav.nanhu_nav.nanhu.navigation.hub import protocol
+    from hub.program_runner import _EXPRESSION_SCREEN_COPY
+
+    assert len(protocol.EXPRESSIONS) == 11
+    for expr in ("love", "celebrate", "wink", "guiding", "listening", "farewell"):
+        assert expr in protocol.EXPRESSIONS
+        assert expr in _EXPRESSION_SCREEN_COPY
+
+    assert len(protocol.ACTIONS) == 11
+    for act in ("greet_wave", "taiji_pose", "shrug_apology", "look_around"):
+        assert act in protocol.ACTIONS
+
+    assert len(protocol.DANCES) == 5
+    for dance in ("simple_action_dance", "solo_dance_01"):
+        assert dance in protocol.DANCES

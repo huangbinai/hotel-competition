@@ -19,8 +19,15 @@ GET_MOTION_LIST = "/aimdk_2Eprotocol_2ERcMotionPlayerService/GetMotionList"
 GET_MOTION_STATUS = "/aimdk_2Eprotocol_2EMotionCommandService/GetMotionStatus"
 PLAYER_EMOTICON = "/aimdk_2Eprotocol_2ERcEmoticonPlayerService/PlayerEmoticon"
 PLAYER_MOTION = "/aimdk_2Eprotocol_2ERcMotionPlayerService/PlayerMotion"
+SEND_MOTION_COMMAND = "/aimdk_2Eprotocol_2EMotionCommandService/SendMotionCommand"
+MC_STATUS_IDLE = 0
+MC_STATUS_START = 1
+MC_STATUS_OPERATING = 2
+MC_STATUS_PAUSE = 3
+MC_STATUS_STOP = 4
+_MC_ALLOWED_STATUSES = frozenset((MC_STATUS_START, MC_STATUS_STOP))
 READ_SERVICES = frozenset((GET_EMOTICON_LIST, GET_MOTION_LIST, GET_MOTION_STATUS))
-WRITE_SERVICES = frozenset((PLAYER_EMOTICON, PLAYER_MOTION))
+WRITE_SERVICES = frozenset((PLAYER_EMOTICON, PLAYER_MOTION, SEND_MOTION_COMMAND))
 _SERVICES = READ_SERVICES | WRITE_SERVICES
 MAX_WIRE_BYTES = 1 << 20
 MAX_FIELDS = 4096
@@ -85,6 +92,27 @@ def encode_emoticon_request(emoticon_id: int, is_need_data: bool = False) -> byt
 
 def encode_motion_request(motion_id: int) -> bytes:
     return _player_id(motion_id)
+
+
+def encode_motion_command_request(motion_id: str, status: int, time_to_end_ms: int = 0) -> bytes:
+    """Encode MotionCommandService/SendMotionCommand request.
+
+    Schema verified from libaimdk_protocol_hera_client_control_type_support.so:
+      1: header (RequestHeader), 2: motion_id (string),
+      3: time_to_end_ms (int64), 4: status (MotionCommandStatus).
+    """
+    if (type(motion_id) is not str or not motion_id or len(motion_id.encode("utf-8")) > 256
+            or motion_id != motion_id.strip() or any(ord(ch) < 32 for ch in motion_id)):
+        raise ValueError("invalid motion_id")
+    if type(status) is not int or status not in _MC_ALLOWED_STATUSES:
+        raise ValueError("invalid motion command status")
+    if type(time_to_end_ms) is not int or not 0 <= time_to_end_ms < 1 << 63:
+        raise ValueError("invalid time_to_end_ms")
+    body = b"\x0a\x00" + encode_string(2, motion_id)
+    if time_to_end_ms > 0:
+        body += b"\x18" + _varint(time_to_end_ms)
+    body += b"\x20" + _varint(status)
+    return body
 
 
 def encode_empty() -> bytes:
@@ -155,24 +183,92 @@ def decode_motion_status(raw: bytes) -> int:
     return values[0]
 
 
+def decode_motion_status_response(raw: bytes) -> dict:
+    """Decode MotionCommandService/GetMotionStatus MotionCommandResponse.
+
+    Fields: 1 header, 2 time_to_end_ms (int64), 3 status (enum),
+            4 is_neck_enable (bool), 5 motion_id (string).
+    """
+    if decode_header_code(raw) != 0:
+        raise ValueError("unsuccessful motion status")
+    fields = decode_wire_fields(raw)
+    t_vals = fields.get(2, [0])
+    s_vals = fields.get(3, [0])
+    n_vals = fields.get(4, [0])
+    m_vals = fields.get(5, [b""])
+    if (len(t_vals) != 1 or type(t_vals[0]) is not int
+            or len(s_vals) != 1 or type(s_vals[0]) is not int
+            or len(n_vals) != 1 or type(n_vals[0]) is not int
+            or len(m_vals) != 1 or type(m_vals[0]) is not bytes):
+        raise ValueError("invalid motion status response")
+    status = s_vals[0]
+    if status not in (MC_STATUS_IDLE, MC_STATUS_START, MC_STATUS_OPERATING, MC_STATUS_PAUSE, MC_STATUS_STOP):
+        raise ValueError("unknown motion status enum")
+    return {
+        "time_to_end_ms": t_vals[0],
+        "status": status,
+        "is_neck_enable": bool(n_vals[0]),
+        "motion_id": m_vals[0].decode("utf-8"),
+    }
+
+
+def is_allowed_write_payload(service: str, payload: bytes, resource: str | int | None = None) -> bool:
+    """Validate that a write RPC payload matches the allowlisted schema and optional resource."""
+    if service not in WRITE_SERVICES or type(payload) is not bytes:
+        return False
+    try:
+        if service == SEND_MOTION_COMMAND:
+            fields = decode_wire_fields(payload)
+            if set(fields) - {1, 2, 3, 4}:
+                return False
+            header = fields.get(1, [None])
+            motion_vals = fields.get(2, [None])
+            status_vals = fields.get(4, [None])
+            time_vals = fields.get(3, [0])
+            if (len(header) != 1 or header[0] != b""
+                    or len(motion_vals) != 1 or type(motion_vals[0]) is not bytes
+                    or len(status_vals) != 1 or type(status_vals[0]) is not int
+                    or len(time_vals) != 1 or type(time_vals[0]) is not int):
+                return False
+            motion_id = motion_vals[0].decode("utf-8")
+            status = status_vals[0]
+            time_to_end_ms = time_vals[0]
+            if resource is not None and (type(resource) is not str or motion_id != resource):
+                return False
+            return payload == encode_motion_command_request(motion_id, status, time_to_end_ms)
+        if not 2 <= len(payload) <= 8:
+            return False
+        fields = decode_wire_fields(payload)
+        parsed = fields.get(2, [None])[0]
+        if type(parsed) is not int or parsed == 0:
+            return False
+        if resource is not None and (type(resource) is not int or parsed != resource):
+            return False
+        if service == PLAYER_EMOTICON:
+            return payload == encode_emoticon_request(parsed, 3 in fields)
+        return service == PLAYER_MOTION and payload == encode_motion_request(parsed)
+    except (ValueError, UnicodeDecodeError):
+        return False
+
+
+def _is_stop_motion_command(service: str, data) -> bool:
+    if service != SEND_MOTION_COMMAND:
+        return False
+    try:
+        raw = wrapper_octets(data)
+        if not is_allowed_write_payload(service, raw):
+            return False
+        return decode_wire_fields(raw).get(4, [None])[0] == MC_STATUS_STOP
+    except ValueError:
+        return False
+
+
 def _valid_request(service: str, payload: bytes) -> bool:
     if type(payload) is not bytes:
         return False
     if service in READ_SERVICES:
         return payload == b""
-    if not 2 <= len(payload) <= 8:
-        return False
-    # Only permit the exact encodings emitted above, with a positive ID.
-    try:
-        fields = decode_wire_fields(payload)
-        resource = fields.get(2, [None])[0]
-        if type(resource) is not int or resource == 0:
-            return False
-        if service == PLAYER_EMOTICON:
-            return payload == encode_emoticon_request(resource, 3 in fields)
-        return service == PLAYER_MOTION and payload == encode_motion_request(resource)
-    except ValueError:
-        return False
+    return is_allowed_write_payload(service, payload)
 
 
 def wrapper_octets(data) -> bytes:
@@ -285,7 +381,10 @@ class _RosTransport:
         attempts = 2 if first and service in (GET_EMOTICON_LIST, GET_MOTION_LIST) else 1
         for left in range(attempts, 0, -1):
             # Discovery can outlast a lease, a clearance sample or a stop.
-            if service in WRITE_SERVICES and self._write_guard is not None and not self._write_guard():
+            # Never let write_guard suppress an emergency/cancel STOP command.
+            if (service in WRITE_SERVICES and self._write_guard is not None
+                    and not _is_stop_motion_command(service, request.data)
+                    and not self._write_guard()):
                 raise _WriteBlocked
             if self.closing.is_set() or monotonic() >= deadline:
                 raise TimeoutError

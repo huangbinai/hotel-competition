@@ -26,6 +26,7 @@
 | 18 | `qa-window` | 查看[120 题实测窗口](../../docs/archive/18-QA-WINDOW.md)缺项，按全量知识摘要与 `audio2llm` / `asr2llm` 统计识别、纠错与人工评分 |
 | 19 | `content` | 查看本地资料版本，另有 `stage`、`inspect`、`publish`、`rollback`、`export`。详见[酒店资料维护](../../docs/20-HOTEL-CONTENT.md) |
 | 20 | `local-d` | 管理本机 Windows 模块 D（纯云端 CAG + 可选双向云端 Hub SSH 隧道） |
+| 25 | `ops` | 现场一键总控台（也可直接双击根目录 [一键总控台.cmd](../../一键总控台.cmd)）：联动 `local-d`、`live-a`、`stack-check`、公网看板/大屏与安全停机 |
 | 0 | 退出菜单 | 已启动的仿真继续运行，可重新打开菜单停止 |
 
 `start` 默认 `--profile simulation`，仅绑定 `127.0.0.1` 空闲端口。可用 `--port 18080` 指定回环端口。`--api-only` 跳过看板构建，重复启动复用现有实例，要更换端口或启用界面请先 `stop`。本机状态与日志位于 `runtime/hotelctl/`，独立构建在 `ui/<本轮编号>/`。店长账号 `manager` 与临时前台共用本轮随机口令，`status` 只显示文件路径。正常退出会释放本轮数据库、口令和构建目录。请勿分享口令或将运行目录提交到 Git。

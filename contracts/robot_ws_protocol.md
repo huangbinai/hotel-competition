@@ -190,9 +190,9 @@
 节目单执行 `cmd.set_expression` 时，若 A 返回硬件无表情服务或未映射错误码（`RESOURCE_UNMAPPED` / `SERVICE_UNAVAILABLE` / `ROS_RPC_UNAVAILABLE` / `ACTION_STATUS_UNAVAILABLE` / `EXPRESSION_UNAVAILABLE`），Hub `program_runner` 优雅降级为推送 `/hotel/screen` `SHOW_EVENT_BANNER`（携带 `expression_id`）展示动态表情并继续后续节目节点，不再中断整场演出；其余故障（`BUSY`、`FAILED`、`ABORTED`、超时、断线、回执不匹配）仍严格 fail-closed。
 
 ### 标准动作与表情枚举建议（A/C 共识）
-- `expression_id`：`smile`（微笑）、`welcome`（热情迎宾）、`happy`（开心庆祝）、`apology`（安抚致歉）、`neutral`（默认待机）
-- `action_id`：`wave_hands`（挥手）、`bow_welcome`（轻躬身礼）、`hand_heart`（比心）、`point_left` / `point_right` / `point_front`（手势引导）、`photo_pose`（合影比耶/挥手定格）
-- `dance_id`：`welcome_dance_01`、`wedding_celebration_01`、`festival_dance_01`
+- `expression_id`（11 种）：`smile`（微笑）、`welcome`（热情迎宾）、`happy`（开心庆祝）、`apology`（安抚致歉）、`neutral`（默认待机）、`love`（比心/喜爱）、`celebrate`（庆典欢呼）、`wink`（俏皮眨眼）、`guiding`（引导指路）、`listening`（倾听专注）、`farewell`（礼貌送别）
+- `action_id`（11 种）：`wave_hands`（挥手）、`bow_welcome`（轻躬身礼）、`hand_heart`（比心）、`point_left` / `point_right` / `point_front`（手势引导）、`photo_pose`（合影比耶/挥手定格）、`greet_wave`（`MotionCommandService` 见面招手）、`taiji_pose`（`MotionCommandService` 打太极拳）、`shrug_apology`（`MotionCommandService` 摊手）、`look_around`（`MotionCommandService` 观望）
+- `dance_id`（5 种）：`simple_action_dance`（`灵创-简单动作`，14.6s）、`solo_dance_01`（`灵创-duwu`，20.5s）、`wedding_celebration_01`（`babyshark6_finetune`，27.6s）、`festival_dance_01`（`灵创-太极`，40.5s）、`welcome_dance_01`（`放克派对`，45.7s）
 
 ## 6. 本机真机观测摘要（M8.22）
 

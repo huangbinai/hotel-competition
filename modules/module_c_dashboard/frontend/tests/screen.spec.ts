@@ -99,3 +99,23 @@ it('renders dynamic SVG expression fallback on SHOW_EVENT_BANNER with expression
   expect(page.text()).toContain('Joyful')
   expect(page.text()).toContain('欢聚南湖盛典')
 })
+
+it('renders newly added dynamic SVG expressions (love, wink, guiding)', async () => {
+  const page = mount(ScreenView)
+  await flushPromises()
+  for (const [id, label] of [
+    ['love', 'Warm Love'],
+    ['wink', 'Playful Wink'],
+    ['guiding', 'Guiding Way'],
+    ['celebrate', 'Celebrate'],
+    ['listening', 'Listening'],
+    ['farewell', 'Farewell']
+  ] as const) {
+    await ScreenStream.current.send({
+      action: 'SHOW_EVENT_BANNER', lang: 'zh', duration_sec: 3,
+      title: id, subtitle: label, expression_id: id
+    })
+    expect(page.find(`[data-expression="${id}"]`).exists()).toBe(true)
+    expect(page.text()).toContain(label)
+  }
+})

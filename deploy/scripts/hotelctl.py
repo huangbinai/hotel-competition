@@ -28,7 +28,8 @@ TOOLS = {"report": "competition_report.py", "robot": "robot_readiness.py", "obse
          "preflight": "linux_services.py", "qa": "hotel_qa.py",
          "sdk": "sdk_evidence.py", "release": "hotel_release.py", "ai": "hotel_ai_check.py",
          "local-d": "local_dialogue.py", "live-a": "live_robot.py", "bindings": "live_bindings.py",
-         "live-rehearse": "live_e2e_rehearsal.py", "cloud-sync": "cloud_sync_check.py"}
+         "live-rehearse": "live_e2e_rehearsal.py", "cloud-sync": "cloud_sync_check.py",
+         "ops": "ops_console.py"}
 LOOPBACK = "127.0.0.1"
 
 
@@ -218,7 +219,8 @@ def menu():
              ("控制机 A-Live 编排与隧道管理", "live-a"),
              ("11 点位标定与全链路只读自检", "bindings"),
              ("四端真协议 6 主线闭环彩排", "live-rehearse"),
-             ("云端共享站候选包与契约核验", "cloud-sync")]
+             ("云端共享站候选包与契约核验", "cloud-sync"),
+             ("现场一键总控台（D + A-Live + 云端）", "ops")]
     while True:
         print("\n南湖酒店机器人  ·  本机运维\n")
         for i, (label, _) in enumerate(items, 1):
@@ -249,16 +251,16 @@ def main(argv=None):
         forwarded = args if args[0] == "preflight" else args[1:]
         flags = ["-B", "-S"] if args[0] == "sdk" else ["-B"]
         env = isolated_env()
-        if args[0] in ("observe", "voice", "tts", "local-d", "live-a") and "PROGRAMDATA" in os.environ:
+        if args[0] in ("observe", "voice", "tts", "local-d", "live-a", "ops") and "PROGRAMDATA" in os.environ:
             # Windows OpenSSH needs this even for ssh -V. Do not inherit deployment secrets.
             env["PROGRAMDATA"] = os.environ["PROGRAMDATA"]
-        if args[0] in ("local-d", "live-a"):
+        if args[0] in ("local-d", "live-a", "ops", "test"):
             for name in ("USERNAME", "USERDOMAIN"):
                 if name in os.environ:
                     env[name] = os.environ[name]
         return subprocess.call([sys.executable, *flags, str(HERE / TOOLS[args[0]]), *forwarded],
                                cwd=ROOT if args[0] in ("test", "rehearse", "live-a", "bindings",
-                                                       "live-rehearse", "cloud-sync") else None, env=env)
+                                                       "live-rehearse", "cloud-sync", "ops") else None, env=env)
     parser = argparse.ArgumentParser(description="南湖酒店机器人 · 单人运维。仅托管本机仿真。", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     launch = commands.add_parser("start", help="启动隔离仿真，默认构建独立看板", allow_abbrev=False)
@@ -279,6 +281,7 @@ def main(argv=None):
                        "release": "本机生成或验证 Hub+C 候选包，禁止自动发布",
                        "local-d": "管理本机 Windows 模块 D（纯云端 CAG + 可选双向云端 Hub 隧道）",
                        "live-a": "管理控制机 A-Live（HDU Bridge 部署、18739 隧道与 LiveController，默认 observe）",
+                       "ops": "现场一键总控台（联动 local-d / live-a / stack-check / 公网看板大屏与安全停机）",
                        "bindings": "11 点位 bindings.json 模板/采录/校验及 6 项只读全链路自检（stack-check）",
                        "live-rehearse": "四端真协议（D↔Hub+C↔B↔A LiveController）6 主线隔离回环彩排",
                        "cloud-sync": "离线核验 Hub+C 云端候选包、回退阻断与双机隧道/WSS 契约（不自动发生产）",

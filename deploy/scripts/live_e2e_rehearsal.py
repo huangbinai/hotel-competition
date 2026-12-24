@@ -286,7 +286,7 @@ class _Tracks:
         reports = self.progress(body["cmd_id"])
         assert reports and all(r["program_id"] == owner and r["item_index"] == index for r in reports)
         statuses = [r["action_status"] for r in reports]
-        instant = kind == "checkin_gesture" and body["gesture_target"] not in ("wave_hands", "apology")
+        instant = kind == "checkin_gesture" and body["gesture_target"] == "step_back_privacy"
         assert statuses == ([terminal] if instant else ["STARTED", terminal])
         assert reports[-1]["error"] == ("ESTOP" if terminal == "ABORTED" else None)
         return body
@@ -446,11 +446,9 @@ class _Tracks:
             writes = [(m, p) for m, p in self.rpc.calls[rpc_mark:] if m != "Telemetry"]
             if gesture == "step_back_privacy":
                 assert not writes and self.ctrl.bridge.telemetry()["stationary"] is True
-            elif gesture in ("wave_hands", "apology"):
-                name = MOTIONS["bow_welcome" if gesture == "apology" else gesture]
-                assert writes == [("PlayMotion", {"motion_name": name})]
             else:
-                assert len(writes) == 1 and writes[0][0] == "CheckinGesture" and writes[0][1]["gesture_target"] == gesture
+                name = MOTIONS["bow_welcome" if gesture == "apology" else "wave_hands"]
+                assert writes == [("PlayMotion", {"motion_name": name})]
         return current
 
     async def track4(self):

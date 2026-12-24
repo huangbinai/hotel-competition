@@ -52,6 +52,7 @@ MAX_BODY = 65536
 POLL_MS = 5000
 TELEMETRY_RPC_POLL_MS = 5000
 MAX_AGE_MS = 500
+RPC_CLOCK_SKEW_MS = 250  # MDU clock can lead HDU slightly (~17ms observed on V3.3.23)
 SELF_RADIUS = 0.35
 ODOM_TOPIC = "/slam/localization/odometry"
 BMS_TOPIC = "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel"
@@ -80,7 +81,8 @@ PNC_GOALS = ("PlanningNaviToGoal", "PlanningNaviToPose2D")
 CONTROLS = {"pause": "ActionPause", "resume": "ActionResume", "cancel": "ActionCancel"}
 ACTION_STATES = ("STARTED", "COMPLETED", "FAILED", "ABORTED")
 MOTION_STOPS = {"PlayMotion": "StopMotion", "SelectDanceType": "SetMotionInterrupt",
-                ros_rpc.PLAYER_MOTION: "StopMotion"}
+                ros_rpc.PLAYER_MOTION: "StopMotion",
+                ros_rpc.SEND_MOTION_COMMAND: ros_rpc.SEND_MOTION_COMMAND}
 ROS_PLAYERS = {"expression": ros_rpc.PLAYER_EMOTICON, "action": ros_rpc.PLAYER_MOTION}
 # The longest dance observed in the V3.3 catalogue is 64 seconds. A timeout
 # is a reason to stop, never evidence that the robot completed a routine.
@@ -740,7 +742,7 @@ def rpc_telemetry(method, reply):
         if not all(type(v) in (int, str) and re.fullmatch(r"[0-9]{1,20}", str(v)) for v in parts):
             raise ValueError
         ns = _timestamp_ns(*map(int, parts))
-        if not 0 <= time.time_ns() - ns <= MAX_AGE_MS * 10**6:
+        if not -RPC_CLOCK_SKEW_MS * 10**6 <= time.time_ns() - ns <= MAX_AGE_MS * 10**6:
             raise TimeoutError
     if method == "GetCurrentWorkingMap":
         value = reply["data"]["map_id"]
@@ -823,6 +825,8 @@ class EmoticonJob(Job):
 class MotionJob(Job):
     name: str | None = None
     method: str = "PlayMotion"
+    motion_cmd_id: str | None = None
+    started_ms: int = 0
     last_frame_ms: int = 0
     deadline: int = 0
     seen_running: bool = False
@@ -1265,16 +1269,20 @@ class Bridge:
                 job = None
         payload = {key: identifier}
         native = isinstance(job, MotionJob)
-        if native:
+        is_mc = native and job.method == ros_rpc.SEND_MOTION_COMMAND
+        if native and not is_mc:
             method, payload = MOTION_STOPS[job.method], {}
-        elif channel == "action":
+        elif channel == "action" and not is_mc:
             if (isinstance(job, EmoticonJob) and isinstance(self.rpc, HttpRpc)
                     and method not in self.rpc.routes):
                 self._finish(channel, job, "FAILED")
                 return False, None, "ACTION_STOP_UNAVAILABLE"
             payload["reason"] = reason
         try:
-            reply = self._call(method, payload)
+            if is_mc:
+                reply = self._stop_motion_cmd(job.motion_cmd_id)
+            else:
+                reply = self._call(method, payload)
         except BridgeError as exc:
             if native:
                 with self._lock:
@@ -1331,11 +1339,15 @@ class Bridge:
                     result["error"] = result["error"] or error
         return result
 
-    def _play_ros(self, service, resource):
-        encoder = (ros_rpc.encode_emoticon_request if service == ros_rpc.PLAYER_EMOTICON
-                   else ros_rpc.encode_motion_request)
+    def _play_ros(self, service, resource, *, status=ros_rpc.MC_STATUS_START):
+        if service == ros_rpc.PLAYER_EMOTICON:
+            encoded = ros_rpc.encode_emoticon_request(resource)
+        elif service == ros_rpc.SEND_MOTION_COMMAND:
+            encoded = ros_rpc.encode_motion_command_request(resource, status)
+        else:
+            encoded = ros_rpc.encode_motion_request(resource)
         try:
-            response = self._ros_rpc().call(service, encoder(resource), timeout_sec=.25)
+            response = self._ros_rpc().call(service, encoded, timeout_sec=.25)
         except ImportError:
             raise BridgeError(503, "ROS_UNAVAILABLE") from None
         except Exception:
@@ -1352,6 +1364,12 @@ class Bridge:
                                                      "HEADER_ERROR", "INVALID_SERIALIZATION") else "RPC_ERROR")
         # No protobuf bytes or arbitrary strings cross the HTTP boundary.
         return {"header": {"code": 0}, "status": "STARTED"}
+
+    def _stop_motion_cmd(self, motion_id):
+        if not isinstance(motion_id, str) or not motion_id:
+            raise BridgeError(409, "RESOURCE_UNMAPPED")
+        self._play_ros(ros_rpc.SEND_MOTION_COMMAND, motion_id, status=ros_rpc.MC_STATUS_STOP)
+        return {"header": {"code": 0}, "state": "CommonState_SUCCESS", "error_message": ""}
 
     def _submit(self, channel, identifier, method, payload, *, control=False):
         # Reserve before sending. If a stop overtakes the start, repeat the stop
@@ -1384,8 +1402,14 @@ class Bridge:
                     raise BridgeError(409, "CHANNEL_BUSY")
                 if native:
                     started = self.clock()
-                    job = MotionJob(identifier, name=payload.get("motion_name", payload.get("dance_name")),
-                                    method=method, last_frame_ms=started, deadline=started + MOTION_TIMEOUT_MS)
+                    if method == ros_rpc.SEND_MOTION_COMMAND:
+                        job = MotionJob(identifier, name=None, method=method,
+                                        motion_cmd_id=payload["motion_id"], started_ms=started,
+                                        last_frame_ms=started, deadline=started + MOTION_TIMEOUT_MS)
+                    else:
+                        job = MotionJob(identifier, name=payload.get("motion_name", payload.get("dance_name")),
+                                        method=method, started_ms=started,
+                                        last_frame_ms=started, deadline=started + MOTION_TIMEOUT_MS)
                     hazard = self._motion_hazard(job)
                     if hazard:
                         raise BridgeError(409, hazard)
@@ -1402,7 +1426,11 @@ class Bridge:
                 if channel == "pnc":
                     self._pnc_generation += 1
         try:
-            reply = self._play_ros(method, payload["resource_id"]) if player else self._call(method, payload)
+            if player:
+                target = payload["motion_id"] if method == ros_rpc.SEND_MOTION_COMMAND else payload["resource_id"]
+                reply = self._play_ros(method, target)
+            else:
+                reply = self._call(method, payload)
         except BridgeError as exc:
             with self._lock:
                 job.pending = False
@@ -1620,7 +1648,15 @@ class Bridge:
                     type(data["resource_id"]) is not type(resource) or data["resource_id"] != resource)):
             raise BridgeError(409, "RESOURCE_UNMAPPED")
         http = isinstance(self.rpc, HttpRpc)
-        if http:
+        motion_cmd_id = None
+        if isinstance(resource, str) and resource.startswith("mc:"):
+            if kind not in ("action", "checkin_gesture"):
+                raise BridgeError(409, "RESOURCE_UNMAPPED")
+            motion_cmd_id = resource[3:].strip()
+            if not motion_cmd_id or (not http and self._ros_client is None):
+                raise BridgeError(409, "RESOURCE_UNMAPPED")
+            method = ros_rpc.SEND_MOTION_COMMAND
+        elif http:
             if kind == "dance" and "SelectDanceType" in self.rpc.routes:
                 method = "SelectDanceType"
             elif (kind in ("action", "checkin_gesture") and isinstance(resource, str)
@@ -1643,8 +1679,9 @@ class Bridge:
                 return dict(ok=False, cmd_id=cmd, accepted=False, status="FAILED",
                             clearance=clearance, error=clearance["reason"])
         if native:
-            if http and (MOTION_STOPS[method] not in self.rpc.routes
-                         or not ({"GetAction", "ActionStatus"} & self.rpc.routes.keys())):
+            if (http and method != ros_rpc.SEND_MOTION_COMMAND
+                    and (MOTION_STOPS[method] not in self.rpc.routes
+                         or not ({"GetAction", "ActionStatus"} & self.rpc.routes.keys()))):
                 raise BridgeError(409, "RESOURCE_UNMAPPED")
             sample = self.telemetry()
             if (not sample["ok"] or sample["estop"] is not False or sample["charging"] is not False
@@ -1653,6 +1690,8 @@ class Bridge:
                 raise BridgeError(409, "MOTION_UNSAFE")
             if method == ros_rpc.PLAYER_MOTION:
                 payload = dict(resource_id=resource)
+            elif method == ros_rpc.SEND_MOTION_COMMAND:
+                payload = dict(motion_id=motion_cmd_id)
             elif method == "SelectDanceType":
                 payload = dict(dance_name=str(resource), disable_walk_after_dance=True)
             else:
@@ -1685,6 +1724,8 @@ class Bridge:
                 raise BridgeError(404, "ACTION_NOT_FOUND")
             if job.pending or job.interrupted:
                 raise BridgeError(409, "TASK_PENDING" if job.pending else "INTERRUPTED")
+            if isinstance(job, MotionJob) and job.method == ros_rpc.SEND_MOTION_COMMAND:
+                return self._poll_motion_cmd_status(cmd, job)
             if isinstance(job, MotionJob) and job.name:
                 # dispatch() already checked the lease, safety and completion.
                 # Neither GetAction nor the unrelated motion player supplies
@@ -1700,6 +1741,39 @@ class Bridge:
         if http and self.clock() < self._next_action_poll:
             return dict(ok=True, cmd_id=cmd, status="STARTED", cached=True, error=None)
         return self._legacy_action_status(cmd, job)
+
+    def _poll_motion_cmd_status(self, cmd, job):
+        try:
+            response = self._ros_rpc().call(ros_rpc.GET_MOTION_STATUS, b"", timeout_sec=.25)
+        except ImportError:
+            raise BridgeError(503, "ROS_UNAVAILABLE") from None
+        except Exception:
+            raise BridgeError(502, "RPC_ERROR") from None
+        if not isinstance(response, dict) or response.get("ok") is not True:
+            error = response.get("error") if isinstance(response, dict) else "INVALID_WRAPPER"
+            raise BridgeError(503 if error in ("SERVICE_UNAVAILABLE", "ROS_UNAVAILABLE") else 502,
+                              error or "RPC_ERROR")
+        try:
+            info = ros_rpc.decode_motion_status_response(response.get("data", b""))
+        except ValueError:
+            raise BridgeError(502, "INVALID_PROTOBUF") from None
+        status = info["status"]
+        with self._lock:
+            if self._active.get("action") is not job or job.interrupted:
+                raise BridgeError(409, "INTERRUPTED")
+            if status in (ros_rpc.MC_STATUS_START, ros_rpc.MC_STATUS_OPERATING):
+                job.seen_running = True
+                return dict(ok=True, cmd_id=cmd, status="STARTED", error=None,
+                            reply={"info": {"resource_matched": True, "mc_status": status}})
+            if status in (ros_rpc.MC_STATUS_IDLE, ros_rpc.MC_STATUS_STOP):
+                elapsed = self.clock() - job.started_ms
+                if job.seen_running or (info["time_to_end_ms"] == 0 and elapsed >= 500):
+                    final = "COMPLETED"
+                    self._finish("action", job, final)
+                    return dict(ok=True, cmd_id=cmd, status=final, error=None,
+                                reply={"info": {"resource_matched": job.seen_running, "mc_status": status}})
+            return dict(ok=True, cmd_id=cmd, status="STARTED", error=None,
+                        reply={"info": {"resource_matched": job.seen_running, "mc_status": status}})
 
     def _legacy_action_status(self, cmd, job):
         try:

@@ -47,6 +47,7 @@ STATE_KEYS = (
 )
 PROGRAM = "hdu-live-bridge.pyz"
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+TUNNEL_RECONNECT_MAX = 12
 
 
 class LiveError(Exception):
@@ -555,6 +556,15 @@ def await_bridge(env, tunnel, state):
     raise LiveError("HDU 桥接未就绪。")
 
 
+def _sleep_or_stop(seconds, state, controller):
+    deadline = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < deadline:
+        if controller.poll() is not None or stop_requested(state):
+            return True
+        time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+    return controller.poll() is not None or stop_requested(state)
+
+
 def supervise(args, state, env):
     with acquire_lock() as lock:
         controller = tunnel = None
@@ -575,14 +585,49 @@ def supervise(args, state, env):
             controller = spawn(controller_command(state), {**child_env(), **env, "PYTHONUTF8": "1"})
             state["controller_pid"] = controller.pid
             time.sleep(.6)
-            while controller.poll() is None and (tunnel is None or tunnel.poll() is None):
-                if not ready:
+            tunnel_attempts = 0
+            tunnel_started_at = time.monotonic()
+            tunnel_restored_logged = True
+            while controller.poll() is None:
+                if not ready and (tunnel is None or tunnel.poll() is None):
                     write_state(state, "running")
                     ready = True
                     log(f"running run={state['run_id']} mode={state['mode']}")
                 if stop_requested(state):
                     stopped = True
                     break
+                if tunnel is not None:
+                    if tunnel.poll() is None:
+                        if not tunnel_restored_logged and time.monotonic() - tunnel_started_at >= 10.0:
+                            tunnel_attempts = 0
+                            tunnel_restored_logged = True
+                            log(f"tunnel_restored run={state['run_id']}")
+                        elif not tunnel_restored_logged:
+                            try:
+                                bridge_client(env).health()
+                            except BridgeError:
+                                pass
+                            else:
+                                tunnel_restored_logged = True
+                                log(f"tunnel_restored run={state['run_id']}")
+                    elif getattr(args, "auto_reconnect_tunnel", False):
+                        if tunnel_attempts >= TUNNEL_RECONNECT_MAX:
+                            break
+                        tunnel_attempts += 1
+                        delay = min(8.0, float(2 ** min(3, tunnel_attempts - 1)))
+                        log(f"tunnel_reconnecting run={state['run_id']} attempt={tunnel_attempts}")
+                        if _sleep_or_stop(delay, state, controller):
+                            if stop_requested(state):
+                                stopped = True
+                            break
+                        tunnel = spawn(build_tunnel_command(state["ssh_host"]), child_env())
+                        state["tunnel_pid"] = tunnel.pid
+                        tunnel_started_at = time.monotonic()
+                        tunnel_restored_logged = False
+                        write_state(state, "running")
+                        continue
+                    else:
+                        break
                 time.sleep(.2)
             if not stopped:
                 raise LiveError("控制器或 SSH 隧道意外退出。")
@@ -615,6 +660,8 @@ def start(args, state, env):
         command.append("--no-tunnel")
     if args.no_remote_bridge:
         command.append("--no-remote-bridge")
+    if getattr(args, "auto_reconnect_tunnel", False):
+        command.append("--auto-reconnect-tunnel")
     worker = spawn(command, {**child_env(), **env}, detached=True)
     deadline = time.monotonic() + 90
     while worker.poll() is None and time.monotonic() < deadline:
@@ -628,7 +675,7 @@ def start(args, state, env):
     raise LiveError("A-Live 启动失败，请查看 runtime/hotelctl/live-a.log。")
 
 
-def stop(stop_remote_bridge):
+def stop(stop_remote_bridge, clear_stale=False):
     state = read_state()
     if not state and not (HOME / "live-a-state.json").exists() and not is_locked():
         print("A-Live 未运行。")
@@ -652,10 +699,19 @@ def stop(stop_remote_bridge):
         current = read_state()
         if current.get("run_id") != state["run_id"]:
             raise LiveError("运行实例已变化，拒绝停止。")
-        if current["status"] == "running" or current["controller_pid"] or current["tunnel_pid"]:
-            raise LiveError("托管锁已丢失，拒绝按裸 PID 停止。")
+        stale = current["status"] == "running" or current["controller_pid"] or current["tunnel_pid"]
+        if stale and not clear_stale:
+            raise LiveError("托管锁已丢失，拒绝按裸 PID 停止（若确认进程已退出，请改用 stop --clear-stale 清理过期状态）。")
         if stop_remote_bridge:
             stop_remote(lock, current)
+        if stale and clear_stale:
+            current.update(controller_pid=None, tunnel_pid=None)
+            for name in ("live-a.stop", "live-a-tunnel.stop"):
+                (HOME / name).unlink(missing_ok=True)
+            write_state(current, "stopped")
+            log(f"stale_state_cleared run={current['run_id']}")
+            print("已清理过期的 A-Live 状态（未触碰任何裸 PID）。")
+            return
         write_state(current, "stopped")
     print("A-Live 托管进程已停止。")
 
@@ -679,8 +735,12 @@ def build_parser():
     launch.add_argument("--hub-url")
     launch.add_argument("--no-remote-bridge", action="store_true")
     launch.add_argument("--no-tunnel", action="store_true")
+    launch.add_argument("--auto-reconnect-tunnel", action="store_true",
+                        help="SSH 隧道异常退出时自动退避重连（仅在控制器仍存活且未请求停止时生效）")
     halt = commands.add_parser("stop", allow_abbrev=False)
     halt.add_argument("--stop-remote-bridge", action="store_true")
+    halt.add_argument("--clear-stale", action="store_true",
+                      help="当托管锁已丢失且确认进程已退出时，安全清理过期状态文件（不按裸 PID 发信号）")
     info = commands.add_parser("status", allow_abbrev=False)
     info.add_argument("--json", action="store_true")
     probe = commands.add_parser("health", allow_abbrev=False)
@@ -695,7 +755,7 @@ def main(argv=None, *, worker_run=None):
         if args.action == "init-env":
             init_env(args.force)
         elif args.action == "stop":
-            stop(args.stop_remote_bridge)
+            stop(args.stop_remote_bridge, args.clear_stale)
         else:
             env = read_env()
             if args.action == "build-bridge":

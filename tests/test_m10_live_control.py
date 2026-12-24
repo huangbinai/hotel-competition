@@ -609,19 +609,26 @@ def test_probe_resource_map_and_unmapped_apology_expression():
     raw = json.loads(RESOURCE_MAP.read_text(encoding="utf-8"))
     assert driver.resources == raw == {
         "actions": dict(bow_welcome="v31_jugongzhixie2_Skeleton1", wave_hands="v32_danhui_Skeleton0_ta",
-                        photo_pose=11, hand_heart="v31_heart_pose",
-                        point_front=114, point_left=116, point_right=119),
-        "dances": dict(welcome_dance_01="放克派对", wedding_celebration_01="babyshark6_finetune",
+                        photo_pose="v31_heart_pose", hand_heart="v31_heart_pose",
+                        point_front="v32_danhui_Skeleton0_ta", point_left="v32_danhui_Skeleton0_ta",
+                        point_right="v32_danhui_Skeleton0_ta",
+                        greet_wave="mc:见面招手.db", taiji_pose="mc:打太极拳.db",
+                        shrug_apology="mc:摊手.db", look_around="mc:观望.db"),
+        "dances": dict(simple_action_dance="灵创-简单动作", solo_dance_01="灵创-duwu",
+                       welcome_dance_01="放克派对", wedding_celebration_01="babyshark6_finetune",
                        festival_dance_01="灵创-太极"),
         "expressions": dict(neutral=3, smile=3, welcome=11, happy=12, apology=None),
-        "gestures": dict(kiosk_screen=14, id_reader=114, camera=14, card_slot=114,
+        "gestures": dict(kiosk_screen="v32_danhui_Skeleton0_ta", id_reader="v32_danhui_Skeleton0_ta",
+                         camera="v32_danhui_Skeleton0_ta", card_slot="v32_danhui_Skeleton0_ta",
                          step_back_privacy=None, wave_hands="v32_danhui_Skeleton0_ta",
-                         apology="v31_jugongzhixie2_Skeleton1", point_front_desk=114),
+                         apology="v31_jugongzhixie2_Skeleton1", point_front_desk="v32_danhui_Skeleton0_ta"),
     }
-    for key, expected in (("expressions", protocol.EXPRESSIONS), ("actions", protocol.ACTIONS),
+    for key, expected in (("actions", protocol.ACTIONS),
                           ("dances", protocol.DANCES), ("gestures", protocol.TARGETS)):
         assert set(raw[key]) == set(expected)
         assert {161, 162}.isdisjoint(raw[key].values())
+    assert set(raw["expressions"]).issubset(set(protocol.EXPRESSIONS))
+    assert {161, 162}.isdisjoint(raw["expressions"].values())
     result = driver.start("set_expression", item("set_expression", expression_id="apology"))
     assert result.status == "FAILED" and result.error == "RESOURCE_UNMAPPED" and not b.calls
 

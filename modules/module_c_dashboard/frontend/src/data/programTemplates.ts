@@ -4,6 +4,12 @@ export const EXPRESSION_OPTIONS = [
   { value: 'welcome', label: '热情迎宾' },
   { value: 'smile', label: '礼貌微笑' },
   { value: 'happy', label: '开心庆祝' },
+  { value: 'love', label: '比心祝福' },
+  { value: 'celebrate', label: '盛典欢呼' },
+  { value: 'wink', label: '俏皮眨眼' },
+  { value: 'guiding', label: '引导指路' },
+  { value: 'listening', label: '倾听专注' },
+  { value: 'farewell', label: '礼貌送别' },
   { value: 'apology', label: '安抚致歉' },
   { value: 'neutral', label: '默认待机' }
 ]
@@ -12,6 +18,10 @@ export const GESTURE_OPTIONS = [
   { value: 'wave_hands', label: '挥手致意' },
   { value: 'bow_welcome', label: '轻躬身礼' },
   { value: 'hand_heart', label: '比心礼仪' },
+  { value: 'greet_wave', label: '见面招手' },
+  { value: 'taiji_pose', label: '打太极拳' },
+  { value: 'shrug_apology', label: '摊手致意' },
+  { value: 'look_around', label: '观望巡视' },
   { value: 'point_left', label: '左向指引' },
   { value: 'point_right', label: '右向指引' },
   { value: 'point_front', label: '前方指引' },
@@ -19,9 +29,11 @@ export const GESTURE_OPTIONS = [
 ]
 
 export const DANCE_OPTIONS = [
-  { value: 'wedding_celebration_01', label: '婚宴庆典迎宾舞' },
-  { value: 'welcome_dance_01', label: '礼宾欢快迎宾舞' },
-  { value: 'festival_dance_01', label: '节日盛典主题舞' }
+  { value: 'simple_action_dance', label: '轻快简单舞（约 15 秒）' },
+  { value: 'solo_dance_01', label: '活力独舞（约 21 秒）' },
+  { value: 'wedding_celebration_01', label: '婚宴庆典迎宾舞（约 28 秒）' },
+  { value: 'festival_dance_01', label: '太极韵律主题舞（约 41 秒）' },
+  { value: 'welcome_dance_01', label: '放克派对迎宾舞（约 46 秒）' }
 ]
 
 export const THEME_OPTIONS = [
@@ -164,9 +176,9 @@ export const PRESET_PROGRAMS: ProgramRecord[] = [
         offset_sec: 3.5,
         duration_sec: 2.0,
         type: 'dance',
-        label: '礼宾欢快迎宾舞',
+        label: '轻快简单舞',
         params: {
-          dance_id: 'welcome_dance_01',
+          dance_id: 'simple_action_dance',
           require_clearance_2m: true
         }
       },
