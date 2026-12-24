@@ -89,28 +89,73 @@ def _confirmed_reply(lang: str, name: str) -> str:
     return f"我会尝试申请带您去{name}，请等候确认。"
 
 
-def _is_confirmation_attempt(text: str) -> bool:
-    lowered = text.lower()
-    return (
-        text.startswith("确认去")
-        or lowered.startswith("confirm going to ")
-        or "へ案内を確認" in text
-        or "안내 확인" in text
+_ZH_CONFIRM_PREFIX = r"(?:(?:好的|好|嗯|对|是的|行|可以|麻烦|麻烦你|请|我)[，,、\s]*)*"
+_ZH_AFFIRM_PREFIX = r"(?:(?:好的|好|嗯|对|是的|行|可以)[，,、\s]+)"
+_ZH_CONFIRM_SUFFIX = r"(?:[，,、\s]*(?:吧|呀|啊|哦|谢谢|谢谢你|麻烦了|辛苦了))*"
+_ZH_CONFIRM_ATTEMPT_RE = re.compile(
+    rf"^{_ZH_CONFIRM_PREFIX}确认[，,、\s]*(?:去|前往|到)"
+)
+_ZH_AFFIRM_GO_ATTEMPT_RE = re.compile(rf"^{_ZH_AFFIRM_PREFIX}(?:去|前往|到)")
+_EN_CONFIRM_ATTEMPT_RE = re.compile(
+    r"^(?:(?:yes|yeah|ok|okay|sure|please)[,\s]+)*confirm\s+going\s+to\s+",
+    re.IGNORECASE,
+)
+_JA_CONFIRM_ATTEMPT_RE = re.compile(r"へ案内を確認")
+_KO_CONFIRM_ATTEMPT_RE = re.compile(r"안내 확인")
+
+
+def _has_confirmation_blocker(text: str) -> bool:
+    return bool(
+        _QUOTE_RE.search(text)
+        or _CONDITIONAL_RE.search(text)
+        or _NEGATION_RE.search(text)
+        or _MULTI_DEST_RE.search(text)
+        or re.search(r"[?？]|(?:吗|呢)\s*$", text.strip())
     )
 
 
+def _is_confirmation_attempt(text: str, *, has_pending: bool = False) -> bool:
+    stripped = text.strip()
+    if (
+        stripped.startswith("确认去")
+        or stripped.lower().startswith("confirm going to ")
+        or "へ案内を確認" in stripped
+        or "안내 확인" in stripped
+        or _ZH_CONFIRM_ATTEMPT_RE.search(stripped)
+        or _EN_CONFIRM_ATTEMPT_RE.search(stripped)
+    ):
+        return True
+    if has_pending and _ZH_AFFIRM_GO_ATTEMPT_RE.search(stripped):
+        return True
+    return False
+
+
 def _matches_exact_confirmation(text: str, lang: str, name: str) -> bool:
-    # Only strip declarative punctuation; trailing question marks must NOT confirm motion.
+    # Only strip declarative punctuation; trailing question marks or blockers must NOT confirm motion.
     cleaned = _strip_declarative_end(text)
+    if _has_confirmation_blocker(cleaned):
+        return False
+    escaped = re.escape(name)
     if lang == "en":
-        lowered = cleaned.lower()
-        target = name.lower()
-        return lowered in {f"confirm going to {target}", f"confirm going to the {target}"}
+        return bool(re.fullmatch(
+            rf"(?:(?:yes|yeah|ok|okay|sure|please)[,\s]+)*confirm\s+going\s+to\s+(?:the\s+)?{escaped}(?:[,\s]+(?:please|thanks|thank\s+you))*",
+            cleaned,
+            re.IGNORECASE,
+        ))
     if lang == "ja":
-        return cleaned == f"{name}へ案内を確認"
+        return bool(re.fullmatch(
+            rf"(?:(?:はい|ええ|お願いします)[、,\s]*)*{escaped}へ案内を確認(?:します|お願いします|ください)?",
+            cleaned,
+        ))
     if lang == "ko":
-        return cleaned == f"{name} 안내 확인"
-    return cleaned == f"确认去{name}"
+        return bool(re.fullmatch(
+            rf"(?:(?:네|예|좋아요)[,\s]*)*{escaped}\s*안내 확인(?:합니다|해요|해\s*주세요|부탁합니다)?",
+            cleaned,
+        ))
+    return bool(re.fullmatch(
+        rf"(?:{_ZH_CONFIRM_PREFIX}确认[，,、\s]*|{_ZH_AFFIRM_PREFIX})(?:去|前往|到){escaped}{_ZH_CONFIRM_SUFFIX}",
+        cleaned,
+    ))
 
 
 def _poi_aliases_for_match(poi: str, row: dict) -> tuple[str, ...]:
@@ -238,7 +283,7 @@ class GuideConfirmation:
             if eligible and raw == text:
                 if location_reply:
                     turn = GuideTurn(key, session, epoch, location_reply, lang=lang)
-                elif _is_confirmation_attempt(text):
+                elif _is_confirmation_attempt(text, has_pending=bool(pending)):
                     declined = _DECLINED_BY_LANG.get(lang, _DECLINED_BY_LANG["zh"])
                     turn = GuideTurn(key, session, epoch, declined, lang=lang)
                     if pending:

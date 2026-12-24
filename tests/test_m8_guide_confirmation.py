@@ -323,6 +323,49 @@ def test_chat_failure_cannot_count_as_completed_text_even_after_a_full_sentence(
     eng.conversation.add_turn.assert_not_called()
 
 
+@pytest.mark.parametrize("ask,confirm", [
+    ("带我去前台办入住吧。", "好的，确认去前台"),
+    ("带我去前台办入住吧。", "嗯，确认去前台吧"),
+    ("带我去前台办入住吧。", "请确认去前台"),
+    ("带我去前台办入住吧。", "我确认去前台"),
+    ("带我去前台办入住吧。", "确认前往前台"),
+    ("带我去前台办入住吧。", "确认，去前台"),
+    ("带我去前台办入住吧。", "好的，去前台"),
+    ("带我去前台办入住吧。", "是的，去前台，谢谢"),
+    ("Can you guide me to the front desk?", "Yes, confirm going to front desk, please."),
+    ("フロントまで案内してもらえますか？", "はい、フロントへ案内を確認します。"),
+    ("프런트로 안내해 주실 수 있나요?", "네, 프런트 안내 확인합니다."),
+])
+def test_natural_polite_destination_confirmations_dispatch_once(turns, ask, confirm):
+    offer = say(turns, "offer-1", ask, trigger="audio2llm")
+    assert offer
+    assert not requests(turns)
+    reply = say(turns, "confirm-1", confirm, trigger="audio2llm")
+    assert reply
+    assert [e["payload"]["poi_id"] for e in requests(turns)] == ["front_desk"]
+
+
+@pytest.mark.parametrize("bad_confirm", [
+    "好的，确认去前台吗？",
+    "好的，不要确认去前台",
+    "好的，去洗手间",
+    "好的",
+    "请带我去前台",
+    "去前台",
+])
+def test_unsafe_or_ambiguous_natural_confirmations_still_fail(turns, bad_confirm):
+    assert YES in say(turns, "offer-bad", ASK, trigger="audio2llm")
+    say(turns, "confirm-bad", bad_confirm, trigger="audio2llm")
+    say(turns, "confirm-retry", YES, trigger="audio2llm")
+    assert not requests(turns)
+
+
+def test_affirm_go_without_pending_offer_is_not_treated_as_decline(turns):
+    reply = say(turns, "no-pending", "好的，去前台", trigger="audio2llm")
+    assert "没有申请" not in reply
+    assert not requests(turns)
+
+
 @pytest.mark.parametrize("text,expected_prompt,confirm,expected_poi", [
     ("麻烦带我去一下1楼洗手间。", "确认去洗手间", "确认去洗手间", "restroom"),
     ("帮我带路去四季宴会厅吧。", "确认去四季国际宴会厅", "确认去四季国际宴会厅", "ballroom"),
