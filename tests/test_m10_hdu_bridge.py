@@ -38,6 +38,7 @@ GOAL = dict(task_id=7, map_id=5, target=dict(source="goal", id=9, x=1, y=2, yaw=
             path="/rpc/aimdk.protocol.PncService/PlanningNaviToGoal", payload={"task_id": 7, "map_id": 5})
 TTS = dict(trace_id="trace", text="欢迎", lang="zh", speed=1, domain="hotel",
            priority_level=2, is_interrupted=True)
+TTS_RPC = {k: v for k, v in TTS.items() if k not in ("lang", "speed")}
 ACTION = dict(cmd_id="cmd", program_id="program", item_index=0, kind="action",
               action_id="wave", resource_id=10, require_clearance_2m=False)
 EXPRESSION = dict(cmd_id="face", program_id="program", item_index=1,
@@ -420,7 +421,8 @@ def test_native_tts_payload_and_receipt_keep_the_callers_trace(flags, suffix):
     trace = "item:3.test"
     bridge.rpc.replies["PlayTTS"] = {**flags, "trace_id": trace + suffix, "error_message": "",
                                      "domain": "nanhu", "text": "短句"}
-    status, reply = post(bridge, "aimdk/tts", trace_id=trace, text="短句", ignored="not forwarded")
+    status, reply = post(bridge, "aimdk/tts", trace_id=trace, text="短句", lang="zh", speed=1.0,
+                         ignored="not forwarded")
     assert status == 200 and reply["accepted"] and reply["trace_id"] == trace
     assert bridge.rpc.calls == [("PlayTTS", dict(trace_id=trace, text="短句", domain="nanhu",
                                                 priority_level="INTERACTION_L6", is_interrupted=False))]
@@ -442,7 +444,7 @@ def test_vendor_tts_bad_receipt_stops_only_the_requested_id_without_replay(bad):
     bridge = live()
     bridge.rpc.replies["PlayTTS"] = {"is_sucess": True, "trace_id": "trace", **bad}
     assert post(bridge, "aimdk/tts", **TTS) == error(502, "UPSTREAM_UNCONFIRMED")
-    assert bridge.rpc.calls == [("PlayTTS", TTS), ("StopTTSTraceId", {"trace_id": "trace"})]
+    assert bridge.rpc.calls == [("PlayTTS", TTS_RPC), ("StopTTSTraceId", {"trace_id": "trace"})]
     assert bridge.health()["active_tts_trace_id"] is None
 
 
@@ -601,7 +603,7 @@ def test_http_short_tts_uses_echo_in_first_playback_window_then_confirms_exit(mo
     result = get(bridge, path)[1]
     assert result["trace_id"] == "trace" and result["tts_status"] == "FINISHED"
     assert bridge.health()["active_tts_trace_id"] is None
-    assert adapter.calls == [("PlayTTS", TTS)] + [("GetAudioStatus", {"trace_id": "trace_A3"})] * 2
+    assert adapter.calls == [("PlayTTS", TTS_RPC)] + [("GetAudioStatus", {"trace_id": "trace_A3"})] * 2
     # Starting a subsequent short trace must not reset the 5 s HTTP budget.
     adapter.replies["PlayTTS"] = {"is_sucess": True, "trace_id": "next_A3"}
     assert post(bridge, "aimdk/tts", **(TTS | {"trace_id": "next"}))[1]["accepted"]

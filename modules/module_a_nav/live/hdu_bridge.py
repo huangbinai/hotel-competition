@@ -1518,7 +1518,9 @@ class Bridge:
         value = text(data.get(key))
         if media:
             require(not any(c in value for c in ("/", "\\", ":", "..", "\x00")))
-        allowed = ("trace_id", key, "lang", "speed", "priority_level", "domain", "is_interrupted")
+        allowed = ("trace_id", key, "priority_level", "domain", "is_interrupted")
+        if media:
+            allowed += ("lang", "speed")
         payload = {k: data[k] for k in allowed if k in data}
         if not media:
             payload.setdefault("domain", "nanhu")

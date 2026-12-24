@@ -134,7 +134,7 @@ class LiveController:
         try:
             sample = self.bridge.telemetry()
         except (BridgeError, OSError):
-            sample = {}
+            return
         if sample.get("estop") is True and not self.latched:
             self._latch()
         stamp = sample.get("timestamp_ms")

@@ -54,7 +54,7 @@ def checked_clearance(report: ClearanceReport, radius_m: float) -> ClearanceRepo
 
 
 class BridgeClient:
-    def __init__(self, base_url: str = DEFAULT_URL, token: str | None = None, *, timeout: float = .4):
+    def __init__(self, base_url: str = DEFAULT_URL, token: str | None = None, *, timeout: float = 1.5):
         match = re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):([0-9]{1,5})/?", base_url)
         if not match or not 1 <= int(match[1]) <= 65535:
             raise ValueError("Bridge 仅允许 http://127.0.0.1:端口 或 http://localhost:端口")

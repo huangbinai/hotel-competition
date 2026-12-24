@@ -692,6 +692,9 @@ def test_remote_start_loads_ros2_env_without_exposing_token_to_bash(case):
     program = Mock()
     program.resolve.return_value = program
     program.parent.stat.return_value = SimpleNamespace(st_uid=1000)
+    missing_routes = Mock()
+    missing_routes.is_file.return_value = False
+    program.with_name.return_value = missing_routes
 
     def exit_with(code):
         raise SystemExit(code)
@@ -749,3 +752,74 @@ def test_remote_start_loads_ros2_env_without_exposing_token_to_bash(case):
             assert popen_kwargs["env"]["PYTHONPATH"] == "/opt/ros/jazzy/lib/python3.11/site-packages"
         else:
             assert "ROS_DOMAIN_ID" not in popen_kwargs["env"]
+
+
+@pytest.mark.parametrize("case", ["valid", "symlink", "wrong_owner", "explicit"])
+def test_remote_start_auto_mounts_owned_rpc_routes_only(case):
+    run = "a" * 32
+    path = "/tmp/bridge/hdu-live-bridge.pyz"
+    routes_path = "/tmp/bridge/rpc_routes.json"
+    popen_calls = []
+
+    class FakeProc:
+        pid = 43211
+
+        def wait(self, timeout):
+            raise subprocess.TimeoutExpired("bridge", timeout)
+
+    class NullCtx:
+        def __enter__(self):
+            return object()
+
+        def __exit__(self, *args):
+            return False
+
+    program = Mock()
+    program.resolve.return_value = program
+    program.parent.stat.return_value = SimpleNamespace(st_uid=1000)
+    routes = Mock()
+    routes.is_file.return_value = True
+    routes.resolve.return_value = Mock() if case == "symlink" else routes
+    routes.stat.return_value = SimpleNamespace(st_uid=2000 if case == "wrong_owner" else 1000)
+    routes.__str__ = lambda _self: routes_path
+    program.with_name.return_value = routes
+
+    argv = ["-c", run, path, "--port", "18739"]
+    if case == "explicit":
+        argv.extend(["--rpc-routes", "/tmp/bridge/custom.json"])
+
+    modules = {
+        "sys": SimpleNamespace(
+            executable="/usr/bin/python3",
+            argv=argv,
+            stdin=SimpleNamespace(buffer=SimpleNamespace(read=lambda: b"tok")),
+            exit=lambda code: (_ for _ in ()).throw(SystemExit(code)),
+        ),
+        "os": SimpleNamespace(
+            environ={"PATH": "/usr/bin"},
+            geteuid=lambda: 1000,
+            devnull="/dev/null",
+            path=SimpleNamespace(isfile=lambda _target: False),
+        ),
+        "pathlib": SimpleNamespace(Path=lambda _: program),
+        "subprocess": SimpleNamespace(
+            DEVNULL=-1,
+            TimeoutExpired=subprocess.TimeoutExpired,
+            run=Mock(),
+            Popen=lambda cmd, **kw: popen_calls.append(cmd) or FakeProc(),
+        ),
+    }
+    restricted = {
+        **vars(builtins),
+        "__import__": lambda name, *_args: modules[name],
+        "open": lambda *_args, **_kwargs: NullCtx(),
+        "print": lambda *_args: None,
+    }
+    exec(compile(live.REMOTE_START, "<mock HDU start routes>", "exec"), {"__builtins__": restricted})
+    launched = popen_calls[0]
+    if case == "valid":
+        assert launched[-2:] == ["--rpc-routes", routes_path]
+    elif case == "explicit":
+        assert launched.count("--rpc-routes") == 1 and launched[-1] == "/tmp/bridge/custom.json"
+    else:
+        assert "--rpc-routes" not in launched

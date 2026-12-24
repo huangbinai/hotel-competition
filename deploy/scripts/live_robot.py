@@ -318,8 +318,13 @@ if os.path.isfile('/bin/bash'):
                 env[key.decode('utf-8', 'surrogateescape')] = value.decode('utf-8', 'surrogateescape')
 env['HOTEL_LIVE_A_RUN_ID'] = run
 env['HOTEL_HDU_BRIDGE_TOKEN'] = sys.stdin.buffer.read().decode('ascii')
+bridge_args = list(sys.argv[2:])
+routes = program.with_name('rpc_routes.json')
+if (routes.is_file() and routes.resolve(strict=True) == routes
+        and routes.stat().st_uid == os.geteuid() and '--rpc-routes' not in bridge_args):
+    bridge_args.extend(['--rpc-routes', str(routes)])
 with open(os.devnull, 'r+b') as null:
-    proc = subprocess.Popen([sys.executable, '-B', *sys.argv[2:]], env=env, stdin=null, stdout=null,
+    proc = subprocess.Popen([sys.executable, '-B', *bridge_args], env=env, stdin=null, stdout=null,
                             stderr=null, start_new_session=True)
     try:
         proc.wait(timeout=0.8)

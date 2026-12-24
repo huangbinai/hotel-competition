@@ -954,6 +954,27 @@ def test_ongoing_action_local_protection(failure):
         assert drain(c)[-1]["payload"]["status"] == "ABORTED"
 
 
+def test_transient_telemetry_timeout_keeps_fresh_sample_until_1s_expiry():
+    b, clock = FakeBridge(), Clock()
+    with hub(b, clock) as c:
+        c.connected()
+        pong(c)
+        assert command(c, "goto_poi", {"cmd_id": "g1", "task_id": "t1", "poi_id": "front_desk",
+                                       "auto_return_origin": False, "spoken_intro": ""})["accepted"]
+        original = b.telemetry
+        b.telemetry = lambda: (_ for _ in ()).throw(http.BridgeError("BRIDGE_TIMEOUT", "telemetry"))
+        clock.now = .25
+        c.lease.renew()
+        c.tick()
+        assert c.nav.active is not None and not b.records("cancel")
+        clock.now = 1.05
+        c.lease.renew()
+        c.tick()
+        assert c.nav.active is None and b.records("cancel")
+        assert drain(c)[-1]["payload"]["reason"] == "TELEMETRY_UNAVAILABLE"
+        b.telemetry = original
+
+
 def test_invalid_or_missing_pong_does_not_authorize_motion():
     b, clock = FakeBridge(), Clock()
     with hub(b, clock) as c:
