@@ -652,3 +652,100 @@ def test_tunnel_exit_degrades_state_and_stops_only_the_owned_controller(lab):
     assert len(lab.commands) == 1
     assert live.main(["stop", "--stop-remote-bridge"]) == 0
     assert len(lab.commands) == 2 and lab.state()["status"] == "stopped"
+
+
+@pytest.mark.parametrize("case", ["loaded", "bash_missing", "bash_failed"])
+def test_remote_start_loads_ros2_env_without_exposing_token_to_bash(case):
+    run = "a" * 32
+    path = "/tmp/bridge/hdu-live-bridge.pyz"
+    token = "synthetic-bridge-token"
+    printed = []
+    run_calls = []
+    popen_calls = []
+
+    class FakeProc:
+        pid = 43210
+
+        def wait(self, timeout):
+            raise subprocess.TimeoutExpired("bridge", timeout)
+
+    class NullCtx:
+        def __enter__(self):
+            return object()
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_run(argv, **kwargs):
+        run_calls.append((argv, kwargs))
+        if case == "loaded":
+            return SimpleNamespace(
+                returncode=0,
+                stdout=b"ROS_DOMAIN_ID=232\0PYTHONPATH=/opt/ros/jazzy/lib/python3.11/site-packages\0",
+            )
+        return SimpleNamespace(returncode=1, stdout=b"")
+
+    def fake_popen(argv, **kwargs):
+        popen_calls.append((argv, kwargs))
+        return FakeProc()
+
+    program = Mock()
+    program.resolve.return_value = program
+    program.parent.stat.return_value = SimpleNamespace(st_uid=1000)
+
+    def exit_with(code):
+        raise SystemExit(code)
+
+    modules = {
+        "sys": SimpleNamespace(
+            executable="/usr/bin/python3",
+            argv=["-c", run, path, "--port", "18739"],
+            stdin=SimpleNamespace(buffer=SimpleNamespace(read=lambda: token.encode("ascii"))),
+            exit=exit_with,
+        ),
+        "os": SimpleNamespace(
+            environ={"PATH": "/usr/bin"},
+            geteuid=lambda: 1000,
+            devnull="/dev/null",
+            path=SimpleNamespace(isfile=lambda target: target == "/bin/bash" and case != "bash_missing"),
+        ),
+        "pathlib": SimpleNamespace(Path=lambda _: program),
+        "subprocess": SimpleNamespace(
+            DEVNULL=-1,
+            TimeoutExpired=subprocess.TimeoutExpired,
+            run=fake_run,
+            Popen=fake_popen,
+        ),
+    }
+    restricted = {
+        **vars(builtins),
+        "__import__": lambda name, *_args: modules[name],
+        "open": lambda *_args, **_kwargs: NullCtx(),
+        "print": printed.append,
+    }
+    exec(compile(live.REMOTE_START, "<mock HDU start>", "exec"), {"__builtins__": restricted})
+
+    assert printed == [43210]
+    assert len(popen_calls) == 1
+    popen_argv, popen_kwargs = popen_calls[0]
+    assert popen_argv == ["/usr/bin/python3", "-B", path, "--port", "18739"]
+    assert popen_kwargs["start_new_session"] is True
+    assert popen_kwargs["env"]["HOTEL_LIVE_A_RUN_ID"] == run
+    assert popen_kwargs["env"]["HOTEL_HDU_BRIDGE_TOKEN"] == token
+
+    if case == "bash_missing":
+        assert run_calls == []
+        assert "ROS_DOMAIN_ID" not in popen_kwargs["env"]
+    else:
+        assert len(run_calls) == 1
+        bash_argv, bash_kwargs = run_calls[0]
+        assert bash_argv[0] == "/bin/bash" and bash_argv[1] == "-c"
+        assert "ROS_DOMAIN_ID=232" in bash_argv[2] and "exec env -0" in bash_argv[2]
+        assert token not in bash_argv[2]
+        assert bash_kwargs["stdin"] == -1
+        assert "env" not in bash_kwargs
+        if case == "loaded":
+            assert popen_kwargs["env"]["ROS_DOMAIN_ID"] == "232"
+            assert popen_kwargs["env"]["PYTHONPATH"] == "/opt/ros/jazzy/lib/python3.11/site-packages"
+        else:
+            assert "ROS_DOMAIN_ID" not in popen_kwargs["env"]

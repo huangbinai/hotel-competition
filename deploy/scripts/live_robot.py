@@ -299,10 +299,27 @@ run, path = sys.argv[1:3]
 program = pathlib.Path(path)
 if program.resolve(strict=True) != program or program.parent.stat().st_uid != os.geteuid():
     sys.exit(1)
-os.environ['HOTEL_LIVE_A_RUN_ID'] = run
-os.environ['HOTEL_HDU_BRIDGE_TOKEN'] = sys.stdin.buffer.read().decode('ascii')
+env = dict(os.environ)
+if os.path.isfile('/bin/bash'):
+    setup = (
+        'for f in /opt/ros/jazzy/setup.bash /agibot/software/v0/entry/env/env.sh '
+        '/agibot/software/v0/share/ros2_package/aimrt_protocol_ros2_package/share/ros2_plugin_proto/local_setup.bash; do '
+        '[ -r "$f" ] && . "$f" >/dev/null 2>&1 || true; '
+        'done; '
+        'export ROS_SUPER_CLIENT=1 ROS_DOMAIN_ID=232; '
+        'exec env -0'
+    )
+    loaded = subprocess.run(['/bin/bash', '-c', setup], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=5, check=False)
+    if loaded.returncode == 0:
+        for entry in loaded.stdout.split(b'\\0'):
+            if b'=' in entry:
+                key, value = entry.split(b'=', 1)
+                env[key.decode('utf-8', 'surrogateescape')] = value.decode('utf-8', 'surrogateescape')
+env['HOTEL_LIVE_A_RUN_ID'] = run
+env['HOTEL_HDU_BRIDGE_TOKEN'] = sys.stdin.buffer.read().decode('ascii')
 with open(os.devnull, 'r+b') as null:
-    proc = subprocess.Popen([sys.executable, '-B', *sys.argv[2:]], stdin=null, stdout=null,
+    proc = subprocess.Popen([sys.executable, '-B', *sys.argv[2:]], env=env, stdin=null, stdout=null,
                             stderr=null, start_new_session=True)
     try:
         proc.wait(timeout=0.8)
