@@ -23,4 +23,16 @@
 | M10.4 · Wave 2 合流与端到端回归 | `tests/test_m10_e2e_integration.py`、`main` | **已完成**。真实 `BridgeServer ↔ BridgeClient ↔ LiveController` 端到端回环验证通过（含 observe_only 门禁、PNC 去程+双帧停稳+自动返航、TTS、dance 2m 净空拦截与放行、隐私手势、硬急停锁存） |
 | M10.5 · 现场监护真机验收与安全边界（2026-12-24） | `modules/module_a_nav/live/{hdu_bridge.py,resource_map.json,ros_rpc.py,package_bridge.py}`、`tests/test_m10_*.py` | **核心礼仪与语音包正式签收（M10 全套 473 passed）**。① **已真机通过**：`AlertChannel` / `MotionControlMotionInfoChannel` 真实 `.so` 描述符解码（`ALERTS_UNAVAILABLE` 清零）；持续 HTTP 轮询 ≤ `0.178–0.191 Hz`（全程 0 新增 HDS 告警）；**L1 静止 TTS 闭环**（带后缀 `trace_id` 捕获 `Playing → NOTInQue` 自动判 `FINISHED` 并释放通道，零 `STOP_FAILED`）；**L2 `PlayMotion` + `StopMotion` 礼仪动作包**：`hand_heart`（`v31_heart_pose`，5.3s，自然完成 + 2s 中停）、`wave_hands`（`v32_danhui_Skeleton0_ta`，6.9s，自然完成，最小净空 `2.307m`）、`bow_welcome`（`v31_jugongzhixie2_Skeleton1`，12.1s，自然完成，最小净空 `3.189m`）、`checkin_gesture.wave_hands`（2.5s 中停，ROS `40ms` 内确认 `motion_running=false`）；`checkin_gesture.apology` 复用已验鞠躬资源与 `step_back_privacy` 严格静止保护均回归通过；**双点云净空对比**确认主路 `/perception/pcl_filtered_body`（`r>0.35m, z∈[0.1,2.0]m`）在三项动作 213 帧中 100% 有效且 0 个 `<2m` 误报点，备选 `/perception/lidar_perception/filtered` 在该高度带内无有效点（不替换主路）。② **暂缓边界**：不再推进 `SelectDanceType` 中途软件停舞（原厂 `StopMotion`/`SetMotionInterrupt` 均返回 `0xFF0001`），暂缓舞蹈真机放行；此前短舞 0.351m 近点本轮未复现，保留记录。③ **待验**：真机导航（短距单点 / 酒店实地 11 点位 PNC 闭环）与云端 Hub + 店长端看板真机联调。 |
 
+## M11 · 全链路联调与赛前闭环（Wave 1 三路零重叠并行）
+
+> 2026-12-24 立项。在 M9 收口与 M10.5 核心礼仪/语音包签收基线上，打通 D（本机语音）↔ Hub+C（中枢与看板）↔ B（PMS）↔ A（M10 Live）统一编排、11 点位标定与自检、四端真协议 6 主线闭环及云端共享站候选包同步准备。保持 `HOTEL_SKILL_ISOLATION=true`、`da2df29` 原包与 `SelectDanceType` 暂缓边界不变，不做自动发生产。
+
+| 阶段 | 执行会话 / 独占文件 | 状态与范围 |
+| --- | --- | --- |
+| M11.0 · 契约冻结 | `main`（已完成） | **已完成**。冻结 [m11_live_orchestration.md](../contracts/m11_live_orchestration.md) 与 3 路零文件重叠边界（`Codex-1` / `Codex-2` / `Codex-3`） |
+| M11.1 · `Codex-1`（控制机 A-Live 编排器） | `deploy/scripts/live_robot.py`、`tests/test_m11_live_robot.py` | **待执行**。实现 `init-env` / `build-bridge` / `deploy-bridge` / `start`（默认 `observe`，`live` 双门禁）/ `stop` / `status` / `health`，冻结 `live-a-state.json` |
+| M11.2 · `Codex-2`（11 点位标定与只读自检） | `deploy/scripts/live_bindings.py`、`tests/test_m11_live_bindings.py` | **待执行**。实现 `init-template` / `capture` / `validate` / `stack-check`（含防入库护栏、POI/SHA256/D 隔离/桥接/Hub 6 项只读核验） |
+| M11.3 · `Codex-3`（四端真协议回归与云端同步核验） | `deploy/scripts/live_e2e_rehearsal.py`、`deploy/scripts/cloud_sync_check.py`、`tests/test_m11_live_e2e.py`、`tests/test_m11_cloud_sync.py` | **待执行**。真实 `Hub+C`（无 Mock 机器人）+ 真实 `B` + 真实 `BridgeServer` + 真实 `LiveController` + 真实 `D` 回调 6 主线闭环，以及 Hub+C 候选包与双机契约一致性离线核验 |
+| M11.4 · Wave 2 合流与全量回归 | `deploy/scripts/hotelctl.py`、`docs/04-TASK-BOARD.md`、`docs/05-REHEARSAL-CHECKLIST.md` | **待执行**。审查合流 3 路，接入 `live-a` / `bindings` / `live-rehearse` / `cloud-sync`，跑通全量 `hotelctl test` |
+
 [M0–M8 历史记录](archive/04-TASK-BOARD-M0-M8.md) · [首音实测](archive/16-AUDIO-EVIDENCE.md) · [评测记录](archive/18-QA-WINDOW.md)
