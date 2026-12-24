@@ -109,3 +109,10 @@
 ### 4.3 关停与紧急接管原则
 - 若本体出现异常移动或失联，**第一时间使用原厂遥控器 / 硬件急停接管**，禁止用关闭网页、断开 SSH 或杀进程代替急停。
 - 正常撤场先确认本体停稳，再依次关闭 A 客户端、转发隧道、手机和大屏。最后由原管理器停服，脚本托管时执行 `bash deploy/scripts/stop_all.sh`。
+
+### 4.4 M11 本机全链路编排与赛前自检入口
+控制机统一通过 `hotelctl.cmd` 管理（默认安全 `observe`，严禁未监护解锁运动）：
+- **A-Live 编排（`live-a`）**：`hotelctl.cmd live-a init-env` 初始化私有 `runtime/hotelctl/live-a.env`；`build-bridge` / `deploy-bridge --dry-run` 构建并预演上传 HDU Bridge `.pyz`；`start` 默认以 `observe` 模式启动（真机运动必须显式 `--mode live --allow-live-motion --bindings <path>` 且有人现场监护可随时硬件急停）；`status` / `health` / `stop` 查看与安全停止。
+- **11 点位标定与只读自检（`bindings`）**：`hotelctl.cmd bindings init-template --map-id <id> --out <runtime或仓库外路径>` 生成防入库模板；现场逐点 `capture --poi <poi_id> --out <path>`；`validate <path>` 校验完整性/间距/在线 `map_id`；`stack-check --json` 执行 6 项只读全链路自检。
+- **四端真协议闭环彩排（`live-rehearse`）**：`hotelctl.cmd live-rehearse --json` 在隔离回环环境中串联真实 `Hub+C`（`MOCK_ROBOT_ENABLED=false`）、真实 `B`（禁 `receiver`）、真实 `Bridge`（临时端口工厂）、真实 `LiveController` 与真实 `D` 回调跑通 6 主线。
+- **云端候选与契约核验（`cloud-sync`）**：`hotelctl.cmd cloud-sync --json` 离线构建校验 Hub+C `/hotel/` 候选包、回退阻断与双向隧道/WSS 契约（不自动部署生产）。

@@ -1,4 +1,4 @@
-# 04 · 比赛验收任务板（M9 已收口 · M10 核心礼仪与语音包已签收）
+# 04 · 比赛验收任务板（M9/M11 已收口 · M10 核心礼仪与语音包已签收）
 
 > 2026-12-24。酒店事实以 `knowledge/` 内官方 FAQ（85 条）和酒店原始资料为准，按[正式 120 题](../modules/module_d_dialogue/02_云端知识库备份/eval_dataset_120.csv)验收。资料冲突或缺项单列，不补写服务承诺。保留现有安全兜底，不扩展衍生场景，不重复已通过的测试。
 
@@ -30,9 +30,9 @@
 | 阶段 | 执行会话 / 独占文件 | 状态与范围 |
 | --- | --- | --- |
 | M11.0 · 契约冻结 | `main`（已完成） | **已完成**。冻结 [m11_live_orchestration.md](../contracts/m11_live_orchestration.md) 与 3 路零文件重叠边界（`Codex-1` / `Codex-2` / `Codex-3`） |
-| M11.1 · `Codex-1`（控制机 A-Live 编排器） | `deploy/scripts/live_robot.py`、`tests/test_m11_live_robot.py` | **待执行**。实现 `init-env` / `build-bridge` / `deploy-bridge` / `start`（默认 `observe`，`live` 双门禁）/ `stop` / `status` / `health`，冻结 `live-a-state.json` |
-| M11.2 · `Codex-2`（11 点位标定与只读自检） | `deploy/scripts/live_bindings.py`、`tests/test_m11_live_bindings.py` | **待执行**。实现 `init-template` / `capture` / `validate` / `stack-check`（含防入库护栏、POI/SHA256/D 隔离/桥接/Hub 6 项只读核验） |
-| M11.3 · `Codex-3`（四端真协议回归与云端同步核验） | `deploy/scripts/live_e2e_rehearsal.py`、`deploy/scripts/cloud_sync_check.py`、`tests/test_m11_live_e2e.py`、`tests/test_m11_cloud_sync.py` | **待执行**。真实 `Hub+C`（无 Mock 机器人）+ 真实 `B` + 真实 `BridgeServer` + 真实 `LiveController` + 真实 `D` 回调 6 主线闭环，以及 Hub+C 候选包与双机契约一致性离线核验 |
-| M11.4 · Wave 2 合流与全量回归 | `deploy/scripts/hotelctl.py`、`docs/04-TASK-BOARD.md`、`docs/05-REHEARSAL-CHECKLIST.md` | **待执行**。审查合流 3 路，接入 `live-a` / `bindings` / `live-rehearse` / `cloud-sync`，跑通全量 `hotelctl test` |
+| M11.1 · `Codex-1`（控制机 A-Live 编排器） | `deploy/scripts/live_robot.py`、`tests/test_m11_live_robot.py` | **已完成（87 passed）**。实现 `init-env` / `build-bridge` / `deploy-bridge` / `start`（默认 `observe`，`live` 双门禁）/ `stop` / `status` / `health`，令牌掩码、SSH 参数、冻结 `live-a-state.json` 与停止归属校验全部覆盖 |
+| M11.2 · `Codex-2`（11 点位标定与只读自检） | `deploy/scripts/live_bindings.py`、`tests/test_m11_live_bindings.py` | **已完成（53 passed）**。实现 `init-template` / `capture` / `validate` / `stack-check`（含防入库护栏、模板与 `<0.05m` 间距拦截、`map_id` 校验、6 项只读核验与脱敏） |
+| M11.3 · `Codex-3`（四端真协议回归与云端同步核验） | `deploy/scripts/live_e2e_rehearsal.py`、`deploy/scripts/cloud_sync_check.py`、`tests/test_m11_live_e2e.py`、`tests/test_m11_cloud_sync.py` | **已完成（14 passed，6/6 主线闭环，ZIP `3033b6ff439b`）**。真实 `Hub+C`（`MOCK_ROBOT_ENABLED=false`）+ 真实 `B`（无 `receiver`）+ 真实 `Bridge`（回环临时端口工厂）+ 真实 `LiveController` + 真实 `D` 回调 6 主线闭环通过；`cloud_sync_check` 确认 `production_deployed=false` 且保留 M8.32 回退 4 项阻断记录 |
+| M11.4 · Wave 2 合流与全量回归 | `deploy/scripts/hotelctl.py`、`tests/test_m11_hotelctl_integration.py`、`docs/04-TASK-BOARD.md`、`docs/05-REHEARSAL-CHECKLIST.md` | **已完成（`hotelctl test` 全绿）**。已将 `live-a` / `bindings` / `live-rehearse` / `cloud-sync` 接入 `hotelctl.cmd`（透传 Windows `PROGRAMDATA`/`USERNAME`/`USERDOMAIN`），补齐跨路集成测试。全量回归 `2,057 passed`（28 warnings、94 subtests）、对话 `32/32`、回调 PASS、`rehearsal` `6/6`、前端 `52 passed`、三次构建及 `git diff --check` 全绿。**现场待验**：真机 11 点位 PNC 导航、云端 Hub 真机联调与生产发布（本轮未执行） |
 
 [M0–M8 历史记录](archive/04-TASK-BOARD-M0-M8.md) · [首音实测](archive/16-AUDIO-EVIDENCE.md) · [评测记录](archive/18-QA-WINDOW.md)
