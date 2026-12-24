@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 from zipfile import ZipFile
 
 import pytest
@@ -411,9 +412,219 @@ def test_v33_pnc_enum_and_protobuf_uint64_task_id(raw, normalized, terminal):
         assert bridge.health()["active_pnc_task_id"] is None
 
 
+@pytest.mark.parametrize("flags", [{"is_sucess": True}, {"is_success": True},
+                                   {"is_sucess": True, "is_success": True}])
+@pytest.mark.parametrize("suffix", ["", "_A-0_7"])
+def test_native_tts_payload_and_receipt_keep_the_callers_trace(flags, suffix):
+    bridge = live()
+    trace = "item:3.test"
+    bridge.rpc.replies["PlayTTS"] = {**flags, "trace_id": trace + suffix, "error_message": "",
+                                     "domain": "nanhu", "text": "短句"}
+    status, reply = post(bridge, "aimdk/tts", trace_id=trace, text="短句", ignored="not forwarded")
+    assert status == 200 and reply["accepted"] and reply["trace_id"] == trace
+    assert bridge.rpc.calls == [("PlayTTS", dict(trace_id=trace, text="短句", domain="nanhu",
+                                                priority_level="INTERACTION_L6", is_interrupted=False))]
+    bridge.rpc.replies["GetAudioStatus"] = {"trace_id": trace, "tts_status": {
+        "tts_status": "TTSStatusType_End", "trace_id": trace + suffix, "error_message": ""}}
+    result = get(bridge, "aimdk/tts/status?trace_id=" + trace)[1]
+    assert result["tts_status"] == "FINISHED" and result["trace_id"] == trace
+    assert bridge.rpc.calls[-1] == ("GetAudioStatus", {"trace_id": trace + suffix})
+    assert bridge.health()["active_tts_trace_id"] is None
+
+
+@pytest.mark.parametrize("bad", [
+    {"is_sucess": False}, {"is_success": False}, {"is_success": 1}, {"is_sucess": "true"},
+    {"error_message": "private"}, {"error_message": None}, {"domain": "other"}, {"text": "other"},
+    {"trace_id": "traceX"}, {"trace_id": "trace_"}, {"trace_id": "trace_/bad"},
+    {"trace_id": "trace_" + "x" * 97}, {"trace_id": None}, {"trace_id": "other_trace"},
+])
+def test_vendor_tts_bad_receipt_stops_only_the_requested_id_without_replay(bad):
+    bridge = live()
+    bridge.rpc.replies["PlayTTS"] = {"is_sucess": True, "trace_id": "trace", **bad}
+    assert post(bridge, "aimdk/tts", **TTS) == error(502, "UPSTREAM_UNCONFIRMED")
+    assert bridge.rpc.calls == [("PlayTTS", TTS), ("StopTTSTraceId", {"trace_id": "trace"})]
+    assert bridge.health()["active_tts_trace_id"] is None
+
+
+@pytest.mark.parametrize("receipt", [
+    {"header": {"code": "0"}, "trace_id": "trace", "domain": "hotel", "text": "欢迎"},
+    {"is_success": True, "domain": "hotel", "text": "欢迎"},
+    {"is_sucess": True, "trace_id": "trace", "ok": False},
+])
+def test_native_receipt_needs_trace_and_positive_application_ack(receipt):
+    bridge = live()
+    bridge.rpc.replies["PlayTTS"] = receipt
+    _, result = post(bridge, "aimdk/tts", **TTS)
+    assert not result["ok"] and bridge.rpc.methods.count("PlayTTS") == 1
+    assert bridge.health()["active_tts_trace_id"] is None
+
+
+def test_non_boolean_interruption_is_not_forwarded_and_media_remains_unchanged():
+    bridge = live()
+    assert post(bridge, "aimdk/tts", **(TTS | {"is_interrupted": "false"})) == error(400, "INVALID_REQUEST")
+    media = {"trace_id": "clip", "file_name": "intro.wav"}
+    assert post(bridge, "aimdk/tts", **media)[1]["accepted"]
+    assert bridge.rpc.calls == [("PlayMediaFile", media)]
+
+
+def test_tts_stop_accepts_vendor_flags_and_exact_bound_suffix_only():
+    bridge = live()
+    bridge.rpc.replies["PlayTTS"] = {"is_sucess": True, "trace_id": "trace_s1"}
+    assert post(bridge, "aimdk/tts", **TTS)[1]["accepted"]
+    for bad in ({"trace_id": "trace_s2"}, {"is_success": False}, {"error_message": "private"}):
+        bridge.rpc.replies["StopTTSTraceId"] = {"is_sucess": True, "trace_id": "trace_s1", **bad}
+        assert not post(bridge, "aimdk/tts/stop", trace_id="trace")[1]["stopped"]
+        assert bridge.health()["active_tts_trace_id"] == "trace"
+    bridge.rpc.replies["StopTTSTraceId"] = {"is_success": True, "trace_id": "trace_s1", "error_message": ""}
+    assert post(bridge, "aimdk/tts/stop", trace_id="trace")[1]["stopped"]
+    assert all(payload == {"trace_id": "trace"} for method, payload in bridge.rpc.calls if method == "StopTTSTraceId")
+    assert bridge.health()["active_tts_trace_id"] is None
+
+
+@pytest.mark.parametrize("sequence,expected", [
+    (["NOTInQue", "InQue", "Begin", "Playing", "End"], ["STARTED", "QUEUED", "PLAYING", "PLAYING", "FINISHED"]),
+    (["NOTInQue", "End"], ["STARTED", "FINISHED"]),
+    (["NOTInQue", "Playing", "NOTInQue"], ["STARTED", "PLAYING", "FINISHED"]),
+    (["InQue", "NOTInQue", "End"], ["QUEUED", "STARTED", "FINISHED"]),
+    (["Begin", "Stop"], ["PLAYING", "ABORTED"]),
+    (["Error"], ["FAILED"]),
+])
+def test_tts_async_enqueue_and_short_phrase_are_polled_without_resending(sequence, expected):
+    bridge = live()
+    bridge.rpc.replies["PlayTTS"] = {"is_sucess": True, "trace_id": "trace_s1"}
+    assert post(bridge, "aimdk/tts", **TTS)[1]["accepted"]
+    for index, (name, state) in enumerate(zip(sequence, expected)):
+        assert lease(bridge)[0] == 200
+        bridge.rpc.replies["GetAudioStatus"] = {"tts_status": {
+            "trace_id": "" if name == "NOTInQue" else "trace_s1", "tts_status": "TTSStatusType_" + name}}
+        result = get(bridge, "aimdk/tts/status?trace_id=trace")[1]
+        assert result["ok"] and result["tts_status"] == state
+        assert result["reply"]["tts_status"]["tts_status"] == "TTSStatusType_" + name
+        assert bridge.health()["active_tts_trace_id"] == ("trace" if index + 1 < len(sequence) else None)
+        bridge.clock.now += 1100
+    assert bridge.rpc.methods == ["PlayTTS"] + ["GetAudioStatus"] * len(sequence)
+    subsequent = "trace" if sequence[0] == "NOTInQue" else "trace_s1"
+    assert [payload["trace_id"] for _, payload in bridge.rpc.calls[1:]] == (
+        ["trace_s1"] + [subsequent] * (len(sequence) - 1))
+
+
+def test_unobserved_tts_never_claims_playback_and_preserves_stop_target():
+    bridge = live()
+    assert post(bridge, "aimdk/tts", **TTS)[1]["accepted"]
+    bridge.rpc.replies["GetAudioStatus"] = {"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}}
+    for _ in range(7):
+        assert lease(bridge)[0] == 200
+        assert get(bridge, "aimdk/tts/status?trace_id=trace")[1]["tts_status"] == "STARTED"
+        assert post(bridge, "aimdk/tts", **TTS) == error(409, "CHANNEL_BUSY")
+        bridge.clock.now += 1100
+    assert get(bridge, "aimdk/tts/status?trace_id=trace") == error(502, "TTS_END_UNCONFIRMED")
+    assert bridge.health()["active_tts_trace_id"] == "trace"
+    assert post(bridge, "aimdk/tts/stop", trace_id="trace")[1]["stopped"]
+    assert bridge.rpc.methods == ["PlayTTS"] + ["GetAudioStatus"] * 8 + ["StopTTSTraceId"]
+
+
+@pytest.mark.parametrize("found", ["trace", "trace_s1"])
+def test_tts_lookup_uses_only_bound_ids_and_pins_the_one_with_queue_evidence(found):
+    bridge = live()
+    bridge.rpc.replies["PlayTTS"] = {"is_sucess": True, "trace_id": "trace_s1"}
+    assert post(bridge, "aimdk/tts", **TTS)[1]["accepted"]
+    lookups = ["trace_s1", "trace"]
+    if found == "trace_s1":
+        lookups.append("trace_s1")
+    observations = ["NOTInQue"] * (len(lookups) - 1) + ["InQue", "NOTInQue", "NOTInQue", "Begin", "NOTInQue"]
+    for position, name in enumerate(observations):
+        assert lease(bridge)[0] == 200
+        bridge.rpc.replies["GetAudioStatus"] = {"tts_status": {
+            "trace_id": "" if name == "NOTInQue" else found, "tts_status": "TTSStatusType_" + name}}
+        result = get(bridge, "aimdk/tts/status?trace_id=trace")[1]
+        assert result["ok"] and result["trace_id"] == "trace"
+        assert (result["tts_status"] == "FINISHED") == (position == len(observations) - 1)
+        bridge.clock.now += 1100
+    assert bridge.rpc.methods == ["PlayTTS"] + ["GetAudioStatus"] * len(observations)
+    assert [body["trace_id"] for _, body in bridge.rpc.calls[1:]] == lookups + [found] * 4
+    assert bridge.health()["active_tts_trace_id"] is None
+
+
+def test_tts_echo_lookup_does_not_change_the_stop_target_or_accept_a_different_suffix():
+    bridge = live()
+    bridge.rpc.replies["PlayTTS"] = {"is_success": True, "trace_id": "trace_bound"}
+    assert post(bridge, "aimdk/tts", **TTS)[1]["accepted"]
+    bridge.rpc.replies["GetAudioStatus"] = {"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}}
+    for _ in range(2):
+        assert get(bridge, "aimdk/tts/status?trace_id=trace")[1]["tts_status"] == "STARTED"
+        bridge.clock.now += 1100
+    bridge.rpc.replies["GetAudioStatus"] = {"tts_status": {
+        "trace_id": "trace_other", "tts_status": "TTSStatusType_End"}}
+    assert get(bridge, "aimdk/tts/status?trace_id=trace") == error(502, "UPSTREAM_ERROR")
+    assert bridge.rpc.calls[-1] == ("GetAudioStatus", {"trace_id": "trace_bound"})
+    assert post(bridge, "aimdk/tts/stop", trace_id="trace")[1]["stopped"]
+    assert bridge.rpc.calls[-1] == ("StopTTSTraceId", {"trace_id": "trace"})
+
+
+def test_http_tts_poll_cache_never_counts_a_cached_absence_as_an_observation(monkeypatch):
+    rpc = hdu.HttpRpc()
+    adapter = Rpc()
+    adapter.replies["GetAudioStatus"] = {"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}}
+    monkeypatch.setattr(rpc, "call", adapter.call)
+    bridge = live(rpc=rpc)
+    assert post(bridge, "aimdk/tts", **TTS)[1]["accepted"]
+    assert get(bridge, "aimdk/tts/status?trace_id=trace")[1]["tts_status"] == "STARTED"
+    bridge.clock.now += 4999
+    for _ in range(10):
+        assert get(bridge, "aimdk/tts/status?trace_id=trace")[1]["cached"]
+    assert lease(bridge)[1]["ok"]
+    bridge.clock.now += 1
+    adapter.replies["GetAudioStatus"] = {"tts_status": {"tts_status": "TTSStatusType_End", "trace_id": "trace"}}
+    assert get(bridge, "aimdk/tts/status?trace_id=trace")[1]["tts_status"] == "FINISHED"
+    assert adapter.methods == ["PlayTTS", "GetAudioStatus", "GetAudioStatus"]
+
+
+def test_http_short_tts_uses_echo_in_first_playback_window_then_confirms_exit(monkeypatch):
+    rpc, adapter = hdu.HttpRpc(), Rpc()
+    monkeypatch.setattr(rpc, "call", adapter.call)
+    bridge = live(rpc=rpc)
+    adapter.replies["PlayTTS"] = {"is_sucess": True, "trace_id": "trace_A3"}
+    adapter.replies["GetAudioStatus"] = {"tts_status": {
+        "tts_status": "TTSStatusType_Playing", "trace_id": "trace_A3"}}
+    assert post(bridge, "aimdk/tts", **TTS)[1]["accepted"]
+    path = "aimdk/tts/status?trace_id=trace"
+    assert get(bridge, path)[1]["cached"] and adapter.methods == ["PlayTTS"]
+    bridge.clock.now += 780
+    assert get(bridge, path)[1]["tts_status"] == "PLAYING"
+    bridge.clock.now += 3000
+    assert lease(bridge)[1]["ok"]
+    adapter.replies["GetAudioStatus"] = {"tts_status": {
+        "tts_status": "TTSStatusType_NOTInQue", "trace_id": ""}}
+    bridge.clock.now += 1999
+    assert get(bridge, path)[1]["cached"]
+    bridge.clock.now += 1
+    result = get(bridge, path)[1]
+    assert result["trace_id"] == "trace" and result["tts_status"] == "FINISHED"
+    assert bridge.health()["active_tts_trace_id"] is None
+    assert adapter.calls == [("PlayTTS", TTS)] + [("GetAudioStatus", {"trace_id": "trace_A3"})] * 2
+    # Starting a subsequent short trace must not reset the 5 s HTTP budget.
+    adapter.replies["PlayTTS"] = {"is_sucess": True, "trace_id": "next_A3"}
+    assert post(bridge, "aimdk/tts", **(TTS | {"trace_id": "next"}))[1]["accepted"]
+    bridge.clock.now += 1000
+    assert get(bridge, "aimdk/tts/status?trace_id=next")[1]["cached"]
+    assert adapter.methods.count("GetAudioStatus") == 2
+
+
+@pytest.mark.parametrize("field", ["top", "nested"])
+def test_tts_error_message_overrides_end_without_leaking_diagnostics(field):
+    bridge = live()
+    assert post(bridge, "aimdk/tts", **TTS)[1]["accepted"]
+    data = {"tts_status": {"tts_status": "TTSStatusType_End", "trace_id": "trace"}}
+    (data if field == "top" else data["tts_status"])["error_message"] = "private"
+    bridge.rpc.replies["GetAudioStatus"] = data
+    result = get(bridge, "aimdk/tts/status?trace_id=trace")[1]
+    assert result["tts_status"] == "FAILED" and "private" not in json.dumps(result)
+    assert bridge.health()["active_tts_trace_id"] is None
+
+
 @pytest.mark.parametrize("raw,normalized", [
     ("InQue", "QUEUED"), ("Begin", "PLAYING"), ("Playing", "PLAYING"), ("Finished", "FINISHED"),
-    ("Stopped", "ABORTED"), ("End", "FINISHED"), ("NOTInQue", "FAILED"), ("Failed", "FAILED"),
+    ("Stopped", "ABORTED"), ("End", "FINISHED"), ("NOTInQue", "STARTED"), ("Failed", "FAILED"),
 ])
 def test_nested_tts_status_normalizes_and_releases_only_terminal_traces(raw, normalized):
     bridge = live()
@@ -424,7 +635,7 @@ def test_nested_tts_status_normalizes_and_releases_only_terminal_traces(raw, nor
     reply = get(bridge, "aimdk/tts/status?trace_id=trace")[1]
     assert reply["ok"] and reply["tts_status"] == normalized
     assert "private" not in json.dumps(reply)
-    expected = "trace" if normalized in ("QUEUED", "PLAYING") else None
+    expected = "trace" if normalized in ("QUEUED", "PLAYING", "STARTED") else None
     assert bridge.health()["active_tts_trace_id"] == expected
 
 
@@ -432,6 +643,8 @@ def test_nested_tts_mismatches_and_unknown_states_cannot_end_a_job():
     bridge = live()
     assert post(bridge, "aimdk/tts", **TTS)[1]["accepted"]
     for response in ({"tts_status": {"trace_id": "other", "tts_status": "TTSStatusType_Finished"}},
+                     {"trace_id": "other", "tts_status": {"trace_id": "trace", "tts_status": "TTSStatusType_End"}},
+                     {"tts_status": {"trace_id": "trace_unbound", "tts_status": "TTSStatusType_End"}},
                      {"header": {"code": 1}, "tts_status": "TTSStatusType_End"},
                      {"tts_status": "TTSStatusType_FutureState"}):
         bridge.rpc.replies["GetAudioStatus"] = response
@@ -481,6 +694,469 @@ def test_unmapped_resources_and_required_clearance_never_forwarded():
     assert bridge.rpc.methods == ["Dance"]
 
 
+HEART = dict(cmd_id="heart", kind="action", action_id="hand_heart", resource_id="v31_heart_pose")
+SHORT_DANCE = dict(cmd_id="dance", kind="dance", dance_id="short", resource_id="灵创-简单动作")
+
+
+def wrapper(body):
+    # Header.timestamp.seconds = 10. ROS octet arrays can arrive as single-byte strings.
+    data = b"\x0a\x04\x12\x02\x08\x0a" + body
+    return SimpleNamespace(serialization_type="pb", data=[bytes([b]) for b in data])
+
+
+def mc_frame(ms, *, running=False, dancing=False, paused=False, dance_name=SHORT_DANCE["resource_id"],
+             motion_name=HEART["resource_id"], progress=None, duration=None, raw_dance=None, raw_motion=None):
+    def block(tag, value):
+        return bytes([tag, len(value)]) + value
+
+    stamp = b"\x18" + hdu.ros_rpc._varint(ms)
+    dance = (b"\x08\x01" if dancing else b"") + block(18, dance_name.encode())
+    if progress is not None:
+        dance += b"\x19" + struct.pack("<d", progress)
+    if duration is not None:
+        dance += b"\x21" + struct.pack("<d", duration)
+    motion = (b"\x08\x01" if running else b"") + (b"\x10\x01" if paused else b"")
+    motion += block(26, motion_name.encode())
+    data = (block(10, block(18, stamp)) + block(26, dance if raw_dance is None else raw_dance)
+            + block(66, motion if raw_motion is None else raw_motion))
+    return SimpleNamespace(serialization_type="pb", data=data)
+
+
+def mc_update(bridge, advance=100, **kwargs):
+    bridge.clock.now += advance
+    ms = bridge.clock.now
+    bridge.ros.receive(hdu.MOTION_TOPIC, mc_frame(ms, **kwargs), ms * 10**6)
+
+
+def ack_interrupt(bridge, rpc):
+    def call(method, payload):
+        reply = rpc.call(method, payload)
+        if method == "SetMotionInterrupt":
+            mc_update(bridge, 10)
+        return reply
+
+    return call
+
+
+def test_mc_info_descriptor_defaults_stamped_doubles_and_idle_resource_names():
+    feed = hdu.RosTelemetry(Clock())
+    sample = mc_frame(10000, progress=.625, duration=14.6)
+    sample.data = [bytes([b]) for b in sample.data]
+    feed.receive(hdu.MOTION_TOPIC, sample, 10_000_000_000)
+    assert feed.motion() == dict(motion_running=False, motion_paused=False, motion_name=HEART["resource_id"],
+                                 is_dancing=False, dance_name=SHORT_DANCE["resource_id"],
+                                 dance_progress=.625, dance_duration=14.6)
+    feed.clock.now += 501
+    assert feed.motion() is None and "MOTION_INFO_STALE" in feed.snapshot()["blockers"]
+    feed.receive(hdu.MOTION_TOPIC, mc_frame(10501, raw_dance=b"", raw_motion=b""), 10_501_000_000)
+    assert feed.motion()["dance_progress"] is None
+    assert feed.motion()["is_dancing"] is feed.motion()["motion_running"] is False
+
+
+@pytest.mark.parametrize("sample", [
+    None, wrapper(b""), wrapper(b"\x1a\x00"), wrapper(b"\x42\x00"), wrapper(b"\x1a\x00\x42\x00\x42\x00"),
+    wrapper(b"\x1a\x00\x42\x02\x08"), mc_frame(10000, raw_dance=b"\x08\x02"),
+    mc_frame(10000, raw_motion=b"\x08\x01\x08\x00"), mc_frame(10000, raw_motion=b"\x08\x80\x00"),
+    mc_frame(10000, raw_dance=b"\x12\x01\xff"), mc_frame(10000, raw_dance=b"\x18\x01"),
+    mc_frame(10000, raw_motion=b"\x0a\x00"), mc_frame(10000, raw_motion=b"\x28\x01"),
+    mc_frame(10000, dancing=True, dance_name=""), mc_frame(10000, progress=math.nan),
+    mc_frame(10000, duration=math.inf), mc_frame(10001), mc_frame(9499),
+])
+def test_mc_invalid_cannot_become_idle(sample):
+    feed = hdu.RosTelemetry(Clock())
+    feed.receive(hdu.MOTION_TOPIC, sample, 10_000_000_000)
+    assert feed.motion() is None and "MOTION_INFO_INVALID" in feed.snapshot()["blockers"]
+    assert "is_dancing" not in feed.snapshot()
+
+
+def motion_bridge(monkeypatch, routes=None):
+    rpc = hdu.HttpRpc({"Telemetry": "http://10.42.10.12:56322/test", **(routes or {})})
+    adapter = Rpc()
+    success = {"header": {"code": "0", "trace_id": "private"}, "state": "CommonState_SUCCESS"}
+    adapter.replies.update(Telemetry=dict(SAFE, motion_action="MotionControlAction_MOTION"),
+                           PlayMotion=success, SelectDanceType=success, StopMotion=success, SetMotionInterrupt=success,
+                           GetAction={"header": {"code": 0}, "info": {
+                               "current_action": "MotionControlAction_MOTION",
+                               "status": "MotionControlActionStatus_RUNNING", "ext_action": ""}})
+    monkeypatch.setattr(rpc, "call", adapter.call)
+    bridge = live(rpc=rpc)
+    bridge.resources = {"action": {"hand_heart": "v31_heart_pose", "wave": 10},
+                        "dance": {"short": "灵创-简单动作"}}
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[2.0]))
+    mc_update(bridge, 0)
+    return bridge, adapter
+
+
+@pytest.mark.parametrize("case", ["missing", "invalid", "stale", "playing", "paused", "dancing", "route"])
+def test_dance_requires_idle_stream_and_interrupt_route_before_write(monkeypatch, case):
+    bridge, rpc = motion_bridge(monkeypatch, {"SetMotionInterrupt": None} if case == "route" else None)
+    if case == "missing":
+        bridge.ros.clear()
+    elif case == "invalid":
+        bridge.ros.receive(hdu.MOTION_TOPIC, None, 0)
+    elif case == "stale":
+        bridge.clock.now += 501
+        bridge.sensor.update("scan", SimpleNamespace(ranges=[2.1]))
+    elif case != "route":
+        mc_update(bridge, running=case == "playing", paused=case == "paused", dancing=case == "dancing")
+    assert post(bridge, "aimdk/action", **SHORT_DANCE)[0] == 409
+    assert set(rpc.methods) <= {"Telemetry"}
+
+
+@pytest.mark.parametrize("case", ["wrong_name", "reordered", "stale", "invalid", "old_start"])
+def test_mc_guard_never_completes_from_unrelated_or_bad_edges(monkeypatch, case):
+    bridge, rpc = motion_bridge(monkeypatch)
+    assert post(bridge, "aimdk/action", **SHORT_DANCE)[1]["accepted"]
+    if case == "old_start":
+        bridge.clock.now += 100
+        # A queued frame from before submission cannot prove this command ran.
+        bridge.ros.receive(hdu.MOTION_TOPIC, mc_frame(9999, dancing=True), 10_100_000_000)
+    else:
+        mc_update(bridge, dancing=True, dance_name="other" if case == "wrong_name" else SHORT_DANCE["resource_id"])
+        if case == "invalid":
+            bridge.ros.receive(hdu.MOTION_TOPIC, None, 0)
+        if case == "reordered":
+            bridge.ros.receive(hdu.MOTION_TOPIC, mc_frame(10050), 10_100_000_000)
+        if case == "stale":
+            bridge.clock.now += 501
+            bridge.sensor.update("scan", SimpleNamespace(ranges=[2.5]))
+    mc_update(bridge)
+    bridge.expire()
+    assert bridge.health()["estop_latched"]
+    assert rpc.methods.count("SetMotionInterrupt") == 1
+    assert bridge._last_action is None
+    bridge.close()
+    assert rpc.methods.count("SetMotionInterrupt") == 1
+
+
+@pytest.mark.parametrize("receipt", [
+    {"header": {"code": 0}}, {"ok": True}, {"state": "CommonState_SUCCESS"},
+    {"header": {"code": "16711681"}, "state": "CommonState_FAILURE"},
+    {"header": {"code": "1"}, "state": "CommonState_SUCCESS"}, TimeoutError(),
+    {"header": {"code": "0"}, "state": "CommonState_SUCCESS"},
+])
+def test_dance_stop_needs_ack_and_new_idle_and_never_replays(monkeypatch, receipt):
+    bridge, rpc = motion_bridge(monkeypatch)
+    assert post(bridge, "aimdk/action", **SHORT_DANCE)[1]["accepted"]
+    mc_update(bridge, dancing=True)
+    rpc.replies["SetMotionInterrupt"] = receipt
+    result = post(bridge, "aimdk/stop")[1]
+    assert not result["ok"] and not result["stopped_action"]
+    ack = receipt == {"header": {"code": "0"}, "state": "CommonState_SUCCESS"}
+    assert result["error"] == ("STOP_UNCONFIRMED" if ack else "STOP_FAILED")
+    assert bridge.health()["estop_latched"] and bridge.health()["active_action_cmd_id"] == "dance"
+    assert not post(bridge, "estop")[1]["action_aborted"]
+    mc_update(bridge)
+    assert get(bridge, "aimdk/action/status?cmd_id=dance")[1]["status"] == "FAILED"
+    assert post(bridge, "aimdk/action", **HEART) == error(409, "ESTOP_LATCHED")
+    bridge.close()
+    assert rpc.methods == ["Telemetry", "SelectDanceType", "SetMotionInterrupt"]
+
+
+@pytest.mark.parametrize("request_data,method,payload", [
+    (HEART, "PlayMotion", {"motion_name": "v31_heart_pose"}),
+    (SHORT_DANCE, "SelectDanceType", {"dance_name": "灵创-简单动作", "disable_walk_after_dance": True}),
+])
+def test_native_motion_wire_get_action_is_not_completion_and_stop_is_global(monkeypatch, request_data, method, payload):
+    bridge, rpc = motion_bridge(monkeypatch)
+    result = post(bridge, "aimdk/action", **request_data, require_clearance_2m=False,
+                  motion_name="untrusted", disable_walk_after_dance=False)[1]
+    assert result["accepted"] and result["status"] == "STARTED" and result["clearance"]["clearance_ok"]
+    assert result["reply"] == {"header": {"code": "0"}, "state": "CommonState_SUCCESS"}
+    assert rpc.calls == [("Telemetry", {}), (method, payload)]
+    assert post(bridge, "pnc/navigate", **GOAL) == error(409, "CHANNEL_BUSY")
+    path = "aimdk/action/status?cmd_id=" + request_data["cmd_id"]
+    for _ in range(8):
+        mc_update(bridge)
+        bridge.sensor.update("scan", SimpleNamespace(ranges=[2.2]))
+        assert lease(bridge)[1]["ok"]
+        result = get(bridge, path)[1]
+        assert result["status"] == "STARTED" and not result["reply"]["info"]["resource_matched"]
+    assert "GetAction" not in rpc.methods
+    stop_method = "SetMotionInterrupt" if method == "SelectDanceType" else "StopMotion"
+    if method == "SelectDanceType":
+        mc_update(bridge, dancing=True)
+        monkeypatch.setattr(bridge.rpc, "call", ack_interrupt(bridge, rpc))
+    stop = post(bridge, "aimdk/stop", reason="operator")[1]
+    assert stop["stopped_action"] and stop["motion_reply"] == {"header": {"code": "0"}, "state": "CommonState_SUCCESS"}
+    assert rpc.calls[-1] == (stop_method, {})
+    assert get(bridge, path)[1]["status"] == "ABORTED"
+    assert bridge.health()["active_action_cmd_id"] is None
+    assert not post(bridge, "aimdk/stop")[1]["stopped_action"]
+    assert rpc.methods.count(stop_method) == 1
+
+
+@pytest.mark.parametrize("data", [HEART, SHORT_DANCE])
+def test_motion_done_requires_fresh_local_running_transition_without_status_poll(monkeypatch, data):
+    bridge, rpc = motion_bridge(monkeypatch)
+    path = "aimdk/action/status?cmd_id=" + data["cmd_id"]
+    method = "PlayMotion" if data == HEART else "SelectDanceType"
+    rpc.replies[method] = {"ok": True, "status": "COMPLETED"}
+    assert post(bridge, "aimdk/action", **data)[1]["status"] == "STARTED"
+    mc_update(bridge)
+    assert get(bridge, path)[1]["status"] == "STARTED"
+    mc_update(bridge, running=data == HEART, dancing=data == SHORT_DANCE, progress=.65)
+    if data == HEART:
+        mc_update(bridge, paused=True)
+        assert get(bridge, path)[1]["status"] == "STARTED"
+    mc_update(bridge)
+    bridge.expire()
+    assert bridge.health()["active_action_cmd_id"] is None
+    assert get(bridge, path)[1]["status"] == "COMPLETED"
+    assert rpc.methods == ["Telemetry", method]
+    assert post(bridge, "aimdk/action", **data)[1]["accepted"]
+    mc_update(bridge, 20)
+    assert get(bridge, path)[1]["status"] == "STARTED"
+
+
+@pytest.mark.parametrize("change", [dict(charging=True), dict(estop=True), dict(estop=None), dict(charging=None),
+                                    dict(motion_free=False), dict(motion_action="MotionControlAction_PASSIVE"),
+                                    dict(alerts=["ALERT"]), dict(alerts=None), dict(stationary=False),
+                                    dict(blockers=["ESTOP_STALE"])])
+def test_motion_telemetry_gate_fails_closed(monkeypatch, change):
+    bridge, rpc = motion_bridge(monkeypatch)
+    rpc.replies["Telemetry"].update(change)
+    assert post(bridge, "aimdk/action", **HEART) == error(409, "MOTION_UNSAFE")
+    assert rpc.methods == ["Telemetry"]
+
+
+@pytest.mark.parametrize("data", [HEART, SHORT_DANCE])
+def test_motion_clearance_is_mandatory_and_rechecked_after_telemetry(monkeypatch, data):
+    bridge, rpc = motion_bridge(monkeypatch)
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[1.99]))
+    assert post(bridge, "aimdk/action", **data)[1]["error"] == "CLEARANCE_BLOCKED"
+    assert not rpc.calls
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[3.0]))
+    def slow_telemetry():
+        bridge.clock.now += 501
+        return rpc.replies["Telemetry"]
+    monkeypatch.setattr(bridge, "telemetry", slow_telemetry)
+    assert post(bridge, "aimdk/action", **data) == error(409, "CLEARANCE_UNAVAILABLE")
+    assert not rpc.calls
+
+
+@pytest.mark.parametrize("missing", ["PlayMotion", "StopMotion", "GetAction"])
+def test_motion_required_routes_checked_before_execution(monkeypatch, missing):
+    bridge, rpc = motion_bridge(monkeypatch, {missing: None})
+    assert post(bridge, "aimdk/action", **HEART) == error(409, "RESOURCE_UNMAPPED")
+    assert not rpc.calls
+
+
+def test_integers_stay_on_legacy_action_routes_and_named_motion_requires_idle_pnc(monkeypatch):
+    routes = {k: f"http://10.42.10.12:56322/{k}" for k in ("Action", "ActionStatus", "ActionStop")}
+    bridge, rpc = motion_bridge(monkeypatch, routes)
+    assert post(bridge, "aimdk/action", **ACTION)[1]["accepted"]
+    assert rpc.calls[-1][0] == "Action" and rpc.calls[-1][1]["resource_id"] == 10
+    assert post(bridge, "aimdk/stop")[1]["stopped_action"]
+    assert rpc.methods[-1] == "ActionStop"
+    assert post(bridge, "pnc/navigate", **GOAL)[1]["accepted"]
+    assert post(bridge, "aimdk/action", **HEART) == error(409, "CHANNEL_BUSY")
+    assert "PlayMotion" not in rpc.methods
+
+
+@pytest.mark.parametrize("data", [HEART, SHORT_DANCE])
+def test_named_status_uses_no_motion_player_rpc_or_upstream_http(monkeypatch, data):
+    factory = Mock()
+    monkeypatch.setattr(hdu.ros_rpc, "RosRpcClient", factory)
+    bridge, adapter = motion_bridge(monkeypatch)
+    assert post(bridge, "aimdk/action", **data)[1]["accepted"]
+    path = "aimdk/action/status?cmd_id=" + data["cmd_id"]
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        snapshots = list(pool.map(lambda _: get(bridge, path)[1], range(10)))
+    assert all("motion_status_field_4" not in s["reply"] and s["status"] == "STARTED" for s in snapshots)
+    assert len(adapter.methods) == 2
+    factory.assert_not_called()
+
+
+def test_shared_get_action_cache_cannot_prove_new_job_progress(monkeypatch):
+    bridge, replies = telemetry_rpc(monkeypatch)
+    calls = Mock(side_effect=lambda method, payload: replies[method])
+    monkeypatch.setattr(bridge.rpc, "call", calls)
+    replies.update(PlayMotion={"ok": True}, StopMotion={"header": {"code": 0}, "state": "CommonState_SUCCESS"})
+    info = replies["GetAction"]["info"]
+    info.update(current_action="MotionControlAction_MOTION", ext_action="")
+    bridge = hdu.Bridge(bridge.rpc, clock=Clock(), allow_motion=True, observe_motion_status=False,
+                        resources={"action": {"hand_heart": "v31_heart_pose"}})
+    for topic, msg in ((hdu.ODOM_TOPIC, odometry()), (hdu.ESTOP_TOPIC, wrapper(b"\x12\x00")),
+                       (hdu.BMS_TOPIC, wrapper(pack(90) + pack(91))), (hdu.ALERT_TOPIC, hds(count=0))):
+        bridge.ros.receive(topic, msg, 10_000_000_000)
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[2.5]))
+    mc_update(bridge, 0)
+    lease(bridge)
+    assert bridge.telemetry()["motion_free"]
+    assert post(bridge, "aimdk/action", **HEART)[1]["accepted"]
+    info["ext_action"] = HEART["resource_id"]
+    for _ in range(10):
+        assert not get(bridge, "aimdk/action/status?cmd_id=heart")[1]["reply"]["info"]["resource_matched"]
+        assert bridge.telemetry()["motion_free"]
+    assert [c.args[0] for c in calls.call_args_list].count("GetAction") == 1
+    assert bridge._ros_client is None and not bridge._active["action"].seen_running
+    bridge.close()
+
+
+@pytest.mark.parametrize("endpoint,data,service", [
+    ("aimdk/expression", EXPRESSION, hdu.ros_rpc.PLAYER_EMOTICON),
+    ("aimdk/action", ACTION, hdu.ros_rpc.PLAYER_MOTION),
+])
+@pytest.mark.parametrize("unavailable", ["SERVICE_UNAVAILABLE", "ROS_UNAVAILABLE"])
+def test_ros_player_unavailable_releases_without_stop_or_retry(monkeypatch, endpoint, data, service, unavailable):
+    bridge, http = motion_bridge(monkeypatch)
+    bridge.resources = RESOURCES
+    client = Mock()
+    client.call.return_value = {"ok": False, "error": unavailable}
+    monkeypatch.setattr(hdu.ros_rpc, "RosRpcClient", Mock(return_value=client))
+    for _ in range(2):
+        assert post(bridge, endpoint, **data) == error(503, unavailable)
+        assert bridge.health()["active_action_cmd_id"] is None and not bridge.health()["estop_latched"]
+        assert get(bridge, "aimdk/action/status?cmd_id=" + data["cmd_id"])[1]["status"] == "FAILED"
+    assert client.call.call_count == 2
+    assert all(c.args == (service, bytes([16, data["resource_id"]])) for c in client.call.call_args_list)
+    assert set(http.methods) <= {"Telemetry"}
+    bridge.close()
+    client.close.assert_called_once()
+
+
+def test_injected_ros_client_cannot_bypass_authorization_lease_mapping_or_clearance():
+    client = Mock()
+    for enabled, expected in ((False, error(403, "MOTION_NOT_AUTHORIZED")), (True, error(409, "LEASE_REQUIRED"))):
+        bridge = hdu.Bridge(Rpc(), allow_motion=enabled, resources=RESOURCES, ros_client=client)
+        assert post(bridge, "aimdk/expression", **EXPRESSION) == expected
+        assert post(bridge, "aimdk/action", **ACTION) == expected
+        lease(bridge)
+        if enabled:
+            assert post(bridge, "aimdk/action", **ACTION)[1]["error"] == "CLEARANCE_UNAVAILABLE"
+            assert post(bridge, "aimdk/expression", **dict(EXPRESSION, resource_id=999)) == error(409, "RESOURCE_UNMAPPED")
+        else:
+            assert post(bridge, "aimdk/expression", **EXPRESSION) == expected
+        bridge.close()
+    client.call.assert_not_called()
+
+
+def test_ros_player_success_does_not_imply_completion_or_expose_wire_data(monkeypatch):
+    bridge, http = motion_bridge(monkeypatch)
+    bridge.resources = RESOURCES
+    transport = Mock(return_value=SimpleNamespace(code=0, serialization_type="pb",
+                                                  data=b"\x0a\x00\x12\x07private"))
+    client = hdu.ros_rpc.RosRpcClient(transport, allow_write=True)
+    monkeypatch.setattr(hdu.ros_rpc, "RosRpcClient", Mock(return_value=client))
+    for endpoint, data in (("aimdk/expression", EXPRESSION), ("aimdk/action", ACTION)):
+        status, result = post(bridge, endpoint, **data)
+        assert status == 200 and result["accepted"] and result["status"] == "STARTED"
+        assert "private" not in json.dumps(result)
+        assert bridge.health()["active_action_cmd_id"] == data["cmd_id"]
+        if data == EXPRESSION:
+            assert get(bridge, "aimdk/action/status?cmd_id=face") == error(502, "ACTION_STATUS_UNAVAILABLE")
+            assert bridge.health()["active_action_cmd_id"] is None
+        else:
+            assert get(bridge, "aimdk/action/status?cmd_id=cmd")[1]["status"] == "STARTED"
+            assert post(bridge, "aimdk/stop")[1]["stopped_action"]
+            assert http.methods[-1] == "StopMotion"
+    assert [(c.args[0], b"".join(c.args[1].data)) for c in transport.call_args_list] == [
+        (hdu.ros_rpc.PLAYER_EMOTICON, b"\x10\x14"), (hdu.ros_rpc.PLAYER_MOTION, b"\x10\x0a")]
+    bridge.close()
+    assert client.call(hdu.ros_rpc.GET_MOTION_STATUS)["error"] == "CLIENT_CLOSED"
+
+
+def test_ros_player_uncertain_delivery_stops_but_never_replays(monkeypatch):
+    bridge, http = motion_bridge(monkeypatch)
+    client = Mock()
+    client.call.return_value = {"ok": False, "error": "RPC_TIMEOUT"}
+    monkeypatch.setattr(hdu.ros_rpc, "RosRpcClient", Mock(return_value=client))
+    assert post(bridge, "aimdk/action", **ACTION) == error(502, "RPC_TIMEOUT")
+    assert http.methods == ["Telemetry", "StopMotion"]
+    client.call.assert_called_once()
+    assert bridge.health()["active_action_cmd_id"] is None
+
+
+@pytest.mark.parametrize("receipt", [{}, TimeoutError(), {"header": {"code": 0}, "error_message": "err"}])
+def test_native_motion_uncertain_write_stops_without_retry(monkeypatch, receipt):
+    bridge, rpc = motion_bridge(monkeypatch)
+    rpc.replies["PlayMotion"] = receipt
+    assert post(bridge, "aimdk/action", **HEART)[0] == 502
+    assert rpc.methods == ["Telemetry", "PlayMotion", "StopMotion"]
+    assert bridge.health()["active_action_cmd_id"] is None
+
+
+def test_native_motion_estop_during_inflight_start_repeats_global_stop(monkeypatch):
+    bridge, rpc = motion_bridge(monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+
+    def delayed(method, payload):
+        if method == "PlayMotion":
+            entered.set()
+            assert release.wait(3)
+        return rpc.call(method, payload)
+
+    monkeypatch.setattr(bridge.rpc, "call", delayed)
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(post, bridge, "aimdk/action", **HEART)
+        assert entered.wait(2)
+        try:
+            assert post(bridge, "estop")[1]["action_aborted"]
+            assert bridge.health()["active_action_cmd_id"] == "heart"
+        finally:
+            release.set()
+        assert future.result() == error(409, "INTERRUPTED")
+    assert rpc.methods == ["Telemetry", "StopMotion", "PlayMotion", "StopMotion"]
+    assert bridge.health()["active_action_cmd_id"] is None
+
+
+@pytest.mark.parametrize("unsafe", [161, 162, "161", " 162 "])
+def test_conflicting_motion_ids_rejected_at_the_bridge(monkeypatch, unsafe):
+    bridge, rpc = motion_bridge(monkeypatch)
+    bridge.resources["action"]["wave"] = unsafe
+    assert post(bridge, "aimdk/action", **(ACTION | {"resource_id": unsafe})) == error(409, "RESOURCE_UNMAPPED")
+    assert not rpc.calls
+
+
+@pytest.mark.parametrize("hazard", ["near", "stale", "timeout", "lease", "estop", "mode_change", "shutdown"])
+def test_native_motion_hazards_stop_even_without_a_status_rpc(monkeypatch, hazard):
+    bridge, rpc = motion_bridge(monkeypatch)
+    assert post(bridge, "aimdk/action", **SHORT_DANCE)[1]["accepted"]
+    mc_update(bridge, dancing=True)
+    monkeypatch.setattr(bridge.rpc, "call", ack_interrupt(bridge, rpc))
+    if hazard == "near":
+        bridge.sensor.update("scan", SimpleNamespace(ranges=[1.98]))
+    elif hazard == "stale":
+        bridge.clock.now += 501
+    elif hazard == "timeout":
+        for _ in range(hdu.MOTION_TIMEOUT_MS // 250):
+            mc_update(bridge, 250, dancing=True)
+            bridge.sensor.update("scan", SimpleNamespace(ranges=[2.5]))
+            lease(bridge)
+    elif hazard == "lease":
+        bridge.clock.now += 5000
+    elif hazard == "estop":
+        assert post(bridge, "estop")[1]["action_aborted"]
+    elif hazard == "mode_change":
+        bridge._next_normalized_poll = 0
+        rpc.replies["Telemetry"]["motion_action"] = "MotionControlAction_PASSIVE"
+        bridge.telemetry()
+    else:
+        bridge.close()
+    bridge.expire()
+    assert rpc.calls[-1] == ("SetMotionInterrupt", {}) and rpc.methods.count("SetMotionInterrupt") == 1
+    assert "StopMotion" not in rpc.methods
+    assert bridge.health()["active_action_cmd_id"] is None
+    expected = "FAILED" if hazard in ("mode_change", "lease", "stale") else "ABORTED"
+    assert get(bridge, "aimdk/action/status?cmd_id=dance")[1]["status"] == expected
+
+
+@pytest.mark.parametrize("receipt", [{}, {"header": {"code": 3}}, {"stopped": False, "ok": True},
+                                     {"state": "CommonState_FAILED"}, {"ok": True, "error_message": "err"},
+                                     TimeoutError()])
+def test_native_motion_unconfirmed_stop_latches_and_retains_target(monkeypatch, receipt):
+    bridge, rpc = motion_bridge(monkeypatch)
+    assert post(bridge, "aimdk/action", **HEART)[1]["accepted"]
+    rpc.replies["StopMotion"] = receipt
+    assert not post(bridge, "aimdk/stop")[1]["ok"]
+    assert bridge.health()["active_action_cmd_id"] == "heart" and bridge.health()["estop_latched"]
+    assert post(bridge, "aimdk/action", **SHORT_DANCE) == error(409, "ESTOP_LATCHED")
+    rpc.replies["StopMotion"] = {"header": {"code": 0}, "state": "CommonState_SUCCESS"}
+    assert post(bridge, "estop")[1]["action_aborted"]
+    assert rpc.methods.count("PlayMotion") == 1 and rpc.methods.count("StopMotion") == 2
+
+
 def test_telemetry_fields_and_missing_data_fail_closed():
     bridge = live()
     telemetry = get(bridge, "telemetry")[1]
@@ -514,9 +1190,11 @@ def odometry(linear=0., angular=0.):
     return SimpleNamespace(header=header, pose=SimpleNamespace(pose=pose), twist=SimpleNamespace(twist=twist))
 
 
-def wrapper(body):
-    # Header.timestamp.seconds = 10. ROS octet arrays can arrive as single-byte strings.
-    data = b"\x0a\x04\x12\x02\x08\x0a" + body
+def hds(body=None, count=1):
+    # AlertChannel.alert (1, LEN) and alert_count (2, VARINT), no Header.
+    data = b"" if body is None else b"\x0a" + bytes([len(body)]) + body
+    if count is not None:
+        data += b"\x10" + bytes([count])
     return SimpleNamespace(serialization_type="pb", data=[bytes([b]) for b in data])
 
 
@@ -542,11 +1220,299 @@ def telemetry_rpc(monkeypatch):
     return hdu.Bridge(rpc, clock=Clock()), replies
 
 
-def test_real_telemetry_joins_three_ros_sources_and_three_rpc_projections(monkeypatch):
+def test_http_telemetry_ten_reads_one_batch_and_fresh_ros(monkeypatch):
+    bridge, replies = telemetry_rpc(monkeypatch)
+    calls = Mock(wraps=bridge.rpc.call)
+    monkeypatch.setattr(bridge.rpc, "call", calls)
+    bridge.ros.receive(hdu.ALERT_TOPIC, hds(count=0), 10_000_000_000)
+    for i in range(10):
+        bridge.ros.receive(hdu.ODOM_TOPIC, odometry(linear=i), 10_000_000_000)
+        sample = bridge.telemetry()
+        assert sample["stationary"] is (i == 0)
+        assert sample["map_id"] == "17" and sample["alerts"] == []
+        sample["alerts"].append({"code": "LOCAL_MUTATION"})
+        sample["blockers"].append("LOCAL_MUTATION")
+        replies["GetCurrentWorkingMap"]["data"]["map_id"] = "18"
+    assert sorted(c.args[0] for c in calls.call_args_list) == sorted(hdu.TELEMETRY_RPCS)
+    bridge.clock.now += 4999
+    assert bridge.telemetry()["map_id"] == "17" and calls.call_count == 3
+    bridge.clock.now += 1
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        snapshots = list(pool.map(lambda _: bridge.telemetry(), range(10)))
+    assert all(s["map_id"] == "18" for s in snapshots)
+    assert sorted(c.args[0] for c in calls.call_args_list) == sorted(list(hdu.TELEMETRY_RPCS) * 2)
+
+
+def test_http_telemetry_concurrent_failure_is_cached_after_slowest_read(monkeypatch):
+    bridge, _ = telemetry_rpc(monkeypatch)
+    original = bridge.rpc.call
+    calls = []
+
+    def read(method, payload):
+        calls.append(method)
+        if method == "GetAlertList":
+            bridge.clock.now += 200
+            raise TimeoutError
+        return original(method, payload)
+
+    monkeypatch.setattr(bridge.rpc, "call", read)
+    bridge.ros.receive(hdu.ALERT_TOPIC, hds(count=0), 10_000_000_000)
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        results = list(pool.map(lambda _: get(bridge, "telemetry")[1], range(10)))
+    assert all("ALERTS_UNAVAILABLE" in s["blockers"] and s["alerts"] is None for s in results)
+    bridge.clock.now += 4999
+    assert "ALERTS_UNAVAILABLE" in bridge.telemetry()["blockers"]
+    assert sorted(calls) == sorted(hdu.TELEMETRY_RPCS)
+    bridge.clock.now += 1
+    bridge.telemetry()
+    assert calls.count("GetAlertList") == 2
+
+
+def test_http_normalized_route_limited_while_injected_adapter_remains_live(monkeypatch):
+    bridge, rpc = motion_bridge(monkeypatch)
+    for _ in range(10):
+        assert bridge.telemetry()["ok"]
+    assert rpc.methods == ["Telemetry"]
+    bridge.clock.now += 5000
+    rpc.replies["Telemetry"] = TimeoutError()
+    assert not bridge.telemetry()["ok"] and not bridge.telemetry()["ok"]
+    assert rpc.methods == ["Telemetry"] * 2
+    injected = live()
+    for _ in range(10):
+        assert injected.telemetry()["ok"]
+    assert injected.rpc.methods == ["Telemetry"] * 10
+
+
+def test_silent_hds_uses_http_baseline_without_blocking_motion(monkeypatch):
+    bridge, replies = telemetry_rpc(monkeypatch)
+    replies["GetAction"]["info"]["current_action"] = "MotionControlAction_MOTION"
+    for topic, msg in ((hdu.ODOM_TOPIC, odometry()), (hdu.ESTOP_TOPIC, wrapper(b"\x12\x00")),
+                       (hdu.BMS_TOPIC, wrapper(pack(90) + pack(91)))):
+        bridge.ros.receive(topic, msg, 10_000_000_000)
+    sample = bridge.telemetry()
+    assert sample["alerts"] == sample["blockers"] == []
+    assert sample["motion_free"] and sample["stationary"]
+    assert sample["charging"] is sample["estop"] is False
+    replies["GetAlertList"] = {"data": {}}
+    bridge.clock.now += 5000
+    sample = bridge.telemetry()
+    assert sample["alerts"] is None and "ALERTS_UNAVAILABLE" in sample["blockers"]
+
+
+def test_hds_event_survives_cache_and_expiry_until_new_clear_rpc(monkeypatch):
+    bridge, replies = telemetry_rpc(monkeypatch)
+    assert bridge.telemetry()["alerts"] == []
+    bridge.clock.now += 1
+    bridge.ros.receive(hdu.ALERT_TOPIC, hds(b"\x10\x0a\x28\x01"), 10_000_000_000)
+    alarm = [{"code": "HDS_ALERT"}]
+    assert bridge.telemetry()["alerts"] == alarm
+    bridge.clock.now += 4998
+    assert bridge.ros.snapshot()["alerts"] == bridge.telemetry()["alerts"] == alarm
+    bridge.clock.now += 1
+    replies["GetAlertList"] = {"data": {}}
+    failed = bridge.telemetry()
+    assert failed["alerts"] == alarm and "ALERTS_UNAVAILABLE" in failed["blockers"]
+    bridge.clock.now += 5000
+    replies["GetAlertList"] = {"data": {"alerts": []}}
+    assert bridge.telemetry()["alerts"] == []
+    assert bridge.ros.alerts() == {"blockers": []}
+
+
+def test_hds_event_during_http_read_cannot_be_cleared_by_that_read(monkeypatch):
+    bridge, _ = telemetry_rpc(monkeypatch)
+    original = bridge.rpc.call
+
+    def read(method, payload):
+        if method == "GetAlertList":
+            bridge.clock.now += 1
+            bridge.ros.receive(hdu.ALERT_TOPIC, hds(b"\x10\x0a\x28\x01"), 10_000_000_000)
+            bridge.clock.now += 1
+        return original(method, payload)
+
+    monkeypatch.setattr(bridge.rpc, "call", read)
+    assert bridge.telemetry()["alerts"] == [{"code": "HDS_ALERT"}]
+    bridge.ros.receive(hdu.ALERT_TOPIC, hds(count=0), 10_000_000_000)
+    assert bridge.telemetry()["alerts"] == []
+
+
+def test_hds_delayed_empty_frame_does_not_cancel_a_newer_alarm(monkeypatch):
+    bridge, _ = telemetry_rpc(monkeypatch)
+    assert bridge.telemetry()["alerts"] == []
+    bridge.ros.receive(hdu.ALERT_TOPIC, hds(b"\x10\x0a\x28\x01"), 10_000_000_000)
+    old = hds(b"\x18\x09\x28\x02", count=None)  # disappeared_timestamp 9 precedes appearance 10
+    bridge.clock.now += 1000
+    bridge.ros.receive(hdu.ALERT_TOPIC, old, 11_000_000_000)
+    assert bridge.telemetry()["alerts"] == [{"code": "HDS_ALERT"}]
+    bridge.ros.receive(hdu.ALERT_TOPIC, hds(b"\x18\x0b\x28\x02", count=None), 11_000_000_000)
+    assert bridge.telemetry()["alerts"] == []
+
+
+@pytest.mark.parametrize("state", [1, 3, 4])
+def test_hds_descriptor_fields_redacted_and_deduplicated_with_http(monkeypatch, state):
+    bridge, replies = telemetry_rpc(monkeypatch)
+    body = (b"\x0a\x07private\x10\x80\x80\x01\x22\x08A3512108\x28" + bytes([state])
+            + b"\x32\x06\x0a\x02\x08\x0a\x10\x01\x32\x02\x18\x01"
+              b"\x3a\x07private\x40\x04\x48\x01\x50\x01"
+              b"\x5a\x09\x12\x07private\x62\x09\x12\x07private\x6a\x09\x12\x07private")
+    alarms = [{"code": code} for code in ("A3512108", "A3514008", "A3515008")]
+    replies["GetAlertList"]["data"]["alerts"] = alarms
+    bridge.ros.receive(hdu.ALERT_TOPIC, hds(body, count=3), 10_000_000_000)
+    assert bridge.ros.alerts() == {"alerts": alarms[:1], "blockers": []}
+    sample = bridge.telemetry()
+    assert sample["alerts"] == alarms and "ALERTS_UNAVAILABLE" not in sample["blockers"]
+    assert "private" not in json.dumps(sample)
+
+
+@pytest.mark.parametrize("message", [
+    hds(count=3), hds(b"\x28\x01", count=None), hds(b"\x28\x01", count=0),
+    hds(b"\x22\x07private\x28\x01"), hds(b"\x22\x08A3512108\x28\x02", count=2),
+])
+def test_hds_nonzero_count_or_live_event_cannot_clear_cached_alarm(monkeypatch, message):
+    bridge, _ = telemetry_rpc(monkeypatch)
+    assert bridge.telemetry()["alerts"] == []
+    bridge.ros.receive(hdu.ALERT_TOPIC, message, 10_000_000_000)
+    assert bridge.ros.alerts() == {"alerts": [{"code": "HDS_ALERT"}], "blockers": []}
+    assert bridge.telemetry()["alerts"] == [{"code": "HDS_ALERT"}]
+
+
+def test_http_alerts_and_invalid_ros_block_both_motions_before_dispatch(monkeypatch):
+    source, replies = telemetry_rpc(monkeypatch)
+    replies["GetAction"]["info"]["current_action"] = "MotionControlAction_MOTION"
+    alarms = [{"code": code} for code in ("A3512108", "A3514008", "A3515008")]
+    replies["GetAlertList"]["data"]["alerts"] = alarms
+    calls = Mock(wraps=source.rpc.call)
+    monkeypatch.setattr(source.rpc, "call", calls)
+    bridge = hdu.Bridge(source.rpc, clock=Clock(), allow_motion=True,
+                        resources={"action": {"hand_heart": "v31_heart_pose"},
+                                   "dance": {"short": "灵创-简单动作"}})
+    for topic, msg in ((hdu.ODOM_TOPIC, odometry()), (hdu.ESTOP_TOPIC, wrapper(b"\x12\x00")),
+                       (hdu.BMS_TOPIC, wrapper(pack(79) + pack(78))), (hdu.ALERT_TOPIC, None)):
+        bridge.ros.receive(topic, msg, 10_000_000_000)
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[3.05]))
+    mc_update(bridge, 0)
+    assert lease(bridge)[1]["ok"]
+    sample = bridge.telemetry()
+    assert sample["alerts"] == alarms and sample["blockers"] == ["ALERTS_UNAVAILABLE"]
+    for data in (HEART, SHORT_DANCE):
+        assert post(bridge, "aimdk/action", **data) == error(409, "MOTION_UNSAFE")
+    assert sorted(c.args[0] for c in calls.call_args_list) == sorted(hdu.TELEMETRY_RPCS)
+    assert bridge.health()["active_action_cmd_id"] is None
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_hds_stamped_clear_must_be_strictly_newer_than_alarm(monkeypatch, offset):
+    bridge, replies = telemetry_rpc(monkeypatch)
+    bridge.ros.receive(hdu.ALERT_TOPIC, hds(b"\x10\x0a\x28\x01"), 10_000_000_000)
+    bridge.clock.now += 1
+    monkeypatch.setattr(hdu.time, "time_ns", lambda: 10_100_000_000)
+    replies["GetAlertList"]["header"] = {"code": 0, "timestamp": {"ms_since_epoch": 10000 + offset}}
+    assert bridge.telemetry()["alerts"] == ([] if offset > 0 else [{"code": "HDS_ALERT"}])
+
+
+def test_hds_alerts_override_cached_empty_http_and_never_clear_http_alarms(monkeypatch):
+    bridge, replies = telemetry_rpc(monkeypatch)
+    calls = Mock(wraps=bridge.rpc.call)
+    monkeypatch.setattr(bridge.rpc, "call", calls)
+    topic = "/aima/hds/alert/pb_3Aaimdk_2Eprotocol_2EAlertChannel"
+    assert topic == hdu.ALERT_TOPIC
+    assert "ALERTS_UNAVAILABLE" not in bridge.telemetry()["blockers"]
+    bridge.ros.receive(topic, hds(count=0), 10_000_000_000)
+    assert bridge.telemetry()["alerts"] == []
+    for body in (b"\x28\x01", b"\x5a\x09\x12\x07private" * 2, b"\x32\x02\x10\x02"):
+        bridge.ros.receive(topic, hds(body), 10_000_000_000)
+        snapshot = bridge.telemetry()
+        assert snapshot["alerts"] == [{"code": "HDS_ALERT"}]
+        assert "private" not in json.dumps(snapshot)
+    assert calls.call_count == 3
+    bridge.clock.now += 5000
+    replies["GetAlertList"]["data"]["alerts"] = [{"code": "LOW"}]
+    bridge.ros.receive(topic, hds(count=0), 10_000_000_000)
+    assert bridge.telemetry()["alerts"] == [{"code": "LOW"}]
+    bridge.ros.receive(topic, hds(b"\x28\x01"), 10_000_000_000)
+    assert bridge.telemetry()["alerts"] == [{"code": "LOW"}, {"code": "HDS_ALERT"}]
+    bridge.ros.receive(topic, hds(b"\x22\x02a"), 10_000_000_000)
+    sample = bridge.telemetry()
+    assert sample["alerts"] == [{"code": "LOW"}, {"code": "HDS_ALERT"}]
+    assert "ALERTS_UNAVAILABLE" in sample["blockers"]
+    assert calls.call_count == 6
+
+
+@pytest.mark.parametrize("bad", [
+    None, wrapper(b""), hds(b"\x22\x03a"), hds(b"\x28\x01\x28\x02"), hds(b"\x28\x05"),
+    hds(b"\x22\x01\xff"), hds(b"\x48\x02"), hds(b"\x10\x80"), hds(b"\x22\x00\x22\x00"),
+    hds(b"\x32\x03\x0a\x01\x08"), hds(b"\x5a\x02\x12\x03"), hds(b"\x62\x01\x80"),
+    hds(b"", count=None), SimpleNamespace(serialization_type="pb", data=[]),
+    *(SimpleNamespace(serialization_type="pb", data=raw) for raw in (
+        b"\x08\x01", b"\x12\x00", b"\x10\x00\x10\x01", b"\x0a\x00\x0a\x00",
+        b"\x0a\x05\x28\x01", b"\x10\x80", b"\x10\x80\x80\x80\x80\x10", b"\x18\x00")),
+    SimpleNamespace(serialization_type="json", data=b"{}"),
+    SimpleNamespace(serialization_type="pb", data=[b"\x80", 0]),
+])
+def test_hds_invalid_samples_block_locally_even_with_cached_clear_http(monkeypatch, bad):
+    bridge, _ = telemetry_rpc(monkeypatch)
+    bridge.ros.receive(hdu.ALERT_TOPIC, hds(count=0), 10_000_000_000)
+    assert bridge.telemetry()["alerts"] == []
+    bridge.ros.receive(hdu.ALERT_TOPIC, bad, 10_000_000_000)
+    sample = bridge.telemetry()
+    assert sample["alerts"] is None and sample["blockers"].count("ALERTS_UNAVAILABLE") == 1
+    bridge.clock.now += 5000
+    assert "ALERTS_UNAVAILABLE" in bridge.telemetry()["blockers"]
+
+
+@pytest.mark.parametrize("body", [b"\x28\x01", b"\x22\x05"])
+def test_hds_watchdog_stops_without_http_poll_or_status_request(monkeypatch, body):
+    bridge, rpc = motion_bridge(monkeypatch)
+    assert post(bridge, "aimdk/action", **HEART)[1]["accepted"]
+    bridge.ros.receive(hdu.ALERT_TOPIC, hds(body), 10_000_000_000)
+    bridge.expire()
+    assert bridge.health()["estop_latched"] and not bridge.health()["active_action_cmd_id"]
+    assert rpc.methods == ["Telemetry", "PlayMotion", "StopMotion"]
+
+
+def test_hds_subscription_uses_wrapper_and_survives_other_subscription_errors(monkeypatch):
+    node, context, executor = Mock(), Mock(), Mock()
+    registered = {}
+    done = threading.Event()
+    msg_type, qos = object(), object()
+
+    def subscribe(cls, topic, callback, profile):
+        if topic == hdu.BMS_TOPIC:
+            raise RuntimeError()
+        registered[topic] = (cls, callback, profile)
+
+    def spin(**kwargs):
+        cls, callback, profile = registered[hdu.ALERT_TOPIC]
+        assert cls is msg_type and profile is qos
+        registered[hdu.MOTION_TOPIC][1](mc_frame(10000))
+        assert feed.motion()["motion_running"] is False
+        callback(hds(b"\x28\x01"))
+        assert feed.snapshot()["alerts"] == [{"code": "HDS_ALERT"}]
+        done.set()
+
+    node.create_subscription.side_effect = subscribe
+    node.get_clock.return_value.now.return_value.nanoseconds = 10_000_000_000
+    executor.spin_once.side_effect = spin
+    for name, module in {
+        "rclpy": SimpleNamespace(create_node=lambda *a, **kw: node),
+        "rclpy.context": SimpleNamespace(Context=lambda: context),
+        "rclpy.executors": SimpleNamespace(SingleThreadedExecutor=lambda **kw: executor),
+        "rclpy.qos": SimpleNamespace(qos_profile_sensor_data=qos),
+        "ros2_plugin_proto.msg": SimpleNamespace(RosMsgWrapper=msg_type),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    feed = hdu.RosTelemetry(Clock())
+    hdu.run_ros(hdu.ClearanceSensor(), "none", None, None, done, feed)
+    assert done.is_set() and feed.snapshot()["alerts"] == [{"code": "HDS_ALERT"}]
+    assert "ESTOP_UNAVAILABLE" in feed.snapshot()["blockers"]
+    context.shutdown.assert_called_once()
+
+
+def test_real_telemetry_joins_four_ros_sources_and_three_rpc_projections(monkeypatch):
     bridge, replies = telemetry_rpc(monkeypatch)
     for topic, msg in ((hdu.ODOM_TOPIC, odometry()),
                        (hdu.BMS_TOPIC, wrapper(pack(79.9, b"\x68\x01") + pack(100))),
-                       (hdu.ESTOP_TOPIC, wrapper(b"\x12\x00"))):
+                       (hdu.ESTOP_TOPIC, wrapper(b"\x12\x00")),
+                       (hdu.ALERT_TOPIC, hds(count=0))):
         bridge.ros.receive(topic, msg, 10_100_000_000)
     bridge.clock.now += 400
     snapshot = get(bridge, "telemetry")[1]
@@ -560,7 +1526,12 @@ def test_real_telemetry_joins_three_ros_sources_and_three_rpc_projections(monkey
     bridge.clock.now += 1
     replies["GetAction"]["info"]["current_action"] = "MotionControlAction_MOTION"
     stale = bridge.telemetry()
-    assert stale["motion_free"] is True and stale["map_id"] == "17"
+    assert stale["motion_free"] is False and stale["map_id"] == "17"
+    bridge.clock.now += 4999
+    assert bridge.telemetry()["motion_free"] is True
+    replies["GetAction"]["info"]["ext_action"] = "v31_heart_pose"
+    bridge.clock.now += 5000
+    assert bridge.telemetry()["motion_free"] is False
     assert all(stale[k] is None for k in ("pose", "localization_ok", "stationary", "estop", "battery_pct", "charging"))
     assert set(stale["blockers"]) == {"ODOMETRY_STALE", "ESTOP_STALE", "BMS_STALE"}
 
@@ -576,6 +1547,7 @@ def test_missing_and_stale_rpc_fields_never_hide_alerts_or_fabricate_safety(monk
     assert set(snapshot["blockers"]) == {"MAP_STALE", "MOTION_UNAVAILABLE", "ODOMETRY_UNAVAILABLE",
                                          "BMS_UNAVAILABLE", "ESTOP_UNAVAILABLE"}
     replies["GetAlertList"] = {"data": {}}
+    bridge.clock.now += 5000
     snapshot = bridge.telemetry()
     assert not snapshot["ok"] and snapshot["alerts"] is snapshot["estop"] is None
     assert "ALERTS_UNAVAILABLE" in snapshot["blockers"]
@@ -634,12 +1606,13 @@ def test_v33_default_routes_do_not_infer_rc_writes():
     routes = hdu.HttpRpc().routes
     assert routes["GetCurrentWorkingMap"] == (
         "10.42.10.11", 50807, "/rpc/aimdk.protocol.MappingService/GetCurrentWorkingMap")
-    for name in ("SelectDanceType", "PlayMotion", "PauseMotion", "ResumeMotion", "StopMotion"):
+    for name in ("SelectDanceType", "PlayMotion", "PauseMotion", "ResumeMotion", "StopMotion", "SetMotionInterrupt"):
         assert routes[name] == ("10.42.10.12", 56322, "/rpc/aimdk.protocol.MotionControlMotionService/" + name)
     for name in ("PlayerEmoticon", "PlayerMotion", "Expression", "Action", "Dance"):
         assert name not in routes
     bridge = live(rpc=hdu.HttpRpc(connect=lambda *a, **kw: pytest.fail("unexpected upstream write")))
-    assert post(bridge, "aimdk/action", **ACTION) == error(409, "RESOURCE_UNMAPPED")
+    assert post(bridge, "aimdk/action", **ACTION)[1]["error"] == "CLEARANCE_UNAVAILABLE"
+    assert bridge._ros_client is None
 
 
 def test_laserscan_self_range_invalid_empty_and_age_boundary():
@@ -740,7 +1713,8 @@ def test_real_json_adapter_uses_fixed_routes_and_closes_connections():
         def close(self):
             calls.append("closed")
 
-    rpc = hdu.HttpRpc({"PlanningNaviToGoal": "http://10.42.10.11:53176/confirmed/goal"}, connect=Connection)
+    rpc = hdu.HttpRpc({"PlanningNaviToGoal": "http://10.42.10.11:53176/confirmed/goal",
+                       "Expression": None}, connect=Connection)
     bridge = live(rpc=rpc)
     assert post(bridge, "pnc/navigate", **(GOAL | {"path": "/confirmed/goal"}))[1]["accepted"]
     assert calls == [("10.42.10.11", 53176, 0.4),
@@ -758,10 +1732,10 @@ def test_standalone_zipapp_manifest_import_and_cli(tmp_path):
     digest = hashlib.sha256(program.read_bytes()).hexdigest()
     assert (tmp_path / "SHA256SUMS").read_bytes() == f"{digest}  {program.name}\n".encode()
     with ZipFile(program) as archive:
-        assert set(archive.namelist()) == {"__main__.py", "hdu_bridge.py"}
+        assert set(archive.namelist()) == {"__main__.py", "hdu_bridge.py", "ros_rpc.py"}
         assert archive.testzip() is None
-        assert b"\r" not in archive.read("hdu_bridge.py")
-    for path in (LIVE / "hdu_bridge.py", LIVE / "package_bridge.py", Path(__file__)):
+        assert all(b"\r" not in archive.read(name) for name in archive.namelist())
+    for path in (LIVE / "hdu_bridge.py", LIVE / "ros_rpc.py", LIVE / "package_bridge.py", Path(__file__)):
         source = path.read_bytes()
         assert b"\r" not in source
         ast.parse(source, feature_version=(3, 11))
@@ -775,6 +1749,7 @@ def test_standalone_zipapp_manifest_import_and_cli(tmp_path):
     assert "--scan-topic" in run(str(LIVE / "hdu_bridge.py"), "--help")
     assert "CLEARANCE_UNAVAILABLE" in run(
         "-c", "import sys; sys.path.insert(0, sys.argv[1]); import hdu_bridge as h; "
+        "import ros_rpc; assert h.ros_rpc is ros_rpc and ros_rpc.__file__.startswith(sys.argv[1]); "
         "assert 'rclpy' not in sys.modules; print(h.Bridge().sensor.report())", str(program))
     run(str(LIVE / "package_bridge.py"), "another")
     assert (tmp_path / "another" / program.name).read_bytes() == program.read_bytes()

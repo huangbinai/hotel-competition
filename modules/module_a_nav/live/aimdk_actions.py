@@ -18,9 +18,9 @@ RESOURCES = {
     "checkin_gesture": ("gestures", "gesture_target"),
 }
 TTS_STATUSES = {
-    "STARTED": "STARTED", "PLAYING": "STARTED", "QUEUED": "STARTED", "INQUE": "STARTED",
-    "COMPLETED": "COMPLETED", "FINISHED": "COMPLETED", "NOTINQUE": "COMPLETED",
-    "STOPPED": "ABORTED", "ABORTED": "ABORTED",
+    "STARTED": "STARTED", "BEGIN": "STARTED", "PLAYING": "STARTED", "QUEUED": "STARTED", "INQUE": "STARTED",
+    "COMPLETED": "COMPLETED", "FINISHED": "COMPLETED", "END": "COMPLETED",
+    "STOP": "ABORTED", "STOPPED": "ABORTED", "ABORTED": "ABORTED",
     "FAILED": "FAILED", "ERROR": "FAILED",
 }
 
@@ -43,6 +43,8 @@ class AimdkActionDriver:
         self.resources = (resource_map if isinstance(resource_map, dict) else
                           json.loads(Path(resource_map).read_text(encoding="utf-8")))
         self._active: ActionState | None = None
+        self._tts_playing = False
+        self._tts_missing = 0
         self.stop_unconfirmed = False
         self.last_clearance: ClearanceReport | None = None
 
@@ -116,6 +118,8 @@ class AimdkActionDriver:
         self._active = state
         try:
             if kind == "play_tts":
+                self._tts_playing = False
+                self._tts_missing = 0
                 reply = self.bridge.aimdk_tts(dict(trace_id=state.cmd_id, text=payload["text"],
                                                    lang=payload["lang"], speed=payload["speed"]))
             else:
@@ -127,7 +131,8 @@ class AimdkActionDriver:
                     request["duration_sec"] = payload["duration_sec"]
                     reply = self.bridge.aimdk_expression(request)
                 else:
-                    request.update(kind=kind.removeprefix("play_"), require_clearance_2m=kind == "play_dance")
+                    request.update(kind=kind.removeprefix("play_"),
+                                   require_clearance_2m=kind in ("play_action", "play_dance"))
                     reply = self.bridge.aimdk_action(request)
             if reply.get("accepted") is False:
                 self._active = None
@@ -145,7 +150,18 @@ class AimdkActionDriver:
             return self._fail("ACTION_RECEIPT_MISMATCH")
         status = reply.get("tts_status" if tts else "status", "STARTED" if initial else None)
         if tts and isinstance(status, str):
-            status = TTS_STATUSES.get(status.upper().removeprefix("TTSSTATUSTYPE_"))
+            raw = status.upper().removeprefix("TTSSTATUSTYPE_")
+            if raw == "NOTINQUE":
+                # Older bridges can expose the vendor enum directly. Do not
+                # complete an accepted trace before its asynchronous enqueue.
+                self._tts_missing += 1
+                if not self._tts_playing and self._tts_missing >= 8:
+                    return self._fail("TTS_END_UNCONFIRMED")
+                status = "COMPLETED" if self._tts_playing else "STARTED"
+            else:
+                self._tts_missing = 0
+                self._tts_playing |= raw in ("BEGIN", "PLAYING")
+                status = TTS_STATUSES.get(raw)
         if status == "STARTED":
             return state
         if status not in ("COMPLETED", "FAILED", "ABORTED"):
@@ -158,7 +174,7 @@ class AimdkActionDriver:
         state = self._active
         if state is None:
             return None
-        if state.kind == "play_dance":
+        if state.kind in ("play_action", "play_dance"):
             self.last_clearance = self.check_clearance(2.0)
             if not self.last_clearance.clearance_ok:
                 return self.abort(self.last_clearance.reason)

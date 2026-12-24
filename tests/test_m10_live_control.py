@@ -478,7 +478,7 @@ def test_driver_start_busy_and_complete(kind, method):
     assert request.get("resource_id") == {
         "play_action": 5, "set_expression": 3, "play_dance": "放克派对", "play_tts": None,
     }[kind]
-    if kind == "play_dance":
+    if kind in ("play_action", "play_dance"):
         assert b.calls[0] == ("scan", 2.0) and request["require_clearance_2m"] is True
     assert driver.poll().status == "COMPLETED" and not driver.is_busy()
 
@@ -487,7 +487,8 @@ def test_driver_start_busy_and_complete(kind, method):
     ("TTSStatusType_InQue", "STARTED"), ("ttsstatustype_pLaYiNg", "STARTED"),
     ("STARTED", "STARTED"), ("PLAYING", "STARTED"), ("QUEUED", "STARTED"),
     ("TTSStatusType_Finished", "COMPLETED"), ("TTSStatusType_Completed", "COMPLETED"),
-    ("notinque", "COMPLETED"), ("FINISHED", "COMPLETED"),
+    ("TTSStatusType_Begin", "STARTED"), ("TTSStatusType_End", "COMPLETED"),
+    ("TTSStatusType_Stop", "ABORTED"), ("notinque", "STARTED"), ("FINISHED", "COMPLETED"),
     ("TTSStatusType_Stopped", "ABORTED"), ("TTSStatusType_Aborted", "ABORTED"),
     ("TTSStatusType_Failed", "FAILED"), ("TTSStatusType_Error", "FAILED"),
 ])
@@ -500,6 +501,31 @@ def test_tts_status_normalization(status, expected):
     assert result.status == expected and driver.is_busy() is (expected == "STARTED")
     assert result.error == ("ACTION_" + expected if expected in ("FAILED", "ABORTED") else None)
     assert not b.records("stop_tts")
+
+
+def test_driver_handles_first_absence_and_resets_playback_evidence_per_trace():
+    b = FakeBridge()
+    driver = AimdkActionDriver(b)
+    for cmd, sequence in (("first", ["NOTInQue", "Begin", "NOTInQue"]), ("second", ["NOTInQue", "End"])):
+        assert driver.start("play_tts", item("play_tts", cmd_id=cmd)).status == "STARTED"
+        for index, state in enumerate(sequence):
+            b.action_status = "TTSStatusType_" + state
+            assert driver.poll().status == ("COMPLETED" if index == len(sequence) - 1 else "STARTED")
+    assert [p["trace_id"] for p in b.records("tts")] == ["first", "second"]
+    assert not b.records("stop_tts")
+
+
+def test_driver_repeated_absence_stops_without_replaying_or_claiming_completion():
+    b = FakeBridge()
+    driver = AimdkActionDriver(b)
+    driver.start("play_tts", item("play_tts"))
+    b.action_status = "TTSStatusType_NOTInQue"
+    for _ in range(7):
+        assert driver.poll().status == "STARTED"
+    result = driver.poll()
+    assert result.status == "FAILED" and result.error == "TTS_END_UNCONFIRMED"
+    assert len(b.records("tts")) == 1 and b.records("stop_tts") == ["item"]
+    assert not driver.is_busy()
 
 
 @pytest.mark.parametrize("status", [None, 1, "unrelated_Finished", "TTSStatusType_Unknown"])
@@ -519,18 +545,20 @@ def test_unknown_tts_status_fails_and_stops_trace(status):
     (-1, 0, 1, "CLEARANCE_UNAVAILABLE"), (3, 501, 2, "CLEARANCE_UNAVAILABLE"),
     (3, 5, 0, "CLEARANCE_UNAVAILABLE"),
 ])
-def test_dance_blocked_even_when_bridge_claims_clear(distance, age, count, reason):
+@pytest.mark.parametrize("kind", ["play_action", "play_dance"])
+def test_motion_blocked_even_when_bridge_claims_clear(distance, age, count, reason, kind):
     b = FakeBridge()
     b.clear = ClearanceReport(True, distance, age, "scan", None, count)
     driver = AimdkActionDriver(b)
-    state = driver.start("play_dance", item("play_dance"))
+    state = driver.start(kind, item(kind))
     assert state.status == "FAILED" and state.error == reason and b.calls == [("scan", 2.0)]
 
 
-def test_dance_ongoing_scan_and_status_correlation():
+@pytest.mark.parametrize("kind", ["play_action", "play_dance"])
+def test_motion_ongoing_scan_and_status_correlation(kind):
     b = FakeBridge()
     driver = AimdkActionDriver(b)
-    driver.start("play_dance", item("play_dance"))
+    driver.start(kind, item(kind))
     b.clear = http.unavailable()
     assert driver.poll().error == "CLEARANCE_UNAVAILABLE" and b.records("stop")
     driver.start("play_tts", item("play_tts"))
@@ -579,7 +607,7 @@ def test_probe_resource_map_and_unmapped_apology_expression():
     driver = AimdkActionDriver(b)
     raw = json.loads(RESOURCE_MAP.read_text(encoding="utf-8"))
     assert driver.resources == raw == {
-        "actions": dict(bow_welcome=3, wave_hands=5, photo_pose=11, hand_heart=29,
+        "actions": dict(bow_welcome=3, wave_hands=5, photo_pose=11, hand_heart="v31_heart_pose",
                         point_front=114, point_left=116, point_right=119),
         "dances": dict(welcome_dance_01="放克派对", wedding_celebration_01="babyshark6_finetune",
                        festival_dance_01="灵创-太极"),

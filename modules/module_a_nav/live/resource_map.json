@@ -9,7 +9,7 @@
   "actions": {
     "wave_hands": 5,
     "bow_welcome": 3,
-    "hand_heart": 29,
+    "hand_heart": "v31_heart_pose",
     "point_left": 116,
     "point_right": 119,
     "point_front": 114,

@@ -262,6 +262,82 @@ def test_e2e_observe_only_gate_and_clearance(tmp_path):
         stop()
 
 
+def test_e2e_telemetry_one_http_batch_live_hds_and_observe_only(monkeypatch):
+    clock = _Clock()
+    http = hdu_bridge.HttpRpc()
+    upstream = []
+    replies = {
+        "GetCurrentWorkingMap": {"data": {"map_id": "17"}},
+        "GetAction": {"info": {"current_action": "MotionControlAction_PASSIVE",
+                               "status": "MotionControlActionStatus_RUNNING"}},
+        "GetAlertList": {"data": {"alerts": []}},
+    }
+
+    def read(method, payload):
+        upstream.append(method)
+        assert payload == {}
+        return replies[method]
+
+    def alert(body):
+        msg = SimpleNamespace(serialization_type="pb", data=body)
+        bridge.ros.receive(hdu_bridge.ALERT_TOPIC, msg, 10_000_000_000)
+
+    monkeypatch.setattr(http, "call", read)
+    _, _, bridge, stop = _make_server(http, clock, allow_motion=False)
+    try:
+        client = BridgeClient(timeout=1)
+        assert client.health()["allow_motion"] is False
+        for idx in range(10):
+            if idx == 4:
+                # Alert.alert_code = A3512108, state = ACTIVE, alert_count = 1.
+                alert(b"\x0a\x0c\x22\x08A3512108\x28\x01\x10\x01")
+            sample = client.telemetry()
+            assert sample["alerts"] == ([{"code": "A3512108"}] if idx >= 4 else [])
+            assert "ALERTS_UNAVAILABLE" not in sample["blockers"]
+            clock.advance(.25)
+        assert sorted(upstream) == sorted(hdu_bridge.TELEMETRY_RPCS)
+        assert bridge._ros_client is None
+        clock.advance(2.5)
+        sample = client.telemetry()
+        assert sample["alerts"] == [] and "ALERTS_UNAVAILABLE" not in sample["blockers"]
+        alert(b"\x0a\x0c\x22\x08A3512108\x28\x01\x10")
+        sample = client.telemetry()
+        assert sample["alerts"] is None and "ALERTS_UNAVAILABLE" in sample["blockers"]
+        alert(b"\x10\x00")
+        sample = client.telemetry()
+        assert sample["alerts"] == [] and "ALERTS_UNAVAILABLE" not in sample["blockers"]
+        assert sorted(upstream) == sorted(list(hdu_bridge.TELEMETRY_RPCS) * 2)
+    finally:
+        stop()
+
+
+def test_e2e_missing_ros_player_returns_503_and_releases_channel(monkeypatch):
+    clock = _Clock()
+    rpc = hdu_bridge.HttpRpc()
+    calls = []
+
+    def absent(*args):
+        calls.append(args[0])
+        raise hdu_bridge.ros_rpc._NotReady
+
+    client = hdu_bridge.ros_rpc.RosRpcClient(transport=absent, allow_write=True)
+    monkeypatch.setattr(hdu_bridge.ros_rpc, "RosRpcClient", lambda **kw: client)
+    monkeypatch.setattr(rpc, "call", lambda *args: pytest.fail("unexpected HTTP fallback"))
+    _, _, bridge, stop = _make_server(rpc, clock, allow_motion=True)
+    try:
+        api = BridgeClient(timeout=1)
+        api.renew_lease("pc", 5000)
+        for cmd in ("face1", "face2"):
+            with pytest.raises(BridgeError) as exc:
+                api.aimdk_expression({"cmd_id": cmd, "expression_id": "smile"})
+            assert (exc.value.status, exc.value.code) == (503, "SERVICE_UNAVAILABLE")
+            assert api.health()["active_action_cmd_id"] is None
+        assert calls == [hdu_bridge.ros_rpc.PLAYER_EMOTICON] * 2
+    finally:
+        stop()
+    assert client.call(hdu_bridge.ros_rpc.GET_MOTION_STATUS)["error"] == "CLIENT_CLOSED"
+
+
 def test_e2e_live_navigation_round_trip_with_double_stationary_check(tmp_path):
     clock = _Clock()
     rpc = _FakeRobotRpc()
@@ -309,6 +385,138 @@ def test_e2e_live_navigation_round_trip_with_double_stationary_check(tmp_path):
             statuses = [e["payload"]["status"] for e in _drain(ctrl)]
             assert statuses == ["ARRIVED"]
             assert ctrl.nav.active is None
+    finally:
+        stop()
+
+
+@pytest.mark.parametrize("sequence,terminal,echo_polls", [
+    (["NOTInQue", "InQue", "Begin", "Playing", "End"], "COMPLETED", (1,)),
+    (["NOTInQue", "End"], "COMPLETED", (1,)),
+    (["NOTInQue", "NOTInQue", "Playing", "End"], "COMPLETED", (1, 3, 4)),
+    (["Playing", "NOTInQue"], "COMPLETED", (1, 2)),
+    (["InQue", "Stop"], "ABORTED", (1, 2)),
+    (["Playing", "Error"], "FAILED", (1, 2)),
+    (["NOTInQue"] * 8, "FAILED", (1, 3, 5, 7)),
+])
+def test_e2e_native_tts_one_submit_and_terminal_cleanup(tmp_path, sequence, terminal, echo_polls):
+    class NativeTts(_FakeRobotRpc):
+        def call(self, method, payload):
+            if method not in ("PlayTTS", "GetAudioStatus", "StopTTSTraceId"):
+                return super().call(method, payload)
+            self.calls.append((method, dict(payload)))
+            if method != "GetAudioStatus":
+                assert payload["trace_id"] == "once"
+            if method == "PlayTTS":
+                return {"is_sucess": True, "trace_id": "once_A3", "error_message": "",
+                        "domain": payload["domain"], "text": payload["text"]}
+            if method == "StopTTSTraceId":
+                return {"is_success": True, "trace_id": "once_A3"}
+            name = self.tts_sequence.pop(0)
+            return {"tts_status": {"trace_id": "" if name == "NOTInQue" else "once_A3",
+                                   "tts_status": "TTSStatusType_" + name, "error_message": ""}}
+
+    clock = _Clock()
+    rpc = NativeTts()
+    rpc.tts_sequence = list(sequence)
+    _, _, bridge, stop = _make_server(rpc, clock, allow_motion=True)
+    try:
+        client = BridgeClient(timeout=1.0)
+        with LiveController(DEVICE_ID, tmp_path / "tts.sqlite", client, mode="live",
+                            bindings=_bindings(), clock=clock.seconds) as ctrl:
+            _handshake(ctrl, clock)
+            ack = ctrl.receive(_cmd("once", "play_tts", {
+                "cmd_id": "once", "program_id": "prog", "item_index": 0,
+                "text": "欢迎光临", "lang": "zh", "speed": 1.0,
+            }))
+            assert ack["payload"]["accepted"] is True
+            assert [frame["payload"]["status"] for frame in _drain(ctrl)] == ["STARTED"]
+            for index in range(len(sequence)):
+                clock.advance(1.11)
+                ctrl.receive(_pong(index + 2))
+                ctrl.lease.renew()
+                ctrl.tick()
+                assert [frame["payload"]["status"] for frame in _drain(ctrl)] == (
+                    [terminal] if index + 1 == len(sequence) else [])
+            assert bridge.health()["active_tts_trace_id"] is None
+            submitted, = [body for method, body in rpc.calls if method == "PlayTTS"]
+            assert submitted["domain"] == "nanhu" and submitted["priority_level"] == "INTERACTION_L6"
+            assert submitted["is_interrupted"] is False
+            assert [body for method, body in rpc.calls if method == "GetAudioStatus"] == [
+                {"trace_id": "once_A3" if n in echo_polls else "once"} for n in range(1, len(sequence) + 1)]
+            assert sum(method == "StopTTSTraceId" for method, _ in rpc.calls) == (len(sequence) == 8)
+    finally:
+        stop()
+
+
+def _mc_sample(bridge, clock, *, running=False, dancing=False):
+    clock.advance(.05)
+    stamp = b"\x18" + hdu_bridge.ros_rpc._varint(clock.ms())
+    header = b"\x12" + bytes([len(stamp)]) + stamp
+    dance = (b"\x08\x01" if dancing else b"") + b"\x12\x13babyshark6_finetune"
+    motion = b"\x08\x01" if running else b""
+    data = (b"\x0a" + bytes([len(header)]) + header + b"\x1a" + bytes([len(dance)]) + dance
+            + b"\x42" + bytes([len(motion)]) + motion)
+    bridge.ros.receive(hdu_bridge.MOTION_TOPIC, SimpleNamespace(serialization_type="pb", data=data),
+                       clock.ms() * 10**6)
+
+
+def test_e2e_native_motion_and_dance_guard_through_http_and_lease(monkeypatch, tmp_path):
+    clock = _Clock()
+    adapter = _FakeRobotRpc()
+    rpc = hdu_bridge.HttpRpc({"Telemetry": "http://10.42.10.12:56322/test"})
+
+    def call(method, payload):
+        if method == "Telemetry":
+            return adapter.call(method, payload)
+        adapter.calls.append((method, payload))
+        if method == "GetAction":
+            return {"header": {"code": "0"}, "info": {"current_action": "MotionControlAction_MOTION",
+                                                       "status": "MotionControlActionStatus_RUNNING"}}
+        assert method in ("PlayMotion", "SelectDanceType", "StopMotion", "SetMotionInterrupt")
+        if method == "SetMotionInterrupt":
+            _mc_sample(bridge, clock)
+        return {"header": {"code": "0", "trace_id": "private"}, "state": "CommonState_SUCCESS"}
+
+    monkeypatch.setattr(rpc, "call", call)
+    _, sensor, bridge, stop = _make_server(rpc, clock, allow_motion=True)
+    try:
+        client = BridgeClient(timeout=1.0)
+        with LiveController(DEVICE_ID, tmp_path / "motion.sqlite", client, mode="live",
+                            bindings=_bindings(), clock=clock.seconds) as ctrl:
+            _handshake(ctrl, clock)
+            sensor.update("pointcloud", _cloud([(2.4, 0., .5)]))
+            _mc_sample(bridge, clock)
+            ack = ctrl.receive(_cmd("heart", "play_action", {
+                "cmd_id": "heart", "program_id": "prog", "item_index": 0, "action_id": "hand_heart"}))
+            assert ack["payload"]["accepted"] is True
+            assert ("PlayMotion", {"motion_name": "v31_heart_pose"}) in adapter.calls
+            assert client.aimdk_action_status("heart")["status"] == "STARTED"
+            _mc_sample(bridge, clock, running=True)
+            _mc_sample(bridge, clock)
+            assert client.aimdk_action_status("heart")["status"] == "COMPLETED"
+            ctrl.tick()
+            assert bridge.health()["active_action_cmd_id"] is None
+        client.renew_lease(client.health()["active_session_id"], 5000)
+        dance = {"cmd_id": "dance", "kind": "dance", "dance_id": "wedding_celebration_01"}
+        sensor.update("pointcloud", _cloud([(1.55, 0., .5)]))
+        with pytest.raises(BridgeError, match="CLEARANCE_BLOCKED"):
+            client.aimdk_action(dance)
+        assert not any(m == "SelectDanceType" for m, _ in adapter.calls)
+        sensor.update("pointcloud", _cloud([(2.01, 0., .5)]))
+        _mc_sample(bridge, clock)
+        assert client.aimdk_action(dict(dance, cmd_id="natural"))["accepted"]
+        _mc_sample(bridge, clock, dancing=True)
+        _mc_sample(bridge, clock)
+        assert client.aimdk_action_status("natural")["status"] == "COMPLETED"
+        assert client.health()["active_action_cmd_id"] is None
+        assert client.aimdk_action(dance)["accepted"]
+        _mc_sample(bridge, clock, dancing=True)
+        sensor.invalidate()
+        assert client.health()["estop_latched"]
+        assert client.aimdk_action_status("dance")["status"] == "ABORTED"
+        starts = [("SelectDanceType", {"dance_name": "babyshark6_finetune", "disable_walk_after_dance": True})]
+        assert [(m, p) for m, p in adapter.calls if m in ("SelectDanceType", "StopMotion", "SetMotionInterrupt")] == (
+            starts * 2 + [("SetMotionInterrupt", {})])
     finally:
         stop()
 
