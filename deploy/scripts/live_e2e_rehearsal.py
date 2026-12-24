@@ -334,15 +334,13 @@ class _Tracks:
         dispatch, = [e for e in self.events("nav_task_event", "module_d") if e["payload"]["dispatch_requested"]]
         assert dispatch["task_id"] == body["task_id"] and dispatch["event_id"] == opaque_id("navreq", "rehearsal", "confirm")
         await self.arrived(body["task_id"], "front_desk", auto=True)
-        # Hub has no automatic nav -> OTA subscription. Trigger its actual D client only after the return receipt.
-        result = await self.state.dialogue_client.notify_service_completed("nav_arrived", lang="zh", session_id="rehearsal")
-        assert result["ok"] and result["state"]["trigger_source"] == "nav_arrived"
+        await _until(lambda: self.d.ota_manager.get_snapshot()["total_triggers"] == 1)
         await self.d.flush()
         screen = await _request(self.hub, "GET", "/api/screen/state")
         assert (screen["action"], screen["trigger_source"], screen["lang"]) == ("SHOW_OTA_QR", "nav_arrived", "zh")
         return dict(languages=sorted(e["payload"]["lang"] for e in metrics), confirmed_trips=1,
                     unconfirmed_trips=0, stationary_frames_per_leg=2, returned_to=ORIGIN, ota=screen["action"],
-                    ota_initiator="rehearsal_after_arrival", dialogue_input="synthetic_text")
+                    ota_initiator="hub_on_nav_arrived", dialogue_input="synthetic_text")
 
     async def goto(self, poi):
         result = await _request(self.hub, "POST", "/api/robot/goto-poi", dict(poi_id=poi, auto_return_origin=False))
@@ -456,6 +454,7 @@ class _Tracks:
         return current
 
     async def track4(self):
+        ota_before = self.d.ota_manager.get_snapshot()["total_triggers"]
         failed = await self.checkin("zh", ("WAIT_ID", "ERR_RETRY", "WAIT_ID", "ERR_RETRY"))
         assert failed["escalated"] and failed["retry_count"] == 2 and failed["current_state"] == "ERR_ESCALATE_HUMAN"
         assert failed["close_reason"] == "checkin_retry_exceeded" and self.d.cues[-1]["escalated_to_human"]
@@ -467,7 +466,7 @@ class _Tracks:
         await self.d.flush()
         screen = await _request(self.hub, "GET", "/api/screen/state")
         assert screen["action"] == "SHOW_OTA_QR" and screen["lang"] == "ko" and screen["trigger_source"] == "checkin_done"
-        assert self.d.ota_manager.get_snapshot()["total_triggers"] == 2
+        assert self.d.ota_manager.get_snapshot()["total_triggers"] == ota_before + 1
         return dict(cues=len(self.d.cues), privacy_stationary=True, retry_count=failed["retry_count"],
                     escalation=assist["category"], outcome=done["guidance_outcome"], ota=screen["action"])
 

@@ -122,6 +122,15 @@ def create_app(
         app.state.reception = reception
         reception.bridge = pms_bridge
         robot_gateway.on_checkin_interrupt = checkin_fsm.interrupt
+
+        async def _on_nav_arrived(info: dict[str, Any]) -> None:
+            await dialogue_client.notify_service_completed(
+                "nav_arrived",
+                session_id=str(info.get("task_id") or "nav_arrived"),
+                lang=str(info.get("lang") or "zh"),
+            )
+
+        robot_gateway.on_nav_arrived = _on_nav_arrived
         app.state.dialogue_client = dialogue_client
         app.state.checkin_fsm = checkin_fsm
         app.state.whitelist_sync = whitelist_sync

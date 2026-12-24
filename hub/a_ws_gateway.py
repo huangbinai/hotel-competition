@@ -128,6 +128,7 @@ class RobotWSGateway:
         self._action_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.on_program_interrupt: Callable[[str | RobotOfflineError], None] | None = None
         self.on_checkin_interrupt: Callable[[LockLease], Awaitable[None]] | None = None
+        self.on_nav_arrived: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._interrupts: set[asyncio.Task] = set()
         self._checkin_waiters: dict[str, str] = {}
         self._business_hold = True
@@ -608,6 +609,22 @@ class RobotWSGateway:
             elapsed_ms=elapsed_ms,
         )
         await self.event_bus.publish(event)
+
+        if nav_status == "ARRIVED" and poi_id != "welcome_origin" and self.on_nav_arrived is not None:
+            info = {
+                "task_id": task_id,
+                "poi_id": poi_id,
+                "poi_name": poi_meta.get("name_zh", poi_id),
+                "lang": "zh",
+            }
+            async def _notify() -> None:
+                try:
+                    await self.on_nav_arrived(info)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("on_nav_arrived callback failed: %s", type(exc).__name__)
+            task = asyncio.create_task(_notify())
+            self._interrupts.add(task)
+            task.add_done_callback(self._interrupts.discard)
 
         # A PMS reception retains P5 until both the ACK and the terminal are verified.
         if terminal and lease is not None and lease.priority == TaskPriority.NAV_GOTO:

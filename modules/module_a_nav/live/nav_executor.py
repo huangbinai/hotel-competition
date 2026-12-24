@@ -128,6 +128,7 @@ class Leg:
     avoiding: bool = False
     paused: bool = False
     awaiting_state: bool = False
+    return_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -139,9 +140,12 @@ class NavEvent:
 
 class NavExecutor:
     def __init__(self, bridge: BridgeClientProtocol, bindings: dict, *, clock=monotonic,
-                 catalog_path=CATALOG):
+                 catalog_path=CATALOG, return_dwell_sec: float = 0.0):
+        if not finite(return_dwell_sec) or return_dwell_sec < 0:
+            raise ValueError("INVALID_RETURN_DWELL")
         self.bridge = bridge
         self.clock = clock
+        self.return_dwell_sec = float(return_dwell_sec)
         self.map_id, self.goals = validate_bindings(bindings, catalog_path)
         self.active: Leg | None = None
         self._ticket = secrets.randbelow(2**31 - 1)
@@ -241,6 +245,11 @@ class NavExecutor:
             if not self._control("resume"):
                 return [self.abort("RESUME_UNCONFIRMED")]
             job.paused = False
+        if job.return_at is not None:
+            if self.clock() < job.return_at:
+                return []
+            self.active = Leg(job.cmd_id, job.task_id, ORIGIN, False, job.started)
+            return [self._launch(sample["timestamp_ms"], "RETURNING_ORIGIN")]
         if job.arrived:
             stamp = sample["timestamp_ms"]
             if stamp <= job.last_stamp:
@@ -254,8 +263,12 @@ class NavExecutor:
                 return []
             events = [self._event("ARRIVED", terminal=not job.auto)]
             if job.auto:
-                self.active = Leg(job.cmd_id, job.task_id, ORIGIN, False, job.started)
-                events.append(self._launch(stamp, "RETURNING_ORIGIN"))
+                if self.return_dwell_sec > 0:
+                    job.arrived = False
+                    job.return_at = self.clock() + self.return_dwell_sec
+                else:
+                    self.active = Leg(job.cmd_id, job.task_id, ORIGIN, False, job.started)
+                    events.append(self._launch(stamp, "RETURNING_ORIGIN"))
             return events
         if self.clock() < self.next_poll:
             return []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import json
 from threading import Event, Thread
 from time import monotonic
 from types import SimpleNamespace
@@ -13,7 +14,18 @@ from ..nanhu_nav.nanhu.navigation.hub.journal import Journal, digest
 from .aimdk_actions import RESOURCE_MAP, AimdkActionDriver, action_state
 from .bridge_client import BridgeError, finite
 from .interfaces import ActionDriverProtocol, ActionState, BridgeClientProtocol
-from .nav_executor import NavExecutor, battery_pct, protection
+from .nav_executor import CATALOG, NavExecutor, battery_pct, protection
+
+
+def _poi_name_zh(poi_id: str) -> str:
+    try:
+        rows = json.loads(CATALOG.read_text(encoding="utf-8"))["pois"]
+        for row in rows:
+            if row.get("poi_id") == poi_id and row.get("name_zh"):
+                return str(row["name_zh"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return poi_id
 
 
 class _Lease:
@@ -69,12 +81,13 @@ class _Lease:
 class LiveController:
     def __init__(self, device: str, path, bridge: BridgeClientProtocol, *, mode="observe",
                  bindings=None, driver: ActionDriverProtocol | None = None, resource_map=RESOURCE_MAP,
-                 clock=monotonic):
+                 clock=monotonic, return_dwell_sec: float = 0.0):
         if mode not in ("observe", "live") or not protocol.identifier(device):
             raise ValueError("Invalid mode or device")
         self.device, self.bridge, self.mode, self.clock = device, bridge, mode, clock
         self.backend = SimpleNamespace(simulation=False)  # nanhu_nav.client session contract
-        self.nav = NavExecutor(bridge, bindings, clock=clock) if mode == "live" else None
+        self.nav = (NavExecutor(bridge, bindings, clock=clock, return_dwell_sec=return_dwell_sec)
+                    if mode == "live" else None)
         self.driver = driver if driver is not None else AimdkActionDriver(
             bridge, resource_map, before_send=lambda: self._inhibit(self._fresh(), starting=True))
         self.journal = Journal(path, device, False)
@@ -350,6 +363,25 @@ class LiveController:
     def _navigation(self, event):
         self._check_stop_receipt()
         self.journal.emit("nav.status", event.payload, event.cmd_id, active=not event.terminal)
+        poi_id = event.payload.get("poi_id")
+        if (event.payload.get("status") == "ARRIVED" and poi_id != "welcome_origin"
+                and not event.terminal and self.nav and self.nav.return_dwell_sec > 0
+                and not self.driver.is_busy()):
+            try:
+                poi_name = _poi_name_zh(str(poi_id or ""))
+                prompt_cmd = f"{event.cmd_id}:arrived"
+                state = self.driver.start("play_tts", {
+                    "cmd_id": prompt_cmd,
+                    "program_id": "nav_arrived",
+                    "item_index": 0,
+                    "text": f"已到达{poi_name}，祝您一切顺利，我先返回迎宾位了。",
+                    "lang": "zh",
+                    "speed": 1.0,
+                })
+                if state and state.status == "STARTED":
+                    self._prompt_id = prompt_cmd
+            except Exception:  # noqa: BLE001
+                pass
 
     def _progress(self, state: ActionState):
         self._check_stop_receipt()

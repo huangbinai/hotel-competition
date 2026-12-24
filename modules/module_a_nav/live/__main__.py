@@ -26,6 +26,8 @@ def parse_args(argv=None):
     parser.add_argument("--bindings", type=Path, help="本机 JSON，含 map_id 和 11 个 pois 绑定")
     parser.add_argument("--resource-map", type=Path, default=RESOURCE_MAP)
     parser.add_argument("--journal", type=Path, help="设备独占的本地回执及白名单 SQLite 存档")
+    parser.add_argument("--return-dwell-sec", type=float, default=4.0,
+                        help="到达目的地后播报并停顿多少秒再自动返航（默认 4.0s）")
     args = parser.parse_args(argv)
     if args.mode == "live" and not args.allow_live_motion:
         parser.error("--mode live 必须同时显式指定 --allow-live-motion")
@@ -46,7 +48,8 @@ def main(argv=None):
                                f"m10-{args.device_id}-{args.mode}.sqlite3")
     journal.parent.mkdir(parents=True, exist_ok=True)
     with LiveController(args.device_id, journal, bridge, mode=args.mode,
-                        resource_map=args.resource_map, bindings=bindings) as controller:
+                        resource_map=args.resource_map, bindings=bindings,
+                        return_dwell_sec=args.return_dwell_sec) as controller:
         try:
             asyncio.run(controller.run(args.hub_url, token))
         except KeyboardInterrupt:
