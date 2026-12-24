@@ -87,7 +87,7 @@ _FALLBACK_POI_CATALOG: list[dict[str, Any]] = [
     {
         "poi_id": "ballroom",
         "name_zh": "四季国际宴会厅",
-        "voice_triggers": ["四季国际宴会厅", "四季厅"],
+        "voice_triggers": ["四季国际宴会厅", "四季宴会厅", "四季厅"],
     },
     {
         "poi_id": "meeting_stairs",
@@ -305,8 +305,12 @@ class MetricsLogger:
 
     def begin_guide(self, *, session_id, event_id, user_text, normalized_text,
                     trigger_type="asr2llm", mute=(False, 0)) -> GuideTurn:
-        return self._guide.begin(session_id, event_id, user_text, normalized_text, trigger_type,
-                                 detect_nav_poi(normalized_text), mute, _location_reply(normalized_text))
+        return self._guide.begin(
+            session_id, event_id, user_text, normalized_text, trigger_type,
+            detect_nav_poi(normalized_text), mute, _location_reply(normalized_text),
+            is_direct_command=bool(explicit_guide_target(normalized_text)),
+            info_only_aliases=tuple(_INFO_ONLY.keys()),
+        )
 
     def clear_guide(self):
         self._guide.clear()

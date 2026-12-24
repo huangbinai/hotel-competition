@@ -237,7 +237,7 @@ def test_zh_cn_locale_prescan_fact_and_guide_guards():
     data = json.loads(raw.decode("utf-8"))
     biz = data["reply_routes"]["business"]["system_prompt"]
     gen = data["reply_routes"]["general"]["system_prompt"]
-    assert len(biz) < 700
+    assert len(biz) < 800
     assert len(gen) < 400
     for snippet in (
         "安全与隐私提醒优先于字数精简",

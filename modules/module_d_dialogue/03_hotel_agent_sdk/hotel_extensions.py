@@ -9,16 +9,7 @@ from typing import Any, Callable, Iterator
 
 logger = logging.getLogger(__name__)
 
-_LOCAL_CONFUSION_MAP = Path(__file__).resolve().parent / "config" / "asr_confusion_map.json"
-_FALLBACK_CONFUSION_MAP = (
-    Path(__file__).resolve().parent.parent
-    / "云端知识库"
-    / "03_语音识别热词与纠错"
-    / "asr_confusion_map.json"
-)
-DEFAULT_CONFUSION_MAP = (
-    _LOCAL_CONFUSION_MAP if _LOCAL_CONFUSION_MAP.exists() else _FALLBACK_CONFUSION_MAP
-)
+DEFAULT_CONFUSION_MAP = Path(__file__).resolve().parent / "config" / "asr_confusion_map.json"
 
 _YOUQUAN_RE = re.compile(
     r"(?:油|由|有|邮|优|游|尤)(?:全|钱|拳|权|泉|船)包[厢箱]|邮箱包[厢箱]"

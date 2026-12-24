@@ -321,3 +321,40 @@ def test_chat_failure_cannot_count_as_completed_text_even_after_a_full_sentence(
     assert turns.hub_bridge.push_dialogue_metrics.call_args.args[0]["payload"]["resolved"] is False
     eng.ota_manager.evaluate_and_trigger.assert_not_called()
     eng.conversation.add_turn.assert_not_called()
+
+
+@pytest.mark.parametrize("text,expected_prompt,confirm,expected_poi", [
+    ("麻烦带我去一下1楼洗手间。", "确认去洗手间", "确认去洗手间", "restroom"),
+    ("帮我带路去四季宴会厅吧。", "确认去四季国际宴会厅", "确认去四季国际宴会厅", "ballroom"),
+    ("Can you guide me to the self-check-in kiosk?", "confirm going to Self Check-in Kiosk", "confirm going to Self Check-in Kiosk", "self_checkin"),
+    ("フロントまで案内してもらえますか？", "フロントへ案内を確認", "フロントへ案内を確認", "front_desk"),
+    ("셀프 체크인 기계로 안내해 주실 수 있나요?", "셀프 체크인 안내 확인", "셀프 체크인 안내 확인", "self_checkin"),
+])
+def test_generalized_multilingual_guide_requests_require_confirmation(
+    turns, text, expected_prompt, confirm, expected_poi,
+):
+    offer = say(turns, "m1", text, trigger="audio2llm")
+    assert expected_prompt in offer
+    assert not requests(turns)
+    # Generic acknowledgement consumes the offer without moving.
+    say(turns, "m2", "ok" if expected_poi == "self_checkin" and "confirm" in expected_prompt else "好的", trigger="audio2llm")
+    say(turns, "m3", confirm, trigger="audio2llm")
+    assert not requests(turns)
+    # Exact localized confirmation after a fresh offer dispatches once.
+    assert expected_prompt in say(turns, "m4", text, trigger="audio2llm")
+    say(turns, "m5", confirm, trigger="audio2llm")
+    assert [e["payload"]["poi_id"] for e in requests(turns)] == [expected_poi]
+
+
+@pytest.mark.parametrize("text", [
+    "能直接带我坐电梯上18楼洗衣服吗？",
+    "我想先去前台寄存行李，能带我过去吗？",
+    "Don't guide me to the front desk.",
+    "もし空いていたらフロントまで案内してもらえますか？",
+    "안내 필요 없어요 프런트",
+])
+def test_upper_floor_ambiguous_negated_and_conditional_requests_never_offer(turns, text):
+    reply = say(turns, "s1", text, trigger="audio2llm")
+    assert reply == ""
+    assert not requests(turns)
+

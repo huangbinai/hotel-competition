@@ -29,8 +29,8 @@
       "category": "service",
       "is_origin": false,
       "next_workflow": null,
-      "voice_triggers": ["前台", "总台", "办入住", "开发票", "退房", "人工办理", "front desk", "フロント", "프런트"],
-      "guide_targets": ["前台", "总台", "front desk", "フロント", "프런트"]
+      "voice_triggers": ["前台", "总台", "办入住", "开发票", "退房", "人工办理", "front desk", "reception", "フロント", "프런트"],
+      "guide_targets": ["前台", "总台", "front desk", "reception", "フロント", "프런트"]
     },
     {
       "poi_id": "self_checkin",
@@ -40,8 +40,8 @@
       "category": "service",
       "is_origin": false,
       "next_workflow": "checkin_fsm",
-      "voice_triggers": ["自助入住机", "自助入住", "自助机", "刷身份证机", "房卡机", "self-check-in", "kiosk", "セルフチェックイン", "셀프 체크인"],
-      "guide_targets": ["自助入住机", "自助入住", "自助机", "刷身份证机", "房卡机", "self-check-in", "kiosk", "セルフチェックイン", "셀프 체크인"]
+      "voice_triggers": ["自助入住机", "自助入住", "自助机", "刷身份证机", "房卡机", "self-check-in", "self-check-in kiosk", "kiosk", "セルフチェックイン", "셀프 체크인", "셀프 체크인 기계", "셀프 체크인 기기"],
+      "guide_targets": ["自助入住机", "自助入住", "自助机", "刷身份证机", "房卡机", "self-check-in", "self-check-in kiosk", "kiosk", "セルフチェックイン", "셀프 체크인", "셀프 체크인 기계", "셀프 체크인 기기"]
     },
     {
       "poi_id": "elevator",
@@ -108,8 +108,8 @@
       "category": "event",
       "is_origin": false,
       "next_workflow": null,
-      "voice_triggers": ["四季国际宴会厅", "四季厅", "四季A厅", "四季B厅", "四季C厅", "four seasons ballroom"],
-      "guide_targets": ["四季国际宴会厅", "四季厅", "四季A厅", "四季B厅", "四季C厅", "four seasons ballroom"]
+      "voice_triggers": ["四季国际宴会厅", "四季宴会厅", "四季厅", "四季A厅", "四季B厅", "四季C厅", "four seasons ballroom"],
+      "guide_targets": ["四季国际宴会厅", "四季宴会厅", "四季厅", "四季A厅", "四季B厅", "四季C厅", "four seasons ballroom"]
     },
     {
       "poi_id": "meeting_stairs",
