@@ -1,15 +1,19 @@
-"""Unified in-process runtime state with live event fan-out."""
+"""Unified in-process runtime state with thread-safe priority task mutex and live event fan-out."""
 
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from enum import IntEnum
+import logging
 import threading
-from typing import Any
+from typing import Any, Callable
 
 from .db import Database
 
 
+logger = logging.getLogger(__name__)
 CN_TZ = timezone(timedelta(hours=8))
 
 
@@ -17,26 +21,89 @@ def _now_iso() -> str:
     return datetime.now(CN_TZ).isoformat(timespec="seconds")
 
 
+class TaskPriority(IntEnum):
+    """Strict preemption order: lower numeric value = higher priority."""
+
+    ESTOP = 0
+    MOTION_PAUSE = 1
+    PROGRAM = 2
+    CHECKIN = 3
+    NAV = 4
+    PMS_VIP = 5
+
+
+PRIORITY_LABELS: dict[int, str] = {
+    int(TaskPriority.ESTOP): "急停(P0)",
+    int(TaskPriority.MOTION_PAUSE): "暂停运动(P1)",
+    int(TaskPriority.PROGRAM): "节目演出(P2)",
+    int(TaskPriority.CHECKIN): "自助入住陪护(P3)",
+    int(TaskPriority.NAV): "点位导览/动作(P4)",
+    int(TaskPriority.PMS_VIP): "入住迎宾联动(P5)",
+}
+
+
+def priority_label(priority: int) -> str:
+    return PRIORITY_LABELS.get(int(priority), f"P{int(priority)}")
+
+
+def _infer_priority(task: dict[str, Any]) -> int:
+    raw = task.get("priority")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    kind = str(task.get("kind") or "")
+    return {
+        "estop": int(TaskPriority.ESTOP),
+        "motion_pause": int(TaskPriority.MOTION_PAUSE),
+        "program": int(TaskPriority.PROGRAM),
+        "checkin": int(TaskPriority.CHECKIN),
+        "nav": int(TaskPriority.NAV),
+        "action": int(TaskPriority.NAV),
+        "gesture": int(TaskPriority.NAV),
+        "vip_welcome": int(TaskPriority.PMS_VIP),
+    }.get(kind, int(TaskPriority.NAV))
+
+
 class AppState:
     """Single shared state object owned by the V2 process."""
 
     def __init__(self, db: Database, *, pois: list[dict[str, Any]] | None = None, mock: bool = False) -> None:
         self.db = db
-        self.pois = list(pois or [])
+        self.pois = [dict(p) for p in (pois or [])]
         self.mock = mock
         self._lock = threading.RLock()
+        self._transition_lock = threading.RLock()
         self.motion_paused: bool = False
         self.motion_pause_reason: str = ""
         self.active_task: dict[str, Any] | None = None
-        self.proactive_muted: bool = False
+        self._active_owner_id: str | None = None
+        self._active_priority: int | None = None
+        self._active_preempt_cb: Callable[[str], None] | None = None
+        self._manual_proactive_muted: bool = False
+        self._program_proactive_muted: bool = False
         self.last_ota_event: dict[str, Any] | None = None
         self.robot_telemetry: dict[str, Any] = {}
         self.started_at: str = _now_iso()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._listeners: set[asyncio.Queue[dict[str, Any]]] = set()
 
+    @property
+    def proactive_muted(self) -> bool:
+        with self._lock:
+            return self._manual_proactive_muted or self._program_proactive_muted
+
+    @proactive_muted.setter
+    def proactive_muted(self, muted: bool) -> None:
+        with self._lock:
+            self._manual_proactive_muted = bool(muted)
+
+    def set_program_muted(self, muted: bool) -> bool:
+        with self._lock:
+            self._program_proactive_muted = bool(muted)
+            return self._manual_proactive_muted or self._program_proactive_muted
+
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
-        self._loop = loop
+        with self._lock:
+            self._loop = loop
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
@@ -49,9 +116,13 @@ class AppState:
             self._listeners.discard(q)
 
     def set_motion_paused(self, paused: bool, reason: str = "") -> dict[str, Any]:
+        paused_bool = bool(paused)
+        clean_reason = reason.strip() if paused_bool else ""
         with self._lock:
-            self.motion_paused = bool(paused)
-            self.motion_pause_reason = reason.strip() if paused else ""
+            self.motion_paused = paused_bool
+            self.motion_pause_reason = clean_reason
+        if paused_bool:
+            self.preempt_all(TaskPriority.MOTION_PAUSE, clean_reason or "motion_paused")
         event = self.publish_event(
             "safety",
             "motion_pause_changed",
@@ -59,14 +130,186 @@ class AppState:
         )
         return event
 
-    def set_active_task(self, task: dict[str, Any] | None) -> None:
+    def get_active_task(self) -> dict[str, Any] | None:
         with self._lock:
-            self.active_task = task
-        self.publish_event("robot", "active_task_changed", {"active_task": task})
+            return deepcopy(self.active_task) if self.active_task is not None else None
+
+    def acquire_task(
+        self,
+        task: dict[str, Any],
+        priority: TaskPriority | int,
+        *,
+        owner_id: str | None = None,
+        on_preempt: Callable[[str], None] | None = None,
+        reason: str = "",
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Atomically acquire active_task with strict priority preemption.
+
+        Returns (True, None) on success or (False, blocking_task_copy) when a
+        same-or-higher-priority task already owns the robot.
+        """
+        prio = int(priority)
+        eff_owner = owner_id or str(task.get("owner_id") or task.get("task_id") or task.get("kind") or "task")
+        preempt_cb: Callable[[str], None] | None = None
+        preempted_task: dict[str, Any] | None = None
+
+        with self._transition_lock:
+            with self._lock:
+                cur = self.active_task
+                cur_owner = self._active_owner_id
+                cur_prio = self._active_priority if self._active_priority is not None else (
+                    _infer_priority(cur) if cur is not None else None
+                )
+                if cur is not None and cur_owner == eff_owner:
+                    merged = {**cur, **task, "priority": min(prio, cur_prio if cur_prio is not None else prio), "owner_id": eff_owner}
+                    self.active_task = merged
+                    if on_preempt is not None:
+                        self._active_preempt_cb = on_preempt
+                    task_snapshot = deepcopy(merged)
+                    same_owner = True
+                else:
+                    same_owner = False
+                    if cur is not None and cur_prio is not None and prio >= cur_prio:
+                        return False, deepcopy(cur)
+                    if cur is not None:
+                        preempt_cb = self._active_preempt_cb
+                        preempted_task = deepcopy(cur)
+                        self.active_task = None
+                        self._active_owner_id = None
+                        self._active_priority = None
+                        self._active_preempt_cb = None
+
+            if not same_owner:
+                if preempt_cb is not None:
+                    preempt_reason = reason or f"preempted_by_{task.get('kind', 'higher_priority')}"
+                    try:
+                        preempt_cb(preempt_reason)
+                    except Exception:
+                        logger.exception("task_preempt_callback_failed reason=%s", preempt_reason)
+                if preempted_task is not None:
+                    self.publish_event(
+                        "robot",
+                        "task_preempted",
+                        {
+                            "preempted_kind": preempted_task.get("kind"),
+                            "preempted_priority": preempted_task.get("priority"),
+                            "by_kind": task.get("kind"),
+                            "by_priority": prio,
+                        },
+                    )
+                installed = {
+                    **task,
+                    "priority": prio,
+                    "owner_id": eff_owner,
+                    "started_at": task.get("started_at") or _now_iso(),
+                }
+                with self._lock:
+                    self.active_task = installed
+                    self._active_owner_id = eff_owner
+                    self._active_priority = prio
+                    self._active_preempt_cb = on_preempt
+                    task_snapshot = deepcopy(installed)
+
+        self.publish_event("robot", "active_task_changed", {"active_task": task_snapshot})
+        return True, None
+
+    def can_run_under_owner(self, owner_id: str | None) -> bool:
+        if not owner_id:
+            return False
+        with self._lock:
+            return self.active_task is not None and self._active_owner_id == owner_id
+
+    def update_active_task(self, owner_id: str, patch: dict[str, Any], *, emit_event: bool = False) -> bool:
+        with self._lock:
+            if self.active_task is None or self._active_owner_id != owner_id:
+                return False
+            self.active_task.update(patch)
+            snap = deepcopy(self.active_task)
+        if emit_event:
+            self.publish_event("robot", "active_task_changed", {"active_task": snap})
+        return True
+
+    def release_task(self, owner_id: str | None = None, *, kind: str | None = None) -> bool:
+        released = False
+        with self._lock:
+            if self.active_task is None:
+                return False
+            if owner_id is not None and self._active_owner_id != owner_id:
+                return False
+            if owner_id is None and kind is not None and self.active_task.get("kind") != kind:
+                return False
+            self.active_task = None
+            self._active_owner_id = None
+            self._active_priority = None
+            self._active_preempt_cb = None
+            released = True
+        if released:
+            self.publish_event("robot", "active_task_changed", {"active_task": None})
+        return released
+
+    def preempt_all(self, priority: TaskPriority | int, reason: str) -> dict[str, Any] | None:
+        """Preempt any active task strictly lower priority than `priority`."""
+        prio = int(priority)
+        preempt_cb: Callable[[str], None] | None = None
+        preempted: dict[str, Any] | None = None
+        with self._transition_lock:
+            with self._lock:
+                cur = self.active_task
+                if cur is None:
+                    return None
+                cur_prio = self._active_priority if self._active_priority is not None else _infer_priority(cur)
+                if cur_prio <= prio:
+                    return None
+                preempt_cb = self._active_preempt_cb
+                preempted = deepcopy(cur)
+                self.active_task = None
+                self._active_owner_id = None
+                self._active_priority = None
+                self._active_preempt_cb = None
+            if preempt_cb is not None:
+                try:
+                    preempt_cb(reason)
+                except Exception:
+                    logger.exception("preempt_all_callback_failed reason=%s", reason)
+        if preempted is not None:
+            self.publish_event(
+                "robot",
+                "task_preempted",
+                {
+                    "preempted_kind": preempted.get("kind"),
+                    "preempted_priority": preempted.get("priority"),
+                    "by_priority": prio,
+                    "reason": reason,
+                },
+            )
+            self.publish_event("robot", "active_task_changed", {"active_task": None})
+        return preempted
+
+    def set_active_task(self, task: dict[str, Any] | None) -> None:
+        """Backward-compatible direct setter."""
+        with self._lock:
+            if task is None:
+                self.active_task = None
+                self._active_owner_id = None
+                self._active_priority = None
+                self._active_preempt_cb = None
+                snap = None
+            else:
+                installed = dict(task)
+                prio = _infer_priority(installed)
+                installed.setdefault("priority", prio)
+                owner = str(installed.get("owner_id") or installed.get("task_id") or installed.get("kind") or "task")
+                installed.setdefault("owner_id", owner)
+                self.active_task = installed
+                self._active_owner_id = owner
+                self._active_priority = prio
+                self._active_preempt_cb = None
+                snap = deepcopy(installed)
+        self.publish_event("robot", "active_task_changed", {"active_task": snap})
 
     def update_telemetry(self, telemetry: dict[str, Any]) -> None:
         with self._lock:
-            self.robot_telemetry = dict(telemetry)
+            self.robot_telemetry = deepcopy(telemetry)
 
     def trigger_ota(self, reason: str, *, lang: str = "zh", session_id: str = "") -> dict[str, Any]:
         payload = {
@@ -76,11 +319,11 @@ class AppState:
             "ts": _now_iso(),
         }
         with self._lock:
-            self.last_ota_event = payload
+            self.last_ota_event = dict(payload)
         return self.publish_event("ota", "ota_triggered", payload)
 
     def publish_event(self, category: str, name: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        body = payload or {}
+        body = deepcopy(payload) if payload else {}
         event_id = self.db.record_event(category, name, body)
         event = {
             "id": event_id,
@@ -104,20 +347,26 @@ class AppState:
                         queue.put_nowait(item)
                     except asyncio.QueueFull:
                         pass
-                loop.call_soon_threadsafe(_put)
+                try:
+                    loop.call_soon_threadsafe(_put)
+                except RuntimeError:
+                    # Event loop closed concurrently during shutdown.
+                    break
         return event
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            return {
+            data = {
                 "mock": self.mock,
                 "started_at": self.started_at,
                 "motion_paused": self.motion_paused,
                 "motion_pause_reason": self.motion_pause_reason,
-                "proactive_muted": self.proactive_muted,
-                "active_task": dict(self.active_task) if self.active_task else None,
-                "robot_telemetry": dict(self.robot_telemetry),
-                "last_ota_event": dict(self.last_ota_event) if self.last_ota_event else None,
-                "pois": self.pois,
-                "recent_events": self.db.list_events(limit=25),
+                "proactive_muted": self._manual_proactive_muted or self._program_proactive_muted,
+                "active_task": deepcopy(self.active_task) if self.active_task is not None else None,
+                "robot_telemetry": deepcopy(self.robot_telemetry),
+                "last_ota_event": deepcopy(self.last_ota_event) if self.last_ota_event is not None else None,
+                "pois": [dict(p) for p in self.pois],
             }
+        # Fetch SQLite events outside state lock so snapshot never deadlocks or stalls writers.
+        data["recent_events"] = self.db.list_events(limit=25)
+        return data

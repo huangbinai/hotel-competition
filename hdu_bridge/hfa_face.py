@@ -349,7 +349,11 @@ class HfaFaceClient:
                                 ok = True
                                 break
                             mult *= 128
+                            if mult > 128 * 128 * 128:
+                                break
                         if not ok or len(buf) < idx + val:
+                            if mult > 128 * 128 * 128:
+                                buf.clear()
                             break
                         body = bytes(buf[idx:idx + val])
                         del buf[:idx + val]
@@ -383,10 +387,12 @@ class HfaFaceClient:
     ) -> dict[str, Any]:
         if not isinstance(asset_id, str) or not _ASSET_ID_RE.fullmatch(asset_id):
             raise ValueError("INVALID_ASSET_ID")
-        if repeat not in (-1, 1):
+        if type(repeat) is not int or repeat not in (-1, 1):
             raise ValueError("INVALID_REPEAT")
-        prio = self.wire_priority if priority is None else int(priority)
-        if not 1 <= prio <= 1000:
+        if priority is not None and type(priority) is not int:
+            raise ValueError("INVALID_PRIORITY")
+        prio = self.wire_priority if priority is None else priority
+        if type(prio) is not int or not 1 <= prio <= 1000:
             raise ValueError("INVALID_PRIORITY")
 
         with self._state_lock:

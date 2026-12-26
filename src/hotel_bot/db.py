@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any
+from typing import Any, Iterator
 
 
 CN_TZ = timezone(timedelta(hours=8))
@@ -82,7 +83,7 @@ SEED_PROGRAMS: list[dict[str, Any]] = [
     {
         "program_id": "prog_lobby_solo_dance",
         "name": "大堂活力迎宾快闪",
-        "theme": "vip_ceremony",
+        "theme": "lobby_activity",
         "description": "大堂快闪迎宾：热情迎宾屏 + 挥手致意 + 活力独舞",
         "items": [
             {"type": "head_screen", "label": "热情迎宾表情", "asset_id": "hotel_expr_welcome", "duration_sec": 0.5},
@@ -100,6 +101,7 @@ class Database:
         self.path = Path(path)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._tx_depth = 0
 
     def open(self) -> None:
         with self._lock:
@@ -126,6 +128,27 @@ class Database:
             self.open()
         assert self._conn is not None
         return self._conn
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Thread-safe nestable atomic SQLite transaction with rollback on error."""
+        with self._lock:
+            conn = self._require()
+            self._tx_depth += 1
+            try:
+                yield conn
+                if self._tx_depth == 1:
+                    conn.commit()
+            except Exception:
+                if self._tx_depth == 1:
+                    conn.rollback()
+                raise
+            finally:
+                self._tx_depth -= 1
+
+    def _maybe_commit(self) -> None:
+        if self._tx_depth == 0 and self._conn is not None:
+            self._conn.commit()
 
     def _init_schema(self) -> None:
         conn = self._require()
@@ -160,7 +183,11 @@ class Database:
                 level TEXT NOT NULL,
                 code TEXT NOT NULL,
                 message TEXT NOT NULL,
-                resolved INTEGER NOT NULL DEFAULT 0
+                acknowledged INTEGER NOT NULL DEFAULT 0,
+                acknowledged_at TEXT,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                resolution_code TEXT,
+                resolved_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS floor_whitelist (
@@ -227,9 +254,31 @@ class Database:
                 retries INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS program_schedules (
+                schedule_id TEXT PRIMARY KEY,
+                program_id TEXT NOT NULL,
+                schedule_type TEXT NOT NULL,
+                run_at TEXT,
+                cron_expr TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_fired_at TEXT,
+                created_at TEXT NOT NULL
+            );
             """
         )
         ts = now_iso()
+        # Idempotent schema migration for pre-Wave-2 SQLite files.
+        alert_cols = {row["name"] for row in conn.execute("PRAGMA table_info(alerts)").fetchall()}
+        for col_name, col_ddl in (
+            ("acknowledged", "INTEGER NOT NULL DEFAULT 0"),
+            ("acknowledged_at", "TEXT"),
+            ("resolution_code", "TEXT"),
+            ("resolved_at", "TEXT"),
+        ):
+            if col_name not in alert_cols:
+                conn.execute(f"ALTER TABLE alerts ADD COLUMN {col_name} {col_ddl}")
+
         conn.execute(
             "INSERT OR IGNORE INTO floor_whitelist (role, floors_json, updated_at) VALUES (?, ?, ?)",
             ("guest", json.dumps(["1F"]), ts),
@@ -263,6 +312,9 @@ class Database:
                     ts,
                 ),
             )
+        conn.execute(
+            "UPDATE programs SET theme = 'lobby_activity' WHERE program_id = 'prog_lobby_solo_dance' AND theme = 'vip_ceremony'"
+        )
         conn.commit()
 
     def ping(self) -> bool:
@@ -270,15 +322,22 @@ class Database:
             row = self._require().execute("SELECT 1").fetchone()
             return bool(row and row[0] == 1)
 
-    def record_event(self, category: str, name: str, payload: dict[str, Any] | None = None) -> int:
-        ts = now_iso()
+    def record_event(
+        self,
+        category: str,
+        name: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        ts: str | None = None,
+    ) -> int:
+        stamp = ts or now_iso()
         data = json.dumps(payload or {}, ensure_ascii=False)
         with self._lock:
             cur = self._require().execute(
                 "INSERT INTO events (ts, category, name, payload_json) VALUES (?, ?, ?, ?)",
-                (ts, category, name, data),
+                (stamp, category, name, data),
             )
-            self._conn.commit()  # type: ignore[union-attr]
+            self._maybe_commit()
             return int(cur.lastrowid)
 
     def list_events(self, limit: int = 50) -> list[dict[str, Any]]:
@@ -286,6 +345,27 @@ class Database:
             rows = self._require().execute(
                 "SELECT id, ts, category, name, payload_json FROM events ORDER BY id DESC LIMIT ?",
                 (max(1, min(limit, 500)),),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "ts": row["ts"],
+                "category": row["category"],
+                "name": row["name"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            for row in rows
+        ]
+
+    def list_events_by_categories(self, categories: tuple[str, ...], limit: int = 2000) -> list[dict[str, Any]]:
+        if not categories:
+            return []
+        placeholders = ",".join("?" for _ in categories)
+        with self._lock:
+            rows = self._require().execute(
+                f"SELECT id, ts, category, name, payload_json FROM events "
+                f"WHERE category IN ({placeholders}) ORDER BY id DESC LIMIT ?",
+                (*categories, max(1, min(limit, 5000))),
             ).fetchall()
         return [
             {
@@ -311,6 +391,7 @@ class Database:
         reply_text: str,
         elapsed_ms: float,
         cached_tokens: int | None = None,
+        ts: str | None = None,
     ) -> int:
         with self._lock:
             cur = self._require().execute(
@@ -321,7 +402,7 @@ class Database:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    now_iso(),
+                    ts or now_iso(),
                     session_id,
                     lang,
                     channel,
@@ -334,36 +415,107 @@ class Database:
                     cached_tokens,
                 ),
             )
-            self._conn.commit()  # type: ignore[union-attr]
+            self._maybe_commit()
             return int(cur.lastrowid)
+
+    def count_dialogue_turns(self) -> int:
+        with self._lock:
+            row = self._require().execute("SELECT COUNT(*) FROM dialogue_turns").fetchone()
+        return int(row[0]) if row else 0
 
     def list_dialogue_turns(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._require().execute(
                 "SELECT * FROM dialogue_turns ORDER BY id DESC LIMIT ?",
-                (max(1, min(limit, 200)),),
+                (max(1, min(limit, 2000)),),
             ).fetchall()
         return [{**dict(row), "tool_calls": json.loads(row["tool_calls_json"])} for row in rows]
 
-    def record_alert(self, level: str, code: str, message: str) -> int:
+    @staticmethod
+    def _alert_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["acknowledged"] = bool(d.get("acknowledged"))
+        d["resolved"] = bool(d.get("resolved"))
+        return d
+
+    def record_alert(self, level: str, code: str, message: str, *, ts: str | None = None) -> int:
         with self._lock:
             cur = self._require().execute(
-                "INSERT INTO alerts (ts, level, code, message, resolved) VALUES (?, ?, ?, ?, 0)",
-                (now_iso(), level.upper(), code, message),
+                "INSERT INTO alerts (ts, level, code, message, acknowledged, resolved) VALUES (?, ?, ?, ?, 0, 0)",
+                (ts or now_iso(), level.upper(), code, message),
             )
-            self._conn.commit()  # type: ignore[union-attr]
+            self._maybe_commit()
             return int(cur.lastrowid)
 
-    def list_alerts(self, *, only_open: bool = False, limit: int = 50) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM alerts"
+    def get_alert(self, alert_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._require().execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+        return self._alert_row(row) if row else None
+
+    def ack_alert(self, alert_id: int) -> dict[str, Any] | None:
+        ts = now_iso()
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+            if row is None:
+                return None
+            if not row["acknowledged"]:
+                conn.execute(
+                    "UPDATE alerts SET acknowledged = 1, acknowledged_at = ? WHERE id = ?",
+                    (ts, alert_id),
+                )
+            updated = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+        return self._alert_row(updated) if updated else None
+
+    def resolve_alert(self, alert_id: int, resolution_code: str = "handled_onsite") -> dict[str, Any] | None:
+        ts = now_iso()
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+            if row is None:
+                return None
+            ack_at = row["acknowledged_at"] or ts
+            conn.execute(
+                """
+                UPDATE alerts
+                SET acknowledged = 1,
+                    acknowledged_at = ?,
+                    resolved = 1,
+                    resolution_code = ?,
+                    resolved_at = ?
+                WHERE id = ?
+                """,
+                (ack_at, resolution_code, ts, alert_id),
+            )
+            updated = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+        return self._alert_row(updated) if updated else None
+
+    def count_unacked_alerts(self) -> int:
+        with self._lock:
+            row = self._require().execute(
+                "SELECT COUNT(*) FROM alerts WHERE acknowledged = 0 AND resolved = 0"
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def list_alerts(
+        self,
+        *,
+        only_open: bool = False,
+        unacknowledged_only: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
         params: list[Any] = []
         if only_open:
-            sql += " WHERE resolved = 0"
-        sql += " ORDER BY id DESC LIMIT ?"
+            clauses.append("resolved = 0")
+        if unacknowledged_only:
+            clauses.append("acknowledged = 0 AND resolved = 0")
+        sql = "SELECT * FROM alerts"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY resolved ASC, acknowledged ASC, id DESC LIMIT ?"
         params.append(max(1, min(limit, 200)))
         with self._lock:
             rows = self._require().execute(sql, params).fetchall()
-        return [dict(row) for row in rows]
+        return [self._alert_row(row) for row in rows]
 
     def get_floor_whitelist(self, role: str) -> list[str]:
         with self._lock:
@@ -399,15 +551,18 @@ class Database:
             rows = self._require().execute("SELECT * FROM pms_rooms ORDER BY floor, room_no").fetchall()
         return [dict(row) for row in rows]
 
+    def get_room(self, room_no: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._require().execute("SELECT * FROM pms_rooms WHERE room_no = ?", (room_no,)).fetchone()
+        return dict(row) if row else None
+
     def update_room_status(self, room_no: str, status: str, guest_label: str = "") -> dict[str, Any] | None:
         ts = now_iso()
-        with self._lock:
-            conn = self._require()
+        with self.transaction() as conn:
             cur = conn.execute(
                 "UPDATE pms_rooms SET status = ?, guest_label = ?, updated_at = ? WHERE room_no = ?",
                 (status, guest_label, ts, room_no),
             )
-            conn.commit()
             if cur.rowcount == 0:
                 return None
             row = conn.execute("SELECT * FROM pms_rooms WHERE room_no = ?", (room_no,)).fetchone()
@@ -430,8 +585,7 @@ class Database:
         check_out: str | None = None,
     ) -> dict[str, Any]:
         ts = now_iso()
-        with self._lock:
-            conn = self._require()
+        with self.transaction() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO pms_bookings (
@@ -440,7 +594,6 @@ class Database:
                 """,
                 (booking_ref, guest_label, room_no, status, int(bool(vip)), check_in, check_out, ts),
             )
-            conn.commit()
             booking_id = int(cur.lastrowid)
         return {
             "id": booking_id,
@@ -459,15 +612,90 @@ class Database:
             row = self._require().execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
         return {**dict(row), "vip": bool(row["vip"])} if row else None
 
-    def update_booking_status(self, booking_id: int, status: str) -> dict[str, Any] | None:
+    def get_booking_by_ref(self, booking_ref: str) -> dict[str, Any] | None:
         with self._lock:
-            conn = self._require()
+            row = self._require().execute(
+                "SELECT * FROM pms_bookings WHERE booking_ref = ?",
+                (booking_ref,),
+            ).fetchone()
+        return {**dict(row), "vip": bool(row["vip"])} if row else None
+
+    def update_booking_status(self, booking_id: int, status: str) -> dict[str, Any] | None:
+        with self.transaction() as conn:
             cur = conn.execute("UPDATE pms_bookings SET status = ? WHERE id = ?", (status, booking_id))
-            conn.commit()
             if cur.rowcount == 0:
                 return None
             row = conn.execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
         return {**dict(row), "vip": bool(row["vip"])} if row else None
+
+    def checkin_booking_atomic(self, booking_id: int) -> dict[str, Any]:
+        """Atomically validate booking + room state and perform check-in."""
+        ts = now_iso()
+        with self.transaction() as conn:
+            bk_row = conn.execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
+            if bk_row is None:
+                return {"ok": False, "error": "BOOKING_NOT_FOUND"}
+            bk = {**dict(bk_row), "vip": bool(bk_row["vip"])}
+            if bk["status"] != "reserved":
+                return {
+                    "ok": False,
+                    "error": "INVALID_BOOKING_STATE",
+                    "detail": f"当前预订状态为 {bk['status']}，仅 reserved 状态可办理入住",
+                }
+            rm_row = conn.execute("SELECT * FROM pms_rooms WHERE room_no = ?", (bk["room_no"],)).fetchone()
+            if rm_row is None:
+                return {"ok": False, "error": "ROOM_NOT_FOUND", "detail": f"房间号不存在: {bk['room_no']}"}
+            if rm_row["status"] == "occupied":
+                return {
+                    "ok": False,
+                    "error": "ROOM_ALREADY_OCCUPIED",
+                    "detail": f"房间 {bk['room_no']} 当前已在住，无法重复办理入住",
+                }
+            if rm_row["status"] != "vacant_clean":
+                return {
+                    "ok": False,
+                    "error": "ROOM_NOT_READY",
+                    "detail": f"房间 {bk['room_no']} 当前状态为 {rm_row['status']}，暂不可入住",
+                }
+            conn.execute("UPDATE pms_bookings SET status = 'checked_in' WHERE id = ?", (booking_id,))
+            conn.execute(
+                "UPDATE pms_rooms SET status = 'occupied', guest_label = ?, updated_at = ? WHERE room_no = ?",
+                (bk["guest_label"], ts, bk["room_no"]),
+            )
+            updated_bk = conn.execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
+            updated_rm = conn.execute("SELECT * FROM pms_rooms WHERE room_no = ?", (bk["room_no"],)).fetchone()
+        return {
+            "ok": True,
+            "booking": {**dict(updated_bk), "vip": bool(updated_bk["vip"])},
+            "room": dict(updated_rm),
+        }
+
+    def checkout_booking_atomic(self, booking_id: int) -> dict[str, Any]:
+        """Atomically validate booking state and perform check-out."""
+        ts = now_iso()
+        with self.transaction() as conn:
+            bk_row = conn.execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
+            if bk_row is None:
+                return {"ok": False, "error": "BOOKING_NOT_FOUND"}
+            bk = {**dict(bk_row), "vip": bool(bk_row["vip"])}
+            if bk["status"] != "checked_in":
+                return {
+                    "ok": False,
+                    "error": "INVALID_BOOKING_STATE",
+                    "detail": f"当前预订状态为 {bk['status']}，仅 checked_in 状态可办理退房",
+                }
+            conn.execute("UPDATE pms_bookings SET status = 'checked_out' WHERE id = ?", (booking_id,))
+            conn.execute(
+                "UPDATE pms_rooms SET status = 'dirty', guest_label = '', updated_at = ? WHERE room_no = ?",
+                (ts, bk["room_no"]),
+            )
+            updated_bk = conn.execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
+            updated_rm = conn.execute("SELECT * FROM pms_rooms WHERE room_no = ?", (bk["room_no"],)).fetchone()
+        return {
+            "ok": True,
+            "booking": {**dict(updated_bk), "vip": bool(updated_bk["vip"])},
+            "room": dict(updated_rm) if updated_rm else None,
+        }
 
     def list_bookings(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:
@@ -476,6 +704,11 @@ class Database:
                 (max(1, min(limit, 500)),),
             ).fetchall()
         return [{**dict(row), "vip": bool(row["vip"])} for row in rows]
+
+    def count_bookings(self) -> int:
+        with self._lock:
+            row = self._require().execute("SELECT COUNT(*) FROM pms_bookings").fetchone()
+        return int(row[0]) if row else 0
 
     # --- Programs ---
 
@@ -514,13 +747,26 @@ class Database:
             self._conn.commit()  # type: ignore[union-attr]
         return {"program_id": program_id, "name": name, "theme": theme, "description": description, "items": items, "updated_at": ts}
 
-    def record_program_run(self, program_id: str, name: str, status: str, detail: str = "") -> int:
+    def delete_program(self, program_id: str) -> bool:
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM programs WHERE program_id = ?", (program_id,))
+        return cur.rowcount > 0
+
+    def record_program_run(
+        self,
+        program_id: str,
+        name: str,
+        status: str,
+        detail: str = "",
+        *,
+        ts: str | None = None,
+    ) -> int:
         with self._lock:
             cur = self._require().execute(
                 "INSERT INTO program_runs (ts, program_id, name, status, detail) VALUES (?, ?, ?, ?, ?)",
-                (now_iso(), program_id, name, status, detail),
+                (ts or now_iso(), program_id, name, status, detail),
             )
-            self._conn.commit()  # type: ignore[union-attr]
+            self._maybe_commit()
             return int(cur.lastrowid)
 
     def list_program_runs(self, limit: int = 30) -> list[dict[str, Any]]:
@@ -554,7 +800,7 @@ class Database:
                 """,
                 (session_id, guest_label, lang, step, status, retries, ts),
             )
-            self._conn.commit()  # type: ignore[union-attr]
+            self._maybe_commit()
         return {
             "session_id": session_id,
             "guest_label": guest_label,
@@ -580,3 +826,87 @@ class Database:
                 (max(1, min(limit, 100)),),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    # --- Program schedules (one-shot & cron) ---
+
+    def upsert_program_schedule(
+        self,
+        *,
+        schedule_id: str,
+        program_id: str,
+        schedule_type: str,
+        run_at: str | None = None,
+        cron_expr: str | None = None,
+        enabled: bool = True,
+        last_fired_at: str | None = None,
+    ) -> dict[str, Any]:
+        ts = now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO program_schedules (
+                    schedule_id, program_id, schedule_type, run_at, cron_expr, enabled, last_fired_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(schedule_id) DO UPDATE SET
+                    program_id=excluded.program_id,
+                    schedule_type=excluded.schedule_type,
+                    run_at=excluded.run_at,
+                    cron_expr=excluded.cron_expr,
+                    enabled=excluded.enabled,
+                    last_fired_at=excluded.last_fired_at
+                """,
+                (schedule_id, program_id, schedule_type, run_at, cron_expr, int(bool(enabled)), last_fired_at, ts),
+            )
+            row = conn.execute(
+                "SELECT * FROM program_schedules WHERE schedule_id = ?",
+                (schedule_id,),
+            ).fetchone()
+        return {**dict(row), "enabled": bool(row["enabled"])}
+
+    def list_program_schedules(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require().execute(
+                "SELECT * FROM program_schedules ORDER BY created_at DESC, schedule_id"
+            ).fetchall()
+        return [{**dict(row), "enabled": bool(row["enabled"])} for row in rows]
+
+    def delete_program_schedule(self, schedule_id: str) -> bool:
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM program_schedules WHERE schedule_id = ?", (schedule_id,))
+        return cur.rowcount > 0
+
+    def mark_schedule_fired(self, schedule_id: str, fired_at: str, *, disable: bool = False) -> None:
+        with self.transaction() as conn:
+            if disable:
+                conn.execute(
+                    "UPDATE program_schedules SET last_fired_at = ?, enabled = 0 WHERE schedule_id = ?",
+                    (fired_at, schedule_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE program_schedules SET last_fired_at = ? WHERE schedule_id = ?",
+                    (fired_at, schedule_id),
+                )
+
+    def reset_for_demo(self) -> None:
+        """Reset transient demo tables and restore clean baseline rooms/programs (mock-only)."""
+        ts = now_iso()
+        with self.transaction() as conn:
+            for tbl in ("events", "dialogue_turns", "alerts", "pms_bookings", "program_runs", "checkin_sessions"):
+                conn.execute(f"DELETE FROM {tbl}")
+            conn.execute("UPDATE pms_rooms SET status = 'vacant_clean', guest_label = '', updated_at = ?", (ts,))
+            for prog in SEED_PROGRAMS:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO programs (program_id, name, theme, description, items_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        prog["program_id"],
+                        prog["name"],
+                        prog["theme"],
+                        prog["description"],
+                        json.dumps(prog["items"], ensure_ascii=False),
+                        ts,
+                    ),
+                )

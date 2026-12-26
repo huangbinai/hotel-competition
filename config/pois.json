@@ -76,8 +76,8 @@
       "is_origin": false,
       "colocated_with": "front_desk",
       "next_workflow": null,
-      "voice_triggers": ["行李寄存", "存包", "放行李", "寄行李", "luggage", "荷物預かり", "수하물"],
-      "guide_targets": ["行李寄存处", "行李寄存", "存包", "放行李", "寄行李", "luggage", "荷物預かり", "수하물"]
+      "voice_triggers": ["行李寄存", "存包", "放行李", "寄行李", "寄存行李", "寄放行李", "luggage", "luggage storage", "baggage", "荷物預かり", "수하물"],
+      "guide_targets": ["行李寄存处", "行李寄存", "存包", "放行李", "寄行李", "寄存行李", "寄放行李", "luggage", "luggage storage", "baggage", "荷物預かり", "수하물"]
     },
     {
       "poi_id": "restaurant",
@@ -90,8 +90,8 @@
       "is_origin": false,
       "colocated_with": "elevator",
       "next_workflow": null,
-      "voice_triggers": ["全日餐厅", "早餐厅", "嘉咖啡", "嘉·咖啡西餐厅", "西餐厅", "all-day dining", "レストラン", "레스토랑"],
-      "guide_targets": ["全日餐厅", "早餐厅", "嘉咖啡", "嘉·咖啡西餐厅", "西餐厅", "all-day dining", "レストラン", "레스토랑"]
+      "voice_triggers": ["全日餐厅", "早餐厅", "嘉咖啡", "嘉·咖啡西餐厅", "西餐厅", "餐厅", "restaurant", "jia cafe", "all-day dining", "レストラン", "레스토랑"],
+      "guide_targets": ["全日餐厅", "早餐厅", "嘉咖啡", "嘉·咖啡西餐厅", "西餐厅", "餐厅", "restaurant", "jia cafe", "all-day dining", "レストラン", "레스토랑"]
     },
     {
       "poi_id": "ballroom",

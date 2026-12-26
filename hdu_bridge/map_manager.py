@@ -169,15 +169,21 @@ def is_protected_map(
     return (bool(map_id) and str(map_id) in protected_ids) or (bool(map_uuid) and str(map_uuid) in protected_uuids)
 
 
+_SSH_HOST_RE = re.compile(r"^(?:[a-zA-Z0-9_][\w.-]*@)?[a-zA-Z0-9_][\w.-]*$")
+
+
 class MapManagerError(RuntimeError):
-    """Structured error raised by hotel_map_manager."""
+    """Structured error raised by map_manager."""
 
 
 class RemoteClient:
     """Thin SSH wrapper executing stdlib-only helpers & safe read/stage commands on HDU."""
 
     def __init__(self, ssh_host: str, *, runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> None:
-        self.ssh_host = ssh_host
+        cleaned = (ssh_host or "").strip()
+        if not _SSH_HOST_RE.fullmatch(cleaned):
+            raise MapManagerError(f"非法 SSH 主机别名：{ssh_host!r}")
+        self.ssh_host = cleaned
         self._runner = runner
 
     def _exec_json(self, op: dict[str, Any], *, timeout: int = 90) -> dict[str, Any]:

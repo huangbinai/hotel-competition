@@ -77,10 +77,15 @@ class Settings:
     llm_timeout_sec: float = 8.0
     llm_max_tokens: int = 450
     llm_temperature: float = 0.15
+    llm_stream: bool = True
+    llm_warmup: bool = True
 
     voice_enabled: bool = True
+    input_mode: str = "audio2llm"
+    ignore_while_speaking: bool = True
+    tts_playing_max_sec: float = 8.0
     volc_asr_api_key: str = ""
-    volc_asr_url: str = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
+    volc_asr_url: str = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream"
     agibot_app_id: str = ""
     agibot_app_key: str = ""
     agibot_app_secret: str = ""
@@ -165,6 +170,9 @@ class Settings:
         ssh_host = get("ROBOT_SSH_HOST") or get("HOTEL_HDU_SSH_HOST")
         bindings_path = get("ROBOT_BINDINGS_PATH") or get("HOTEL_A_BINDINGS_PATH")
 
+        input_mode_raw = (get("HOTEL_INPUT_MODE", "audio2llm") or "audio2llm").strip().lower()
+        input_mode = input_mode_raw if input_mode_raw in ("audio2llm", "asr2llm") else "audio2llm"
+
         collected_extra = tuple(
             v.strip()
             for k, v in {**file_values, **os_env}.items()
@@ -186,11 +194,16 @@ class Settings:
             llm_timeout_sec=_as_float(get("HOTEL_LLM_TIMEOUT_SEC"), 8.0),
             llm_max_tokens=_as_int(get("HOTEL_LLM_MAX_TOKENS"), 450),
             llm_temperature=_as_float(get("HOTEL_LLM_TEMPERATURE"), 0.15),
+            llm_stream=_as_bool(get("HOTEL_LLM_STREAM"), True),
+            llm_warmup=_as_bool(get("HOTEL_LLM_WARMUP"), True),
             voice_enabled=_as_bool(get("HOTEL_VOICE_ENABLED"), True),
+            input_mode=input_mode,
+            ignore_while_speaking=_as_bool(get("HOTEL_IGNORE_WHILE_SPEAKING"), True),
+            tts_playing_max_sec=max(1.0, _as_float(get("HOTEL_TTS_PLAYING_MAX_SEC"), 8.0)),
             volc_asr_api_key=get("VOLC_ASR_API_KEY"),
             volc_asr_url=get(
                 "VOLC_ASR_URL",
-                "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
+                "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream",
             ),
             agibot_app_id=get("AGIBOT_APP_ID"),
             agibot_app_key=get("AGIBOT_APP_KEY"),

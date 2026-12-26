@@ -7,6 +7,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ENTRY = b"from hdu_bridge import main\nraise SystemExit(main())\n"
+PACKAGE_FILES = ("hdu_bridge.py", "ros_rpc.py", "hfa_face.py", "resource_map.json")
 
 
 def build(directory):
@@ -17,7 +18,7 @@ def build(directory):
     if manifest.exists():
         raise FileExistsError(manifest)
     files = {"__main__.py": ENTRY}
-    for name in ("hdu_bridge.py", "ros_rpc.py", "hfa_face.py"):
+    for name in PACKAGE_FILES:
         files[name] = Path(__file__).with_name(name).read_bytes().replace(b"\r\n", b"\n")
     with ZipFile(program, "x") as archive:
         for name, content in files.items():

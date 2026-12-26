@@ -1,8 +1,8 @@
 """Declarative Fast Channel backed by config/fast_intents.yaml and config/pois.json.
 
 Handles high-confidence deterministic intents in <50ms without invoking the LLM.
-Strict guardrails ensure negated, quoted, multi-stop, or non-1F queries always
-fall through safely to the Slow Channel LLM.
+Strict guardrails ensure negated, quoted, multi-stop, compound, or non-1F queries
+always fall through safely to the Slow Channel LLM.
 """
 
 from __future__ import annotations
@@ -18,6 +18,11 @@ import yaml
 
 from .asr_corrector import compile_patterns, is_noise_fragment
 from .models import FastMatchResult, detect_language
+
+
+_MULTI_QUESTION_RE = re.compile(r"[?？].*[?？]")
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
 
 
 def _matches_alias(text_lower: str, alias: str) -> bool:
@@ -47,17 +52,22 @@ class FastChannel:
         self._negation_res = compile_patterns(guardrails.get("negation_patterns", []))
         self._quote_res = compile_patterns(guardrails.get("quote_patterns", []))
         self._multi_stop_res = compile_patterns(guardrails.get("multi_stop_patterns", []))
+        self._faq_exclude_res = compile_patterns(intents.get("faq_exclude_patterns", []))
 
         nav_cancel = intents.get("nav_cancel") or {}
         self._nav_cancel_rules: list[tuple[str, list[re.Pattern[str]], dict[str, str]]] = []
+        self._nav_cancel_replies: dict[str, dict[str, str]] = {}
         for action in ("cancel_return", "stop_hold", "stop_speech"):
             block = nav_cancel.get(action) or {}
+            replies = dict(block.get("replies") or {})
+            self._nav_cancel_replies[action] = replies
             self._nav_cancel_rules.append(
-                (action, compile_patterns(block.get("patterns", [])), dict(block.get("replies") or {}))
+                (action, compile_patterns(block.get("patterns", [])), replies)
             )
 
         guide_cfg = intents.get("guide") or {}
         self._guide_action_res = compile_patterns((guide_cfg.get("action_patterns") or {}).values())
+        self._return_origin_res = compile_patterns(guide_cfg.get("return_origin_patterns", []))
         self._confirm_res = compile_patterns(guide_cfg.get("confirm_positive_patterns", []))
         self._departure_replies: dict[str, dict[str, str]] = {
             str(k): dict(v) for k, v in (guide_cfg.get("departure_replies") or {}).items()
@@ -77,7 +87,11 @@ class FastChannel:
                 continue
             candidates = list(poi.get("guide_targets") or [])
             if pid == "welcome_origin":
-                candidates.extend(poi.get("voice_triggers") or [])
+                # Exclude bare "home" from loose guide aliases to prevent false matches.
+                candidates.extend(
+                    t for t in (poi.get("voice_triggers") or [])
+                    if isinstance(t, str) and t.strip().lower() != "home"
+                )
             for name_key in ("name_zh", "name_en"):
                 if poi.get(name_key):
                     candidates.append(str(poi[name_key]))
@@ -86,6 +100,11 @@ class FastChannel:
         self._guide_aliases.sort(key=lambda item: len(item[0]), reverse=True)
 
         self._gestures = list(intents.get("gestures") or [])
+        self._gestures_by_id = {
+            str(g.get("id")): dict(g.get("replies") or {})
+            for g in self._gestures
+            if isinstance(g, dict) and g.get("id")
+        }
         self._faqs = list(intents.get("faqs") or [])
 
     @classmethod
@@ -124,17 +143,61 @@ class FastChannel:
                 return None
             return poi_id
 
-    def _guide_reply(self, poi_id: str, lang: str) -> str:
+    def _localized_poi_name(self, poi_id: str, lang: str) -> str:
+        poi = self._pois_by_id.get(poi_id, {})
+        if lang == "en":
+            return str(poi.get("name_en") or poi_id)
+        if lang in ("ja", "ko"):
+            script_re = _KANA_RE if lang == "ja" else _HANGUL_RE
+            for trig in list(poi.get("guide_targets") or []) + list(poi.get("voice_triggers") or []):
+                if isinstance(trig, str) and script_re.search(trig):
+                    return trig
+            return str(poi.get("name_en") or poi_id)
+        return str(poi.get("name_zh") or poi_id)
+
+    def guide_reply(self, poi_id: str, lang: str) -> str:
         specific = self._departure_replies.get(poi_id)
         if specific and specific.get(lang):
             return specific[lang]
         if specific and specific.get("zh"):
             return specific["zh"]
         default = self._departure_replies.get("default") or {}
-        poi = self._pois_by_id.get(poi_id, {})
-        name = str(poi.get("name_en") if lang == "en" else poi.get("name_zh") or poi_id)
+        name = self._localized_poi_name(poi_id, lang)
         template = default.get(lang) or default.get("zh") or "好的，我带您前往{name}，请随我来。"
         return template.format(name=name)
+
+    def _guide_reply(self, poi_id: str, lang: str) -> str:
+        return self.guide_reply(poi_id, lang)
+
+    def gesture_reply(self, gesture_id: str, lang: str) -> str:
+        replies = self._gestures_by_id.get(gesture_id) or {}
+        if replies.get(lang):
+            return replies[lang]
+        if replies.get("zh") and lang == "zh":
+            return replies["zh"]
+        fallback = {
+            "zh": "好的，马上为您演示。",
+            "en": "Sure, I will perform that for you right away.",
+            "ja": "かしこまりました。ただいま実演いたします。",
+            "ko": "네, 바로 보여드리겠습니다.",
+        }
+        return fallback.get(lang, fallback["zh"])
+
+    def nav_cancel_reply(self, action: str, lang: str) -> str:
+        replies = self._nav_cancel_replies.get(action) or {}
+        if replies.get(lang):
+            return replies[lang]
+        return replies.get("zh") or ""
+
+    def is_interrupt_command(self, text: str) -> bool:
+        """Return True if text is a stop/cancel command that must bypass echo-guard."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return False
+        for _action, patterns, _replies in self._nav_cancel_rules:
+            if any(pat.search(cleaned) for pat in patterns):
+                return True
+        return False
 
     def _hit_guardrails(self, text: str, text_lower: str) -> bool:
         if any(pat.search(text) for pat in self._negation_res):
@@ -158,6 +221,15 @@ class FastChannel:
         if "restaurant" in matched and "elevator" in matched:
             matched.discard("elevator")
         return matched
+
+    def _is_faq_eligible(self, cleaned: str) -> bool:
+        if len(cleaned) > 30:
+            return False
+        if _MULTI_QUESTION_RE.search(cleaned):
+            return False
+        if any(pat.search(cleaned) for pat in self._faq_exclude_res):
+            return False
+        return True
 
     def match(
         self,
@@ -193,7 +265,19 @@ class FastChannel:
 
         # 3. Strict safety guardrails: let Slow Channel handle complex/negated/non-1F text.
         if self._hit_guardrails(cleaned, text_lower):
+            if pending_poi and any(pat.search(cleaned) for pat in self._negation_res):
+                self.pop_pending_guide(session_id, now=now)
             return None
+
+        # 3b. Explicit return-to-origin command ("回迎宾原点", "归位", "return to welcome origin", etc.).
+        if any(pat.search(cleaned) for pat in self._return_origin_res):
+            self.pop_pending_guide(session_id, now=now)
+            return FastMatchResult(
+                intent="guide",
+                poi_id="welcome_origin",
+                reply=self._guide_reply("welcome_origin", lang),
+                lang=lang,
+            )
 
         # 4. Explicit 1F guide request (strong action verb + exactly 1 guidable POI).
         if any(pat.search(cleaned) for pat in self._guide_action_res):
@@ -220,13 +304,14 @@ class FastChannel:
                     reply = replies.get(lang) or replies.get("zh") or ""
                     return FastMatchResult(intent="gesture", gesture_id=gid, reply=reply, lang=lang)
 
-        # 6. High-confidence deterministic FAQs.
-        for faq in self._faqs:
-            fid = str(faq.get("id") or "")
-            triggers = faq.get("triggers") or []
-            if fid and any(_matches_alias(text_lower, str(t)) for t in triggers):
-                replies = faq.get("replies") or {}
-                reply = replies.get(lang) or replies.get("zh") or ""
-                return FastMatchResult(intent="faq", faq_id=fid, reply=reply, lang=lang)
+        # 6. High-confidence deterministic FAQs (guarded against compound/unanswered-aspect queries).
+        if self._is_faq_eligible(cleaned):
+            for faq in self._faqs:
+                fid = str(faq.get("id") or "")
+                triggers = faq.get("triggers") or []
+                if fid and any(_matches_alias(text_lower, str(t)) for t in triggers):
+                    replies = faq.get("replies") or {}
+                    reply = replies.get(lang) or replies.get("zh") or ""
+                    return FastMatchResult(intent="faq", faq_id=fid, reply=reply, lang=lang)
 
         return None

@@ -11,6 +11,161 @@ export interface HealthStatus {
   uptime_sec: number
 }
 
+export interface RobotTelemetry {
+  battery_pct?: number | Array<number | null> | null
+  charging?: boolean | null
+  estop?: boolean | null
+  mode?: string
+  active_mode?: string
+  localization_ok?: boolean
+  pose?: {
+    x?: number
+    y?: number
+    yaw?: number
+    floor?: string
+  }
+  [key: string]: unknown
+}
+
+export interface RobotStatusPayload {
+  online?: boolean
+  health?: Record<string, unknown>
+  telemetry?: RobotTelemetry
+  last_head_screen?: string
+  error?: string
+  detail?: string
+}
+
+export interface ActiveTask {
+  kind?: string
+  priority?: number
+  task_id?: string
+  poi_id?: string
+  target_poi?: string
+  program_id?: string
+  name?: string
+  step_index?: number
+  step_number?: number
+  total_steps?: number
+  step_type?: string
+  step_label?: string
+  progress_pct?: number
+  status?: string
+  detail?: string
+  [key: string]: unknown
+}
+
+export interface TopDemandItem {
+  category: string
+  count: number
+}
+
+export interface FirstAudioGroup {
+  turns: number
+  samples: number
+  count: number
+  avg_ms: number | null
+  mean_ms: number | null
+  p95_ms: number | null
+  under_2s_count: number
+  under_2s_rate: number | null
+  within_2s_pct: number | null
+}
+
+export interface FirstAudioStats {
+  overall: FirstAudioGroup
+  by_lang: Record<string, FirstAudioGroup>
+}
+
+export interface DialogueStats {
+  total_turns: number
+  resolved_turns: number
+  escalated_count: number
+  by_lang: Record<string, number>
+  ota_triggered_count: number
+  ota_conversion_rate: number
+  hourly_today: number[]
+  today_total: number
+  yesterday_total: number
+  first_audio?: FirstAudioStats
+}
+
+export interface ReplenishmentAlert {
+  item: string
+  label_zh: string
+  stock: number
+  safety: number
+  demand_3d: number
+  suggested: number
+  unit: string
+  level: 'urgent' | 'warning'
+}
+
+export interface DashboardSummary {
+  generated_at: string
+  mock: boolean
+  robot: {
+    online: boolean
+    active_mode: string
+    battery_pct: number | Array<number | null> | null
+    charging: boolean
+    estop: boolean
+    localization_ok: boolean
+    floor: string
+    motion_paused: boolean
+    motion_pause_reason: string
+    proactive_muted: boolean
+    active_task: ActiveTask | null
+  }
+  kpis: {
+    total_dialogue_turns: number
+    avg_response_ms: number | null
+    ota_triggered_count: number
+    nav_arrived_count: number
+    nav_total_terminal: number
+    nav_success_rate: number
+    task_completion_rate: number
+  }
+  top_demands: TopDemandItem[]
+  dialogue_stats: DialogueStats
+  pms_summary: {
+    occupancy: {
+      occupied: number
+      total: number
+      occupancy_rate: number
+      stayovers: number
+      checked_out: number
+      dirty: number
+      date: string
+    }
+    shortage_items: number
+    replenishment_alerts: ReplenishmentAlert[]
+  }
+  unacked_alerts_count: number
+  recent_events: Array<{
+    id: number
+    ts: string
+    category: string
+    name: string
+    payload: Record<string, unknown>
+  }>
+}
+
+export type ResolutionCode = 'handled_onsite' | 'false_alarm' | 'guest_assisted' | 'other'
+
+export interface AlertRecord {
+  id: number
+  ts: string
+  level: string
+  code: string
+  message: string
+  acknowledged: boolean
+  acknowledged_at?: string | null
+  resolved: boolean
+  resolution_code?: string | null
+  resolved_at?: string | null
+}
+
 export interface PoiItem {
   poi_id: string
   name_zh: string
@@ -19,6 +174,7 @@ export interface PoiItem {
   category: string
   is_origin?: boolean
   colocated_with?: string
+  guide_name_zh?: string
 }
 
 export interface CatalogItem {
@@ -90,19 +246,37 @@ export interface ConsumableForecast {
   status: 'ok' | 'shortage'
 }
 
+export interface PmsStats {
+  mode: string
+  total_rooms: number
+  occupied_rooms: number
+  occupancy_rate: number
+  total_bookings: number
+  vip_bookings: number
+  shortage_items: number
+}
+
 export interface PmsOverview {
   rooms: PmsRoom[]
   bookings: PmsBooking[]
   forecast: ConsumableForecast[]
-  stats: {
-    mode: string
-    total_rooms: number
-    occupied_rooms: number
-    occupancy_rate: number
-    total_bookings: number
-    vip_bookings: number
-    shortage_items: number
-  }
+  stats: PmsStats
+}
+
+export type ProgramItemType = 'speech' | 'head_screen' | 'expression' | 'gesture' | 'dance' | 'countdown_photo'
+
+export interface ProgramItem {
+  type: ProgramItemType | string
+  label?: string
+  duration_sec?: number
+  text?: string
+  lang?: string
+  asset_id?: string
+  expression_id?: string
+  gesture_id?: string
+  countdown_sec?: number
+  prompt_text?: string
+  [key: string]: unknown
 }
 
 export interface ProgramRecord {
@@ -110,7 +284,7 @@ export interface ProgramRecord {
   name: string
   theme: string
   description: string
-  items: Array<Record<string, unknown>>
+  items: ProgramItem[]
 }
 
 export interface ProgramRun {
@@ -132,6 +306,32 @@ export interface CheckinSession {
   updated_at: string
 }
 
+export interface ActionResponse {
+  ok: boolean
+  error?: string
+  detail?: string
+  min_obstacle_m?: number | null
+  [key: string]: unknown
+}
+
+function extractErrorMessage(status: number, raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as { detail?: unknown; error?: unknown; message?: unknown }
+      const detail = parsed.detail ?? parsed.message ?? parsed.error
+      if (typeof detail === 'string' && detail.trim()) return detail.trim()
+      if (Array.isArray(detail) && detail.length > 0) {
+        const first = detail[0] as { msg?: string }
+        if (first?.msg) return first.msg
+      }
+    } catch {
+      return `HTTP ${status}: ${trimmed.slice(0, 180)}`
+    }
+  }
+  return `请求失败 (HTTP ${status})`
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
     ...init,
@@ -141,15 +341,42 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     }
   })
   if (!resp.ok) {
-    const text = await resp.text()
-    throw new Error(`HTTP ${resp.status}: ${text}`)
+    const text = typeof resp.text === 'function' ? await resp.text() : ''
+    throw new Error(extractErrorMessage(resp.status, text))
   }
   return (await resp.json()) as T
+}
+
+export function formatApiError(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message
+  return String(err || '未知错误')
 }
 
 export const api = {
   getHealth: () => req<HealthStatus>('/api/health'),
   getState: () => req<Record<string, unknown>>('/api/state'),
+  getDashboardSummary: () => req<DashboardSummary>('/api/dashboard/summary'),
+  getAlerts: (unacknowledgedOnly = false, limit = 50) =>
+    req<{ count: number; unacked_count: number; alerts: AlertRecord[] }>(
+      `/api/alerts?unacknowledged_only=${unacknowledgedOnly ? 'true' : 'false'}&limit=${limit}`
+    ),
+  ackAlert: (alertId: number) =>
+    req<{ ok: boolean; alert?: AlertRecord; error?: string; detail?: string }>(
+      `/api/alerts/${alertId}/ack`,
+      { method: 'POST' }
+    ),
+  resolveAlert: (alertId: number, resolutionCode: ResolutionCode) =>
+    req<{ ok: boolean; alert?: AlertRecord; error?: string; detail?: string }>(
+      `/api/alerts/${alertId}/resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ resolution_code: resolutionCode })
+      }
+    ),
+  resetDemoData: () =>
+    req<{ ok: boolean; seeded?: boolean; summary?: DashboardSummary }>('/api/demo/reset', {
+      method: 'POST'
+    }),
   getCatalog: () =>
     req<{ pois: PoiItem[]; gestures: CatalogItem[]; dances: CatalogItem[]; head_screen: HeadScreenAsset[] }>(
       '/api/catalog'
@@ -168,28 +395,28 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ muted })
     }),
-  estop: (reason = '看板紧急急停') =>
-    req<{ ok: boolean; reason?: string; error?: string }>('/api/robot/estop', {
+  estop: (reason = '看板顶栏紧急急停') =>
+    req<{ ok: boolean; reason?: string; error?: string; detail?: string }>('/api/robot/estop', {
       method: 'POST',
       body: JSON.stringify({ reason })
     }),
   unlock: (reason = '看板解除急停') =>
-    req<{ ok: boolean; reason?: string; error?: string }>('/api/robot/unlock', {
+    req<{ ok: boolean; reason?: string; error?: string; detail?: string }>('/api/robot/unlock', {
       method: 'POST',
       body: JSON.stringify({ reason })
     }),
   gotoPoi: (poi_id: string, lang = 'zh') =>
-    req<{ ok: boolean; error?: string; detail?: string }>('/api/robot/goto', {
+    req<ActionResponse>('/api/robot/goto', {
       method: 'POST',
       body: JSON.stringify({ poi_id, lang })
     }),
   cancelNav: (return_origin = true, lang = 'zh') =>
-    req<{ ok: boolean; returning_origin: boolean; detail?: string }>('/api/robot/cancel', {
+    req<{ ok: boolean; returning_origin: boolean; error?: string; detail?: string }>('/api/robot/cancel', {
       method: 'POST',
       body: JSON.stringify({ return_origin, lang })
     }),
   performAction: (gesture_id: string, lang = 'zh') =>
-    req<{ ok: boolean; error?: string; detail?: string }>('/api/robot/action', {
+    req<ActionResponse>('/api/robot/action', {
       method: 'POST',
       body: JSON.stringify({ gesture_id, lang })
     }),
@@ -201,12 +428,15 @@ export const api = {
   getHeadScreenAssets: () => req<{ assets: HeadScreenAsset[]; last_asset_id: string }>('/api/head-screen/assets'),
   getWhitelist: () => req<{ guest_floors: string[]; staff_floors: string[] }>('/api/whitelist/floors'),
   updateWhitelist: (guest_floors: string[], staff_floors: string[]) =>
-    req<{ ok: boolean; guest_floors: string[]; staff_floors: string[] }>('/api/whitelist/floors', {
-      method: 'PUT',
-      body: JSON.stringify({ guest_floors, staff_floors })
-    }),
+    req<{ ok: boolean; guest_floors: string[]; staff_floors: string[]; error?: string; detail?: string }>(
+      '/api/whitelist/floors',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ guest_floors, staff_floors })
+      }
+    ),
   checkFloor: (role: string, floor: string) =>
-    req<{ ok: boolean; error?: string; allowed: string[] }>('/api/robot/floor-check', {
+    req<{ ok: boolean; error?: string; detail?: string; allowed: string[] }>('/api/robot/floor-check', {
       method: 'POST',
       body: JSON.stringify({ role, floor })
     }),
@@ -218,51 +448,78 @@ export const api = {
   getDialogueTurns: (limit = 40) =>
     req<{ count: number; turns: Array<Record<string, unknown>> }>(`/api/dialogue/turns?limit=${limit}`),
   getPrograms: () => req<{ programs: ProgramRecord[] }>('/api/programs'),
+  createProgram: (body: { name: string; theme: string; description: string; items: ProgramItem[] }) =>
+    req<{ ok: boolean; program: ProgramRecord }>('/api/programs', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  updateProgram: (
+    program_id: string,
+    body: { name: string; theme: string; description: string; items: ProgramItem[] }
+  ) =>
+    req<{ ok: boolean; program: ProgramRecord }>(`/api/programs/${encodeURIComponent(program_id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body)
+    }),
+  deleteProgram: (program_id: string) =>
+    req<{ ok: boolean; program_id?: string; error?: string; detail?: string }>(
+      `/api/programs/${encodeURIComponent(program_id)}`,
+      { method: 'DELETE' }
+    ),
   startProgram: (program_id: string) =>
-    req<{ ok: boolean; error?: string; detail?: string }>(`/api/programs/${encodeURIComponent(program_id)}/start`, {
+    req<ActionResponse>(`/api/programs/${encodeURIComponent(program_id)}/start`, {
       method: 'POST'
     }),
-  stopProgram: () => req<{ ok: boolean }>('/api/programs/stop', { method: 'POST' }),
+  stopProgram: () =>
+    req<{ ok: boolean; stopped?: boolean; error?: string; detail?: string }>('/api/programs/stop', {
+      method: 'POST'
+    }),
   getProgramRuns: () => req<{ runs: ProgramRun[] }>('/api/programs/runs'),
   getCheckinSessions: () => req<{ sessions: CheckinSession[] }>('/api/checkin/sessions'),
   startCheckin: (guest_label: string, lang = 'zh') =>
-    req<{ ok: boolean; session: CheckinSession; prompt: string }>('/api/checkin/sessions', {
-      method: 'POST',
-      body: JSON.stringify({ guest_label, lang })
-    }),
+    req<{ ok: boolean; session?: CheckinSession; prompt?: string; error?: string; detail?: string }>(
+      '/api/checkin/sessions',
+      {
+        method: 'POST',
+        body: JSON.stringify({ guest_label, lang })
+      }
+    ),
   stepCheckin: (session_id: string) =>
-    req<{ ok: boolean; session: CheckinSession; prompt: string }>(
+    req<{ ok: boolean; session?: CheckinSession; prompt?: string; error?: string; detail?: string }>(
       `/api/checkin/sessions/${encodeURIComponent(session_id)}/step`,
       { method: 'POST' }
     ),
   handoffCheckin: (session_id: string, reason = '前台协助处理') =>
-    req<{ ok: boolean; session: CheckinSession }>(
+    req<{ ok: boolean; session?: CheckinSession; error?: string; detail?: string }>(
       `/api/checkin/sessions/${encodeURIComponent(session_id)}/handoff`,
       { method: 'POST', body: JSON.stringify({ reason }) }
     ),
   cancelCheckin: (session_id: string) =>
-    req<{ ok: boolean; session: CheckinSession }>(
+    req<{ ok: boolean; session?: CheckinSession; error?: string; detail?: string }>(
       `/api/checkin/sessions/${encodeURIComponent(session_id)}/cancel`,
       { method: 'POST' }
     ),
   getPmsOverview: () => req<PmsOverview>('/api/pms/overview'),
   updateRoomStatus: (room_no: string, status: string, guest_label = '') =>
-    req<{ ok: boolean; room: PmsRoom }>(`/api/pms/rooms/${encodeURIComponent(room_no)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status, guest_label })
-    }),
-  createBooking: (body: { booking_ref: string; guest_label: string; room_no: string; vip: boolean }) =>
-    req<{ ok: boolean; booking: PmsBooking }>('/api/pms/bookings', {
+    req<{ ok: boolean; room?: PmsRoom; error?: string; detail?: string }>(
+      `/api/pms/rooms/${encodeURIComponent(room_no)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status, guest_label })
+      }
+    ),
+  createBooking: (body: { booking_ref: string; guest_label: string; room_no: string; vip?: boolean }) =>
+    req<{ ok: boolean; booking?: PmsBooking; error?: string; detail?: string }>('/api/pms/bookings', {
       method: 'POST',
-      body: JSON.stringify(body)
+      body: JSON.stringify({ ...body, vip: false })
     }),
   checkinBooking: (id: number) =>
-    req<{ ok: boolean; error?: string }>(`/api/pms/bookings/${id}/checkin`, { method: 'POST' }),
+    req<{ ok: boolean; error?: string; detail?: string }>(`/api/pms/bookings/${id}/checkin`, { method: 'POST' }),
   checkoutBooking: (id: number) =>
-    req<{ ok: boolean; error?: string }>(`/api/pms/bookings/${id}/checkout`, { method: 'POST' }),
-  dispatchVipWelcome: (id: number) =>
-    req<{ ok: boolean; nav?: Record<string, unknown>; tts?: Record<string, unknown> }>(
-      `/api/pms/bookings/${id}/vip-welcome`,
+    req<{ ok: boolean; error?: string; detail?: string }>(`/api/pms/bookings/${id}/checkout`, { method: 'POST' }),
+  dispatchCheckinWelcome: (id: number) =>
+    req<{ ok: boolean; error?: string; detail?: string; nav?: ActionResponse; tts?: ActionResponse }>(
+      `/api/pms/bookings/${id}/welcome`,
       { method: 'POST' }
     )
 }

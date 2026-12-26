@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Protocol
 from urllib.parse import parse_qs, urlsplit
 
@@ -129,6 +130,62 @@ DEFAULT_HOTEL_RESOURCES = {
         "point_front_desk": "v32_danhui_Skeleton0_ta",
     },
 }
+_RESOURCE_MAP_KEYS = {
+    "expressions": "expression",
+    "actions": "action",
+    "dances": "dance",
+    "gestures": "checkin_gesture",
+}
+_TOKEN_RE = re.compile(r"^[!-~]{1,2048}$")
+
+
+def load_default_resources():
+    """Load verified hotel resource bindings from sibling resource_map.json (disk or zipapp)."""
+    raw = None
+    disk_path = Path(__file__).with_name("resource_map.json")
+    if disk_path.is_file():
+        raw = disk_path.read_bytes()
+    else:
+        loader = globals().get("__loader__")
+        get_data = getattr(loader, "get_data", None)
+        if callable(get_data):
+            candidates = (os.path.join(os.path.dirname(__file__), "resource_map.json"), "resource_map.json")
+            for candidate in candidates:
+                try:
+                    raw = get_data(candidate)
+                    break
+                except OSError:
+                    continue
+    if raw is None:
+        return deepcopy(DEFAULT_HOTEL_RESOURCES)
+    data = decode_object(raw)
+    normalized = {}
+    for src_key, dst_key in _RESOURCE_MAP_KEYS.items():
+        section = data.get(src_key, data.get(dst_key))
+        if not isinstance(section, dict):
+            raise ValueError(f"invalid resource_map.json section: {src_key}")
+        normalized[dst_key] = dict(section)
+    return normalized
+
+
+def read_token_file(path):
+    """Read a bridge auth token from a regular file without echoing secret values."""
+    target = Path(path)
+    try:
+        if not target.is_file():
+            raise ValueError("token file does not exist or is not a regular file")
+        raw = target.read_bytes()
+    except OSError:
+        raise ValueError("unable to read token file") from None
+    if len(raw) > 4096:
+        raise ValueError("token file is too large")
+    try:
+        value = raw.decode("utf-8-sig").strip()
+    except UnicodeDecodeError:
+        raise ValueError("token file must be UTF-8 text") from None
+    if not _TOKEN_RE.fullmatch(value):
+        raise ValueError("token file must contain a single non-empty printable ASCII token")
+    return value.encode("ascii")
 
 
 def valid_mcap_path(value):
@@ -1127,7 +1184,7 @@ class Bridge:
         asset_id = text(data.get("asset_id"))
         repeat = data.get("repeat", -1)
         priority = data.get("priority", 100)
-        require(repeat in (-1, 1) and type(priority) is int and 1 <= priority <= 1000)
+        require(type(repeat) is int and repeat in (-1, 1) and type(priority) is int and 1 <= priority <= 1000)
         if self._head_screen is None:
             raise BridgeError(503, "HEAD_SCREEN_UNAVAILABLE")
         try:
@@ -2077,14 +2134,27 @@ class BridgeServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
     daemon_threads = False
 
-    def __init__(self, bridge, address=ADDRESS):
+    def __init__(self, bridge, address=ADDRESS, *, token=None):
         if address != ADDRESS:
             raise ValueError("bridge must bind to 127.0.0.1:18739")
         self.bridge = bridge
-        self.token = os.environ.get("HOTEL_HDU_BRIDGE_TOKEN", "").encode("utf-8")
+        if token is None:
+            self.token = os.environ.get("HOTEL_HDU_BRIDGE_TOKEN", "").encode("utf-8")
+        elif isinstance(token, bytes):
+            self.token = token
+        elif isinstance(token, str):
+            self.token = token.encode("utf-8")
+        else:
+            raise ValueError("invalid bridge token")
         self._timer = threading.Thread(target=bridge.watchdog, name="lease-watchdog", daemon=True)
         super().__init__(ADDRESS, Handler)
         self._timer.start()
+
+    def server_bind(self):
+        # Fixed loopback bind: skip HTTPServer's blocking socket.getfqdn() reverse DNS lookup.
+        TCPServer.server_bind(self)
+        self.server_name = ADDRESS[0]
+        self.server_port = ADDRESS[1]
 
     def server_close(self):
         self.bridge.close()
@@ -2098,6 +2168,8 @@ def main(argv=None):
     parser.add_argument("--bind", default=ADDRESS[0], choices=[ADDRESS[0]])
     parser.add_argument("--port", type=int, default=ADDRESS[1], choices=[ADDRESS[1]])
     parser.add_argument("--allow-motion", action="store_true", help="enable leased writes under supervision")
+    parser.add_argument("--token-file", type=Path,
+                        help="file containing bridge auth token (overrides HOTEL_HDU_BRIDGE_TOKEN)")
     parser.add_argument("--rpc-routes", type=Path, help="JSON file with routes and resources")
     parser.add_argument("--scan-topic", help="LaserScan topic in the robot frame")
     parser.add_argument("--pointcloud-topic", help="PointCloud2 topic in the robot frame")
@@ -2119,12 +2191,14 @@ def main(argv=None):
     if kind != "none" and (not topics[kind] or not args.robot_frame):
         parser.error("the selected sensor requires a topic and robot frame")
     try:
+        token = read_token_file(args.token_file) if args.token_file is not None else None
         config = decode_object(args.rpc_routes.read_bytes()) if args.rpc_routes else {}
         if set(config) - {"routes", "resources", "observe_motion_status"}:
             raise ValueError("unknown RPC configuration key")
-        resources = config.get("resources") if args.rpc_routes else deepcopy(DEFAULT_HOTEL_RESOURCES)
-        if resources is None:
-            resources = {}
+        if args.rpc_routes and "resources" in config:
+            resources = {} if config["resources"] is None else config["resources"]
+        else:
+            resources = load_default_resources()
         observe = config.get("observe_motion_status", True)
         if (type(observe) is not bool or not isinstance(config.get("routes", {}), dict) or not isinstance(resources, dict)
                 or any(k not in ACTION_METHODS or not isinstance(v, dict) for k, v in resources.items())):
@@ -2148,7 +2222,7 @@ def main(argv=None):
         parser.error(str(exc))
 
     done = threading.Event()
-    with BridgeServer(bridge, (args.bind, args.port)) as server:
+    with BridgeServer(bridge, (args.bind, args.port), token=token) as server:
         worker = threading.Thread(target=run_ros, daemon=True, name="hdu-ros",
                                   args=(sensor, kind, topics.get(kind), args.robot_frame, done, bridge.ros))
         worker.start()

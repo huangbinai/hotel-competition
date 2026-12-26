@@ -29,11 +29,13 @@ guardrails:
 nav_cancel:
   cancel_return:
     patterns:
-      - "(?:取消|停止|结束|终止)(?:一下)?(?:带路|引导|导航)"
+      - "(?:取消|停止|结束|终止)(?:一下)?(?:带路|引导|导航|导览)"
       - "不用(?:再)?(?:带了|带路|引导)"
-      - "\\b(?:cancel|stop)\\s+(?:guiding|guidance|navigation|the\\s+guide)\\b"
-      - "案内を(?:中止|キャンセル)|もう案内はいい"
-      - "안내\\s*(?:취소|중단|그만)"
+      - "(?:别|不要)(?:再)?(?:带路了|带了|引导了)"
+      - "\\b(?:cancel|stop)\\s+(?:guiding|guidance|navigation|leading(?:\\s+me)?|the\\s+guide|the\\s+navigation)\\b"
+      - "\\bno\\s+need\\s+to\\s+(?:guide|lead)\\s+me\\b"
+      - "案内を?(?:中止|キャンセル|やめ|ストップ)|もう案内は(?:いい|結構)"
+      - "(?:길\\s*)?안내\\s*(?:취소|중단|그만|멈춰)"
     replies:
       zh: "好的，已取消本次带路，我先返回迎宾原点。"
       en: "Okay, guidance is cancelled. I will return to the welcome origin now."
@@ -41,10 +43,10 @@ nav_cancel:
       ko: "알겠습니다. 안내를 취소하고 환영 위치로 돌아가겠습니다."
   stop_hold:
     patterns:
-      - "^\\s*(?:停一下|别动|先停下?|停住|站住|等一下|在这(?:里|儿)?停(?:一下)?)\\s*[。！!.\\s]*$"
-      - "^\\s*(?:hold\\s+on|stop\\s+here|stay\\s+here|wait\\s+a\\s+moment)\\s*[!.\\s]*$"
-      - "^\\s*(?:ここで止まって|ちょっと止まって|止まって|待って)\\s*[!！。\\s]*$"
-      - "^\\s*(?:잠깐\\s*멈춰|여기서\\s*멈춰|멈춰요?|기다려)\\s*[!！。\\s]*$"
+      - "^\\s*(?:请)?(?:先)?(?:停一下|停下来|别动|先停下?|停住|站住|等一下|在这(?:里|儿)?停(?:一下)?)\\s*[。！!.\\s]*$"
+      - "^\\s*(?:hold\\s+on|stop\\s+(?:right\\s+)?here|stay\\s+here|pause\\s+here|wait\\s+(?:here|a\\s+moment))\\s*[!.\\s]*$"
+      - "^\\s*(?:ここで止まって|ちょっと止まって|止まって|ちょっと待って|待って)\\s*[!！。\\s]*$"
+      - "^\\s*(?:잠깐\\s*멈춰|잠시만\\s*멈춰|여기서\\s*멈춰|멈춰요?|기다려)\\s*[!！。\\s]*$"
     replies:
       zh: "好的，我先停在这里等您，有需要随时叫我。"
       en: "Okay, I will stop and wait right here. Let me know anytime."
@@ -65,10 +67,16 @@ nav_cancel:
 
 guide:
   action_patterns:
-    zh: "带我去|带我到|带我过去|带我走|带路|领我去|领我过去|引路|带我找|带我一趟|怎么走去"
+    zh: "带我去|带我到|带我过去|带我走|带我回|带路|领我去|领我过去|引路|带我找|带我一趟|怎么走去"
     en: "\\b(?:guide|take|lead|escort|walk)\\s+me\\s+to\\b|\\bshow\\s+me\\s+the\\s+way\\s+to\\b"
     ja: "案内して(?:もらえ|いただけ|くれ|ください)|連れて行(?:って|き)"
     ko: "안내해\\s*(?:주실|주세요|줘|줄)|데려다\\s*(?:주실|주세요|줘|줄)"
+  return_origin_patterns:
+    - "(?:回|返回|回到|归位到?)(?:一下)?(?:迎宾原点|迎宾位|原点)"
+    - "^\\s*归位\\s*[!！。.\\s]*$"
+    - "\\b(?:return|go\\s+back|head\\s+back)\\s+to\\s+(?:the\\s+)?welcome\\s+origin\\b"
+    - "ウェルカム原点に?戻(?:って|る|り)"
+    - "웰컴\\s*원점으로\\s*돌아가"
   confirm_positive_patterns:
     - "^\\s*(?:好[的呀啊啦]?|行[的啊]?|可以|确认|嗯+|走吧|出发|麻烦你了?|辛苦了?|请带路|是[的啊]?|没问题|ok|okay|yes|sure|please|go\\s+ahead|let'?s\\s+go)\\s*[!！.。~～]*\\s*$"
     - "^\\s*(?:はい|お願い(?:します)?|いいですよ|了解|進めてください|案内してください)\\s*[!！.。]*\\s*$"
@@ -136,6 +144,11 @@ gestures:
       en: "Hello, very nice to meet you."
       ja: "こんにちは、お会いできて嬉しいです。"
       ko: "안녕하세요, 만나서 반갑습니다."
+
+faq_exclude_patterns:
+  - "另外|还有|顺便|顺带|而且|同时|或者|以及"
+  - "打包|外带|收费|多少钱|免费吗|要钱吗|菜单|过敏|素食|忌口|干洗|怎么用|怎么操作|延迟退房|加床|提前入住|雪茄|电子烟|为什么"
+  - "\\b(?:also|and\\s+what|and\\s+where|price|cost|charge|fee|free|menu|allergy|vegan|vegetarian|takeaway|pack|late\\s+check|dry\\s+clean|cigar|vape|why)\\b"
 
 faqs:
   - id: checkin_checkout_time

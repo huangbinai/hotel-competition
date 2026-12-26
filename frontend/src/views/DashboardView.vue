@@ -1,117 +1,418 @@
 <script setup lang="ts">
+import {
+  Activity,
+  AlertTriangle,
+  ArrowUpRight,
+  Battery,
+  BatteryCharging,
+  BedDouble,
+  Bot,
+  CheckCircle2,
+  Clock,
+  MapPin,
+  MessagesSquare,
+  Navigation,
+  PackageCheck,
+  QrCode
+} from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
-import { api } from '@/services/api'
+import { RouterLink } from 'vue-router'
+import ctripQr from '@/assets/ctrip-hotel.png'
+import pagoda from '@/assets/nanhu-pagoda.svg'
+import DialogueOtaChart from '@/components/DialogueOtaChart.vue'
+import FirstAudioPanel from '@/components/FirstAudioPanel.vue'
+import TopDemandsChart from '@/components/TopDemandsChart.vue'
 import { useBotState } from '@/composables/useBotState'
+import { formatHumanEvent, formatRobotMode, toPct, type HumanEventView } from '@/data/hotelCatalog'
 
-const { health, snapshot, showToast, refreshAll } = useBotState()
-const turns = ref<Array<Record<string, unknown>>>([])
+const {
+  health,
+  snapshot,
+  summary,
+  robotTelemetry,
+  batteryPct,
+  activeTask,
+  motionPaused,
+  estopActive,
+  robotOnline,
+  refreshAll
+} = useBotState()
 
-const pmsSummary = computed(() => (snapshot.pms_summary as Record<string, number> | undefined) ?? {})
-const alerts = computed(() => (snapshot.open_alerts as Array<Record<string, unknown>> | undefined) ?? [])
-const events = computed(() => (snapshot.recent_events as Array<Record<string, unknown>> | undefined) ?? [])
-const fastRate = computed(() => {
-  if (!turns.value.length) return '--'
-  const hits = turns.value.filter((t) => t.channel === 'fast').length
-  return `${Math.round((hits / turns.value.length) * 100)}%`
+const showAllEvents = ref(false)
+
+const robot = computed(() => summary.value?.robot)
+const kpis = computed(() => summary.value?.kpis)
+const dialogueStats = computed(() => summary.value?.dialogue_stats)
+const topDemands = computed(() => summary.value?.top_demands ?? [])
+const pmsSummary = computed(() => summary.value?.pms_summary)
+
+const charging = computed(() => Boolean(robot.value?.charging ?? robotTelemetry.value.charging))
+const floor = computed(() => String(robot.value?.floor || robotTelemetry.value.pose?.floor || '1F'))
+
+const robotStatusText = computed(() => {
+  if (!health.value && !summary.value) return '连接中'
+  if (estopActive.value) return '安全急停'
+  if (!robotOnline.value) return '暂未连接'
+  if (motionPaused.value) return '移动已暂停'
+  if (activeTask.value?.kind === 'program') return '盛典演出中'
+  if (activeTask.value?.kind === 'nav') return '带路引导中'
+  if (activeTask.value?.kind === 'checkin') return '入住陪护中'
+  return formatRobotMode(robot.value?.active_mode ?? robotTelemetry.value.active_mode ?? robotTelemetry.value.mode)
 })
 
-async function loadTurns() {
-  try {
-    const res = await api.getDialogueTurns(50)
-    turns.value = res.turns
-  } catch {
-    // Non-blocking.
+const firstResponseText = computed(() => {
+  const ms = kpis.value?.avg_response_ms
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—'
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}`
+  return `${Math.round(ms)}`
+})
+
+const firstResponseUnit = computed(() => {
+  const ms = kpis.value?.avg_response_ms
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return ''
+  return ms >= 1000 ? 's' : 'ms'
+})
+
+const occupancy = computed(() => pmsSummary.value?.occupancy ?? null)
+const occupancyPctValue = computed(() => {
+  const rate = occupancy.value?.occupancy_rate
+  if (typeof rate !== 'number' || !Number.isFinite(rate)) return 0
+  return rate <= 1 ? rate * 100 : rate
+})
+const replenishmentAlerts = computed(() => pmsSummary.value?.replenishment_alerts ?? [])
+const shortageCount = computed(() => pmsSummary.value?.shortage_items ?? 0)
+
+const hourlyTrend = computed(() => {
+  const raw = dialogueStats.value?.hourly_today
+  if (!Array.isArray(raw) || raw.length === 0) return null
+  const hours = Array.from({ length: 24 }, (_, idx) => Number(raw[idx] ?? 0))
+  const peak = Math.max(1, ...hours)
+  const today = dialogueStats.value?.today_total ?? hours.reduce((a, b) => a + b, 0)
+  const yesterday = dialogueStats.value?.yesterday_total ?? 0
+  return { hours, peak, today, yesterday }
+})
+
+const allHumanEvents = computed<HumanEventView[]>(() => {
+  const rawList = summary.value?.recent_events ?? (snapshot.recent_events as Array<Record<string, unknown>> | undefined) ?? []
+  const items: HumanEventView[] = []
+  for (const ev of rawList) {
+    const formatted = formatHumanEvent(ev)
+    if (formatted) items.push(formatted)
+    if (items.length >= 16) break
   }
-}
+  return items
+})
 
-async function quickGoto(poi: string, label: string) {
-  const res = await api.gotoPoi(poi)
-  showToast(res.ok ? `已下发前往${label}` : `被拦截: ${res.detail || res.error}`, res.ok ? 'info' : 'warn')
-  await refreshAll()
-}
-
-async function quickAction(id: string, label: string) {
-  const res = await api.performAction(id)
-  showToast(res.ok ? `已执行动作：${label}` : `被拦截: ${res.detail || res.error}`, res.ok ? 'info' : 'warn')
-}
+const visibleEvents = computed(() => (showAllEvents.value ? allHumanEvents.value : allHumanEvents.value.slice(0, 6)))
 
 onMounted(() => {
-  void refreshAll()
-  void loadTurns()
+  void refreshAll(true)
 })
 </script>
 
 <template>
-  <div class="space-y-5">
-    <section class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-      <div class="bg-white rounded-xl border border-slate-200 p-4">
-        <div class="text-xs text-slate-500">机器人状态</div>
-        <div class="text-xl font-bold mt-1" :class="health?.robot_online ? 'text-emerald-600' : 'text-red-600'">
-          {{ health?.robot_online ? '在线就绪' : '未连接' }}
-        </div>
-        <div class="text-xs text-slate-400 mt-1">模式：{{ health?.mock ? 'MOCK 演示' : '真实 HDU' }}</div>
-      </div>
+  <div class="space-y-3.5">
+    <!-- Compact V1 Executive 4-Column Jade Hero Banner -->
+    <section
+      aria-label="核心运行指标"
+      class="nanhu-hero-banner relative isolate overflow-hidden rounded-[18px] px-5 py-4 text-white sm:px-7"
+    >
+      <img
+        :src="pagoda"
+        alt=""
+        class="pointer-events-none absolute bottom-0 right-2 -z-10 h-[92%] max-w-none select-none opacity-60 sm:right-6"
+      />
+      <div
+        class="pointer-events-none absolute inset-0 -z-10 bg-gradient-to-r from-nanhu-jade-deep/80 via-nanhu-jade-deep/35 to-nanhu-jade-deep/50"
+      />
 
-      <div class="bg-white rounded-xl border border-slate-200 p-4">
-        <div class="text-xs text-slate-500">对话轮次 / 快通道命中</div>
-        <div class="text-xl font-bold mt-1">{{ turns.length }} / {{ fastRate }}</div>
-        <div class="text-xs text-slate-400 mt-1">快通道 &lt;50ms · 慢通道前缀缓存</div>
-      </div>
-
-      <div class="bg-white rounded-xl border border-slate-200 p-4">
-        <div class="text-xs text-slate-500">PMS 在住 / 待补耗材</div>
-        <div class="text-xl font-bold mt-1">
-          {{ pmsSummary.occupied_rooms ?? 0 }}/{{ pmsSummary.total_rooms ?? 30 }} · {{ pmsSummary.shortage_items ?? 0 }}项
-        </div>
-        <div class="text-xs text-slate-400 mt-1">30 间模拟房 · 13 种耗材预测</div>
-      </div>
-
-      <div class="bg-white rounded-xl border border-slate-200 p-4">
-        <div class="text-xs text-slate-500">未关闭告警</div>
-        <div class="text-xl font-bold mt-1" :class="alerts.length ? 'text-red-600' : 'text-emerald-600'">
-          {{ alerts.length }}
-        </div>
-        <div class="text-xs text-slate-400 mt-1">数据库：{{ health?.db_ok ? 'WAL 正常' : '异常' }}</div>
-      </div>
-    </section>
-
-    <section class="bg-white rounded-xl border border-slate-200 p-4">
-      <h2 class="font-semibold text-sm mb-3">高频快捷操作</h2>
-      <div class="flex flex-wrap gap-2">
-        <button @click="quickGoto('welcome_origin', '迎宾原点')" class="px-3.5 py-2 rounded-lg bg-amber-600 text-white text-sm hover:bg-amber-700">
-          回迎宾原点
-        </button>
-        <button @click="quickGoto('front_desk', '前台')" class="px-3.5 py-2 rounded-lg bg-slate-800 text-white text-sm hover:bg-slate-900">
-          带路去前台
-        </button>
-        <button @click="quickGoto('elevator', '电梯口')" class="px-3.5 py-2 rounded-lg bg-slate-100 text-slate-800 text-sm hover:bg-slate-200">
-          去电梯口
-        </button>
-        <button @click="quickAction('wave_hands', '挥手致意')" class="px-3.5 py-2 rounded-lg bg-slate-100 text-slate-800 text-sm hover:bg-slate-200">
-          挥手致意
-        </button>
-        <button @click="quickAction('hand_heart', '比心礼仪')" class="px-3.5 py-2 rounded-lg bg-slate-100 text-slate-800 text-sm hover:bg-slate-200">
-          比心礼仪
-        </button>
-      </div>
-    </section>
-
-    <section class="bg-white rounded-xl border border-slate-200 p-4">
-      <div class="flex items-center justify-between mb-3">
-        <h2 class="font-semibold text-sm">实时事件流</h2>
-        <button @click="refreshAll" class="text-xs text-amber-700 hover:underline">手动刷新</button>
-      </div>
-      <div v-if="!events.length" class="text-sm text-slate-400 py-4 text-center">暂无事件</div>
-      <ul v-else class="divide-y divide-slate-100 text-sm max-h-80 overflow-auto">
-        <li v-for="ev in events" :key="String(ev.id)" class="py-2 flex items-start justify-between gap-3">
-          <div>
-            <span class="px-1.5 py-0.5 text-xs rounded bg-slate-100 text-slate-600 mr-2">{{ ev.category }}</span>
-            <span class="font-medium">{{ ev.name }}</span>
-            <span class="text-slate-500 text-xs ml-2">{{ JSON.stringify(ev.payload) }}</span>
+      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 lg:gap-0 lg:divide-x lg:divide-white/15">
+        <RouterLink
+          to="/dispatch"
+          class="group flex flex-col justify-between gap-1.5 transition hover:opacity-95 lg:pr-6"
+        >
+          <div class="flex items-center justify-between text-xs text-white/80">
+            <span class="inline-flex items-center gap-1.5">
+              <Bot class="h-3.5 w-3.5 text-nanhu-gold-light" />
+              A3-Ultra 礼宾状态
+            </span>
+            <ArrowUpRight class="h-3.5 w-3.5 text-white/70 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
           </div>
-          <span class="text-xs text-slate-400 whitespace-nowrap">{{ ev.ts }}</span>
-        </li>
-      </ul>
+          <div class="flex items-center gap-2 text-[22px] font-semibold leading-tight tracking-tight sm:text-[24px]">
+            <span
+              class="h-2.5 w-2.5 shrink-0 rounded-full"
+              :class="
+                estopActive
+                  ? 'bg-red-400'
+                  : !robotOnline || motionPaused
+                    ? 'bg-amber-300'
+                    : 'bg-emerald-300'
+              "
+            />
+            {{ robotStatusText }}
+          </div>
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/80">
+            <span class="inline-flex items-center gap-1 tabular-nums">
+              <component
+                :is="charging ? BatteryCharging : Battery"
+                class="h-3.5 w-3.5"
+                :class="batteryPct !== null && batteryPct < 20 ? 'text-red-300' : 'text-emerald-200'"
+              />
+              {{ batteryPct !== null ? `${charging ? '充电中' : '电量'} ${batteryPct}%` : '电量待报' }}
+            </span>
+            <span class="inline-flex items-center gap-1">
+              <MapPin class="h-3.5 w-3.5 text-white/75" />
+              {{ floor }}
+            </span>
+          </div>
+        </RouterLink>
+
+        <div class="flex flex-col justify-between gap-1.5 lg:px-6">
+          <div class="flex items-center gap-1.5 text-xs text-white/80">
+            <Clock class="h-3.5 w-3.5 text-white/75" />
+            平均对话首响时间
+          </div>
+          <div class="flex items-baseline gap-1.5 text-[25px] font-semibold leading-tight tabular-nums sm:text-[27px]">
+            <span>{{ firstResponseText }}</span>
+            <span v-if="firstResponseUnit" class="text-sm font-normal text-white/80">{{ firstResponseUnit }}</span>
+          </div>
+          <div class="text-xs text-white/80 tabular-nums">
+            累计接待 {{ kpis?.total_dialogue_turns ?? 0 }} 轮 · 评价引导 {{ kpis?.ota_triggered_count ?? 0 }} 次
+          </div>
+        </div>
+
+        <RouterLink
+          to="/dispatch"
+          class="group flex flex-col justify-between gap-1.5 transition hover:opacity-95 lg:px-6"
+        >
+          <div class="flex items-center justify-between text-xs text-white/80">
+            <span class="inline-flex items-center gap-1.5">
+              <Navigation class="h-3.5 w-3.5 text-white/75" />
+              带路与任务履约
+            </span>
+            <ArrowUpRight class="h-3.5 w-3.5 text-white/70 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+          </div>
+          <div class="flex items-baseline gap-1 text-[25px] font-semibold leading-tight tabular-nums sm:text-[27px]">
+            <span>{{ kpis ? toPct(kpis.task_completion_rate, 1) : '—' }}</span>
+            <span v-if="kpis" class="text-sm font-normal text-white/80">%</span>
+          </div>
+          <div class="text-xs text-white/80 tabular-nums">
+            带路成功率 {{ kpis ? `${toPct(kpis.nav_success_rate, 1)}%` : '—' }} · 到位
+            {{ kpis?.nav_arrived_count ?? 0 }}/{{ kpis?.nav_total_terminal ?? 0 }}
+          </div>
+        </RouterLink>
+
+        <RouterLink
+          to="/pms"
+          class="group flex flex-col justify-between gap-1.5 transition hover:opacity-95 lg:pl-6"
+        >
+          <div class="flex items-center justify-between text-xs text-white/80">
+            <span class="inline-flex items-center gap-1.5">
+              <BedDouble class="h-3.5 w-3.5 text-nanhu-gold-light" />
+              今日客房入住率
+            </span>
+            <ArrowUpRight class="h-3.5 w-3.5 text-white/70 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+          </div>
+          <div class="flex items-baseline gap-1 text-[25px] font-semibold leading-tight tabular-nums sm:text-[27px]">
+            <span>{{ occupancy ? occupancyPctValue.toFixed(1) : '—' }}</span>
+            <span v-if="occupancy" class="text-sm font-normal text-white/80">%</span>
+          </div>
+          <div class="text-xs text-white/80 tabular-nums">
+            {{ occupancy ? `在住 ${occupancy.occupied}/${occupancy.total} 间` : '等待房态同步' }} · 建议补货 {{ shortageCount }} 项
+          </div>
+        </RouterLink>
+      </div>
     </section>
+
+    <!-- Row 2: Compact ECharts Analytics + Sleek Single-Bar FirstAudioPanel -->
+    <div class="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+      <TopDemandsChart class="lg:col-span-6" :items="topDemands" />
+      <DialogueOtaChart class="lg:col-span-6" :stats="dialogueStats" />
+      <FirstAudioPanel class="lg:col-span-12" :stats="dialogueStats?.first_audio" />
+    </div>
+
+    <!-- Row 3: Matched-Height Human Service Feed + Compact Trend / PMS / QR Column -->
+    <div class="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+      <section class="nanhu-card flex flex-col p-4 sm:p-5 lg:col-span-7">
+        <div class="mb-2.5 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-nanhu-mist text-nanhu-jade">
+              <Activity class="h-3.5 w-3.5" />
+            </span>
+            <h2 class="panel-heading">大堂服务动态</h2>
+          </div>
+          <div class="flex items-center gap-3">
+            <button
+              v-if="allHumanEvents.length > 6"
+              type="button"
+              class="text-xs font-medium text-nanhu-ink-muted transition hover:text-nanhu-jade"
+              @click="showAllEvents = !showAllEvents"
+            >
+              {{ showAllEvents ? '收起' : `查看全部 (${allHumanEvents.length})` }}
+            </button>
+            <RouterLink to="/dispatch" class="panel-link">
+              带路调度
+              <ArrowUpRight class="h-3.5 w-3.5" />
+            </RouterLink>
+          </div>
+        </div>
+
+        <div class="mb-2 flex flex-wrap gap-x-4 gap-y-1 rounded-lg bg-nanhu-paper px-3 py-1.5 text-xs text-nanhu-ink-muted">
+          <span>累计四语宾客接待 {{ kpis?.total_dialogue_turns ?? 0 }} 轮</span>
+          <span>大堂带路到位 {{ kpis?.nav_arrived_count ?? 0 }} 次</span>
+          <span>评价引导 {{ kpis?.ota_triggered_count ?? 0 }} 次</span>
+        </div>
+
+        <div
+          v-if="!visibleEvents.length"
+          class="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-nanhu-border bg-[#f8faf9] px-4 py-8 text-center"
+        >
+          <Activity class="h-6 w-6 text-nanhu-jade/45" />
+          <p class="mt-1.5 text-xs font-medium text-nanhu-ink">暂无实时服务动态</p>
+        </div>
+
+        <ul v-else class="divide-y divide-nanhu-border">
+          <li
+            v-for="evt in visibleEvents"
+            :key="evt.id"
+            class="flex flex-wrap items-center justify-between gap-2 py-2 text-[13px]"
+          >
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <span class="shrink-0 font-mono text-xs tabular-nums text-nanhu-ink-muted">
+                {{ evt.time }}
+              </span>
+              <span class="shrink-0 rounded-md bg-nanhu-mist px-1.5 py-0.5 text-[11px] font-medium text-nanhu-jade">
+                {{ evt.moduleLabel }}
+              </span>
+              <span class="shrink-0 font-medium text-nanhu-ink">
+                {{ evt.title }}
+              </span>
+              <span v-if="evt.summary" class="truncate text-xs text-nanhu-ink-muted">
+                · {{ evt.summary }}
+              </span>
+            </div>
+            <span
+              v-if="evt.statusLabel"
+              class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
+              :class="evt.statusClass"
+            >
+              {{ evt.statusLabel }}
+            </span>
+          </li>
+        </ul>
+      </section>
+
+      <div class="flex flex-col gap-3.5 lg:col-span-5">
+        <!-- Compact 24h Trend + PMS & Consumables Unified Right Stack -->
+        <section class="nanhu-card p-4" aria-label="今日 24 小时对话趋势">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-nanhu-mist text-nanhu-jade">
+                <MessagesSquare class="h-3.5 w-3.5" />
+              </span>
+              <h2 class="text-sm font-semibold text-nanhu-ink">今日 24 小时接待趋势</h2>
+            </div>
+            <div v-if="hourlyTrend" class="flex items-center gap-2 text-xs tabular-nums">
+              <span v-if="hourlyTrend.yesterday > 0" class="text-nanhu-ink-muted">昨日 {{ hourlyTrend.yesterday }} 轮</span>
+              <strong class="text-sm font-semibold text-nanhu-jade">今日 {{ hourlyTrend.today }} 轮</strong>
+            </div>
+          </div>
+
+          <figure v-if="hourlyTrend" class="mt-2.5" aria-label="今日各小时对话轮次">
+            <div class="flex h-12 items-end gap-1 rounded-xl bg-[#f8faf9] px-2 pb-1 pt-2">
+              <div
+                v-for="(count, h) in hourlyTrend.hours"
+                :key="h"
+                class="flex h-full flex-1 items-end border-b border-nanhu-border"
+                :title="`${String(h).padStart(2, '0')} 时 · ${count} 轮`"
+              >
+                <span
+                  class="w-full rounded-t-sm bg-nanhu-jade/80 transition-all"
+                  :style="{ height: count ? `max(3px, ${(count / hourlyTrend.peak) * 100}%)` : '0' }"
+                />
+                <span class="sr-only">{{ h }} 时 {{ count }} 轮</span>
+              </div>
+            </div>
+            <figcaption class="mt-1 flex justify-between px-1 text-[10px] tabular-nums text-nanhu-ink-muted">
+              <span v-for="h in ['00', '06', '12', '18', '24']" :key="h">{{ h }}时</span>
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- Compact PMS & Consumables + Brand QR Footer -->
+        <section class="nanhu-card flex flex-1 flex-col justify-between p-4">
+          <div class="space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-nanhu-gold-wash text-nanhu-gold-dark">
+                  <BedDouble class="h-3.5 w-3.5" />
+                </span>
+                <h2 class="text-sm font-semibold text-nanhu-ink">房态与未来 3 日耗材预警</h2>
+              </div>
+              <RouterLink to="/pms" class="panel-link">
+                房态工作台
+                <ArrowUpRight class="h-3.5 w-3.5" />
+              </RouterLink>
+            </div>
+
+            <div class="rounded-xl border border-nanhu-border bg-[#f8faf9] px-3 py-2">
+              <div class="flex items-center justify-between text-xs tabular-nums text-nanhu-ink-muted">
+                <span>在住 {{ occupancy ? `${occupancy.occupied}/${occupancy.total} 间` : '—' }} · 待洁 {{ occupancy?.dirty ?? '—' }} 间</span>
+                <span class="font-semibold text-nanhu-jade">{{ occupancy ? `${occupancyPctValue.toFixed(1)}%` : '—' }}</span>
+              </div>
+              <div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-nanhu-celadon/60">
+                <div
+                  class="h-full rounded-full bg-nanhu-jade transition-all duration-500"
+                  :style="{ width: `${Math.min(100, Math.max(0, occupancyPctValue))}%` }"
+                />
+              </div>
+            </div>
+
+            <div v-if="!replenishmentAlerts.length" class="flex items-center gap-2 rounded-lg bg-emerald-50/70 px-3 py-1.5 text-xs text-emerald-800">
+              <CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+              未来 3 日客房耗材库存充足
+            </div>
+            <div v-else class="flex flex-wrap gap-1.5">
+              <span
+                v-for="item in replenishmentAlerts.slice(0, 3)"
+                :key="item.item"
+                class="inline-flex items-center gap-1 rounded-lg border border-nanhu-border bg-white px-2 py-1 text-[11px] tabular-nums"
+              >
+                <AlertTriangle
+                  class="h-3 w-3 shrink-0"
+                  :class="item.level === 'urgent' ? 'text-nanhu-cinnabar' : 'text-amber-600'"
+                />
+                <span class="font-medium text-nanhu-ink">{{ item.label_zh }}</span>
+                <strong class="text-nanhu-cinnabar">+{{ item.suggested }}{{ item.unit }}</strong>
+              </span>
+              <span v-if="shortageCount > 3" class="inline-flex items-center gap-1 rounded-lg bg-nanhu-paper px-2 py-1 text-[11px] text-nanhu-ink-muted">
+                <PackageCheck class="h-3 w-3 text-nanhu-jade" />
+                共 {{ shortageCount }} 项
+              </span>
+            </div>
+          </div>
+
+          <div class="mt-3 flex items-center justify-between gap-3 border-t border-nanhu-border pt-2.5">
+            <div class="min-w-0">
+              <div class="flex items-baseline gap-2">
+                <p class="font-brush text-[20px] leading-none tracking-[0.12em] text-nanhu-jade-deep">烟雨南湖</p>
+                <p class="truncate font-serif text-[11px] font-semibold tracking-[0.12em] text-nanhu-gold-dark">
+                  嘉兴南湖雷迪森酒店
+                </p>
+              </div>
+              <p class="mt-1 inline-flex items-center gap-1 text-[11px] text-nanhu-ink-muted">
+                <QrCode class="h-3 w-3 text-nanhu-jade" />
+                携程入住点评与酒店详情引导码
+              </p>
+            </div>
+            <img
+              :src="ctripQr"
+              alt="嘉兴南湖雷迪森酒店评价引导二维码"
+              class="h-12 w-12 shrink-0 rounded-lg border border-nanhu-border bg-white p-0.5 shadow-xs"
+            />
+          </div>
+        </section>
+      </div>
+    </div>
   </div>
 </template>

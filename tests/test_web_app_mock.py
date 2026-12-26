@@ -42,8 +42,17 @@ def test_web_app_mock_end_to_end(tmp_path: Path) -> None:
 
         ov = client.get("/api/pms/overview").json()
         assert len(ov["rooms"]) == 30 and len(ov["forecast"]) == 13
-        b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": "1808", "vip": True})
+        bad_b = client.post("/api/pms/bookings", json={"booking_ref": "B_BAD", "guest_label": "陈先生", "room_no": "1808", "vip": True})
+        assert bad_b.status_code == 400 and "ROOM_NOT_FOUND" in bad_b.text
+
+        b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": "1501", "vip": True})
         assert b.status_code == 200 and b.json()["ok"] is True
+
+        dup_b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": "1502", "vip": False})
+        assert dup_b.status_code == 409 and "DUPLICATE_BOOKING_REF" in dup_b.text
+
+        bad_rm = client.patch("/api/pms/rooms/1501", json={"status": "invalid_state"})
+        assert bad_rm.status_code == 400 and "INVALID_ROOM_STATUS" in bad_rm.text
 
         progs = client.get("/api/programs").json()
         assert len(progs["programs"]) == 4
@@ -61,3 +70,22 @@ def test_web_app_mock_end_to_end(tmp_path: Path) -> None:
         assert client.get("/api/debug/logs?limit=20").json()["count"] >= 1
         st = client.get("/api/state").json()
         assert len(st["pois"]) == 9
+
+        # Program schedules API
+        sched = client.post(
+            "/api/programs/schedules",
+            json={"program_id": "prog_lobby_solo_dance", "cron_expr": "0 10 * * *"},
+        )
+        assert sched.status_code == 200 and sched.json()["ok"] is True
+        sid = sched.json()["schedule"]["schedule_id"]
+        assert any(s["schedule_id"] == sid for s in client.get("/api/programs/schedules").json()["schedules"])
+        assert client.delete(f"/api/programs/schedules/{sid}").status_code == 200
+
+        # WebSocket snapshot & live event delivery
+        with client.websocket_connect("/ws") as ws:
+            snap_msg = ws.receive_json()
+            assert snap_msg["type"] == "snapshot" and len(snap_msg["data"]["pois"]) == 9
+            client.post("/api/voice/mute", json={"muted": True})
+            ev_msg = ws.receive_json()
+            assert ev_msg["type"] == "event" and ev_msg["data"]["name"] == "mute_changed"
+            client.post("/api/voice/mute", json={"muted": False})

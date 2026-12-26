@@ -84,3 +84,46 @@ def test_gestures_and_faqs(fast: FastChannel) -> None:
 )
 def test_guardrails_fall_through_to_slow_channel(fast: FastChannel, text: str) -> None:
     assert fast.match(text) is None, f"guardrail failed for {text!r}"
+
+
+def test_4lang_nav_cancel_and_welcome_origin_return(fast: FastChannel) -> None:
+    assert fast.match("cancel the navigation").intent == "cancel_return"  # type: ignore[union-attr]
+    assert fast.match("案内をやめて").intent == "cancel_return"  # type: ignore[union-attr]
+    assert fast.match("길 안내 취소").intent == "cancel_return"  # type: ignore[union-attr]
+    assert fast.match("别带路了").intent == "cancel_return"  # type: ignore[union-attr]
+
+    for phrase, expected_lang in (
+        ("回迎宾原点", "zh"),
+        ("归位", "zh"),
+        ("return to welcome origin", "en"),
+        ("ウェルカム原点に戻って", "ja"),
+        ("웰컴 원점으로 돌아가", "ko"),
+    ):
+        m = fast.match(phrase)
+        assert m is not None and m.intent == "guide" and m.poi_id == "welcome_origin" and m.lang == expected_lang
+    # Negated return-to-origin still falls through to Slow Channel
+    assert fast.match("不要回迎宾原点") is None
+
+
+def test_colocated_restaurant_luggage_and_localized_ja_ko_replies(fast: FastChannel) -> None:
+    assert fast.match("带我去餐厅").poi_id == "restaurant"  # type: ignore[union-attr]
+    assert fast.match("Please take me to the restaurant").poi_id == "restaurant"  # type: ignore[union-attr]
+    assert fast.match("Take me to Jia Cafe").poi_id == "restaurant"  # type: ignore[union-attr]
+    assert fast.match("带我去寄放行李").poi_id == "luggage"  # type: ignore[union-attr]
+    assert fast.match("带我去中餐厅") is None  # 12F info-only guardrail preserved
+
+    ja_m = fast.match("トイレに案内してください")
+    assert ja_m is not None and ja_m.poi_id == "restroom" and "洗手间" not in ja_m.reply
+    ko_m = fast.match("화장실 안내해 주세요")
+    assert ko_m is not None and ko_m.poi_id == "restroom" and "洗手间" not in ko_m.reply
+
+
+def test_faq_false_positive_guards_and_negation_clears_pending(fast: FastChannel) -> None:
+    assert fast.match("明天早餐时间是几点？另外退房后还能免费停车吗？") is None
+    assert fast.match("早餐时间能打包带走吗") is None
+    assert fast.match("自助洗衣收费吗") is None
+
+    fast.set_pending_guide("s9", "front_desk", now=100.0)
+    assert fast.match("我不想去了", session_id="s9", now=105.0) is None
+    # Pending guide was cleared by negation, so later "好的" does not trigger old guide
+    assert fast.match("好的", session_id="s9", now=108.0) is None

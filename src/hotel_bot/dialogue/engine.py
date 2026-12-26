@@ -18,11 +18,122 @@ from .slow_channel import SlowChannel
 
 logger = logging.getLogger(__name__)
 
+_SAFETY_REASONS: dict[str, dict[str, str]] = {
+    "MOTION_PAUSED": {
+        "zh": "已开启暂停运动",
+        "en": "motion is currently paused",
+        "ja": "動作が一時停止中です",
+        "ko": "현재 동작이 일시 정지 상태입니다",
+    },
+    "ESTOP_ACTIVE": {
+        "zh": "硬件急停已触发",
+        "en": "emergency stop is active",
+        "ja": "非常停止が作動しています",
+        "ko": "비상 정지가 작동 중입니다",
+    },
+    "ESTOP_UNCONFIRMED": {
+        "zh": "急停状态未确认",
+        "en": "emergency stop state is unconfirmed",
+        "ja": "非常停止の状態を確認できません",
+        "ko": "비상 정지 상태를 확인할 수 없습니다",
+    },
+    "ROBOT_CHARGING": {
+        "zh": "机器人正在充电",
+        "en": "I am currently charging",
+        "ja": "現在充電中です",
+        "ko": "현재 충전 중입니다",
+    },
+    "CHARGING_UNCONFIRMED": {
+        "zh": "充电状态未确认",
+        "en": "charging status is unconfirmed",
+        "ja": "充電状態を確認できません",
+        "ko": "충전 상태를 확인할 수 없습니다",
+    },
+    "CLEARANCE_BLOCKED": {
+        "zh": "周围安全净空不足",
+        "en": "there is not enough safety clearance around me",
+        "ja": "周囲の安全距離が不足しています",
+        "ko": "주변 안전 공간이 충분하지 않습니다",
+    },
+    "NON_1F_FLOOR": {
+        "zh": "当前不在一楼导览区域",
+        "en": "I can only move on the first floor",
+        "ja": "1階以外では移動できません",
+        "ko": "1층 이외 구역에서는 이동할 수 없습니다",
+    },
+    "LOW_BATTERY": {
+        "zh": "机器人电量偏低",
+        "en": "my battery is currently low",
+        "ja": "バッテリー残量が少なくなっています",
+        "ko": "배터리 잔량이 부족합니다",
+    },
+    "LOCALIZATION_UNAVAILABLE": {
+        "zh": "定位暂未就绪",
+        "en": "localization is not ready yet",
+        "ja": "位置推定の準備ができていません",
+        "ko": "위치 인식이 아직 준비되지 않았습니다",
+    },
+    "TELEMETRY_UNAVAILABLE": {
+        "zh": "机器人状态暂未就绪",
+        "en": "robot telemetry is temporarily unavailable",
+        "ja": "ロボットの状態を取得できません",
+        "ko": "로봇 상태 정보를 확인할 수 없습니다",
+    },
+}
+
 _SAFETY_FALLBACK = {
     "zh": "当前安全保护已拦截动作（{reason}），我先为您提供语音服务。",
-    "en": "Motion is currently blocked by safety interlock ({reason}), so I can assist by voice only.",
-    "ja": "安全インターロック（{reason}）により動作は停止しています。音声でご案内いたします。",
-    "ko": "안전 인터록({reason})으로 동작이 제한되어 음성으로만 안내해 드리겠습니다.",
+    "en": "Motion is currently restricted because {reason}, so I can assist you by voice for now.",
+    "ja": "安全保護により動作を制限しています（{reason}）。まずは音声でご案内いたします。",
+    "ko": "안전 보호로 인해 동작이 제한되어 있습니다({reason}). 먼저 음성으로 안내해 드리겠습니다.",
+}
+
+_SAFETY_DEFAULT_REASON = {
+    "zh": "安全保护已触发",
+    "en": "safety interlock is active",
+    "ja": "安全インターロックが作動中です",
+    "ko": "안전 인터록이 작동 중입니다",
+}
+
+_BUSY_BY_KIND: dict[str, dict[str, str]] = {
+    "program": {
+        "zh": "当前正在进行节目演出，暂无法切换，请稍后再试。",
+        "en": "I am currently performing a scheduled program. Please try again in a moment.",
+        "ja": "ただいまイベント演出中のため、恐れ入りますが少しお待ちください。",
+        "ko": "현재 공연 프로그램을 진행 중입니다. 잠시 후 다시 말씀해 주세요.",
+    },
+    "checkin": {
+        "zh": "当前正在协助自助入住，暂无法离开，请稍后再试。",
+        "en": "I am currently assisting with self check-in. Please try again in a moment.",
+        "ja": "ただいまセルフチェックインをご案内中です。恐れ入りますが少しお待ちください。",
+        "ko": "현재 셀프 체크인을 안내 중입니다. 잠시 후 다시 말씀해 주세요.",
+    },
+    "nav": {
+        "zh": "当前正在执行导览带路，请稍后再试。",
+        "en": "I am currently guiding another guest. Please try again in a moment.",
+        "ja": "ただいま別のご案内を行っております。恐れ入りますが少しお待ちください。",
+        "ko": "현재 다른 안내를 진행 중입니다. 잠시 후 다시 말씀해 주세요.",
+    },
+    "default": {
+        "zh": "当前正在执行其他优先服务，请稍后再试。",
+        "en": "I am currently busy with a priority task. Please try again in a moment.",
+        "ja": "ただいま他の優先業務を行っております。恐れ入りますが少しお待ちください。",
+        "ko": "현재 다른 우선 업무를 수행 중입니다. 잠시 후 다시 말씀해 주세요.",
+    },
+}
+
+_OTA_TOOL_REPLIES = {
+    "zh": "非常感谢您的认可！欢迎离店后在原预订平台分享您的真实入住体验，祝您旅途愉快。",
+    "en": "Thank you so much for your kind words! You are welcome to share your authentic stay experience on your booking platform after check-out.",
+    "ja": "温かいお言葉をありがとうございます。チェックアウト後にご予約サイトで率直なご感想をお寄せいただけますと幸いです。",
+    "ko": "따뜻한 칭찬 감사드립니다. 체크아웃 후 예약하신 플랫폼에 솔직한 투숙 후기를 남겨 주시면 감사하겠습니다.",
+}
+
+_ESCALATE_TOOL_REPLIES = {
+    "zh": "好的，我已为您通知一楼24小时前台工作人员跟进协助，请稍候。",
+    "en": "I have notified our 24-hour front desk staff on the first floor to assist you right away.",
+    "ja": "承知いたしました。1階の24時間フロントスタッフへ連絡いたしましたので、少々お待ちください。",
+    "ko": "알겠습니다. 1층 24시간 프런트 직원에게 바로 도움을 요청했습니다. 잠시만 기다려 주세요.",
 }
 
 
@@ -101,9 +212,64 @@ class DialogueEngine:
         logger.warning("unknown_dialogue_tool name=%s", call.name)
         return {"ok": False, "error": "UNKNOWN_TOOL", "name": call.name}
 
-    def _safety_note(self, lang: str, detail: str) -> str:
-        tpl = _SAFETY_FALLBACK.get(lang) or _SAFETY_FALLBACK["zh"]
-        return tpl.format(reason=detail)
+    def _failure_note(self, lang: str, res: dict[str, Any]) -> str:
+        norm_lang = lang if lang in ("zh", "en", "ja", "ko") else "zh"
+        error_code = str(res.get("error") or "").upper()
+        if error_code == "TASK_BUSY":
+            blocking = res.get("blocking_task") if isinstance(res.get("blocking_task"), dict) else {}
+            kind = str(blocking.get("kind") or "")
+            by_lang = _BUSY_BY_KIND.get(kind) or _BUSY_BY_KIND["default"]
+            return by_lang[norm_lang]
+
+        reason_map = _SAFETY_REASONS.get(error_code)
+        if norm_lang == "zh":
+            raw_detail = str(res.get("detail") or "").strip()
+            if error_code == "MOTION_PAUSED" and raw_detail:
+                reason = raw_detail
+            elif reason_map:
+                reason = reason_map["zh"]
+            else:
+                reason = raw_detail or _SAFETY_DEFAULT_REASON["zh"]
+        else:
+            # Never leak internal Chinese detail strings into EN/JA/KO guest speech.
+            reason = reason_map[norm_lang] if reason_map else _SAFETY_DEFAULT_REASON[norm_lang]
+        return _SAFETY_FALLBACK[norm_lang].format(reason=reason)
+
+    def _synthesize_tool_reply(
+        self,
+        executed: list[tuple[ToolCall, dict[str, Any]]],
+        lang: str,
+    ) -> str:
+        """Guarantee natural 4-language speech when LLM emits tool_calls with empty content."""
+        parts: list[str] = []
+        for call, res in executed:
+            if call.name == "guide_to":
+                if res.get("ok"):
+                    poi_id = str(call.arguments.get("poi_id") or "")
+                    parts.append(self.fast_channel.guide_reply(poi_id, lang))
+                else:
+                    parts.append(self._failure_note(lang, res))
+            elif call.name == "cancel_guide":
+                mode = str(call.arguments.get("mode") or "return_origin")
+                action = "cancel_return" if mode == "return_origin" else "stop_hold"
+                text = self.fast_channel.nav_cancel_reply(action, lang)
+                if text:
+                    parts.append(text)
+            elif call.name == "perform_gesture":
+                if res.get("ok"):
+                    gid = str(call.arguments.get("gesture_id") or "")
+                    parts.append(self.fast_channel.gesture_reply(gid, lang))
+                else:
+                    parts.append(self._failure_note(lang, res))
+            elif call.name == "trigger_ota":
+                parts.append(_OTA_TOOL_REPLIES.get(lang) or _OTA_TOOL_REPLIES["zh"])
+            elif call.name == "escalate_staff":
+                parts.append(_ESCALATE_TOOL_REPLIES.get(lang) or _ESCALATE_TOOL_REPLIES["zh"])
+        # Deduplicate while preserving order.
+        deduped = list(dict.fromkeys(p.strip() for p in parts if p and p.strip()))
+        if deduped:
+            return " ".join(deduped)
+        return self.slow_channel.timeout_reply(lang)
 
     def handle_text(
         self,
@@ -143,14 +309,14 @@ class DialogueEngine:
                 tool_calls_out.append({"name": call.name, "arguments": call.arguments})
                 tool_results_out.append(res)
                 if not res.get("ok"):
-                    reply = self._safety_note(lang, str(res.get("detail") or res.get("error") or ""))
+                    reply = self._failure_note(lang, res)
             elif fast.intent == "gesture" and fast.gesture_id:
                 call = ToolCall("perform_gesture", {"gesture_id": fast.gesture_id})
                 res = self._execute_tool(call, lang=lang, session_id=session_id)
                 tool_calls_out.append({"name": call.name, "arguments": call.arguments})
                 tool_results_out.append(res)
                 if not res.get("ok"):
-                    reply = self._safety_note(lang, str(res.get("detail") or res.get("error") or ""))
+                    reply = self._failure_note(lang, res)
             elif fast.intent in ("cancel_return", "stop_hold"):
                 mode = "return_origin" if fast.intent == "cancel_return" else "stop_hold"
                 call = ToolCall("cancel_guide", {"mode": mode})
@@ -164,19 +330,48 @@ class DialogueEngine:
             channel = "slow"
             intent = "llm"
             history = self._get_history(session_id)
+            emitted_any = False
+
+            def _wrapped_delta(chunk: str) -> None:
+                nonlocal emitted_any
+                if chunk:
+                    emitted_any = True
+                    if on_delta is not None:
+                        on_delta(chunk)
+
             reply, calls, cached_tokens = self.slow_channel.respond(
                 normalized,
                 lang=lang,
                 history=history,
-                on_delta=on_delta,
+                on_delta=_wrapped_delta if on_delta is not None else None,
             )
+
+            executed: list[tuple[ToolCall, dict[str, Any]]] = []
             for call in calls:
                 res = self._execute_tool(call, lang=lang, session_id=session_id)
+                executed.append((call, res))
                 tool_calls_out.append({"name": call.name, "arguments": call.arguments})
                 tool_results_out.append(res)
-                if call.name in ("guide_to", "perform_gesture") and not res.get("ok"):
-                    note = self._safety_note(lang, str(res.get("detail") or res.get("error") or ""))
-                    reply = f"{reply} {note}".strip()
+
+            if not reply.strip():
+                if executed:
+                    reply = self._synthesize_tool_reply(executed, lang)
+                else:
+                    reply = self.slow_channel.timeout_reply(lang)
+                if on_delta is not None and reply and not emitted_any:
+                    on_delta(reply)
+                    emitted_any = True
+            else:
+                notes: list[str] = []
+                for call, res in executed:
+                    if call.name in ("guide_to", "perform_gesture") and not res.get("ok"):
+                        notes.append(self._failure_note(lang, res))
+                if notes:
+                    extra = " ".join(dict.fromkeys(notes))
+                    reply = f"{reply} {extra}".strip()
+                    if on_delta is not None and emitted_any:
+                        on_delta(f" {extra}")
+
             if calls:
                 intent = calls[0].name
 

@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from ..analytics import build_dashboard_summary, seed_mock_showcase
 from ..config import Settings
 from ..db import Database
 from ..dialogue.asr_corrector import AsrCorrector
@@ -21,7 +22,7 @@ from ..dialogue.fast_channel import FastChannel
 from ..dialogue.linksoul_adapter import LinkSoulAdapter
 from ..dialogue.slow_channel import LlmCaller, SlowChannel
 from ..logging_setup import get_ring_buffer, setup_logging
-from ..pms.adapter import EmbeddedPmsAdapter
+from ..pms.adapter import EmbeddedPmsAdapter, PmsValidationError
 from ..robot.backend import HduHttpBackend, MockRobotBackend, RobotBackend
 from ..robot.service import DANCE_CATALOG, GESTURE_CATALOG, HEAD_SCREEN_CATALOG, RobotService
 from ..robot.ssh_tunnel import SshTunnelManager
@@ -103,13 +104,27 @@ class ProgramCreateBody(BaseModel):
     items: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class ProgramScheduleBody(BaseModel):
+    program_id: str = Field(..., min_length=1)
+    run_at: str | None = None
+    delay_sec: float | None = None
+    cron_expr: str | None = None
+
+
 class CheckinStartBody(BaseModel):
-    guest_label: str = "贵宾"
+    guest_label: str = "宾客"
     lang: str = "zh"
 
 
 class CheckinHandoffBody(BaseModel):
     reason: str = "需要前台人工协助"
+
+
+class AlertResolveBody(BaseModel):
+    resolution_code: str = "handled_onsite"
+
+
+VALID_ALERT_RESOLUTION_CODES = frozenset({"handled_onsite", "false_alarm", "guest_assisted", "other"})
 
 
 def create_app(
@@ -118,6 +133,7 @@ def create_app(
     mock: bool | None = None,
     enable_voice: bool | None = None,
     llm_caller: LlmCaller | None = None,
+    mock_auto_complete_nav_sec: float | None = 1.5,
 ) -> FastAPI:
     cfg = settings or Settings.load()
     use_mock = cfg.mock if mock is None else bool(mock)
@@ -138,8 +154,8 @@ def create_app(
         tunnel: SshTunnelManager | None = None
         backend: RobotBackend
         if use_mock:
-            backend = MockRobotBackend()
-            logger.info("robot_backend_ready mode=mock")
+            backend = MockRobotBackend(auto_complete_nav_sec=mock_auto_complete_nav_sec)
+            logger.info("robot_backend_ready mode=mock auto_complete_nav_sec=%s", mock_auto_complete_nav_sec)
         else:
             if cfg.ssh_host:
                 tunnel = SshTunnelManager(cfg.ssh_host, cfg.bridge_url, secrets=cfg.secret_values())
@@ -164,9 +180,17 @@ def create_app(
         )
         pms = EmbeddedPmsAdapter(db, robot_service=robot, state=state)
         workflows = WorkflowManager(db, robot, state)
+        workflows.start_scheduler(interval_sec=1.0)
+
+        # HARD INVARIANT: Auto-seed realistic hotel showcase data ONLY in --mock mode on empty DB.
+        if use_mock:
+            seed_mock_showcase(db, state, force_reset=False)
+
+        if not use_mock and cfg.llm_api_key and cfg.llm_warmup and llm_caller is None:
+            slow.warmup_async()
 
         voice_cfg = Settings(**{**cfg.__dict__, "voice_enabled": use_voice})
-        voice = LinkSoulAdapter(voice_cfg, dialogue)
+        voice = LinkSoulAdapter(voice_cfg, dialogue, mode=cfg.input_mode)
         voice_active = voice.start() if use_voice else False
 
         app.state.settings = cfg
@@ -186,7 +210,8 @@ def create_app(
         try:
             yield
         finally:
-            workflows.stop_program()
+            workflows.shutdown()
+            robot.shutdown()
             voice.stop()
             if tunnel is not None:
                 tunnel.stop()
@@ -217,7 +242,75 @@ def create_app(
         snap["robot_status"] = app.state.robot.get_status()
         snap["pms_summary"] = app.state.pms.summary()
         snap["open_alerts"] = app.state.db.list_alerts(only_open=True, limit=20)
+        snap["unacked_alerts_count"] = app.state.db.count_unacked_alerts()
         return snap
+
+    @app.get("/api/dashboard/summary")
+    def dashboard_summary() -> dict[str, Any]:
+        return build_dashboard_summary(
+            app.state.db,
+            app.state.robot,
+            app.state.state,
+            app.state.pms,
+        )
+
+    # --- Alerts lifecycle ---
+
+    @app.get("/api/alerts")
+    def list_alerts(
+        unacknowledged_only: bool = Query(False),
+        limit: int = Query(50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        items = app.state.db.list_alerts(unacknowledged_only=unacknowledged_only, limit=limit)
+        return {
+            "count": len(items),
+            "unacked_count": app.state.db.count_unacked_alerts(),
+            "alerts": items,
+        }
+
+    @app.post("/api/alerts/{alert_id}/ack")
+    def ack_alert(alert_id: int) -> dict[str, Any]:
+        updated = app.state.db.ack_alert(alert_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="alert_not_found")
+        app.state.state.publish_event("alert", "alert_acknowledged", {"alert_id": alert_id})
+        return {"ok": True, "alert": updated}
+
+    @app.post("/api/alerts/{alert_id}/resolve")
+    def resolve_alert(alert_id: int, body: AlertResolveBody | None = None) -> dict[str, Any]:
+        code = (body.resolution_code if body is not None else "handled_onsite").strip()
+        if code not in VALID_ALERT_RESOLUTION_CODES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"INVALID_RESOLUTION_CODE: must be one of {sorted(VALID_ALERT_RESOLUTION_CODES)}",
+            )
+        updated = app.state.db.resolve_alert(alert_id, resolution_code=code)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="alert_not_found")
+        app.state.state.publish_event(
+            "alert",
+            "alert_resolved",
+            {"alert_id": alert_id, "resolution_code": code},
+        )
+        return {"ok": True, "alert": updated}
+
+    # --- Mock-only demo showcase reset ---
+
+    @app.post("/api/demo/reset")
+    def reset_demo_data() -> dict[str, Any]:
+        if not app.state.mock:
+            raise HTTPException(status_code=403, detail="DEMO_RESET_FORBIDDEN_IN_REAL_MODE")
+        app.state.workflows.stop_program()
+        app.state.robot.cancel_nav(return_origin=False)
+        seed_mock_showcase(app.state.db, app.state.state, force_reset=True)
+        summary = build_dashboard_summary(
+            app.state.db,
+            app.state.robot,
+            app.state.state,
+            app.state.pms,
+        )
+        app.state.state.publish_event("system", "demo_reset", {"seeded": True})
+        return {"ok": True, "seeded": True, "summary": summary}
 
     @app.get("/api/catalog")
     def get_catalog() -> dict[str, Any]:
@@ -243,7 +336,12 @@ def create_app(
     @app.post("/api/robot/motion-pause")
     def set_motion_pause(body: MotionPauseBody) -> dict[str, Any]:
         event = app.state.state.set_motion_paused(body.paused, body.reason)
-        return {"ok": True, "motion_paused": app.state.state.motion_paused, "reason": app.state.state.motion_pause_reason, "event": event}
+        return {
+            "ok": True,
+            "motion_paused": app.state.state.motion_paused,
+            "reason": app.state.state.motion_pause_reason,
+            "event": event,
+        }
 
     @app.post("/api/robot/estop")
     def robot_estop(body: EstopBody) -> dict[str, Any]:
@@ -295,7 +393,7 @@ def create_app(
         items = app.state.db.list_dialogue_turns(limit=limit)
         return {"count": len(items), "turns": items}
 
-    # --- Programs ---
+    # --- Programs & Schedules ---
 
     @app.get("/api/programs")
     def list_programs() -> dict[str, Any]:
@@ -303,7 +401,30 @@ def create_app(
 
     @app.post("/api/programs")
     def create_program(body: ProgramCreateBody) -> dict[str, Any]:
-        return {"ok": True, "program": app.state.workflows.create_program(**body.model_dump())}
+        try:
+            created = app.state.workflows.create_program(**body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "program": created}
+
+    @app.put("/api/programs/{program_id}")
+    def update_program(program_id: str, body: ProgramCreateBody) -> dict[str, Any]:
+        try:
+            updated = app.state.workflows.update_program(program_id, **body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="program_not_found")
+        return {"ok": True, "program": updated}
+
+    @app.delete("/api/programs/{program_id}")
+    def delete_program(program_id: str) -> dict[str, Any]:
+        res = app.state.workflows.delete_program(program_id)
+        if not res.get("ok"):
+            if res.get("error") == "PROGRAM_RUNNING":
+                raise HTTPException(status_code=409, detail=str(res.get("detail") or res.get("error")))
+            raise HTTPException(status_code=404, detail="program_not_found")
+        return res
 
     @app.post("/api/programs/{program_id}/start")
     def start_program(program_id: str) -> dict[str, Any]:
@@ -316,6 +437,24 @@ def create_app(
     @app.get("/api/programs/runs")
     def list_program_runs(limit: int = Query(30, ge=1, le=100)) -> dict[str, Any]:
         return {"runs": app.state.workflows.list_runs(limit=limit)}
+
+    @app.get("/api/programs/schedules")
+    def list_program_schedules() -> dict[str, Any]:
+        return {"schedules": app.state.workflows.list_schedules()}
+
+    @app.post("/api/programs/schedules")
+    def create_program_schedule(body: ProgramScheduleBody) -> dict[str, Any]:
+        res = app.state.workflows.schedule_program(**body.model_dump())
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("detail") or res.get("error")))
+        return res
+
+    @app.delete("/api/programs/schedules/{schedule_id}")
+    def delete_program_schedule(schedule_id: str) -> dict[str, Any]:
+        res = app.state.workflows.delete_schedule(schedule_id)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=str(res.get("error")))
+        return res
 
     # --- Check-in companion ---
 
@@ -347,7 +486,10 @@ def create_app(
 
     @app.patch("/api/pms/rooms/{room_no}")
     def pms_update_room(room_no: str, body: RoomStatusBody) -> dict[str, Any]:
-        room = app.state.pms.update_room_status(room_no, body.status, body.guest_label)
+        try:
+            room = app.state.pms.update_room_status(room_no, body.status, body.guest_label)
+        except PmsValidationError as exc:
+            raise HTTPException(status_code=exc.http_status, detail=f"{exc.code}: {exc.message}") from exc
         if room is None:
             raise HTTPException(status_code=404, detail="room_not_found")
         return {"ok": True, "room": room}
@@ -361,9 +503,15 @@ def create_app(
     def create_booking(body: BookingCreateBody) -> dict[str, Any]:
         try:
             created = app.state.pms.create_booking(**body.model_dump())
+        except PmsValidationError as exc:
+            raise HTTPException(status_code=exc.http_status, detail=f"{exc.code}: {exc.message}") from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"booking_create_failed: {exc}") from exc
-        app.state.state.publish_event("pms", "booking_created", {"booking_ref": body.booking_ref, "room_no": body.room_no})
+        app.state.state.publish_event(
+            "pms",
+            "booking_created",
+            {"booking_ref": created["booking_ref"], "room_no": created["room_no"]},
+        )
         return {"ok": True, "booking": created}
 
     @app.post("/api/pms/bookings/{booking_id}/checkin")
@@ -374,9 +522,13 @@ def create_app(
     def pms_checkout(booking_id: int) -> dict[str, Any]:
         return app.state.pms.checkout_booking(booking_id)
 
+    @app.post("/api/pms/bookings/{booking_id}/welcome")
+    def pms_checkin_welcome(booking_id: int) -> dict[str, Any]:
+        return app.state.pms.dispatch_checkin_welcome(booking_id)
+
     @app.post("/api/pms/bookings/{booking_id}/vip-welcome")
     def pms_vip_welcome(booking_id: int) -> dict[str, Any]:
-        return app.state.pms.dispatch_vip_welcome(booking_id)
+        return app.state.pms.dispatch_checkin_welcome(booking_id)
 
     # --- Realtime WS ---
 
@@ -385,11 +537,17 @@ def create_app(
         await websocket.accept()
         q = app.state.state.subscribe()
         try:
-            await websocket.send_json({"type": "snapshot", "data": app.state.state.snapshot()})
+            await asyncio.wait_for(
+                websocket.send_json({"type": "snapshot", "data": app.state.state.snapshot()}),
+                timeout=5.0,
+            )
             while True:
                 event = await q.get()
-                await websocket.send_json({"type": "event", "data": event})
-        except WebSocketDisconnect:
+                await asyncio.wait_for(
+                    websocket.send_json({"type": "event", "data": event}),
+                    timeout=5.0,
+                )
+        except (WebSocketDisconnect, asyncio.TimeoutError, RuntimeError, OSError):
             pass
         finally:
             app.state.state.unsubscribe(q)

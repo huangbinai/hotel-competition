@@ -1,4 +1,4 @@
-"""Thin HTTP backend for HDU bridge v1.0 plus minimal in-memory --mock backend."""
+"""Thin HTTP backend for HDU bridge v1.0 plus deterministic in-memory --mock backend."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import ipaddress
 import json
 import logging
 import re
+import secrets as _secrets
 import threading
 import time
 from typing import Any, Protocol
@@ -19,6 +20,13 @@ from ..config import redact_text
 logger = logging.getLogger(__name__)
 MAX_BODY = 1024 * 1024
 LEASE_RENEW_INTERVAL_SEC = 2.5
+
+# Verified A3-Ultra arrival pointing .mcap metadata matching hdu_bridge DEFAULT_HOTEL_RESOURCES.
+MCAP_ACTION_META: dict[str, tuple[str, int]] = {
+    "/agibot/data/resources/default/motion/guide_towards/wbc.mcap": ("point_front", 7480),
+    "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap": ("point_left", 7090),
+    "/agibot/data/resources/custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap": ("point_right", 6770),
+}
 
 
 class RobotBackendError(RuntimeError):
@@ -35,17 +43,58 @@ class RobotBackendError(RuntimeError):
 class RobotBackend(Protocol):
     """Hardware-facing contract implemented by HduHttpBackend and MockRobotBackend."""
 
+    def _leased_request(
+        self,
+        endpoint: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Run a leased write request, transparently recovering once if bridge lease expired."""
+        self.ensure_lease()
+        try:
+            return self._request(endpoint, payload, timeout=timeout)
+        except RobotBackendError as exc:
+            if exc.code not in ("LEASE_EXPIRED", "LEASE_REQUIRED"):
+                raise
+            # Bridge rejected at _gate() before any hardware side-effect; re-acquire lease and retry once.
+            self.ensure_lease(force=True)
+            return self._request(endpoint, payload, timeout=timeout)
+
     def health(self) -> dict[str, Any]: ...
     def telemetry(self) -> dict[str, Any]: ...
     def clearance(self, radius_m: float = 2.0) -> dict[str, Any]: ...
     def navigate(self, poi_id: str, goal: dict[str, Any] | None = None) -> dict[str, Any]: ...
+    def pnc_state(self, task_id: int) -> dict[str, Any]: ...
+    def pnc_control(self, task_id: int, action: str) -> dict[str, Any]: ...
     def cancel_nav(self, task_id: Any) -> dict[str, Any]: ...
-    def play_action(self, kind: str, resource_id: str, clearance_m: float = 2.0) -> dict[str, Any]: ...
-    def play_mcap(self, path: str, clearance_m: float = 0.5) -> dict[str, Any]: ...
-    def play_tts(self, text: str, lang: str = "zh") -> dict[str, Any]: ...
+    def play_action(
+        self,
+        kind: str,
+        action_id: str,
+        clearance_m: float = 2.0,
+        *,
+        resource_id: Any | None = None,
+        clearance_tier: str | None = None,
+        duration_ms: int | None = None,
+    ) -> dict[str, Any]: ...
+    def action_status(self, cmd_id: str) -> dict[str, Any]: ...
+    def play_mcap(
+        self,
+        path: str,
+        clearance_m: float = 0.5,
+        *,
+        action_id: str | None = None,
+        duration_ms: int | None = None,
+    ) -> dict[str, Any]: ...
+    def play_tts(self, text: str, lang: str = "zh", *, is_interrupted: bool = False) -> dict[str, Any]: ...
+    def tts_status(self, trace_id: str) -> dict[str, Any]: ...
+    def stop_tts(self, trace_id: str) -> dict[str, Any]: ...
+    def stop_aimdk(self, reason: str = "STOP", *, include_tts: bool = True) -> dict[str, Any]: ...
     def play_head_screen(self, asset_id: str, repeat: int = -1, priority: int = 100) -> dict[str, Any]: ...
+    def head_screen_status(self) -> dict[str, Any]: ...
     def trigger_estop(self, reason: str = "dashboard_estop") -> dict[str, Any]: ...
-    def clear_estop(self) -> dict[str, Any]: ...
+    def clear_estop(self, reason: str = "operator_unlock") -> dict[str, Any]: ...
 
 
 def _is_allowed_bridge_host(hostname: str) -> bool:
@@ -58,8 +107,15 @@ def _is_allowed_bridge_host(hostname: str) -> bool:
         return False
 
 
+def _resolve_mcap_meta(path: str, action_id: str | None, duration_ms: int | None) -> tuple[str, int]:
+    default_id, default_dur = MCAP_ACTION_META.get(path, ("point_front", 8000))
+    resolved_id = action_id or default_id
+    resolved_dur = int(duration_ms) if duration_ms is not None else default_dur
+    return resolved_id, max(1000, min(30_000, resolved_dur))
+
+
 class HduHttpBackend:
-    """HTTP client matching hdu_bridge /api/v1/* contract (with automatic lease renewal)."""
+    """HTTP client matching hdu_bridge /api/v1/* wire contract verbatim."""
 
     def __init__(
         self,
@@ -81,6 +137,8 @@ class HduHttpBackend:
         self._session_id = uuid4().hex[:16]
         self._last_lease_at = 0.0
         self._lease_lock = threading.Lock()
+        self._task_seq_lock = threading.Lock()
+        self._task_seq = _secrets.randbelow(2**30) + 1
         self._headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
@@ -89,6 +147,11 @@ class HduHttpBackend:
             if not re.fullmatch(r"[!-~]{1,2048}", token):
                 raise ValueError("ROBOT_BRIDGE_TOKEN contains invalid characters")
             self._headers["X-Bridge-Token"] = token
+
+    def _next_task_id(self) -> int:
+        with self._task_seq_lock:
+            self._task_seq = (self._task_seq % (2**31 - 2)) + 1
+            return self._task_seq
 
     def _request(
         self,
@@ -132,13 +195,51 @@ class HduHttpBackend:
             raise RobotBackendError(code, detail, status)
         return data
 
-    def ensure_lease(self, *, ttl_ms: int = 5000) -> None:
+    def invalidate_lease(self, *, rotate_session: bool = False) -> None:
+        with self._lease_lock:
+            self._last_lease_at = 0.0
+            if rotate_session:
+                self._session_id = uuid4().hex[:16]
+
+    def ensure_lease(self, *, ttl_ms: int = 5000, force: bool = False) -> None:
+        ttl = max(1000, min(5000, int(ttl_ms)))
         with self._lease_lock:
             now = time.monotonic()
-            if now - self._last_lease_at < LEASE_RENEW_INTERVAL_SEC:
+            if not force and (now - self._last_lease_at) < LEASE_RENEW_INTERVAL_SEC:
                 return
-            self._request("lease", {"session_id": self._session_id, "ttl_ms": ttl_ms})
-            self._last_lease_at = time.monotonic()
+            try:
+                self._request("lease", {"session_id": self._session_id, "ttl_ms": ttl})
+                self._last_lease_at = time.monotonic()
+                return
+            except RobotBackendError as exc:
+                if exc.code != "LEASE_EXPIRED":
+                    raise
+                # Bridge latched expired session after >5s idle: rotate session_id and reset_expired once.
+                self._session_id = uuid4().hex[:16]
+                self._last_lease_at = 0.0
+                self._request(
+                    "lease",
+                    {"session_id": self._session_id, "ttl_ms": ttl, "reset_expired": True},
+                )
+                self._last_lease_at = time.monotonic()
+
+    def _leased_request(
+        self,
+        endpoint: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Run a leased write request, transparently recovering once if bridge lease expired."""
+        self.ensure_lease()
+        try:
+            return self._request(endpoint, payload, timeout=timeout)
+        except RobotBackendError as exc:
+            if exc.code not in ("LEASE_EXPIRED", "LEASE_REQUIRED"):
+                raise
+            # Bridge rejected at _gate() before any hardware side-effect; re-acquire lease and retry once.
+            self.ensure_lease(force=True)
+            return self._request(endpoint, payload, timeout=timeout)
 
     def health(self) -> dict[str, Any]:
         return self._request("health")
@@ -150,61 +251,159 @@ class HduHttpBackend:
         return self._request("clearance", radius_m=radius_m)
 
     def navigate(self, poi_id: str, goal: dict[str, Any] | None = None) -> dict[str, Any]:
-        self.ensure_lease()
-        payload: dict[str, Any] = {"poi_id": poi_id}
-        if goal:
-            payload.update(goal)
-        return self._request("pnc/navigate", payload, timeout=max(self.timeout, 5.0))
+        if not isinstance(goal, dict):
+            raise RobotBackendError("POI_UNBOUND", f"点位 {poi_id} 未绑定导航坐标，请检查 ROBOT_BINDINGS_PATH")
+        path = goal.get("path")
+        map_id = goal.get("map_id")
+        target = goal.get("target")
+        raw_payload = goal.get("payload")
+        if (
+            not isinstance(path, str)
+            or not path.strip()
+            or map_id in (None, "")
+            or not isinstance(target, dict)
+            or not target
+            or not isinstance(raw_payload, dict)
+        ):
+            raise RobotBackendError("INVALID_BINDING", f"点位 {poi_id} 导航绑定缺少 path/map_id/target/payload")
+
+        tid = self._next_task_id()
+        body = dict(raw_payload)
+        if "task_id" in body:
+            body["task_id"] = tid
+        if "map_id" in body:
+            body["map_id"] = map_id
+        payload: dict[str, Any] = {
+            "task_id": tid,
+            "path": path,
+            "map_id": map_id,
+            "target": target,
+            "payload": body,
+        }
+        return self._leased_request("pnc/navigate", payload, timeout=max(self.timeout, 5.0))
+
+    def pnc_state(self, task_id: int) -> dict[str, Any]:
+        return self._request("pnc/state", {"task_id": int(task_id)}, timeout=min(self.timeout, 1.5))
+
+    def pnc_control(self, task_id: int, action: str) -> dict[str, Any]:
+        payload = {"task_id": int(task_id), "action": action}
+        if action != "cancel":
+            return self._leased_request("pnc/control", payload)
+        return self._request("pnc/control", payload)
 
     def cancel_nav(self, task_id: Any) -> dict[str, Any]:
-        return self._request("pnc/control", {"task_id": task_id, "action": "cancel"})
+        return self.pnc_control(int(task_id), "cancel")
 
-    def play_action(self, kind: str, resource_id: str, clearance_m: float = 2.0) -> dict[str, Any]:
-        self.ensure_lease()
-        id_field = "dance_id" if kind == "dance" else "action_id"
+    def play_action(
+        self,
+        kind: str,
+        action_id: str,
+        clearance_m: float = 2.0,
+        *,
+        resource_id: Any | None = None,
+        clearance_tier: str | None = None,
+        duration_ms: int | None = None,
+    ) -> dict[str, Any]:
+        id_field = (
+            "dance_id"
+            if kind == "dance"
+            else ("gesture_target" if kind == "checkin_gesture" else "action_id")
+        )
+        eff_tier = clearance_tier
+        if eff_tier is None and kind == "action" and clearance_m < 2.0:
+            eff_tier = "arrival_gesture"
         payload: dict[str, Any] = {
             "cmd_id": uuid4().hex[:16],
             "kind": kind,
-            id_field: resource_id,
-            "clearance_m": clearance_m,
+            id_field: action_id,
+            "require_clearance_2m": bool(clearance_m >= 2.0),
         }
-        return self._request("aimdk/action", payload, timeout=max(self.timeout, 5.0))
+        if resource_id is not None:
+            payload["resource_id"] = resource_id
+        if eff_tier is not None:
+            payload["clearance_tier"] = eff_tier
+        if duration_ms is not None:
+            payload["duration_ms"] = max(1000, min(30_000, int(duration_ms)))
+        return self._leased_request("aimdk/action", payload, timeout=max(self.timeout, 5.0))
 
-    def play_mcap(self, path: str, clearance_m: float = 0.5) -> dict[str, Any]:
-        self.ensure_lease()
-        payload = {
-            "cmd_id": uuid4().hex[:16],
-            "kind": "action",
-            "action_id": path,
-            "clearance_m": clearance_m,
-            "clearance_tier": "arrival_gesture",
-        }
-        return self._request("aimdk/action", payload, timeout=max(self.timeout, 5.0))
+    def action_status(self, cmd_id: str) -> dict[str, Any]:
+        return self._request("aimdk/action/status", cmd_id=cmd_id)
 
-    def play_tts(self, text: str, lang: str = "zh") -> dict[str, Any]:
-        self.ensure_lease()
-        return self._request("aimdk/tts", {"text": text, "trace_id": uuid4().hex[:16]})
-
-    def play_head_screen(self, asset_id: str, repeat: int = -1, priority: int = 100) -> dict[str, Any]:
-        return self._request(
-            "head_screen/play",
-            {"asset_id": asset_id, "repeat": repeat, "priority": priority},
+    def play_mcap(
+        self,
+        path: str,
+        clearance_m: float = 0.5,
+        *,
+        action_id: str | None = None,
+        duration_ms: int | None = None,
+    ) -> dict[str, Any]:
+        logical_id, dur_ms = _resolve_mcap_meta(path, action_id, duration_ms)
+        return self.play_action(
+            "action",
+            logical_id,
+            clearance_m=clearance_m,
+            resource_id=path,
+            clearance_tier="arrival_gesture",
+            duration_ms=dur_ms,
         )
 
+    def play_tts(self, text: str, lang: str = "zh", *, is_interrupted: bool = False) -> dict[str, Any]:
+        payload = {
+            "trace_id": uuid4().hex[:16],
+            "text": text,
+            "domain": "nanhu",
+            "priority_level": "INTERACTION_L6",
+            "is_interrupted": bool(is_interrupted),
+        }
+        return self._leased_request("aimdk/tts", payload)
+
+    def tts_status(self, trace_id: str) -> dict[str, Any]:
+        return self._request("aimdk/tts/status", trace_id=trace_id)
+
+    def stop_tts(self, trace_id: str) -> dict[str, Any]:
+        return self._request("aimdk/tts/stop", {"trace_id": trace_id})
+
+    def stop_aimdk(self, reason: str = "STOP", *, include_tts: bool = True) -> dict[str, Any]:
+        return self._request("aimdk/stop", {"reason": reason, "include_tts": bool(include_tts)})
+
+    def play_head_screen(self, asset_id: str, repeat: int = -1, priority: int = 100) -> dict[str, Any]:
+        if isinstance(repeat, bool) or int(repeat) not in (-1, 1):
+            raise RobotBackendError("INVALID_REQUEST", f"head_screen repeat must be -1 or 1, got {repeat!r}")
+        return self._request(
+            "head_screen/play",
+            {
+                "cmd_id": uuid4().hex[:16],
+                "asset_id": asset_id,
+                "repeat": int(repeat),
+                "priority": max(1, min(1000, int(priority))),
+            },
+        )
+
+    def head_screen_status(self) -> dict[str, Any]:
+        return self._request("head_screen/status")
+
     def trigger_estop(self, reason: str = "dashboard_estop") -> dict[str, Any]:
+        self.invalidate_lease(rotate_session=True)
         return self._request("estop", {"cmd_id": uuid4().hex[:16], "reason": reason})
 
-    def clear_estop(self) -> dict[str, Any]:
-        return self._request("estop/clear", {"cmd_id": uuid4().hex[:16]})
+    def clear_estop(self, reason: str = "operator_unlock") -> dict[str, Any]:
+        res = self._request("estop/clear", {"cmd_id": uuid4().hex[:16], "reason": reason})
+        self.invalidate_lease(rotate_session=True)
+        return res
 
 
 class MockRobotBackend:
     """Minimal deterministic in-memory robot backend enabled via --mock."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, auto_complete_nav_sec: float | None = None) -> None:
         self._lock = threading.Lock()
         self.commands: list[dict[str, Any]] = []
         self._task_seq = 100
+        self.nav_states: dict[int, str] = {}
+        self._nav_started_at: dict[int, float] = {}
+        self.auto_complete_nav_sec: float | None = (
+            max(0.0, float(auto_complete_nav_sec)) if auto_complete_nav_sec is not None else None
+        )
         self.mock_telemetry: dict[str, Any] = {
             "ok": True,
             "timestamp_ms": int(time.time() * 1000),
@@ -226,6 +425,33 @@ class MockRobotBackend:
             self.commands.append(entry)
         logger.debug("mock_robot_command %s", entry)
         return entry
+
+    def complete_nav(self, task_id: int | None = None, state: str = "SUCCEEDED") -> int | None:
+        """Deterministically transition an active mock nav task (for tests/demos)."""
+        with self._lock:
+            target = task_id if task_id is not None else self._task_seq
+            if target in self.nav_states:
+                self.nav_states[target] = state
+                return target
+        return None
+
+    def _leased_request(
+        self,
+        endpoint: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Run a leased write request, transparently recovering once if bridge lease expired."""
+        self.ensure_lease()
+        try:
+            return self._request(endpoint, payload, timeout=timeout)
+        except RobotBackendError as exc:
+            if exc.code not in ("LEASE_EXPIRED", "LEASE_REQUIRED"):
+                raise
+            # Bridge rejected at _gate() before any hardware side-effect; re-acquire lease and retry once.
+            self.ensure_lease(force=True)
+            return self._request(endpoint, payload, timeout=timeout)
 
     def health(self) -> dict[str, Any]:
         return {
@@ -263,39 +489,131 @@ class MockRobotBackend:
         with self._lock:
             self._task_seq += 1
             task_id = self._task_seq
+            self.nav_states[task_id] = "RUNNING"
+            self._nav_started_at[task_id] = time.monotonic()
         self._record("navigate", task_id=task_id, poi_id=poi_id, goal=goal or {})
-        return {"ok": True, "task_id": task_id, "poi_id": poi_id, "status": "STARTED"}
+        return {"ok": True, "accepted": True, "task_id": task_id, "poi_id": poi_id, "status": "STARTED"}
+
+    def pnc_state(self, task_id: int) -> dict[str, Any]:
+        tid = int(task_id)
+        with self._lock:
+            state = self.nav_states.get(tid, "IDLE")
+            if state == "RUNNING" and self.auto_complete_nav_sec is not None:
+                started = self._nav_started_at.get(tid)
+                if started is not None and (time.monotonic() - started) >= self.auto_complete_nav_sec:
+                    state = "SUCCEEDED"
+                    self.nav_states[tid] = state
+        return {"ok": True, "task_id": tid, "state": state, "cached": False, "error": None}
+
+    def pnc_control(self, task_id: int, action: str) -> dict[str, Any]:
+        tid = int(task_id)
+        with self._lock:
+            if action == "cancel":
+                self.nav_states[tid] = "CANCELLED"
+            elif action == "pause":
+                self.nav_states[tid] = "PAUSED"
+            elif action == "resume":
+                self.nav_states[tid] = "RUNNING"
+        cmd_name = "cancel_nav" if action == "cancel" else f"pnc_{action}"
+        self._record(cmd_name, task_id=tid, action=action)
+        return {"ok": True, "accepted": True, "task_id": tid, "action": action, "status": "CANCELLED" if action == "cancel" else "OK"}
 
     def cancel_nav(self, task_id: Any) -> dict[str, Any]:
-        self._record("cancel_nav", task_id=task_id)
-        return {"ok": True, "task_id": task_id, "status": "CANCELLED"}
+        return self.pnc_control(int(task_id), "cancel")
 
-    def play_action(self, kind: str, resource_id: str, clearance_m: float = 2.0) -> dict[str, Any]:
-        self._record("play_action", kind=kind, resource_id=resource_id, clearance_m=clearance_m)
-        return {"ok": True, "cmd_id": uuid4().hex[:12], "kind": kind, "resource_id": resource_id}
+    def play_action(
+        self,
+        kind: str,
+        action_id: str,
+        clearance_m: float = 2.0,
+        *,
+        resource_id: Any | None = None,
+        clearance_tier: str | None = None,
+        duration_ms: int | None = None,
+    ) -> dict[str, Any]:
+        cmd_id = uuid4().hex[:12]
+        self._record(
+            "play_action",
+            cmd_id=cmd_id,
+            kind=kind,
+            action_id=action_id,
+            resource_id=resource_id if resource_id is not None else action_id,
+            clearance_m=clearance_m,
+            clearance_tier=clearance_tier,
+            duration_ms=duration_ms,
+        )
+        return {
+            "ok": True,
+            "accepted": True,
+            "cmd_id": cmd_id,
+            "kind": kind,
+            "action_id": action_id,
+            "resource_id": resource_id if resource_id is not None else action_id,
+            "status": "COMPLETED",
+        }
 
-    def play_mcap(self, path: str, clearance_m: float = 0.5) -> dict[str, Any]:
-        self._record("play_mcap", path=path, clearance_m=clearance_m)
-        return {"ok": True, "cmd_id": uuid4().hex[:12], "path": path}
+    def action_status(self, cmd_id: str) -> dict[str, Any]:
+        return {"ok": True, "cmd_id": cmd_id, "status": "COMPLETED", "error": None}
 
-    def play_tts(self, text: str, lang: str = "zh") -> dict[str, Any]:
-        self._record("play_tts", text=text, lang=lang)
-        return {"ok": True, "trace_id": uuid4().hex[:12], "status": "FINISHED"}
+    def play_mcap(
+        self,
+        path: str,
+        clearance_m: float = 0.5,
+        *,
+        action_id: str | None = None,
+        duration_ms: int | None = None,
+    ) -> dict[str, Any]:
+        logical_id, dur_ms = _resolve_mcap_meta(path, action_id, duration_ms)
+        cmd_id = uuid4().hex[:12]
+        self._record(
+            "play_mcap",
+            cmd_id=cmd_id,
+            action_id=logical_id,
+            path=path,
+            clearance_m=clearance_m,
+            duration_ms=dur_ms,
+        )
+        return {"ok": True, "accepted": True, "cmd_id": cmd_id, "action_id": logical_id, "path": path, "status": "STARTED"}
+
+    def play_tts(self, text: str, lang: str = "zh", *, is_interrupted: bool = False) -> dict[str, Any]:
+        trace_id = uuid4().hex[:12]
+        self._record("play_tts", trace_id=trace_id, text=text, lang=lang, is_interrupted=is_interrupted)
+        return {"ok": True, "accepted": True, "trace_id": trace_id, "status": "FINISHED"}
+
+    def tts_status(self, trace_id: str) -> dict[str, Any]:
+        return {"ok": True, "trace_id": trace_id, "tts_status": "FINISHED", "error": None}
+
+    def stop_tts(self, trace_id: str) -> dict[str, Any]:
+        self._record("stop_tts", trace_id=trace_id)
+        return {"ok": True, "trace_id": trace_id, "stopped": True}
+
+    def stop_aimdk(self, reason: str = "STOP", *, include_tts: bool = True) -> dict[str, Any]:
+        self._record("stop_aimdk", reason=reason, include_tts=include_tts)
+        return {"ok": True, "stopped_tts": include_tts, "stopped_action": True, "error": None}
 
     def play_head_screen(self, asset_id: str, repeat: int = -1, priority: int = 100) -> dict[str, Any]:
+        cmd_id = uuid4().hex[:12]
         with self._lock:
             self.last_head_screen = asset_id
-        self._record("play_head_screen", asset_id=asset_id, repeat=repeat, priority=priority)
-        return {"ok": True, "asset_id": asset_id, "repeat": repeat, "priority": priority}
+        self._record("play_head_screen", cmd_id=cmd_id, asset_id=asset_id, repeat=repeat, priority=priority)
+        return {"ok": True, "accepted": True, "cmd_id": cmd_id, "asset_id": asset_id, "repeat": repeat, "priority": priority}
+
+    def head_screen_status(self) -> dict[str, Any]:
+        with self._lock:
+            current = self.last_head_screen
+        return {"ok": True, "connected": True, "current": current}
 
     def trigger_estop(self, reason: str = "dashboard_estop") -> dict[str, Any]:
         with self._lock:
             self.mock_telemetry["estop"] = True
+            for tid, st in list(self.nav_states.items()):
+                if st in ("RUNNING", "PAUSED", "STARTED"):
+                    self.nav_states[tid] = "CANCELLED"
         self._record("estop", reason=reason)
         return {"ok": True, "estop_latched": True, "reason": reason}
 
-    def clear_estop(self) -> dict[str, Any]:
+    def clear_estop(self, reason: str = "operator_unlock") -> dict[str, Any]:
         with self._lock:
             self.mock_telemetry["estop"] = False
-        self._record("clear_estop")
-        return {"ok": True, "estop_latched": False}
+        self._record("clear_estop", reason=reason)
+        return {"ok": True, "estop_latched": False, "reason": reason}
