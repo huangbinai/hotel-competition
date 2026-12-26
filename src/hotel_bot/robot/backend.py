@@ -22,10 +22,11 @@ MAX_BODY = 1024 * 1024
 LEASE_RENEW_INTERVAL_SEC = 2.5
 
 # Verified A3-Ultra arrival pointing .mcap metadata matching hdu_bridge DEFAULT_HOTEL_RESOURCES.
+# Note: durations remain bound to their physical .mcap files after the global L/R gesture swap.
 MCAP_ACTION_META: dict[str, tuple[str, int]] = {
     "/agibot/data/resources/default/motion/guide_towards/wbc.mcap": ("point_front", 7480),
-    "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap": ("point_left", 7090),
-    "/agibot/data/resources/custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap": ("point_right", 6770),
+    "/agibot/data/resources/custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap": ("point_left", 6770),
+    "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap": ("point_right", 7090),
 }
 
 
@@ -42,24 +43,6 @@ class RobotBackendError(RuntimeError):
 
 class RobotBackend(Protocol):
     """Hardware-facing contract implemented by HduHttpBackend and MockRobotBackend."""
-
-    def _leased_request(
-        self,
-        endpoint: str,
-        payload: dict[str, Any],
-        *,
-        timeout: float | None = None,
-    ) -> dict[str, Any]:
-        """Run a leased write request, transparently recovering once if bridge lease expired."""
-        self.ensure_lease()
-        try:
-            return self._request(endpoint, payload, timeout=timeout)
-        except RobotBackendError as exc:
-            if exc.code not in ("LEASE_EXPIRED", "LEASE_REQUIRED"):
-                raise
-            # Bridge rejected at _gate() before any hardware side-effect; re-acquire lease and retry once.
-            self.ensure_lease(force=True)
-            return self._request(endpoint, payload, timeout=timeout)
 
     def health(self) -> dict[str, Any]: ...
     def telemetry(self) -> dict[str, Any]: ...
@@ -89,12 +72,14 @@ class RobotBackend(Protocol):
     ) -> dict[str, Any]: ...
     def play_tts(self, text: str, lang: str = "zh", *, is_interrupted: bool = False) -> dict[str, Any]: ...
     def tts_status(self, trace_id: str) -> dict[str, Any]: ...
+    def aimdk_tts_status(self, trace_id: str) -> dict[str, Any]: ...
     def stop_tts(self, trace_id: str) -> dict[str, Any]: ...
     def stop_aimdk(self, reason: str = "STOP", *, include_tts: bool = True) -> dict[str, Any]: ...
     def play_head_screen(self, asset_id: str, repeat: int = -1, priority: int = 100) -> dict[str, Any]: ...
     def head_screen_status(self) -> dict[str, Any]: ...
     def trigger_estop(self, reason: str = "dashboard_estop") -> dict[str, Any]: ...
     def clear_estop(self, reason: str = "operator_unlock") -> dict[str, Any]: ...
+    def close(self) -> None: ...
 
 
 def _is_allowed_bridge_host(hostname: str) -> bool:
@@ -124,6 +109,7 @@ class HduHttpBackend:
         *,
         timeout: float = 2.5,
         secrets: list[str] | tuple[str, ...] = (),
+        lease_keepalive_sec: float | None = None,
     ) -> None:
         parsed = urlsplit(base_url.strip())
         if parsed.scheme != "http" or not parsed.hostname or not _is_allowed_bridge_host(parsed.hostname):
@@ -137,6 +123,13 @@ class HduHttpBackend:
         self._session_id = uuid4().hex[:16]
         self._last_lease_at = 0.0
         self._lease_lock = threading.Lock()
+        self._lease_keepalive_sec: float | None = (
+            max(0.02, float(lease_keepalive_sec)) if lease_keepalive_sec is not None else None
+        )
+        self._lease_active: bool = False
+        self._keepalive_stop = threading.Event()
+        self._keepalive_thread: threading.Thread | None = None
+        self._keepalive_lock = threading.Lock()
         self._task_seq_lock = threading.Lock()
         self._task_seq = _secrets.randbelow(2**30) + 1
         self._headers = {
@@ -195,14 +188,53 @@ class HduHttpBackend:
             raise RobotBackendError(code, detail, status)
         return data
 
+    def _start_keepalive_if_configured(self) -> None:
+        if self._lease_keepalive_sec is None or self._keepalive_stop.is_set():
+            return
+        with self._keepalive_lock:
+            if self._keepalive_thread is not None and self._keepalive_thread.is_alive():
+                return
+            t = threading.Thread(
+                target=self._keepalive_loop,
+                name="hdu-lease-keepalive",
+                daemon=True,
+            )
+            self._keepalive_thread = t
+            t.start()
+
+    def _keepalive_loop(self) -> None:
+        interval = self._lease_keepalive_sec
+        if interval is None:
+            return
+        stop_codes = ("ESTOP_LATCHED", "MOTION_NOT_AUTHORIZED", "BRIDGE_CLOSED", "LEASE_EXPIRED")
+        while not self._keepalive_stop.wait(interval):
+            with self._lease_lock:
+                active = self._lease_active
+            if not active:
+                continue
+            try:
+                self.ensure_lease(force=True)
+            except RobotBackendError as exc:
+                if exc.code in stop_codes:
+                    with self._lease_lock:
+                        self._lease_active = False
+                        self._last_lease_at = 0.0
+                    logger.warning("hdu_lease_keepalive_stopped code=%s", exc.code)
+                else:
+                    logger.debug("hdu_lease_keepalive_transient_err code=%s detail=%s", exc.code, exc.detail)
+            except Exception:
+                logger.exception("hdu_lease_keepalive_unexpected_error")
+
     def invalidate_lease(self, *, rotate_session: bool = False) -> None:
         with self._lease_lock:
+            self._lease_active = False
             self._last_lease_at = 0.0
             if rotate_session:
                 self._session_id = uuid4().hex[:16]
 
     def ensure_lease(self, *, ttl_ms: int = 5000, force: bool = False) -> None:
         ttl = max(1000, min(5000, int(ttl_ms)))
+        renewed = False
         with self._lease_lock:
             now = time.monotonic()
             if not force and (now - self._last_lease_at) < LEASE_RENEW_INTERVAL_SEC:
@@ -210,7 +242,8 @@ class HduHttpBackend:
             try:
                 self._request("lease", {"session_id": self._session_id, "ttl_ms": ttl})
                 self._last_lease_at = time.monotonic()
-                return
+                self._lease_active = True
+                renewed = True
             except RobotBackendError as exc:
                 if exc.code != "LEASE_EXPIRED":
                     raise
@@ -222,6 +255,21 @@ class HduHttpBackend:
                     {"session_id": self._session_id, "ttl_ms": ttl, "reset_expired": True},
                 )
                 self._last_lease_at = time.monotonic()
+                self._lease_active = True
+                renewed = True
+        if renewed:
+            self._start_keepalive_if_configured()
+
+    def close(self) -> None:
+        with self._lease_lock:
+            self._lease_active = False
+            self._last_lease_at = 0.0
+        self._keepalive_stop.set()
+        with self._keepalive_lock:
+            thread = self._keepalive_thread
+            self._keepalive_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
 
     def _leased_request(
         self,
@@ -360,6 +408,10 @@ class HduHttpBackend:
     def tts_status(self, trace_id: str) -> dict[str, Any]:
         return self._request("aimdk/tts/status", trace_id=trace_id)
 
+    def aimdk_tts_status(self, trace_id: str) -> dict[str, Any]:
+        """Alias matching bridge /api/v1/aimdk/tts/status endpoint contract."""
+        return self.tts_status(trace_id)
+
     def stop_tts(self, trace_id: str) -> dict[str, Any]:
         return self._request("aimdk/tts/stop", {"trace_id": trace_id})
 
@@ -434,24 +486,6 @@ class MockRobotBackend:
                 self.nav_states[target] = state
                 return target
         return None
-
-    def _leased_request(
-        self,
-        endpoint: str,
-        payload: dict[str, Any],
-        *,
-        timeout: float | None = None,
-    ) -> dict[str, Any]:
-        """Run a leased write request, transparently recovering once if bridge lease expired."""
-        self.ensure_lease()
-        try:
-            return self._request(endpoint, payload, timeout=timeout)
-        except RobotBackendError as exc:
-            if exc.code not in ("LEASE_EXPIRED", "LEASE_REQUIRED"):
-                raise
-            # Bridge rejected at _gate() before any hardware side-effect; re-acquire lease and retry once.
-            self.ensure_lease(force=True)
-            return self._request(endpoint, payload, timeout=timeout)
 
     def health(self) -> dict[str, Any]:
         return {
@@ -581,7 +615,10 @@ class MockRobotBackend:
         return {"ok": True, "accepted": True, "trace_id": trace_id, "status": "FINISHED"}
 
     def tts_status(self, trace_id: str) -> dict[str, Any]:
-        return {"ok": True, "trace_id": trace_id, "tts_status": "FINISHED", "error": None}
+        return {"ok": True, "trace_id": trace_id, "status": "FINISHED", "tts_status": "FINISHED", "error": None}
+
+    def aimdk_tts_status(self, trace_id: str) -> dict[str, Any]:
+        return {"ok": True, "trace_id": trace_id, "status": "FINISHED", "tts_status": "FINISHED", "error": None}
 
     def stop_tts(self, trace_id: str) -> dict[str, Any]:
         self._record("stop_tts", trace_id=trace_id)
@@ -617,3 +654,6 @@ class MockRobotBackend:
             self.mock_telemetry["estop"] = False
         self._record("clear_estop", reason=reason)
         return {"ok": True, "estop_latched": False, "reason": reason}
+
+    def close(self) -> None:
+        return None

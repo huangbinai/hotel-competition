@@ -1,9 +1,11 @@
-"""Single-pass Slow Channel LLM with byte-stable Prefix Cache, streaming smoother, warmup, and native tools."""
+"""Single-pass Slow Channel LLM with byte-stable Prefix Cache, time awareness, stream timeout, and native tools."""
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 import logging
+import queue
 import re
 import threading
 import time
@@ -15,12 +17,25 @@ from .models import ToolCall
 
 
 logger = logging.getLogger(__name__)
+CN_TZ = timezone(timedelta(hours=8))
+_WEEKDAY_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 _MARKDOWN_STRIP_RE = re.compile(r"[*#`|\[\]]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _SENTENCE_BREAK_RE = re.compile(r"(?:[。！？!?;；\n]|(?<!\d)\.(?!\d))")
 _SOFT_COMMA_RE = re.compile(r"[，,]")
 
 LlmCaller = Callable[[list[dict[str, Any]], list[dict[str, Any]]], tuple[str, list[ToolCall], int | None]]
+NowProvider = Callable[[], datetime]
+
+
+def _default_beijing_now() -> datetime:
+    return datetime.now(CN_TZ)
+
+
+def format_beijing_time_context(dt: datetime) -> str:
+    cn_dt = dt.astimezone(CN_TZ) if dt.tzinfo is not None else dt.replace(tzinfo=CN_TZ)
+    weekday = _WEEKDAY_ZH[cn_dt.weekday()]
+    return f"当前北京时间：{cn_dt.strftime('%Y-%m-%d')} {weekday} {cn_dt.strftime('%H:%M')}"
 
 
 def sanitize_spoken_text(text: str) -> str:
@@ -88,7 +103,7 @@ def build_tools(guidable_pois: list[str]) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "guide_to",
-                "description": "当客人明确要求带路前往1楼可导览点位时调用（restaurant 会带至1楼电梯口，luggage 会带至前台）。",
+                "description": "当客人明确要求带路前往1楼可导览点位时调用（restaurant 会带至1楼电梯口，luggage 会带至前台）。调用时只返回工具调用，不先输出承诺文本。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -102,7 +117,7 @@ def build_tools(guidable_pois: list[str]) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "cancel_guide",
-                "description": "当客人要求取消当前带路返航原点，或要求原地停住等待时调用。",
+                "description": "当客人要求取消当前带路返航原点，或要求原地停住等待时调用。调用时只返回工具调用，不先输出承诺文本。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -116,7 +131,7 @@ def build_tools(guidable_pois: list[str]) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "perform_gesture",
-                "description": "当客人明确要求机器人做礼仪动作或表演迎宾舞时调用（执行前底层自动校验2m安全净空）。",
+                "description": "当客人明确要求机器人做礼仪动作或表演迎宾舞时调用（执行前底层自动校验2m安全净空）。调用时只返回工具调用，不先输出承诺文本。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -183,6 +198,8 @@ class SlowChannel:
         guidable_pois: list[str],
         settings: Settings | None = None,
         llm_caller: LlmCaller | None = None,
+        now_fn: NowProvider | None = None,
+        business_timeout_sec: float | None = None,
     ) -> None:
         self._system_message = (
             f"{system_prompt.strip()}\n\n"
@@ -196,13 +213,19 @@ class SlowChannel:
         self.tools = build_tools(guidable_pois)
         self._settings = settings
         self._llm_caller = llm_caller
+        self._now_fn: NowProvider = now_fn or _default_beijing_now
         self._client: Any | None = None
         self._client_lock = threading.Lock()
         self._stream_enabled = bool(getattr(settings, "llm_stream", True)) if settings is not None else True
+        if business_timeout_sec is not None:
+            self.business_timeout_sec = max(0.05, float(business_timeout_sec))
+        else:
+            base = float(getattr(settings, "llm_timeout_sec", 8.0)) if settings is not None else 8.0
+            self.business_timeout_sec = max(base, 10.0)
 
     @property
     def system_message(self) -> str:
-        """Byte-identical system prompt used across all turns and languages."""
+        """Byte-identical system prompt used across all turns, languages, and timestamps."""
         return self._system_message
 
     def timeout_reply(self, lang: str) -> str:
@@ -214,6 +237,8 @@ class SlowChannel:
         settings: Settings,
         *,
         llm_caller: LlmCaller | None = None,
+        now_fn: NowProvider | None = None,
+        business_timeout_sec: float | None = None,
     ) -> "SlowChannel":
         prompts = settings.load_prompts()
         pois_data = settings.load_pois()
@@ -231,6 +256,8 @@ class SlowChannel:
             guidable_pois=guidable,
             settings=settings,
             llm_caller=llm_caller,
+            now_fn=now_fn,
+            business_timeout_sec=business_timeout_sec,
         )
 
     def build_messages(
@@ -240,16 +267,18 @@ class SlowChannel:
         lang: str,
         history: list[dict[str, str]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Keep messages[0] byte-identical across all turns; inject lang directive into user turn."""
+        """Keep messages[0] byte-identical across all turns; inject Beijing time & lang directive into latest user turn."""
         messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_message}]
         for turn in history or []:
             role = turn.get("role")
             content = turn.get("content")
             if role in ("user", "assistant") and isinstance(content, str) and content.strip():
                 messages.append({"role": role, "content": content})
+
+        time_ctx = format_beijing_time_context(self._now_fn())
         directive = self._lang_directives.get(lang) or self._lang_directives.get("zh") or ""
-        user_content = f"{directive}\n\n{user_text}" if directive else user_text
-        messages.append({"role": "user", "content": user_content})
+        header = f"{time_ctx}\n{directive}" if directive else time_ctx
+        messages.append({"role": "user", "content": f"{header}\n\n{user_text}"})
         return messages
 
     def _get_client(self) -> Any:
@@ -343,6 +372,7 @@ class SlowChannel:
         tools: list[dict[str, Any]],
         on_delta: Callable[[str], None],
     ) -> tuple[str, list[ToolCall], int | None]:
+        """Iterate streaming response via daemon queue with strict business timeout on first & idle chunks."""
         client = self._get_client()
         assert client is not None and self._settings is not None
         req: dict[str, Any] = {
@@ -358,14 +388,70 @@ class SlowChannel:
         if self._settings.llm_base_url.startswith("https://"):
             req["stream_options"] = {"include_usage": True}
 
-        stream = client.chat.completions.create(**req)
+        ev_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        stop_flag = threading.Event()
+        stream_holder: list[Any] = []
+
+        def _close_stream_best_effort() -> None:
+            for st in list(stream_holder):
+                close_fn = getattr(st, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+        def _worker() -> None:
+            stream = None
+            try:
+                stream = client.chat.completions.create(**req)
+                stream_holder.append(stream)
+                for chunk in stream:
+                    if stop_flag.is_set():
+                        return
+                    ev_queue.put(("chunk", chunk))
+                if not stop_flag.is_set():
+                    ev_queue.put(("done", None))
+            except Exception as exc:
+                if not stop_flag.is_set():
+                    ev_queue.put(("error", exc))
+            finally:
+                if stream is not None:
+                    close_fn = getattr(stream, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+
+        worker = threading.Thread(target=_worker, name="hotel-llm-stream", daemon=True)
+        worker.start()
+
         smoother = SentenceSmoother(on_delta)
         raw_parts: list[str] = []
         tool_acc: dict[int, dict[str, str]] = {}
         cached_tokens: int | None = None
+        got_first = False
 
         try:
-            for chunk in stream:
+            while True:
+                try:
+                    kind, payload = ev_queue.get(timeout=self.business_timeout_sec)
+                except queue.Empty as exc:
+                    stop_flag.set()
+                    _close_stream_best_effort()
+                    phase = "stream_idle" if got_first else "stream_first_chunk"
+                    raise TimeoutError(
+                        f"SlowChannel {phase} timed out after {self.business_timeout_sec:.2f}s"
+                    ) from exc
+
+                if kind == "done":
+                    break
+                if kind == "error":
+                    raise payload
+
+                chunk = payload
+                got_first = True
                 usage_cached = _extract_cached_tokens(getattr(chunk, "usage", None))
                 if usage_cached is not None:
                     cached_tokens = usage_cached
@@ -389,12 +475,7 @@ class SlowChannel:
                         if getattr(fn, "arguments", None):
                             slot["arguments"] += str(fn.arguments)
         finally:
-            close_fn = getattr(stream, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
+            stop_flag.set()
 
         smoother.flush()
         full_text = sanitize_spoken_text("".join(raw_parts))

@@ -214,8 +214,12 @@ def test_arrival_lifecycle_4lang_tts_mcap_dwell_and_auto_return() -> None:
 
         tts_cmds = [c for c in backend.commands if c["cmd"] == "play_tts"]
         assert any("restroom" in c["text"].lower() and c["lang"] == "en" for c in tts_cmds)
-        assert any(c["cmd"] == "play_mcap" and c["action_id"] == "point_front" for c in backend.commands)
-        assert any(c["cmd"] == "stop_aimdk" and c["include_tts"] is False for c in backend.commands)
+        assert any(
+            c["cmd"] == "play_mcap"
+            and c["action_id"] == "point_front"
+            and c["path"] == "/agibot/data/resources/default/motion/guide_towards/wbc.mcap"
+            for c in backend.commands
+        )
         ret_nav = next(c for c in backend.commands if c["cmd"] == "navigate" and c["poi_id"] == "welcome_origin")
 
         # Complete return leg -> head screen back to neutral and active_task released
@@ -298,13 +302,18 @@ def test_mock_auto_complete_nav_completes_full_lifecycle_without_wedging() -> No
         nav1 = svc.goto_poi("front_desk", lang="zh")
         assert nav1["ok"] is True
 
-        # Wait for auto-arrival -> TTS -> point_left .mcap -> dwell -> auto-return -> idle
+        # Wait for auto-arrival -> TTS -> point_left (youqing .mcap) -> dwell -> auto-return -> idle
         deadline = time.monotonic() + 1.5
         while time.monotonic() < deadline and state.get_active_task() is not None:
             time.sleep(0.01)
         assert state.get_active_task() is None
         assert any(c["cmd"] == "play_tts" for c in backend.commands)
-        assert any(c["cmd"] == "play_mcap" and c["action_id"] == "point_left" for c in backend.commands)
+        assert any(
+            c["cmd"] == "play_mcap"
+            and c["action_id"] == "point_left"
+            and c["path"] == "/agibot/data/resources/custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap"
+            for c in backend.commands
+        )
         assert any(c["cmd"] == "navigate" and c["poi_id"] == "welcome_origin" for c in backend.commands)
         assert backend.last_head_screen == "hotel_expr_neutral"
 

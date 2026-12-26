@@ -183,11 +183,17 @@ def test_hdu_http_backend_end_to_end_against_real_hdu_bridge() -> None:
             backend.play_action("dance", "welcome_dance_01", clearance_m=2.0)
         assert "CLEARANCE_BLOCKED" in str(dance_err.value)
 
-        mcap_path = "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap"
+        mcap_path = "/agibot/data/resources/custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap"
         mcap = backend.play_mcap(mcap_path, clearance_m=0.5)
         assert mcap["ok"] is True and mcap["status"] == "STARTED"
         stopped = backend.stop_aimdk("done", include_tts=False)
         assert stopped["ok"] is True and stopped["stopped_action"] is True
+
+        mcap_right_path = "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap"
+        mcap_r = backend.play_mcap(mcap_right_path, clearance_m=0.5)
+        assert mcap_r["ok"] is True and mcap_r["status"] == "STARTED"
+        stopped_r = backend.stop_aimdk("done_right", include_tts=False)
+        assert stopped_r["ok"] is True and stopped_r["stopped_action"] is True
 
         # 5. TTS play + status + stop
         tts = backend.play_tts("您好，欢迎光临嘉兴南湖雷迪森酒店")
@@ -228,6 +234,9 @@ def test_hdu_bridge_resource_map_parity_and_strict_head_screen_repeat() -> None:
     assert loaded == hdu_bridge.DEFAULT_HOTEL_RESOURCES
     assert len(loaded["action"]) == 11
     assert len(loaded["dance"]) == 5
+    assert loaded["action"]["point_left"] == "/agibot/data/resources/custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap"
+    assert loaded["action"]["point_right"] == "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap"
+    assert loaded["action"]["point_front"] == "/agibot/data/resources/default/motion/guide_towards/wbc.mcap"
     assert loaded["checkin_gesture"]["step_back_privacy"] is None
 
     # Boolean repeat=True must be rejected (in Python True == 1, so strict type check is required).

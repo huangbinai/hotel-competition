@@ -18,6 +18,14 @@ from .state import AppState, TaskPriority, priority_label
 logger = logging.getLogger(__name__)
 CN_TZ = timezone(timedelta(hours=8))
 
+
+def _screen_layer(name: str, fallback: int) -> int:
+    try:
+        from .robot.head_screen import HeadScreenPriority
+        return int(getattr(HeadScreenPriority, name))
+    except ImportError:
+        return fallback
+
 CHECKIN_STEPS = ("welcome_kiosk", "scan_id", "face_verify", "take_card", "completed")
 CHECKIN_HEAD_SCREEN: dict[str, str] = {
     "welcome_kiosk": "hotel_expr_welcome",
@@ -424,13 +432,30 @@ class WorkflowManager:
                 gesture_id = item.get("gesture_id") or params.get("gesture_id") or params.get("action_id") or params.get("dance_id")
 
                 if kind in ("head_screen", "expression") and asset_id:
-                    self.robot.play_head_screen(str(asset_id))
+                    self.robot.play_head_screen(
+                        str(asset_id),
+                        layer=_screen_layer("PROGRAM", 1),
+                        source="program",
+                    )
                 elif kind == "countdown_photo":
-                    self.robot.play_head_screen(str(asset_id or "hotel_photo_countdown_321"), repeat=1)
+                    self.robot.play_head_screen(
+                        str(asset_id or "hotel_photo_countdown_321"),
+                        repeat=1,
+                        layer=_screen_layer("PROGRAM", 1),
+                        source="program",
+                    )
                     if speech_text:
-                        self.robot.play_tts(str(speech_text), lang=str(item.get("lang") or params.get("lang") or "zh"))
+                        self.robot.play_tts(
+                            str(speech_text),
+                            lang=str(item.get("lang") or params.get("lang") or "zh"),
+                            is_interrupted=True,
+                        )
                 elif kind == "speech" and speech_text:
-                    self.robot.play_tts(str(speech_text), lang=str(item.get("lang") or params.get("lang") or "zh"))
+                    self.robot.play_tts(
+                        str(speech_text),
+                        lang=str(item.get("lang") or params.get("lang") or "zh"),
+                        is_interrupted=True,
+                    )
                 elif kind in ("gesture", "dance") and gesture_id:
                     res = self.robot.perform_gesture(
                         str(gesture_id),
@@ -468,7 +493,7 @@ class WorkflowManager:
                     self._prog_stop_event = None
                     self._prog_thread = None
             try:
-                self.robot.play_head_screen("hotel_expr_neutral")
+                self.robot.clear_head_screen_source("program")
             except Exception:
                 pass
             self.db.record_program_run(pid, name, final_status, detail)
@@ -626,6 +651,10 @@ class WorkflowManager:
                 retries=int(sess["retries"]),
             )
             self.state.publish_event("checkin", "preempted", {"session_id": session_id, "reason": reason})
+        try:
+            self.robot.clear_head_screen_source("checkin")
+        except Exception:
+            pass
 
     def check_checkin_timeouts(self, *, now_mono: float | None = None) -> list[str]:
         """Auto-close active check-in sessions that exceeded idle timeout."""
@@ -655,9 +684,9 @@ class WorkflowManager:
             timed_out.append(sid)
             if not self.state.proactive_muted:
                 prompt = CHECKIN_TIMEOUT_PROMPTS.get(sess["lang"], CHECKIN_TIMEOUT_PROMPTS["zh"])
-                self.robot.play_tts(prompt, lang=sess["lang"])
+                self.robot.play_tts(prompt, lang=sess["lang"], is_interrupted=True)
             try:
-                self.robot.play_head_screen("hotel_expr_neutral")
+                self.robot.clear_head_screen_source("checkin")
             except Exception:
                 pass
             self.state.publish_event("checkin", "timed_out", {"session_id": sid, "step": sess["step"]})
@@ -708,11 +737,15 @@ class WorkflowManager:
             self._checkin_owner_by_sid[sid] = owner_id
 
         try:
-            self.robot.play_head_screen(CHECKIN_HEAD_SCREEN[CHECKIN_STEPS[0]])
+            self.robot.play_head_screen(
+                CHECKIN_HEAD_SCREEN[CHECKIN_STEPS[0]],
+                layer=_screen_layer("WORKFLOW", 2),
+                source="checkin",
+            )
         except Exception:
             pass
         prompt = CHECKIN_PROMPTS[CHECKIN_STEPS[0]][effective_lang]
-        self.robot.play_tts(prompt, lang=effective_lang)
+        self.robot.play_tts(prompt, lang=effective_lang, is_interrupted=True)
         self.state.publish_event("checkin", "started", {"session_id": sid, "lang": effective_lang})
         return {"ok": True, "session": session, "prompt": prompt}
 
@@ -759,11 +792,16 @@ class WorkflowManager:
         screen_asset = CHECKIN_HEAD_SCREEN.get(next_step)
         if screen_asset:
             try:
-                self.robot.play_head_screen(screen_asset)
+                self.robot.play_head_screen(
+                    screen_asset,
+                    layer=_screen_layer("WORKFLOW", 2),
+                    source="checkin",
+                    ttl_sec=6.0 if next_step == "completed" else None,
+                )
             except Exception:
                 pass
         prompt = CHECKIN_PROMPTS[next_step].get(sess["lang"], CHECKIN_PROMPTS[next_step]["zh"])
-        self.robot.play_tts(prompt, lang=sess["lang"])
+        self.robot.play_tts(prompt, lang=sess["lang"], is_interrupted=True)
         self.state.publish_event(
             "checkin",
             "step_changed",
@@ -791,7 +829,12 @@ class WorkflowManager:
         if owner_id:
             self.state.release_task(owner_id)
         try:
-            self.robot.play_head_screen("hotel_expr_apology")
+            self.robot.play_head_screen(
+                "hotel_expr_apology",
+                layer=_screen_layer("WORKFLOW", 2),
+                source="checkin",
+                ttl_sec=10.0,
+            )
         except Exception:
             pass
         self.db.record_alert("WARN", "CHECKIN_HANDOFF", f"自助入住陪护转人工：{reason}")
@@ -818,7 +861,7 @@ class WorkflowManager:
         if owner_id:
             self.state.release_task(owner_id)
         try:
-            self.robot.play_head_screen("hotel_expr_neutral")
+            self.robot.clear_head_screen_source("checkin")
         except Exception:
             pass
         self.state.publish_event("checkin", "cancelled", {"session_id": session_id})

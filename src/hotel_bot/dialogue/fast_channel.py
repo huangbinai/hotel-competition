@@ -16,13 +16,78 @@ from typing import Any
 
 import yaml
 
-from .asr_corrector import compile_patterns, is_noise_fragment
+from .asr_corrector import compile_patterns, is_spurious_asr_fragment
 from .models import FastMatchResult, detect_language
 
 
 _MULTI_QUESTION_RE = re.compile(r"[?？].*[?？]")
 _KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
+_CJK_ALL_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9'-]*")
+_STRIP_EDGE_PUNCT_RE = re.compile(r"^[\s.。!！?？,，、;；:：…·\-—~～()（）\[\]【】\"'“”‘’]+|[\s.。!！?？,，、;；:：…·\-—~～()（）\[\]【】\"'“”‘’]+$")
+
+_ISOLATED_FILLER_RE = re.compile(
+    r"^(?:"
+    r"好的?|行(?:的|吧)?|是的?|对(?:的)?|嗯+|哦+|啊+|谢谢(?:你|您)?|多谢|感谢|再见|拜拜|没关系|没事(?:了)?|"
+    r"可以|知道了|不用了|不要了|算了|好的谢谢|"
+    r"ok|okay|yes|yeah|yep|no|nope|thanks|thank\s+you|bye|goodbye|alright|sure|"
+    r"はい|いいえ|ありがとう(?:ございます)?|さようなら|わかりました|"
+    r"네|아니요|감사합니다|고마워요|고맙습니다|알겠습니다"
+    r")$",
+    re.IGNORECASE,
+)
+
+_GREETING_CALLOUT_RE = re.compile(
+    r"(?:你好|您好|机器人|小智|服务员|打扰一下|请问|麻烦|帮我|帮忙|我想问|"
+    r"\b(?:hello|hi\s+there|excuse\s+me|hey\s+robot|robot|help\s+me)\b|"
+    r"こんにちは|すみません|お願いします|"
+    r"안녕하세요|저기요|도와주세요)",
+    re.IGNORECASE,
+)
+
+_QUESTION_CUE_RE = re.compile(
+    r"(?:[?？]|吗|呢|什么|怎么|哪里|哪儿|几楼|几点|多少|可以|能不能|有没有|是否|"
+    r"\b(?:what|where|when|how|can|could|which|who|is|are|do|does)\b|"
+    r"どこ|何|いつ|どう|"
+    r"어디|몇|어떻게|무엇)",
+    re.IGNORECASE,
+)
+
+_FAREWELL_RE = re.compile(
+    r"(?:谢谢|多谢|感谢|再见|拜拜|不用了|没事了|"
+    r"\b(?:thank\s+you|thanks|goodbye|bye|that'?s\s+all)\b|"
+    r"ありがとう|さようなら|またね|"
+    r"감사합니다|고맙습니다|안녕히)",
+    re.IGNORECASE,
+)
+
+_ALREADY_HERE_REPLIES: dict[str, dict[str, str]] = {
+    "restroom": {
+        "zh": "我们就在洗手间附近，就在前方通道内，您直接往里走即可。",
+        "en": "We are right by the restroom—it is straight down the hallway ahead.",
+        "ja": "お手洗いはすぐ目の前の通路の先にございます。そのままお進みください。",
+        "ko": "화장실은 바로 앞쪽 통로 안쪽에 있습니다. 그대로 들어가시면 됩니다.",
+    },
+    "luggage": {
+        "zh": "我们已经在前台这里了，行李寄存可直接请前台工作人员为您办理。",
+        "en": "We are already at the front desk—our staff here will be happy to store your luggage.",
+        "ja": "すでにフロントに到着しております。お荷物のお預かりはこちらのスタッフにお申し付けください。",
+        "ko": "이미 프런트에 도착해 있습니다. 수하물 보관은 이곳 직원에게 바로 요청하시면 됩니다.",
+    },
+    "restaurant": {
+        "zh": "我们已经在1楼电梯口了。餐厅在楼上，请您直接乘电梯前往，祝您用餐愉快。",
+        "en": "We are already at the first-floor elevator lobby. The restaurant is upstairs—please take the elevator up.",
+        "ja": "すでに1階エレベーター前に到着しております。レストランは上の階ですのでエレベーターでお上がりください。",
+        "ko": "이미 1층 엘리베이터 앞에 있습니다. 레스토랑은 위층에 있으니 엘리베이터를 이용해 올라가 주세요.",
+    },
+    "default": {
+        "zh": "我们已经在{name}这里了，您可以直接办理或使用，有需要随时叫我。",
+        "en": "We are already right here at the {name}. Let me know anytime if you need anything else.",
+        "ja": "すでに{name}に到着しております。ご用がございましたらいつでもお声がけください。",
+        "ko": "이미 {name}에 도착해 있습니다. 추가로 도움이 필요하시면 언제든 불러 주세요.",
+    },
+}
 
 
 def _matches_alias(text_lower: str, alias: str) -> bool:
@@ -57,21 +122,30 @@ class FastChannel:
         nav_cancel = intents.get("nav_cancel") or {}
         self._nav_cancel_rules: list[tuple[str, list[re.Pattern[str]], dict[str, str]]] = []
         self._nav_cancel_replies: dict[str, dict[str, str]] = {}
+        self._stop_speech_res: list[re.Pattern[str]] = []
         for action in ("cancel_return", "stop_hold", "stop_speech"):
             block = nav_cancel.get(action) or {}
             replies = dict(block.get("replies") or {})
+            pats = compile_patterns(block.get("patterns", []))
             self._nav_cancel_replies[action] = replies
-            self._nav_cancel_rules.append(
-                (action, compile_patterns(block.get("patterns", [])), replies)
-            )
+            self._nav_cancel_rules.append((action, pats, replies))
+            if action == "stop_speech":
+                self._stop_speech_res = pats
 
         guide_cfg = intents.get("guide") or {}
         self._guide_action_res = compile_patterns((guide_cfg.get("action_patterns") or {}).values())
+        self._location_inquiry_res = compile_patterns((guide_cfg.get("location_inquiry_patterns") or {}).values())
         self._return_origin_res = compile_patterns(guide_cfg.get("return_origin_patterns", []))
         self._confirm_res = compile_patterns(guide_cfg.get("confirm_positive_patterns", []))
         self._departure_replies: dict[str, dict[str, str]] = {
             str(k): dict(v) for k, v in (guide_cfg.get("departure_replies") or {}).items()
         }
+        self._location_offer_replies: dict[str, dict[str, str]] = {
+            str(k): dict(v) for k, v in (guide_cfg.get("location_offer_replies") or {}).items()
+        }
+        self._return_origin_confirm_replies: dict[str, str] = dict(
+            guide_cfg.get("return_origin_confirm_replies") or {}
+        )
 
         self._info_only_aliases: list[str] = []
         for item in poi_catalog.get("information_only", []):
@@ -169,6 +243,24 @@ class FastChannel:
     def _guide_reply(self, poi_id: str, lang: str) -> str:
         return self.guide_reply(poi_id, lang)
 
+    def location_offer_reply(self, poi_id: str, lang: str) -> str:
+        specific = self._location_offer_replies.get(poi_id)
+        if specific and specific.get(lang):
+            return specific[lang]
+        if specific and specific.get("zh") and lang == "zh":
+            return specific["zh"]
+        default = self._location_offer_replies.get("default") or {}
+        name = self._localized_poi_name(poi_id, lang)
+        template = default.get(lang) or default.get("zh") or "{name}就在一楼大堂，需要我带您过去吗？"
+        return template.format(name=name)
+
+    def return_origin_confirm_reply(self, lang: str) -> str:
+        return (
+            self._return_origin_confirm_replies.get(lang)
+            or self._return_origin_confirm_replies.get("zh")
+            or "需要我返回迎宾原点吗？确认请说好的。"
+        )
+
     def gesture_reply(self, gesture_id: str, lang: str) -> str:
         replies = self._gestures_by_id.get(gesture_id) or {}
         if replies.get(lang):
@@ -189,8 +281,14 @@ class FastChannel:
             return replies[lang]
         return replies.get("zh") or ""
 
+    # --- Pure non-consuming predicates (safe before DialogueEngine without mutating pending_guide) ---
+
+    def is_noise_text(self, text: str) -> bool:
+        """Non-consuming check: True if input is empty, non-4-lang noise, or configured noise filler."""
+        return is_spurious_asr_fragment(text, self._noise_res)
+
     def is_interrupt_command(self, text: str) -> bool:
-        """Return True if text is a stop/cancel command that must bypass echo-guard."""
+        """Non-consuming check: True if text is a stop/cancel command that must bypass echo/moving guards."""
         cleaned = (text or "").strip()
         if not cleaned:
             return False
@@ -198,6 +296,95 @@ class FastChannel:
             if any(pat.search(cleaned) for pat in patterns):
                 return True
         return False
+
+    def is_stop_speech_command(self, text: str) -> bool:
+        """Non-consuming check: True if text is specifically a stop-speaking / mute-speech command."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return False
+        return any(pat.search(cleaned) for pat in self._stop_speech_res)
+
+    def is_valid_return_interception(self, text: str) -> bool:
+        """Pure non-consuming check deciding whether guest speech during empty return justifies braking.
+
+        Strictly rejects noise and isolated short fillers/acknowledgements to prevent
+        accidental mid-lobby stops from ambient passerby chatter.
+        """
+        cleaned = (text or "").strip()
+        if not cleaned or self.is_noise_text(cleaned):
+            return False
+
+        stripped = _STRIP_EDGE_PUNCT_RE.sub("", cleaned)
+        if not stripped or _ISOLATED_FILLER_RE.fullmatch(stripped):
+            return False
+
+        if self.is_interrupt_command(cleaned):
+            return True
+
+        text_lower = cleaned.lower()
+
+        # 1. Guide action + >=1 guidable POI, OR location inquiry + >=1 guidable POI, OR return-origin pattern.
+        if any(pat.search(cleaned) for pat in self._return_origin_res):
+            return True
+        if any(pat.search(cleaned) for pat in self._guide_action_res) and self._matched_guide_pois(text_lower):
+            return True
+        if any(pat.search(cleaned) for pat in self._location_inquiry_res) and self._matched_guide_pois(text_lower):
+            return True
+
+        # 2. Configured gesture trigger (same length/punct rule as match) OR eligible FAQ trigger.
+        if len(cleaned) <= 14 and not re.search(r"[，,；;。？?]", cleaned):
+            for gesture in self._gestures:
+                gid = str(gesture.get("id") or "")
+                triggers = gesture.get("triggers") or []
+                if gid and any(_matches_alias(text_lower, str(t)) for t in triggers):
+                    return True
+        if self._is_faq_eligible(cleaned):
+            for faq in self._faqs:
+                fid = str(faq.get("id") or "")
+                triggers = faq.get("triggers") or []
+                if fid and any(_matches_alias(text_lower, str(t)) for t in triggers):
+                    return True
+
+        # 3. Explicit greeting / call-out.
+        if _GREETING_CALLOUT_RE.search(cleaned):
+            return True
+
+        cjk_count = len(_CJK_ALL_RE.findall(stripped))
+        latin_words = len(_LATIN_WORD_RE.findall(stripped))
+
+        # 4. Question cue with >=3 non-punct CJK chars or >=2 Latin words.
+        if _QUESTION_CUE_RE.search(cleaned) and (cjk_count >= 3 or latin_words >= 2):
+            return True
+
+        # 5. Substantive sentence: >=4 non-punct CJK chars or >=2 Latin words.
+        if cjk_count >= 4 or latin_words >= 2:
+            return True
+
+        return False
+
+    def is_farewell_only(self, text: str) -> bool:
+        """Pure non-consuming check: True for farewell/thanks utterances without a follow-up question or guide request."""
+        cleaned = (text or "").strip()
+        if not cleaned or not _FAREWELL_RE.search(cleaned):
+            return False
+        if _QUESTION_CUE_RE.search(cleaned):
+            return False
+        text_lower = cleaned.lower()
+        if any(pat.search(cleaned) for pat in self._guide_action_res) and self._matched_guide_pois(text_lower):
+            return False
+        if any(pat.search(cleaned) for pat in self._location_inquiry_res) and self._matched_guide_pois(text_lower):
+            return False
+        return True
+
+    def already_here_reply(self, poi_id: str, lang: str) -> str:
+        """Natural 4-language reply when robot is already dwelling at the requested (or colocated) POI."""
+        norm_lang = lang if lang in ("zh", "en", "ja", "ko") else "zh"
+        specific = _ALREADY_HERE_REPLIES.get(poi_id)
+        if specific and specific.get(norm_lang):
+            return specific[norm_lang]
+        name = self._localized_poi_name(poi_id, norm_lang)
+        template = _ALREADY_HERE_REPLIES["default"][norm_lang]
+        return template.format(name=name)
 
     def _hit_guardrails(self, text: str, text_lower: str) -> bool:
         if any(pat.search(text) for pat in self._negation_res):
@@ -237,10 +424,11 @@ class FastChannel:
         *,
         session_id: str = "default",
         now: float | None = None,
+        is_navigating: bool = False,
     ) -> FastMatchResult | None:
         cleaned = (text or "").strip()
         lang = detect_language(cleaned)
-        if is_noise_fragment(cleaned, self._noise_res):
+        if is_spurious_asr_fragment(cleaned, self._noise_res):
             return FastMatchResult(intent="noise", reply="", lang=lang)
 
         # 1. Stop / cancel always runs before guardrails so guests can interrupt safely.
@@ -250,7 +438,7 @@ class FastChannel:
                 reply = replies.get(lang) or replies.get("zh") or ""
                 return FastMatchResult(intent=action, reply=reply, lang=lang)
 
-        # 2. Pending 20s confirmation for a single offered 1F destination.
+        # 2. Pending 20s confirmation for a single offered 1F destination (or welcome_origin return).
         pending_poi = self._peek_pending_guide(session_id, now=now)
         if pending_poi and any(pat.search(cleaned) for pat in self._confirm_res):
             self.pop_pending_guide(session_id, now=now)
@@ -269,17 +457,26 @@ class FastChannel:
                 self.pop_pending_guide(session_id, now=now)
             return None
 
-        # 3b. Explicit return-to-origin command ("回迎宾原点", "归位", "return to welcome origin", etc.).
+        # 3b. Return-to-origin command ("回迎宾原点", "归位", "return to welcome origin", etc.).
+        # When robot is idle, ask 20s confirmation to prevent accidental lobby walk-offs.
         if any(pat.search(cleaned) for pat in self._return_origin_res):
-            self.pop_pending_guide(session_id, now=now)
+            if is_navigating:
+                self.pop_pending_guide(session_id, now=now)
+                return FastMatchResult(
+                    intent="guide",
+                    poi_id="welcome_origin",
+                    reply=self._guide_reply("welcome_origin", lang),
+                    lang=lang,
+                )
+            self.set_pending_guide(session_id, "welcome_origin", now=now)
             return FastMatchResult(
-                intent="guide",
+                intent="guide_offer",
                 poi_id="welcome_origin",
-                reply=self._guide_reply("welcome_origin", lang),
+                reply=self.return_origin_confirm_reply(lang),
                 lang=lang,
             )
 
-        # 4. Explicit 1F guide request (strong action verb + exactly 1 guidable POI).
+        # 4. Explicit 1F guide request (strong action verb + exactly 1 guidable POI -> immediate departure).
         if any(pat.search(cleaned) for pat in self._guide_action_res):
             pois = self._matched_guide_pois(text_lower)
             if len(pois) == 1:
@@ -293,6 +490,25 @@ class FastChannel:
                 )
             # Ambiguous or multi-POI guide request goes to Slow Channel.
             return None
+
+        # 4b. Location inquiry on a single 1F guidable POI ("洗手间在哪里" / "where is the front desk"):
+        # answer concise location + ask 20s confirmation without premature departure.
+        if (
+            len(cleaned) <= 32
+            and not _MULTI_QUESTION_RE.search(cleaned)
+            and any(pat.search(cleaned) for pat in self._location_inquiry_res)
+        ):
+            pois = self._matched_guide_pois(text_lower)
+            pois.discard("welcome_origin")
+            if len(pois) == 1:
+                poi_id = next(iter(pois))
+                self.set_pending_guide(session_id, poi_id, now=now)
+                return FastMatchResult(
+                    intent="guide_offer",
+                    poi_id=poi_id,
+                    reply=self.location_offer_reply(poi_id, lang),
+                    lang=lang,
+                )
 
         # 5. Explicit gesture / dance request (keep short/direct so compound sentences go to LLM).
         if len(cleaned) <= 14 and not re.search(r"[，,；;。？?]", cleaned):

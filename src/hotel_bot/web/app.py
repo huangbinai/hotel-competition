@@ -163,7 +163,12 @@ def create_app(
                     tunnel.start()
                 except Exception:
                     logger.exception("ssh_tunnel_start_failed")
-            backend = HduHttpBackend(cfg.bridge_url, cfg.bridge_token, secrets=cfg.secret_values())
+            backend = HduHttpBackend(
+                cfg.bridge_url,
+                cfg.bridge_token,
+                secrets=cfg.secret_values(),
+                lease_keepalive_sec=2.0,
+            )
             logger.info("robot_backend_ready mode=real bridge_url=%s", cfg.bridge_url)
 
         robot = RobotService(backend, state, db, pois=pois, bindings_path=cfg.bindings_path)
@@ -191,6 +196,15 @@ def create_app(
 
         voice_cfg = Settings(**{**cfg.__dict__, "voice_enabled": use_voice})
         voice = LinkSoulAdapter(voice_cfg, dialogue, mode=cfg.input_mode)
+        # Wire bidirectional voice <-> robot <-> OTA head-screen hooks.
+        robot.set_tts_observer(voice.notify_external_tts)
+        robot.set_tts_done_observer(voice.notify_external_tts_done)
+        robot.set_voice_busy_checker(voice.is_voice_busy)
+        voice.set_moving_checker(robot.is_navigating)
+        voice.set_nav_mode_checker(robot.navigation_mode)
+        voice.set_return_pause_handler(robot.pause_return_for_chat)
+        voice.set_conversation_activity_observer(lambda is_fw: robot.note_chat_activity(is_farewell=is_fw))
+        state.set_ota_observer(lambda _reason, lang, _sid: robot.show_ota_qr(lang, ttl_sec=15.0))
         voice_active = voice.start() if use_voice else False
 
         app.state.settings = cfg

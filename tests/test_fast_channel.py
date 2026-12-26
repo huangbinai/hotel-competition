@@ -99,8 +99,15 @@ def test_4lang_nav_cancel_and_welcome_origin_return(fast: FastChannel) -> None:
         ("ウェルカム原点に戻って", "ja"),
         ("웰컴 원점으로 돌아가", "ko"),
     ):
-        m = fast.match(phrase)
-        assert m is not None and m.intent == "guide" and m.poi_id == "welcome_origin" and m.lang == expected_lang
+        # Idle return_origin asks 20s confirmation instead of walking off immediately
+        offer = fast.match(phrase, session_id=f"idle_{expected_lang}", is_navigating=False)
+        assert offer is not None and offer.intent == "guide_offer" and offer.poi_id == "welcome_origin" and offer.lang == expected_lang
+        # Confirming immediately departs to welcome_origin
+        go = fast.match("好的" if expected_lang == "zh" else ("ok" if expected_lang == "en" else ("はい" if expected_lang == "ja" else "네")), session_id=f"idle_{expected_lang}", is_navigating=False)
+        assert go is not None and go.intent == "guide" and go.poi_id == "welcome_origin"
+        # While actively navigating, return_origin departs directly
+        direct = fast.match(phrase, session_id=f"nav_{expected_lang}", is_navigating=True)
+        assert direct is not None and direct.intent == "guide" and direct.poi_id == "welcome_origin" and direct.lang == expected_lang
     # Negated return-to-origin still falls through to Slow Channel
     assert fast.match("不要回迎宾原点") is None
 

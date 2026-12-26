@@ -81,6 +81,7 @@ class AppState:
         self._manual_proactive_muted: bool = False
         self._program_proactive_muted: bool = False
         self.last_ota_event: dict[str, Any] | None = None
+        self._ota_observer: Callable[[str, str, str], None] | None = None
         self.robot_telemetry: dict[str, Any] = {}
         self.started_at: str = _now_iso()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -142,11 +143,13 @@ class AppState:
         owner_id: str | None = None,
         on_preempt: Callable[[str], None] | None = None,
         reason: str = "",
+        allow_same_priority_if: Callable[[dict[str, Any]], bool] | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
         """Atomically acquire active_task with strict priority preemption.
 
         Returns (True, None) on success or (False, blocking_task_copy) when a
-        same-or-higher-priority task already owns the robot.
+        same-or-higher-priority task already owns the robot (unless `prio == cur_prio`
+        and `allow_same_priority_if(cur)` returns True).
         """
         prio = int(priority)
         eff_owner = owner_id or str(task.get("owner_id") or task.get("task_id") or task.get("kind") or "task")
@@ -169,8 +172,14 @@ class AppState:
                     same_owner = True
                 else:
                     same_owner = False
-                    if cur is not None and cur_prio is not None and prio >= cur_prio:
-                        return False, deepcopy(cur)
+                    if cur is not None and cur_prio is not None:
+                        can_preempt_same = (
+                            prio == cur_prio
+                            and callable(allow_same_priority_if)
+                            and bool(allow_same_priority_if(cur))
+                        )
+                        if prio >= cur_prio and not can_preempt_same:
+                            return False, deepcopy(cur)
                     if cur is not None:
                         preempt_cb = self._active_preempt_cb
                         preempted_task = deepcopy(cur)
@@ -311,6 +320,10 @@ class AppState:
         with self._lock:
             self.robot_telemetry = deepcopy(telemetry)
 
+    def set_ota_observer(self, cb: Callable[[str, str, str], None] | None) -> None:
+        with self._lock:
+            self._ota_observer = cb
+
     def trigger_ota(self, reason: str, *, lang: str = "zh", session_id: str = "") -> dict[str, Any]:
         payload = {
             "reason": reason,
@@ -320,7 +333,14 @@ class AppState:
         }
         with self._lock:
             self.last_ota_event = dict(payload)
-        return self.publish_event("ota", "ota_triggered", payload)
+            observer = self._ota_observer
+        event = self.publish_event("ota", "ota_triggered", payload)
+        if callable(observer):
+            try:
+                observer(reason, lang, session_id)
+            except Exception:
+                logger.exception("ota_observer_failed")
+        return event
 
     def publish_event(self, category: str, name: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         body = deepcopy(payload) if payload else {}

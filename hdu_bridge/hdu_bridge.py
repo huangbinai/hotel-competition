@@ -103,8 +103,8 @@ DEFAULT_HOTEL_RESOURCES = {
         "wave_hands": "v32_danhui_Skeleton0_ta",
         "bow_welcome": "v31_jugongzhixie2_Skeleton1",
         "hand_heart": "v31_heart_pose",
-        "point_left": "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap",
-        "point_right": "/agibot/data/resources/custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap",
+        "point_left": "/agibot/data/resources/custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap",
+        "point_right": "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap",
         "point_front": "/agibot/data/resources/default/motion/guide_towards/wbc.mcap",
         "photo_pose": "v31_heart_pose",
         "greet_wave": "mc:见面招手.db",
@@ -954,6 +954,8 @@ class TtsJob(Job):
     playing: bool = False
     missing_polls: int = 0
     last_status: str = "STARTED"
+    started_ms: int = 0
+    estimated_end_ms: int = 0
 
     def lookup_trace(self):
         # A short phrase can leave the queue before the second 5 s poll.
@@ -1207,12 +1209,12 @@ class Bridge:
                         sensor_source=self.sensor.source, active_pnc_task_id=active("pnc"),
                         active_action_cmd_id=active("action"), active_tts_trace_id=active("tts"))
 
-    def _telemetry_rpcs(self):
+    def _telemetry_rpcs(self, *, force_fresh: bool = False):
         # Keep the telemetry lock independent of leases/stops and start
         # the cooldown *after* the slowest read, even
         # on failure. Validate wire timestamps once, at acquisition.
         with self._telemetry_lock:
-            if self._telemetry_cache is not None and self.clock() < self._next_telemetry_poll:
+            if not force_fresh and self._telemetry_cache is not None and self.clock() < self._next_telemetry_poll:
                 return self._telemetry_cache
             names = TELEMETRY_RPCS
             fields, blockers = {}, []
@@ -1257,16 +1259,17 @@ class Bridge:
             fields.pop("alerts", None)
         return dict(fields, **sample, blockers=blockers)
 
-    def _live_fields(self):
-        fields = self._telemetry_rpcs()
+    def _live_fields(self, *, force_fresh: bool = False):
+        fields = self._telemetry_rpcs(force_fresh=force_fresh)
         return self._merge_ros(fields, self.ros.snapshot())
 
-    def _normalized_fields(self):
+    def _normalized_fields(self, *, force_fresh: bool = False):
         # An injected adapter can supply its own live snapshots. Only actual
         # HTTP routes consume a poll budget.
         http = isinstance(self.rpc, HttpRpc)
         with self._telemetry_lock:
-            if http and self._normalized_cache is not None and self.clock() < self._next_normalized_poll:
+            if (not force_fresh and http and self._normalized_cache is not None
+                    and self.clock() < self._next_normalized_poll):
                 return deepcopy(self._normalized_cache)
             try:
                 reply = self._call("Telemetry", {})
@@ -1280,9 +1283,9 @@ class Bridge:
                 self._next_normalized_poll = self.clock() + TELEMETRY_RPC_POLL_MS
             return fields
 
-    def telemetry(self, *, _include_soft_estop: bool = True):
+    def telemetry(self, *, _include_soft_estop: bool = True, force_fresh: bool = False):
         live = isinstance(self.rpc, HttpRpc) and "Telemetry" not in self.rpc.routes
-        fields = self._live_fields() if live else self._normalized_fields()
+        fields = self._live_fields(force_fresh=force_fresh) if live else self._normalized_fields(force_fresh=force_fresh)
         if not live:
             local = self.ros.alerts()
             if local.get("alerts") or local["blockers"]:
@@ -1614,8 +1617,16 @@ class Bridge:
                             raise BridgeError(409, "MOTION_UNSAFE")
                 elif method == ros_rpc.PLAYER_EMOTICON:
                     job = EmoticonJob(identifier)
+                elif channel == "tts":
+                    started = self.clock()
+                    est_dur = (
+                        max(3000, min(20000, len(str(payload.get("text") or "")) * 220 + 2500))
+                        if method == "PlayTTS"
+                        else 15000
+                    )
+                    job = TtsJob(identifier, started_ms=started, estimated_end_ms=started + est_dur)
                 else:
-                    job = TtsJob(identifier) if channel == "tts" else Job(identifier)
+                    job = Job(identifier)
                 self._active[channel] = job
                 self._lock.notify_all()
                 if channel == "pnc":
@@ -1751,6 +1762,18 @@ class Bridge:
             payload.setdefault("is_interrupted", False)
             text(payload["domain"])
             require(type(payload["is_interrupted"]) is bool)
+        with self._lock:
+            prev = self._active.get("tts")
+            prev_action = None
+            if isinstance(prev, TtsJob) and not prev.pending:
+                if payload.get("is_interrupted") is True:
+                    prev_action = ("TTS_PREEMPTED", "ABORTED")
+                elif self.clock() >= prev.estimated_end_ms:
+                    prev_action = ("TTS_STALE_REAP", "FINISHED")
+        if prev_action is not None:
+            stop_reason, final_status = prev_action
+            self._stop("tts", prev.identifier, stop_reason, expected=prev)
+            self._finish("tts", prev, final_status)
         result = self._submit("tts", trace, "PlayMediaFile" if media else "PlayTTS", payload)
         return dict(result, trace_id=trace)
 
@@ -1896,6 +1919,8 @@ class Bridge:
                          or not ({"GetAction", "ActionStatus"} & self.rpc.routes.keys()))):
                 raise BridgeError(409, "RESOURCE_UNMAPPED")
             sample = self.telemetry()
+            if sample["motion_free"] is not True or sample["motion_action"] != "MotionControlAction_MOTION":
+                sample = self.telemetry(force_fresh=True)
             if (not sample["ok"] or sample["estop"] is not False or sample["charging"] is not False
                     or sample["motion_free"] is not True or sample["motion_action"] != "MotionControlAction_MOTION"
                     or sample["stationary"] is not True or sample["alerts"] != [] or sample["blockers"]):

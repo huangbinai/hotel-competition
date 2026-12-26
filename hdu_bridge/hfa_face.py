@@ -411,11 +411,27 @@ class HfaFaceClient:
             sock = self._sock
             if not self._connected or sock is None:
                 raise HeadScreenUnavailableError("HEAD_SCREEN_UNAVAILABLE")
+            failed_sock: socket.socket | None = None
             try:
                 sock.sendall(packet)
             except OSError as exc:
                 self._connected = False
-                raise HeadScreenUnavailableError("HEAD_SCREEN_UNAVAILABLE") from exc
+                if self._sock is sock:
+                    self._sock = None
+                failed_sock = sock
+                send_exc = exc
+            else:
+                send_exc = None
+        if failed_sock is not None:
+            try:
+                failed_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                failed_sock.close()
+            except OSError:
+                pass
+            raise HeadScreenUnavailableError("HEAD_SCREEN_UNAVAILABLE") from send_exc
         return {
             "asset_id": asset_id,
             "e_id": e_id,

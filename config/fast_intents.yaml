@@ -67,10 +67,61 @@ nav_cancel:
 
 guide:
   action_patterns:
-    zh: "带我去|带我到|带我过去|带我走|带我回|带路|领我去|领我过去|引路|带我找|带我一趟|怎么走去"
+    zh: "带我去|带我到|带我过去|带我走|带我回|带路|领我去|领我过去|引路|带我找|带我一趟"
     en: "\\b(?:guide|take|lead|escort|walk)\\s+me\\s+to\\b|\\bshow\\s+me\\s+the\\s+way\\s+to\\b"
     ja: "案内して(?:もらえ|いただけ|くれ|ください)|連れて行(?:って|き)"
     ko: "안내해\\s*(?:주실|주세요|줘|줄)|데려다\\s*(?:주실|주세요|줘|줄)"
+  location_inquiry_patterns:
+    zh: "(?:在哪(?:里|儿)?|在几楼|怎么走|往哪(?:边|走)|位置在哪|什么位置)"
+    en: "\\bwhere\\s+(?:is|are)\\b|\\bhow\\s+(?:do\\s+i\\s+get|to\\s+get)\\s+to\\b"
+    ja: "(?:はどこ|の場所|行き方|どちらですか)"
+    ko: "(?:어디(?:에|야|인가요|예요|에요|있|로)|어떻게\\s*가)"
+  location_offer_replies:
+    default:
+      zh: "{name}就在一楼大堂，需要我带您过去吗？"
+      en: "The {name} is right here on the first floor. Would you like me to guide you there?"
+      ja: "{name}は1階ロビーにございます。ご案内いたしましょうか。"
+      ko: "{name}은(는) 1층 로비에 있습니다. 안내해 드릴까요?"
+    front_desk:
+      zh: "前台就在一楼大堂，24小时为您服务。需要我带您过去吗？"
+      en: "The front desk is right here in the first-floor lobby, open 24/7. Would you like me to guide you there?"
+      ja: "フロントは1階ロビーにあり、24時間対応しております。ご案内いたしましょうか。"
+      ko: "프런트는 1층 로비에 있으며 24시간 운영합니다. 안내해 드릴까요?"
+    self_checkin:
+      zh: "自助入住机位于一楼大堂，可自助刷身份证办理入住。需要我带您过去吗？"
+      en: "The self check-in kiosk is in the first-floor lobby. Would you like me to guide you there?"
+      ja: "セルフチェックイン機は1階ロビーにございます。ご案内いたしましょうか。"
+      ko: "셀프 체크인 기기는 1층 로비에 있습니다. 안내해 드릴까요?"
+    elevator:
+      zh: "电梯口就在一楼大堂，乘梯可前往各楼层。需要我带您过去吗？"
+      en: "The elevator lobby is right here on the first floor. Would you like me to guide you there?"
+      ja: "エレベーターは1階ロビーにございます。ご案内いたしましょうか。"
+      ko: "엘리베이터는 1층 로비에 있습니다. 안내해 드릴까요?"
+    restroom:
+      zh: "大堂洗手间位于一楼，需要我带您过去吗？"
+      en: "The lobby restroom is on the first floor. Would you like me to guide you there?"
+      ja: "お手洗いは1階ロビーにございます。ご案内いたしましょうか。"
+      ko: "화장실은 1층 로비에 있습니다. 안내해 드릴까요?"
+    luggage:
+      zh: "行李寄存在一楼前台办理，需要我带您过去吗？"
+      en: "Luggage storage is handled at the first-floor front desk. Would you like me to guide you there?"
+      ja: "お荷物のお預かりは1階フロントで承ります。ご案内いたしましょうか。"
+      ko: "수하물 보관은 1층 프런트에서 도와드립니다. 안내해 드릴까요?"
+    restaurant:
+      zh: "嘉咖啡西餐厅位于13楼，机器人仅限一楼导览。需要我先带您到一楼电梯口吗？"
+      en: "Jia Cafe is on the 13th floor, and I can guide you on the first floor. Would you like me to lead you to the elevator lobby?"
+      ja: "ジア・カフェは13階にございます。まず1階のエレベーター前までご案内いたしましょうか。"
+      ko: "자 카페 레스토랑은 13층에 있습니다. 먼저 1층 엘리베이터 앞까지 안내해 드릴까요?"
+    ballroom:
+      zh: "四季国际宴会厅位于一楼，需要我带您过去吗？"
+      en: "The Four Seasons Ballroom is on the first floor. Would you like me to guide you there?"
+      ja: "フォーシーズンズ宴会場は1階にございます。ご案内いたしましょうか。"
+      ko: "포시즌스 연회장은 1층에 있습니다. 안내해 드릴까요?"
+  return_origin_confirm_replies:
+    zh: "需要我返回迎宾原点吗？确认请说好的。"
+    en: "Would you like me to return to the welcome origin? Please say okay to confirm."
+    ja: "ウェルカム原点へ戻りましょうか。よろしければ「はい」とおっしゃってください。"
+    ko: "환영 위치로 돌아갈까요? 원하시면 네라고 말씀해 주세요."
   return_origin_patterns:
     - "(?:回|返回|回到|归位到?)(?:一下)?(?:迎宾原点|迎宾位|原点)"
     - "^\\s*归位\\s*[!！。.\\s]*$"
