@@ -263,3 +263,86 @@ def test_daily_cleanup_dry_run_includes_map_restore(capsys):
     assert "hotel_map_manager.py" in out
     assert "exit-restore" in out
     assert "雷迪森一层(10)" in out
+
+
+def test_clone_generates_fresh_ids_filters_points_preserves_regions_and_rewrites_paths(tmp_path: Path):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, content in (
+            ("occupancy_map.yaml", b"image: /agibot/data/var/MapManagerModule/1788185476170//occupancy_map.png\n"),
+            ("index.txt", b"0 0 0 /agibot/data/var/MapManagerModule/1793365835773//0.pcd\n"),
+            ("map.pcd", b"PCD"),
+        ):
+            info = tarfile.TarInfo(name=f"./{name}")
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
+    src_bytes = buf.getvalue()
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / mm.ARCHIVE_FILENAME).write_bytes(src_bytes)
+    topo = [{
+        "topo_msg": {
+            "cur_point_id": 10,
+            "cur_region_id": 6,
+            "navi_points": [
+                {"id": 1, "name": "CS"},
+                {"id": 4, "name": "QT"},
+                {"id": 7, "name": "迎宾点2"},
+                {"id": 10, "name": "充电点位"},
+            ],
+            "regions": [
+                {"id": 2, "name": "虚拟墙1"},
+                {"id": 3, "name": "沙发"},
+                {"id": 4, "name": "虚拟墙2"},
+                {"id": 5, "name": "虚拟墙3"},
+                {"id": 6, "name": "虚拟墙4"},
+            ],
+        }
+    }]
+    src_manifest = {
+        "schema": mm.MANIFEST_SCHEMA,
+        "exported_at": "2026-12-26T00:00:00+00:00",
+        "map_id": OFFICIAL_ID,
+        "map_uuid": OFFICIAL_UUID,
+        "map_name": "雷迪森一层(10)",
+        "resource_version": "1798089933116",
+        "archive_filename": mm.ARCHIVE_FILENAME,
+        "md5": hashlib.md5(src_bytes).hexdigest(),
+        "sha256": hashlib.sha256(src_bytes).hexdigest(),
+        "resource_map_info": {
+            "map_id": OFFICIAL_ID,
+            "map_uuid": OFFICIAL_UUID,
+            "map_name": "雷迪森一层(10)",
+            "map_info": json.dumps({"index": 2, "map_path": f"{mm.MAP_MANAGER_ROOT}/{OFFICIAL_ID}/"}),
+            "topology_info": json.dumps(topo, ensure_ascii=False),
+            "source_type": "RESOURCE_SOURCE_LINKSOUL",
+        },
+    }
+    (src_dir / mm.MANIFEST_NAME).write_text(json.dumps(src_manifest, ensure_ascii=False), encoding="utf-8")
+
+    dst_dir = tmp_path / "dst"
+    cloned = mm.clone_backup(
+        src_dir, dst_dir, new_name="nanhu_hotel",
+        keep_points=["充电点位", "迎宾点2"],
+        new_map_id="1799999000123",
+        new_map_uuid="11111111-2222-3333-4444-555555555555",
+        protected_ids=mm.PROTECTED_BASELINE_MAP_IDS,
+        protected_uuids=mm.PROTECTED_BASELINE_MAP_UUIDS,
+    )
+    assert cloned["map_id"] == "1799999000123"
+    assert cloned["map_uuid"] == "11111111-2222-3333-4444-555555555555"
+    assert cloned["map_name"] == "nanhu_hotel"
+    assert cloned["points_count"] == 2
+    assert cloned["regions_count"] == 5
+    rmi = cloned["resource_map_info"]
+    assert rmi["source_type"] == "RESOURCE_SOURCE_CUSTOM"
+    assert rmi["map_path"] == f"{mm.MAP_MANAGER_ROOT}/1799999000123/"
+    topo_out = json.loads(rmi["topology_info"])[0]["topo_msg"]
+    assert [p["name"] for p in topo_out["navi_points"]] == ["迎宾点2", "充电点位"]
+    assert [r["name"] for r in topo_out["regions"]] == ["虚拟墙1", "沙发", "虚拟墙2", "虚拟墙3", "虚拟墙4"]
+
+    with tarfile.open(dst_dir / mm.ARCHIVE_FILENAME, "r:gz") as tf:
+        yaml_txt = tf.extractfile("./occupancy_map.yaml").read().decode("utf-8")
+        idx_txt = tf.extractfile("./index.txt").read().decode("utf-8")
+    assert "/1799999000123/" in yaml_txt and "1788185476170" not in yaml_txt
+    assert "/1799999000123/" in idx_txt and OFFICIAL_ID not in idx_txt

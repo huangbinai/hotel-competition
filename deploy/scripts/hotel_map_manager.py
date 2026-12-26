@@ -28,6 +28,8 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -656,6 +658,151 @@ def _normalize_resource_map_info(raw_info: dict[str, Any], manifest: dict[str, A
     return info
 
 
+_MAP_PATH_RE = re.compile(r"/agibot/data/var/MapManagerModule/\d+")
+
+
+def clone_backup(
+    src_backup_dir: Path,
+    dst_backup_dir: Path,
+    *,
+    new_name: str,
+    keep_points: list[str] | None = None,
+    clear_points: bool = False,
+    clear_regions: bool = False,
+    new_map_id: str | None = None,
+    new_map_uuid: str | None = None,
+    protected_ids: frozenset[str] | None = None,
+    protected_uuids: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Clone a verified local map backup into an independent custom map backup."""
+    if protected_ids is None or protected_uuids is None:
+        protected_ids, protected_uuids = load_protected_baseline()
+    if not (new_name or "").strip():
+        raise MapManagerError("克隆地图名称不能为空。")
+
+    src_manifest_path = src_backup_dir / MANIFEST_NAME
+    if not src_manifest_path.is_file():
+        raise MapManagerError(f"缺少源备份清单：{src_manifest_path}")
+    src_manifest = json.loads(src_manifest_path.read_text(encoding="utf-8"))
+    src_archive = src_backup_dir / str(src_manifest.get("archive_filename") or ARCHIVE_FILENAME)
+    if not src_archive.is_file():
+        raise MapManagerError(f"缺少源备份归档：{src_archive}")
+    raw = src_archive.read_bytes()
+    src_md5, src_sha256 = _file_hashes(raw)
+    if src_md5 != str(src_manifest.get("md5") or "").lower():
+        raise MapManagerError("源备份 MD5 校验失败。")
+    if src_sha256 != str(src_manifest.get("sha256") or "").lower():
+        raise MapManagerError("源备份 SHA-256 校验失败。")
+
+    src_id = str(src_manifest.get("map_id") or "")
+    src_uuid = str(src_manifest.get("map_uuid") or "")
+    mid = str(new_map_id or int(time.time() * 1000))
+    muuid = str(new_map_uuid or uuid.uuid4())
+    if not re.fullmatch(r"\d+", mid):
+        raise MapManagerError(f"非法新 map_id：{mid!r}")
+    if mid == src_id or muuid == src_uuid or is_protected_map(mid, muuid, protected_ids, protected_uuids):
+        raise MapManagerError("克隆生成的新 map_id/map_uuid 与源图或基线保护图冲突。")
+
+    new_map_dir = f"{MAP_MANAGER_ROOT}/{mid}"
+    new_map_path = f"{new_map_dir}/"
+
+    # Rewrite internal map path references in occupancy_map.yaml and index.txt.
+    out_buf = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf_in, \
+            tarfile.open(fileobj=out_buf, mode="w:gz") as tf_out:
+        for member in tf_in.getmembers():
+            if member.isfile():
+                data = tf_in.extractfile(member).read()
+                base_name = member.name.lstrip("./")
+                if base_name in ("occupancy_map.yaml", "index.txt"):
+                    text = data.decode("utf-8", "replace")
+                    text = _MAP_PATH_RE.sub(new_map_dir, text)
+                    data = text.encode("utf-8")
+                info = tarfile.TarInfo(name=member.name)
+                info.size = len(data)
+                info.mode = member.mode
+                info.mtime = member.mtime
+                tf_out.addfile(info, io.BytesIO(data))
+            else:
+                tf_out.addfile(member)
+    cloned_bytes = out_buf.getvalue()
+    member_count = _validate_map_tar_gz(cloned_bytes)
+    new_md5, new_sha256 = _file_hashes(cloned_bytes)
+
+    # Rebuild ResourceMapInfo with fresh identity & filtered topology.
+    rmi = dict(src_manifest.get("resource_map_info") or {})
+    rmi["map_id"] = int(mid)
+    rmi["map_uuid"] = muuid
+    rmi["map_name"] = new_name.strip()
+    rmi["map_version"] = mid
+    rmi["map_path"] = new_map_path
+    rmi["source_type"] = "RESOURCE_SOURCE_CUSTOM"
+    rmi["map_package_md5"] = ""
+    rmi["map_files_fingerprint"] = ""
+    rmi["map_files_revision"] = 1
+    rmi["map_package_revision"] = 0
+
+    try:
+        map_info_obj = json.loads(rmi.get("map_info") or "{}")
+    except ValueError:
+        map_info_obj = {}
+    if isinstance(map_info_obj, dict):
+        map_info_obj["map_path"] = new_map_path
+        if isinstance(map_info_obj.get("index"), (int, float)):
+            map_info_obj["index"] = int(map_info_obj["index"]) + 2
+        rmi["map_info"] = json.dumps(map_info_obj, ensure_ascii=False, separators=(",", ":"))
+
+    points_count = None
+    regions_count = None
+    try:
+        topo_obj = json.loads(rmi.get("topology_info") or "[]")
+    except ValueError:
+        topo_obj = []
+    if isinstance(topo_obj, list) and topo_obj and isinstance(topo_obj[0], dict):
+        tmsg = topo_obj[0].get("topo_msg")
+        if isinstance(tmsg, dict):
+            if clear_points:
+                tmsg["navi_points"] = []
+                tmsg["cur_point_id"] = 0
+            elif keep_points is not None:
+                allow = set(keep_points)
+                kept = [p for p in (tmsg.get("navi_points") or []) if isinstance(p, dict) and p.get("name") in allow]
+                tmsg["navi_points"] = kept
+                tmsg["cur_point_id"] = max((int(p.get("id") or 0) for p in kept), default=0)
+            if clear_regions:
+                tmsg["regions"] = []
+                tmsg["cur_region_id"] = 0
+            points_count = len(tmsg.get("navi_points") or [])
+            regions_count = len(tmsg.get("regions") or [])
+        rmi["topology_info"] = json.dumps(topo_obj, ensure_ascii=False, indent=2)
+
+    dst_backup_dir.mkdir(parents=True, exist_ok=True)
+    (dst_backup_dir / ARCHIVE_FILENAME).write_bytes(cloned_bytes)
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "exported_at": _iso_now(),
+        "export_method": "cloned_from_local_backup",
+        "cloned_from_map_id": src_id,
+        "cloned_from_map_uuid": src_uuid,
+        "map_id": mid,
+        "map_uuid": muuid,
+        "map_name": new_name.strip(),
+        "resource_version": mid,
+        "points_count": points_count,
+        "regions_count": regions_count,
+        "archive_filename": ARCHIVE_FILENAME,
+        "archive_size_bytes": len(cloned_bytes),
+        "member_count": member_count,
+        "md5": new_md5,
+        "sha256": new_sha256,
+        "bindings_copied": False,
+        "resource_map_info": rmi,
+        "backup_dir": str(dst_backup_dir),
+    }
+    _write_json_lf(dst_backup_dir / MANIFEST_NAME, manifest)
+    return manifest
+
+
 def run_import(
     client: RemoteClient,
     backup_dir: Path,
@@ -817,6 +964,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_im.add_argument("--dry-run", action="store_true")
     p_im.add_argument("--json", action="store_true")
 
+    p_cl = sub.add_parser("clone", help="从本地备份克隆为独立自定义地图（可筛选点位/保留虚拟墙，可选直接导入并激活）")
+    p_cl.add_argument("--src-backup-dir", type=Path, required=True)
+    p_cl.add_argument("--new-name", required=True)
+    p_cl.add_argument("--out-dir", type=Path, default=None)
+    p_cl.add_argument("--keep-point", action="append", default=None, help="保留的旧点位名称（可多次传入）")
+    p_cl.add_argument("--clear-points", action="store_true")
+    p_cl.add_argument("--clear-regions", action="store_true")
+    p_cl.add_argument("--import", dest="do_import", action="store_true")
+    p_cl.add_argument("--activate", action="store_true")
+    p_cl.add_argument("--ssh-host", default=DEFAULT_SSH_HOST)
+    p_cl.add_argument("--json", action="store_true")
+
     return p.parse_args(argv)
 
 
@@ -920,6 +1079,45 @@ def main(argv: list[str] | None = None) -> int:
                     f"already_present={out['already_present']}, imported={out['imported']}, "
                     f"activated={out['activated']}, bindings_restored={out['bindings_restored']}"
                 )
+            return 0
+
+        if args.cmd == "clone":
+            dest = (
+                args.out_dir.resolve()
+                if args.out_dir is not None
+                else DEFAULT_BACKUP_ROOT / f"{_safe_slug(args.new_name)}-clone-{_utc_stamp()}"
+            )
+            cloned = clone_backup(
+                args.src_backup_dir.resolve(),
+                dest,
+                new_name=args.new_name,
+                keep_points=args.keep_point,
+                clear_points=args.clear_points,
+                clear_regions=args.clear_regions,
+                protected_ids=protected_ids,
+                protected_uuids=protected_uuids,
+            )
+            result: dict[str, Any] = {"ok": True, "cloned": _manifest_for_output(cloned)}
+            if args.do_import:
+                imported = run_import(
+                    client,
+                    dest,
+                    activate=args.activate,
+                    restore_bindings=False,
+                    protected_ids=protected_ids,
+                    protected_uuids=protected_uuids,
+                )
+                result["import"] = imported
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False))
+            else:
+                print(
+                    f"[ok] 已克隆 {cloned['map_name']} (map_id={cloned['map_id']}, uuid={cloned['map_uuid']}, "
+                    f"points={cloned['points_count']}, regions={cloned['regions_count']}) -> {dest}"
+                )
+                if args.do_import:
+                    imp = result["import"]
+                    print(f"[ok] 已导入机器人：imported={imp['imported']}, activated={imp['activated']}")
             return 0
     except MapManagerError as exc:
         if getattr(args, "json", False):
