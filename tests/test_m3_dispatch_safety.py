@@ -107,15 +107,16 @@ async def test_dialogue_dispatch_requires_explicit_fresh_authorized_request(stag
     assert not stage.frames and stage.state.mutex_lock.is_idle
 
 
-@pytest.mark.parametrize("poi_id,endpoint", [
-    ("restaurant", "一楼全日餐厅乘梯指引点"),
-    ("meeting_stairs", "一楼通往二楼会议区的指引口"),
+@pytest.mark.parametrize("poi_id,expected_intro", [
+    ("restaurant", "餐厅在楼上，机器人无法乘梯，我先带您到一楼电梯口，请随我来。"),
+    ("luggage", "行李寄存可在前台办理，请随我前往前台。"),
+    ("ballroom", "请随我前往四季国际宴会厅"),
 ])
-async def test_guide_describes_the_actual_lobby_endpoint_and_counts_confirmed_ack(stage, poi_id, endpoint):
+async def test_guide_describes_the_actual_lobby_endpoint_and_counts_confirmed_ack(stage, poi_id, expected_intro):
     response = await stage.client.post(NAV, headers=TOKEN, json=guide(poi_id=poi_id))
     assert response.json()["dispatched"]
     command, = stage.frames
-    assert command["payload"]["spoken_intro"] == f"请随我前往{endpoint}"
+    assert command["payload"]["spoken_intro"] == expected_intro
     summary = (await stage.client.get("/api/dashboard/summary")).json()
     assert summary["guide_stats"] == dict(requested=1, accepted=1, arrived=0, failed=0)
 
@@ -160,6 +161,7 @@ async def test_rejection_and_busy_do_not_steal_or_leak_a_lease(stage):
 
 @pytest.mark.parametrize("ack", [True, False, None])
 async def test_single_estop_while_running_does_not_forge_telemetry(stage, ack):
+    stage.state.head_screen.enabled = False
     runner = stage.state.program_runner
     runner.save_program({
         "program_id": "show", "name": "迎宾", "theme": "wedding", "schedule": {"mode": "manual"},

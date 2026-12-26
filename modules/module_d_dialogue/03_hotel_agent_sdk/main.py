@@ -46,6 +46,8 @@ from volc_asr import VolcRealtimeAsr, VolcRealtimeAsrSession, extract_sample_rat
 
 logger = logging.getLogger(__name__)
 COMPETITION_AGENT_CODE = "AI_AGENT_4d183159"
+HOTEL_AGENT_CODE = "AI_AGENT_7f9ffc45"
+ALLOWED_COMPETITION_AGENT_CODES = frozenset({COMPETITION_AGENT_CODE, HOTEL_AGENT_CODE})
 
 _DIALOGUE_LOGGERS = {
     "controlled_policy", "hotel_extensions", "scope_router", "skill_handler",
@@ -733,7 +735,7 @@ def _is_valid_llm_url(raw: str) -> bool:
 def _validate_competition_config(agent_code: str) -> None:
     """Reject legacy application settings before starting any listeners or SDK client."""
     mode = _hotel_input_mode()
-    if agent_code != COMPETITION_AGENT_CODE:
+    if agent_code not in ALLOWED_COMPETITION_AGENT_CODES:
         raise ValueError("AGIBOT_AGENT_CODE must match the dedicated hotel agent")
     if not skill_isolation_enabled():
         raise ValueError("Hotel competition requires HOTEL_SKILL_ISOLATION=true")

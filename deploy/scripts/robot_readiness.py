@@ -20,7 +20,7 @@ KIT = NAV / "hdu/readonly"
 MANIFEST_SHA256 = "f69baeb4f3ffeaf4ccbcdbb91d3ae3a07ff2ab64814db50c769a341b4ee756ab"
 ARCHIVE = "nanhu-hdu-readonly.pyz"
 POIS = {"welcome_origin", "front_desk", "self_checkin", "elevator", "restroom", "luggage",
-        "lobby_bar", "restaurant", "ballroom", "meeting_stairs", "charging_station"}
+        "restaurant", "ballroom", "charging_station"}
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.stdout.reconfigure(encoding="utf-8")
@@ -68,7 +68,7 @@ def _poi_names() -> list[str]:
         catalog = json.loads((ROOT / "contracts/poi_catalog.json").read_bytes())
         copy = json.loads((NAV / "nanhu/navigation/poi_catalog.json").read_bytes())
         pois = catalog["pois"]
-        if (copy != catalog or len(pois) != 11 or {poi["poi_id"] for poi in pois} != POIS
+        if (copy != catalog or len(pois) != 9 or {poi["poi_id"] for poi in pois} != POIS
                 or not all(isinstance(p["name_zh"], str) and p["name_zh"] for p in pois)):
             return []
         return [poi["name_zh"] for poi in pois]
@@ -457,7 +457,7 @@ class _Parser(argparse.ArgumentParser):
 def _print_summary(report: dict) -> None:
     print("本机离线盘点 · 未核实设备来源 · 未签收 · 禁止运动")
     for name, key in (("只读子包校验", "readonly_manifest"), ("缺源保护自检", "readonly_selftest"),
-                      ("11 点位目录一致性", "poi_contract")):
+                      ("9 点位目录一致性", "poi_contract")):
         print(name, {True: "符合", False: "异常", None: "未执行"}[report["checks"][key]])
     print("资料来源", report["evidence"], "整机版本", report["software_version"] or "待核")
     if "field_readings" in report:
@@ -479,7 +479,7 @@ def _print_summary(report: dict) -> None:
         print("回放帧数", series["samples"], "单帧有效", series["valid"] if series["valid"] is not None else "待核")
         for name, key in (("离线窗口", "complete"), ("定位可用性", "position_usable"),
                           ("完整遥测摘要", "telemetry_complete"), ("同图文档", "layout_match"),
-                          ("11 点绑定", "bindings_complete")):
+                          ("9 点绑定", "bindings_complete")):
             print(name, {True: "仅回放符合", False: "未通过", None: "未核"}[series[key]])
     for key, value in report["capabilities"].items():
         print(f"  {key}  {value}")
@@ -499,7 +499,7 @@ def main(argv=None) -> int:
     source.add_argument("--field", metavar="FILE", help="脱敏 fieldcheck 导出，AimRT 转写须加 --aimrt-json，- 代表标准输入")
     source.add_argument("--status", metavar="FILE", help="已采集的只读状态 JSON，- 代表标准输入")
     source.add_argument("--series", metavar="FILE", help="离线核验同一坐标系的连续 20 帧状态")
-    parser.add_argument("--layout", metavar="FILE", help="仅与 --series 配套，核对 A 本地导航文档及 11 点绑定")
+    parser.add_argument("--layout", metavar="FILE", help="仅与 --series 配套，核对 A 本地导航文档及 9 点绑定")
     parser.add_argument("--now-ms", type=int, help="仅与 --field 配套，使用导出端同一单调时钟")
     parser.add_argument("--aimrt-json", action="store_true", help="仅与 --field 配套，将 AimRT 可自动填入的安全读数视为未知")
     parser.add_argument("--json", action="store_true", help="仅在标准输出写脱敏 JSON")

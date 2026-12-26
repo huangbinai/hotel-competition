@@ -16,7 +16,6 @@ const router = createRouter({
   },
   routes: [
     { path: '/login', name: 'login', component: LoginView, meta: { public: true } },
-    { path: '/screen', name: 'screen', component: () => import('@/views/ScreenView.vue'), meta: { public: true } },
     {
       path: '/',
       component: WorkspaceLayout,

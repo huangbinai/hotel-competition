@@ -46,10 +46,20 @@ READ_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, OverflowE
                http.client.HTTPException)
 
 
+ALLOWED_COLOCATED_PAIRS = frozenset((
+    frozenset(("luggage", "front_desk")),
+    frozenset(("restaurant", "elevator")),
+))
+COLOCATED_FOLLOWERS = {
+    "front_desk": "luggage",
+    "elevator": "restaurant",
+}
+
+
 def _poi_ids() -> list[str]:
     rows = json.loads(CATALOG.read_text(encoding="utf-8"))["pois"]
     names = [row["poi_id"] for row in rows]
-    if (len(names) != 11 or set(names) != nav_executor.POI_IDS
+    if (len(names) != 9 or set(names) != nav_executor.POI_IDS
             or any(row["is_origin"] is not (row["poi_id"] == nav_executor.ORIGIN) for row in rows)):
         raise Problem("INVALID_POI_CATALOG")
     return names
@@ -180,6 +190,12 @@ def capture(args) -> None:
     number = args.id if args.id is not None else old.get("target", old)["id"]
     data["pois"][args.poi] = _entry(map_id, args.source, number, args.pnc_path,
                                     pose["x"], pose["y"], pose["yaw"])
+    follower = COLOCATED_FOLLOWERS.get(args.poi)
+    if follower and data["pois"][follower].get("target", {}).get("source", "").strip() == TEMPLATE:
+        f_old = data["pois"][follower]
+        f_num = f_old.get("target", f_old)["id"]
+        data["pois"][follower] = _entry(map_id, f"colocated:{args.poi}", f_num, args.pnc_path,
+                                        pose["x"], pose["y"], pose["yaw"])
     _write(path, data, replace=existing is not None)
 
 
@@ -193,6 +209,8 @@ def validate_live_bindings(path: Path, *, allow_template=False, bridge_url=None)
     if pending:
         problems.append("uncalibrated_template " + ", ".join(pending))
     for (a, first), (b, second) in combinations(targets.items(), 2):
+        if frozenset((a, b)) in ALLOWED_COLOCATED_PAIRS:
+            continue
         if math.hypot(first["x"] - second["x"], first["y"] - second["y"]) < 0.05:
             problems.append(f"POI_DISTANCE_BELOW_0.05M {a}, {b}")
             break
@@ -343,7 +361,7 @@ def stack_check(args) -> dict:
         if not path:
             return "skip", "NO_BINDINGS"
         map_id, _ = validate_live_bindings(Path(path))
-        return "pass", {"poi_count": 11}
+        return "pass", {"poi_count": 9}
 
     def bridge():
         url = args.bridge_url
@@ -406,14 +424,14 @@ def main(argv=None) -> int:
     try:
         if args.command == "init-template":
             _write(_output(args.out), _template(args.map_id, args.pnc_path), replace=args.overwrite)
-            result["uncalibrated"] = 11
+            result["uncalibrated"] = 9
         elif args.command == "capture":
             capture(args)
             result["poi"] = args.poi
         elif args.command == "validate":
             _, warnings = validate_live_bindings(args.path, allow_template=args.allow_template,
                                                  bridge_url=args.bridge_url)
-            result.update(poi_count=11, warnings=warnings)
+            result.update(poi_count=9, warnings=warnings)
         else:
             result = stack_check(args)
     except Problem as exc:

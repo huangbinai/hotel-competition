@@ -17,7 +17,7 @@ def build(directory):
     if manifest.exists():
         raise FileExistsError(manifest)
     files = {"__main__.py": ENTRY}
-    for name in ("hdu_bridge.py", "ros_rpc.py"):
+    for name in ("hdu_bridge.py", "ros_rpc.py", "hfa_face.py"):
         files[name] = Path(__file__).with_name(name).read_bytes().replace(b"\r\n", b"\n")
     with ZipFile(program, "x") as archive:
         for name, content in files.items():

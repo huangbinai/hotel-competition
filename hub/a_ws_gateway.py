@@ -126,6 +126,7 @@ class RobotWSGateway:
         self._max_seen_msg_ids: int = 1024
         self._clearance_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._action_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._elevator_check_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.on_program_interrupt: Callable[[str | RobotOfflineError], None] | None = None
         self.on_checkin_interrupt: Callable[[LockLease], Awaitable[None]] | None = None
         self.on_nav_arrived: Callable[[dict[str, Any]], Awaitable[None]] | None = None
@@ -365,7 +366,7 @@ class RobotWSGateway:
             if rec.future is not None:
                 pending.append(rec.future)
                 rec.future = None
-        for waiters in (self._clearance_futures, self._action_futures):
+        for waiters in (self._clearance_futures, self._action_futures, self._elevator_check_waiters):
             pending.extend(waiters.values())
             waiters.clear()
         for fut in pending:
@@ -758,6 +759,18 @@ class RobotWSGateway:
 
         if task_id and phase in _ELEVATOR_TERMINAL_PHASES:
             await self.mutex_lock.release(str(task_id), reason=f"elevator_{phase.lower()}")
+
+        if task_id:
+            waiter = self._elevator_check_waiters.pop(str(task_id), None)
+            if waiter is not None and not waiter.done():
+                waiter.set_result({
+                    "task_id": str(task_id),
+                    "target_floor": target_floor,
+                    "role": role,
+                    "phase": phase,
+                    "detail": detail,
+                    "allowed": phase != "WHITELIST_BLOCKED" and phase != "FAILED",
+                })
 
     async def _publish_health_event(self, *, online: bool, alerts: list[dict[str, Any]]) -> None:
         event = make_event(
@@ -1219,6 +1232,99 @@ class RobotWSGateway:
         finally:
             if wait_ack:
                 self._discard_pending_ack(cid)
+
+    async def display_head_screen(
+        self,
+        asset_id: str,
+        *,
+        repeat: int = -1,
+        duration_sec: float = 0.0,
+        priority: int = 100,
+        cmd_id: str | None = None,
+        wait_ack: bool = True,
+        timeout_sec: float = 3.0,
+    ) -> dict[str, Any]:
+        """Play a pre-rendered MP4 asset on the A3-Ultra curved head screen (zero motion)."""
+        cid = cmd_id or f"cmd_hs_{uuid4().hex[:10]}"
+        try:
+            return await self.send_command(
+                "cmd.display_head_screen",
+                {
+                    "asset_id": str(asset_id),
+                    "repeat": int(repeat),
+                    "duration_sec": float(duration_sec),
+                    "priority": int(priority),
+                },
+                cmd_id=cid,
+                wait_ack=wait_ack,
+                ack_timeout_sec=timeout_sec,
+            )
+        finally:
+            if wait_ack:
+                self._discard_pending_ack(cid)
+
+    async def check_floor_access(
+        self,
+        role: str,
+        target_floor: int,
+        *,
+        task_id: str | None = None,
+        cmd_id: str | None = None,
+        timeout_sec: float = 5.0,
+    ) -> dict[str, Any]:
+        """Request Module A local floor allowlist check (no physical elevator motion)."""
+        if role not in {"guest", "staff"} or type(target_floor) is not int or not (-5 <= target_floor <= 100):
+            raise ValueError("invalid_floor_access_request")
+        tid = task_id or f"elv_chk_{uuid4().hex[:10]}"
+        cid = cmd_id or f"cmd_elv_{uuid4().hex[:10]}"
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._elevator_check_waiters[tid] = waiter
+        try:
+            ack = await self.send_command(
+                "cmd.check_floor_access",
+                {
+                    "task_id": tid,
+                    "role": role,
+                    "target_floor": target_floor,
+                },
+                cmd_id=cid,
+                wait_ack=True,
+                ack_timeout_sec=timeout_sec,
+            )
+            if ack.get("accepted") is not True:
+                return {
+                    "ok": False,
+                    "cmd_id": cid,
+                    "task_id": tid,
+                    "role": role,
+                    "target_floor": target_floor,
+                    "reason": ack.get("reject_reason") or "command_rejected",
+                }
+            status = await asyncio.wait_for(waiter, timeout=timeout_sec)
+            return {"ok": True, "cmd_id": cid, **status}
+        except asyncio.TimeoutError:
+            return {
+                "ok": False,
+                "cmd_id": cid,
+                "task_id": tid,
+                "role": role,
+                "target_floor": target_floor,
+                "reason": "check_timeout",
+            }
+        except (RobotOfflineError, WebSocketDisconnect, OSError):
+            return {
+                "ok": False,
+                "cmd_id": cid,
+                "task_id": tid,
+                "role": role,
+                "target_floor": target_floor,
+                "reason": "robot_offline",
+            }
+        finally:
+            if self._elevator_check_waiters.get(tid) is waiter:
+                self._elevator_check_waiters.pop(tid, None)
+            self._discard_pending_ack(cid)
 
     def snapshot(self) -> dict[str, Any]:
         """Return current gateway and robot telemetry summary."""

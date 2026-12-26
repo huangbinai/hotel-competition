@@ -115,3 +115,21 @@ class WhitelistSyncManager:
 
     def list_elevator_events(self, limit: int = 50) -> list[dict[str, Any]]:
         return self.db.list_events(event_type="elevator_task_event", limit=limit)
+
+    async def check_floor_access(self, role: str, target_floor: int) -> dict[str, Any]:
+        """Ask Module A to run a read-only local floor allowlist check."""
+        if role not in ("guest", "staff"):
+            raise ValueError("role must be 'guest' or 'staff'")
+        if type(target_floor) is not int or not (-5 <= target_floor <= 100):
+            raise ValueError(f"Floor out of valid range: {target_floor}")
+        wl = self.get_whitelist()
+        if not self.robot_gateway.is_online:
+            return {
+                "ok": False,
+                "reason": "robot_offline",
+                "role": role,
+                "target_floor": target_floor,
+                "whitelist": wl,
+            }
+        result = await self.robot_gateway.check_floor_access(role, target_floor)
+        return {**result, "whitelist": wl}

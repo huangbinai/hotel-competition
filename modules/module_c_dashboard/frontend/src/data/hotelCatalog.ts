@@ -44,18 +44,10 @@ export const HOTEL_POIS: HotelPoiMeta[] = [
   {
     poi_id: 'luggage',
     name_zh: '行李寄存处',
-    name_en: 'Luggage Storage',
+    name_en: 'Luggage Storage (Front Desk)',
     floor: '1F',
     zone: '礼宾接待',
-    note: '住客行李免费暂存服务'
-  },
-  {
-    poi_id: 'lobby_bar',
-    name_zh: '曜大堂吧',
-    name_en: 'Yao Lobby Lounge',
-    floor: '1F',
-    zone: '餐饮会宴',
-    note: '大堂茶饮区 · 营业安排见酒店速查'
+    note: '与前台同位 · 行李寄存于前台办理'
   },
   {
     poi_id: 'restaurant',
@@ -63,23 +55,15 @@ export const HOTEL_POIS: HotelPoiMeta[] = [
     name_en: 'Jia Cafe All-Day Dining (13F)',
     floor: '终点 1F',
     zone: '餐饮会宴',
-    note: '13F “嘉”咖啡西餐厅 · 自助早餐与周五六自助晚餐（1F 乘梯指引）'
+    note: '13F 全日餐厅 · 引导至 1F 电梯口（需自行乘梯上楼）'
   },
   {
     poi_id: 'ballroom',
-    name_zh: '四季国际宴会厅',
-    name_en: 'Four Seasons Ballroom',
+    name_zh: '四季国际宴会厅（会议室）',
+    name_en: 'Four Seasons Ballroom / Meeting Room',
     floor: '1F',
     zone: '餐饮会宴',
-    note: '仅到四季国际宴会厅，不含其他厅或户外场地'
-  },
-  {
-    poi_id: 'meeting_stairs',
-    name_zh: '二楼会议区指引口',
-    name_en: '2F Meeting Area Entrance',
-    floor: '终点 1F',
-    zone: '餐饮会宴',
-    note: '2F 会议区 · 仅到一楼指引口'
+    note: '主宴会厅与会议室统一指引点'
   },
   {
     poi_id: 'elevator',

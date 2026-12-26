@@ -3,7 +3,7 @@ import { Check, Plus, RefreshCw, ShieldAlert, ShieldCheck, X } from 'lucide-vue-
 import { computed, ref, watch } from 'vue'
 import { getFloorLabel, QUICK_SELECT_FLOORS } from '@/data/hotelCatalog'
 import { api } from '@/services/api'
-import type { FloorWhitelist, HubEventItem } from '@/types/api'
+import type { FloorAccessCheckResult, FloorWhitelist, HubEventItem } from '@/types/api'
 
 const props = defineProps<{
   whitelist: FloorWhitelist | null
@@ -21,8 +21,22 @@ const newGuestFloor = ref('')
 const newStaffFloor = ref('')
 const saving = ref(false)
 const syncing = ref(false)
+const checking = ref(false)
+const testRole = ref<'guest' | 'staff'>('guest')
+const testFloor = ref<string>('18')
+const checkResult = ref<FloorAccessCheckResult | null>(null)
+const checkError = ref<string | null>(null)
 const feedback = ref<{ ok: boolean; text: string } | null>(null)
 const busy = computed(() => !props.whitelist || saving.value || syncing.value)
+const parsedTestFloor = computed(() => {
+  const n = Number(testFloor.value)
+  return testFloor.value !== '' && Number.isInteger(n) && n >= -5 && n <= 100 ? n : null
+})
+const expectedAllowed = computed(() => {
+  if (!props.whitelist || parsedTestFloor.value === null) return null
+  const list = testRole.value === 'staff' ? props.whitelist.staff_floors : props.whitelist.guest_floors
+  return list.includes(parsedTestFloor.value)
+})
 const modified = computed(() => !!props.whitelist && (
   guestFloors.value.join() !== props.whitelist.guest_floors.join()
   || staffFloors.value.join() !== props.whitelist.staff_floors.join()
@@ -115,6 +129,32 @@ async function handleSyncOnly() {
     feedback.value = { ok: false, text: (err as Error).message }
   } finally {
     syncing.value = false
+  }
+}
+
+async function handleCheckFloorAccess() {
+  const floor = parsedTestFloor.value
+  if (floor === null) {
+    checkError.value = '请输入 -5 至 100 之间的整数楼层号'
+    checkResult.value = null
+    return
+  }
+  checking.value = true
+  checkError.value = null
+  checkResult.value = null
+  try {
+    const res = await api.checkFloorAccess(testRole.value, floor)
+    checkResult.value = res
+    if (!res.ok) {
+      checkError.value = res.reason === 'robot_offline'
+        ? '机器人当前离线，无法发起本机楼层验权。'
+        : `验权未完成：${res.reason || '未获机器人确认'}`
+    }
+    emit('updated')
+  } catch (err) {
+    checkError.value = (err as Error).message
+  } finally {
+    checking.value = false
   }
 }
 </script>
@@ -305,6 +345,86 @@ async function handleSyncOnly() {
       >
         {{ feedback.text }}
       </p>
+    </div>
+
+    <!-- Local Floor Allowlist Verification Test (no physical elevator motion) -->
+    <div class="mt-4 rounded-xl border border-nanhu-border bg-[#fbfcfc] p-3.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <p class="text-xs font-semibold text-nanhu-jade">本机楼层限权实机验权测试</p>
+        <span class="text-[11px] text-nanhu-ink-muted">仅校验 A 端白名单并播报/记录 · 不执行物理乘梯</span>
+      </div>
+      <div class="mt-2.5 flex flex-wrap items-center gap-2">
+        <div class="inline-flex overflow-hidden rounded-lg border border-nanhu-border bg-white text-xs">
+          <button
+            type="button"
+            class="px-2.5 py-1.5 font-medium transition"
+            :class="testRole === 'guest' ? 'bg-nanhu-jade text-white' : 'text-nanhu-ink-muted hover:bg-nanhu-ivory'"
+            @click="testRole = 'guest'"
+          >
+            宾客
+          </button>
+          <button
+            type="button"
+            class="px-2.5 py-1.5 font-medium transition"
+            :class="testRole === 'staff' ? 'bg-nanhu-jade text-white' : 'text-nanhu-ink-muted hover:bg-nanhu-ivory'"
+            @click="testRole = 'staff'"
+          >
+            员工
+          </button>
+        </div>
+        <input
+          v-model="testFloor"
+          type="number"
+          aria-label="测试目标楼层"
+          placeholder="楼层"
+          class="w-20 rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs tabular-nums focus:border-nanhu-gold focus:outline-none"
+          @keyup.enter="handleCheckFloorAccess"
+        />
+        <button
+          v-for="qf in [1, 13, 18]"
+          :key="`chk-${qf}`"
+          type="button"
+          class="rounded border border-nanhu-border bg-white px-2 py-1.5 text-xs font-medium text-nanhu-ink-muted hover:border-nanhu-gold hover:text-nanhu-jade"
+          @click="testFloor = String(qf)"
+        >
+          {{ qf }}F
+        </button>
+        <button
+          type="button"
+          class="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-nanhu-jade px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-nanhu-jade-mid disabled:opacity-50"
+          :disabled="busy || checking || modified || props.robotOnline === false || parsedTestFloor === null"
+          @click="handleCheckFloorAccess"
+        >
+          <ShieldCheck v-if="expectedAllowed !== false" class="h-3.5 w-3.5" />
+          <ShieldAlert v-else class="h-3.5 w-3.5" />
+          {{ checking ? '验权中...' : '发往机器人验权' }}
+        </button>
+      </div>
+      <p v-if="parsedTestFloor !== null && props.whitelist" class="mt-2 text-[11px] text-nanhu-ink-muted">
+        当前已保存策略预判：{{ parsedTestFloor }}F ({{ testRole === 'staff' ? '员工' : '宾客' }})
+        <span :class="expectedAllowed ? 'font-semibold text-emerald-700' : 'font-semibold text-nanhu-cinnabar'">
+          {{ expectedAllowed ? '在白名单内（预期放行）' : '不在白名单内（预期硬拦截）' }}
+        </span>
+      </p>
+      <p v-if="checkError" class="mt-2 text-xs font-medium text-nanhu-cinnabar">
+        {{ checkError }}
+      </p>
+      <div
+        v-else-if="checkResult && checkResult.ok"
+        class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs"
+        :class="
+          checkResult.phase === 'WHITELIST_BLOCKED'
+            ? 'border-nanhu-cinnabar/30 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
+            : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+        "
+      >
+        <span class="inline-flex items-center gap-1.5 font-semibold">
+          <ShieldAlert v-if="checkResult.phase === 'WHITELIST_BLOCKED'" class="h-3.5 w-3.5" />
+          <ShieldCheck v-else class="h-3.5 w-3.5" />
+          {{ checkResult.phase === 'WHITELIST_BLOCKED' ? '本机硬拦截 (WHITELIST_BLOCKED)' : '核验放行 (ARRIVED_FLOOR)' }}
+        </span>
+        <span class="text-xs">{{ checkResult.detail || `${checkResult.target_floor}F 核验完成` }}</span>
+      </div>
     </div>
 
     <!-- Recent Elevator Events -->

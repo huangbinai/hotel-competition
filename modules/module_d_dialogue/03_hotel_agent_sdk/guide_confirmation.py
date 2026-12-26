@@ -14,14 +14,13 @@ from hub_bridge import VALID_TRIGGER_TYPES, opaque_id
 WINDOW = 20.0
 _DESTINATIONS = frozenset({
     "front_desk", "self_checkin", "luggage", "ballroom", "restroom",
-    "elevator", "lobby_bar", "restaurant", "meeting_stairs",
+    "elevator", "restaurant",
 })
 _CONFIRM_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
-    "ballroom": ("宴会厅", "四季厅", "ballroom"),
+    "ballroom": ("宴会厅", "四季厅", "会议室", "ballroom", "meeting room"),
     "welcome_origin": ("迎宾原点", "迎宾位", "原点", "welcome origin"),
     "luggage": ("存包", "放行李", "寄行李", "行李处"),
     "restaurant": ("餐厅", "早餐厅", "西餐厅"),
-    "meeting_stairs": ("二楼会议区", "会议区", "二楼会议室", "2楼会议室"),
 }
 
 _DECLINED_BY_LANG = {

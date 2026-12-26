@@ -22,6 +22,7 @@ from hub.config import HubConfig, now_iso
 from hub.d_dialogue_client import DDialogueClient
 from hub.db import HubDatabase
 from hub.event_bus import EventBus
+from hub.head_screen_mapper import HeadScreenCoordinator
 from hub.mutex_lock import RobotMutexLock
 from hub.program_runner import ProgramRunner
 from hub.reception import ReceptionDispatcher
@@ -135,6 +136,8 @@ def create_app(
         app.state.checkin_fsm = checkin_fsm
         app.state.whitelist_sync = whitelist_sync
         app.state.program_runner = program_runner
+        head_screen = HeadScreenCoordinator(robot_gateway, enabled=cfg.head_screen_enabled)
+        app.state.head_screen = head_screen
         app.state.mock_robot = None
         app.state.screen_state = {
             "action": "IDLE",
@@ -154,6 +157,7 @@ def create_app(
             payload["timestamp"] = evt.get("timestamp") or now_iso()
             payload["event_id"] = evt.get("event_id")
             app.state.screen_state = payload
+            head_screen.handle_screen_action(payload)
 
         event_bus.register_handler("dialogue_turn_metrics", _on_dialogue_metric)
         event_bus.register_handler("ui_screen_action", _on_screen_action)
@@ -191,6 +195,7 @@ def create_app(
                     await expiry
             if mock_robot is not None:
                 await mock_robot.stop()
+            await head_screen.close()
             await program_runner.stop_scheduler()
             await pms_bridge.stop()
             await robot_gateway.stop()

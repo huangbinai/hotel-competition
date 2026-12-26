@@ -36,11 +36,12 @@ from typing import Protocol
 from urllib.parse import parse_qs, urlsplit
 
 if __package__:
-    from . import ros_rpc
+    from . import hfa_face, ros_rpc
 else:
-    # Both an isolated (-I) script and the zipapp have a sibling ros_rpc.
+    # Both an isolated (-I) script and the zipapp have sibling hfa_face and ros_rpc.
     sys.path.insert(0, str(Path(__file__).parent))
     try:
+        import hfa_face
         import ros_rpc
     finally:
         sys.path.pop(0)
@@ -869,13 +870,14 @@ class Bridge:
 
     def __init__(self, rpc: RpcTransport | None = None, *, allow_motion=False,
                  sensor=None, resources=None, clock=monotonic_ms, ros_client=None,
-                 observe_motion_status=True):
+                 observe_motion_status=True, head_screen=None):
         self.rpc = rpc if rpc is not None else HttpRpc()
         self.allow_motion = allow_motion is True
         self.clock = clock
         self.sensor = sensor or ClearanceSensor(clock=clock)
         self.ros = RosTelemetry(clock, on_motion=self._motion_frame)
         self._ros_client = ros_client
+        self._head_screen = head_screen
         # The former diagnostic option remains accepted for old route files.
         # It cannot disable local monitoring. GetMotionStatus field 4 is neck enable.
         self.resources = resources or {}
@@ -1047,8 +1049,34 @@ class Bridge:
         try:
             self._abort("SHUTDOWN")
         finally:
+            if self._head_screen is not None:
+                self._head_screen.close()
             if self._ros_client is not None:
                 self._ros_client.close()
+
+    def _head_screen_status(self):
+        if self._head_screen is None:
+            return dict(connected=False, mqtt_host=hfa_face.DEFAULT_MQTT_HOST,
+                        mqtt_port=hfa_face.DEFAULT_MQTT_PORT,
+                        asset_dirs=list(hfa_face.DEFAULT_ASSET_DIRS),
+                        available_assets=[], current=None)
+        return self._head_screen.status()
+
+    def _head_screen_play(self, data):
+        cmd = text(data.get("cmd_id"))
+        asset_id = text(data.get("asset_id"))
+        repeat = data.get("repeat", -1)
+        priority = data.get("priority", 100)
+        require(repeat in (-1, 1) and type(priority) is int and 1 <= priority <= 1000)
+        if self._head_screen is None:
+            raise BridgeError(503, "HEAD_SCREEN_UNAVAILABLE")
+        try:
+            played = self._head_screen.play(asset_id, repeat=repeat, priority=priority)
+        except hfa_face.AssetNotFoundError:
+            raise BridgeError(409, "ASSET_NOT_FOUND") from None
+        except hfa_face.HeadScreenUnavailableError:
+            raise BridgeError(503, "HEAD_SCREEN_UNAVAILABLE") from None
+        return dict(ok=True, accepted=True, cmd_id=cmd, **played)
 
     def health(self):
         with self._lock:
@@ -1817,6 +1845,8 @@ class Bridge:
                     return 200, self._tts_status(param("trace_id"))
                 if path == "/api/v1/aimdk/action/status":
                     return 200, self._action_status(param("cmd_id"))
+                if path == "/api/v1/head_screen/status":
+                    return 200, dict(ok=True, **self._head_screen_status())
             elif method == "POST":
                 require(isinstance(data, dict))
                 controlled = path == "/api/v1/pnc/control" and data.get("action") != "cancel"
@@ -1824,6 +1854,8 @@ class Bridge:
                                           "/api/v1/aimdk/expression", "/api/v1/aimdk/action"):
                     with self._lock:
                         self._gate()
+                if path == "/api/v1/head_screen/play":
+                    return 200, self._head_screen_play(data)
                 if path == "/api/v1/lease":
                     return 200, self._lease(data)
                 if path == "/api/v1/pnc/navigate":
@@ -1929,6 +1961,11 @@ def main(argv=None):
     parser.add_argument("--robot-frame", default="pelvis_link")
     parser.add_argument("--z-min", type=float, default=0.1)
     parser.add_argument("--z-max", type=float, default=2.0)
+    parser.add_argument("--head-screen-dir", action="append", default=[],
+                        help="head-screen MP4 asset directory (defaults to /home/agi/Desktop/hotel-head-screen)")
+    parser.add_argument("--head-screen-mqtt-host", default=hfa_face.DEFAULT_MQTT_HOST)
+    parser.add_argument("--head-screen-mqtt-port", type=int, default=hfa_face.DEFAULT_MQTT_PORT)
+    parser.add_argument("--disable-head-screen", action="store_true")
     args = parser.parse_args(argv)
     topics = {"scan": args.scan_topic, "pointcloud": args.pointcloud_topic}
     configured = [kind for kind, topic in topics.items() if topic]
@@ -1947,8 +1984,20 @@ def main(argv=None):
                 or any(k not in ACTION_METHODS or not isinstance(v, dict) for k, v in resources.items())):
             raise ValueError("invalid RPC configuration")
         sensor = ClearanceSensor(z_min=args.z_min, z_max=args.z_max)
+        head_screen = None
+        if not args.disable_head_screen:
+            dirs = tuple(args.head_screen_dir) + tuple(
+                d for d in hfa_face.DEFAULT_ASSET_DIRS if d not in args.head_screen_dir
+            )
+            head_screen = hfa_face.HfaFaceClient(
+                mqtt_host=args.head_screen_mqtt_host,
+                mqtt_port=args.head_screen_mqtt_port,
+                asset_dirs=dirs,
+            )
+            head_screen.start()
         bridge = Bridge(HttpRpc(config.get("routes")), allow_motion=args.allow_motion,
-                        sensor=sensor, resources=resources, observe_motion_status=observe)
+                        sensor=sensor, resources=resources, observe_motion_status=observe,
+                        head_screen=head_screen)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
 

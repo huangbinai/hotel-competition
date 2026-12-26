@@ -8,6 +8,8 @@ import type {
   ReceptionRun,
   ResolutionCode,
   DashboardSummary,
+  FloorAccessCheckResult,
+  HeadScreenSnapshot,
   HotelContent,
   HubEventItem,
   ProgramRecord,
@@ -195,6 +197,34 @@ export const api = {
     return requestJson<{ synced: boolean; reason?: string; cmd_id?: string; whitelist: WhitelistResponse['whitelist'] }>(
       '/api/whitelist/floors/sync',
       { method: 'POST' }
+    )
+  },
+
+  checkFloorAccess(role: 'guest' | 'staff', targetFloor: number) {
+    return requestJson<FloorAccessCheckResult>(
+      '/api/whitelist/floors/check',
+      {
+        method: 'POST',
+        body: JSON.stringify({ role, target_floor: targetFloor })
+      }
+    )
+  },
+
+  getHeadScreenAssets() {
+    return requestJson<HeadScreenSnapshot>('/api/head-screen/assets')
+  },
+
+  playHeadScreenAsset(assetId: string, repeat?: -1 | 1, durationSec = 0) {
+    return requestJson<{ ok: boolean; asset_id: string; repeat?: number; reason?: string }>(
+      '/api/head-screen/play',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          asset_id: assetId,
+          ...(repeat !== undefined ? { repeat } : {}),
+          duration_sec: durationSec
+        })
+      }
     )
   },
 

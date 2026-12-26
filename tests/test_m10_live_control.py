@@ -325,7 +325,7 @@ def test_loopback_pnc_bridge_short_states_after_idle(loopback_bridge, next_state
 
 def test_all_11_pois_and_local_map_required():
     names = {p["poi_id"] for p in json.loads(CATALOG.read_text(encoding="utf-8"))["pois"]}
-    assert len(names) == 11 and names == POI_IDS
+    assert len(names) == 9 and names == POI_IDS
     assert set(validate_bindings(bindings())[1]) == names
     for name in names:
         bad = bindings()

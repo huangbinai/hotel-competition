@@ -171,7 +171,7 @@ def test_ops_check_and_open_dry_run(monkeypatch, capsys):
     payload = {
         "ok": False,
         "checks": [
-            {"name": "poi_catalog_sync", "status": "pass", "detail": {"poi_count": 11}},
+            {"name": "poi_catalog_sync", "status": "pass", "detail": {"poi_count": 9}},
             {"name": "hub_health", "status": "fail", "detail": "HUB_UNAVAILABLE"},
         ],
     }
@@ -188,7 +188,7 @@ def test_ops_check_and_open_dry_run(monkeypatch, capsys):
     assert ops.main(["open", "--target", "all", "--dry-run"]) == 0
     urls = capsys.readouterr().out
     assert ops.DEFAULT_DASHBOARD_URL in urls
-    assert ops.DEFAULT_SCREEN_URL in urls
+    assert "/hotel/screen" not in urls
     assert "http://127.0.0.1:9876/ota-screen" in urls
 
 

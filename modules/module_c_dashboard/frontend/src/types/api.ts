@@ -205,6 +205,33 @@ export interface WhitelistResponse {
   elevator_events: HubEventItem[]
 }
 
+export interface FloorAccessCheckResult {
+  ok: boolean
+  allowed?: boolean
+  phase?: string
+  detail?: string | null
+  task_id?: string
+  target_floor: number
+  role: 'guest' | 'staff'
+  cmd_id?: string
+  reason?: string
+  whitelist: FloorWhitelist
+}
+
+export interface HeadScreenAsset {
+  asset_id: string
+  group: string
+  label_zh: string
+  default_repeat: -1 | 1
+}
+
+export interface HeadScreenSnapshot {
+  enabled: boolean
+  robot_online: boolean
+  last_asset_id: string | null
+  items: HeadScreenAsset[]
+}
+
 export interface ProgramItem {
   item_id: string
   order: number

@@ -136,7 +136,7 @@ def test_default_cli_only_checks_the_reviewed_offline_kit(tmp_path):
     assert proc.returncode == 0 and not proc.stderr
     report = json.loads(proc.stdout)
     _safe(report)
-    assert report["software_ok"] and len(set(report["poi_names"])) == 11
+    assert report["software_ok"] and len(set(report["poi_names"])) == 9
     assert report["evidence"] == "none" and report["blockers"] == ["field.not_sampled"]
     assert report["basic_complete"] is report["snapshot_complete"] is report["map_match"] is None
     assert not list(tmp_path.iterdir())
@@ -577,7 +577,7 @@ def test_layout_checks_identity_pose_bounds_and_all_eleven_bindings(series_repla
 
 @pytest.mark.parametrize(("change", "code"), [
     (lambda d: d["poi"]["bindings"].pop("elevator"), "layout.bindings_incomplete"),
-    (lambda d: d["poi"]["bindings"].update(elevator=d["poi"]["bindings"]["lobby_bar"]), "layout.invalid"),
+    (lambda d: d["poi"]["bindings"].update(elevator=d["poi"]["bindings"]["ballroom"]), "layout.invalid"),
     (lambda d: d["poi"]["bindings"].update(front_desk="l:void"), "layout.invalid"),
     (lambda d: d.update(home=d["poi"]["bindings"]["front_desk"]), "layout.invalid"),
     (lambda d: d.update(dock=d["poi"]["bindings"]["restaurant"]), "layout.invalid"),

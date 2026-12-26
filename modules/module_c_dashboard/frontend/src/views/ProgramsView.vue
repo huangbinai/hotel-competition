@@ -1071,7 +1071,7 @@ async function handleStopProgram() {
                           </select>
                         </div>
                         <div>
-                          <label class="block text-[11px] font-semibold text-nanhu-jade">大屏同步字幕</label>
+                          <label class="block text-[11px] font-semibold text-nanhu-jade">头屏同步主题</label>
                           <input
                             :value="(step.params.screen_subtitle as string) || ''"
                             type="text"
@@ -1095,7 +1095,7 @@ async function handleStopProgram() {
                         </option>
                       </select>
                       <p class="rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11px] text-sky-900">
-                        无硬件头屏表情服务时自动切换大屏动态表情呈现
+                        无硬件表情服务时自动切换机器人头部曲面屏动态表情
                       </p>
                     </div>
 
@@ -1158,7 +1158,7 @@ async function handleStopProgram() {
                         </div>
                       </div>
                       <div>
-                        <label class="block text-[11px] font-semibold text-nanhu-jade">大屏合影引导语</label>
+                        <label class="block text-[11px] font-semibold text-nanhu-jade">头屏合影引导语</label>
                         <input
                           :value="(step.params.prompt_text as string) || ''"
                           type="text"

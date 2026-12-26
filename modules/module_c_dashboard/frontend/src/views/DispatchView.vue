@@ -5,6 +5,7 @@ import {
   Bell,
   CheckCircle2,
   Compass,
+  CreditCard,
   Home,
   Info,
   MapPin,
@@ -15,14 +16,16 @@ import {
   Zap
 } from 'lucide-vue-next'
 import { computed, ref } from 'vue'
+import CheckinCompanionPanel from '@/components/CheckinCompanionPanel.vue'
 import FloorWhitelistPanel from '@/components/FloorWhitelistPanel.vue'
+import HeadScreenPanel from '@/components/HeadScreenPanel.vue'
 import { useHotelWorkspace } from '@/composables/useHotelWorkspace'
 import { formatAlertCode, formatAlertLocation, formatRobotMode, formatSourceModule, HOTEL_POIS } from '@/data/hotelCatalog'
 import { api } from '@/services/api'
 import type { WhitelistResponse } from '@/types/api'
 
 const whitelistData = ref<WhitelistResponse | null>(null)
-const rightTab = ref<'whitelist' | 'alerts'>('whitelist')
+const rightTab = ref<'whitelist' | 'checkin' | 'alerts'>('whitelist')
 const alertFilter = ref<'pending' | 'all'>('pending')
 const autoReturnOrigin = ref(true)
 const dispatchingPoiId = ref<string | null>(null)
@@ -64,7 +67,7 @@ const {
 })
 
 function elevatorPermission(id: string) {
-  const floor = id === 'restaurant' ? 13 : id === 'meeting_stairs' ? 2 : null
+  const floor = id === 'restaurant' ? 13 : null
   if (!floor) return ''
   const wl = whitelistData.value?.whitelist
   if (!wl) return `${floor}F 乘梯权限待查询`
@@ -350,24 +353,33 @@ async function handleCancelNav(returnOrigin: boolean) {
       <aside class="space-y-4 lg:col-span-5">
         <!-- Tab Switcher -->
         <section class="nanhu-card p-2">
-          <div class="grid grid-cols-2 gap-1 rounded-xl bg-[#f4f7f6] p-1 text-xs">
+          <div class="grid grid-cols-3 gap-1 rounded-xl bg-[#f4f7f6] p-1 text-xs">
             <button
               type="button"
-              class="inline-flex items-center justify-center gap-1.5 rounded-lg py-2 font-semibold transition"
+              class="inline-flex items-center justify-center gap-1 rounded-lg py-2 font-semibold transition"
               :class="rightTab === 'whitelist' ? 'bg-nanhu-jade text-white shadow-sm' : 'text-nanhu-ink-muted hover:text-nanhu-jade'"
               @click="rightTab = 'whitelist'"
             >
               <ShieldCheck class="h-3.5 w-3.5" />
-              <span>梯控权限白名单</span>
+              <span>梯控白名单</span>
             </button>
             <button
               type="button"
-              class="inline-flex items-center justify-center gap-1.5 rounded-lg py-2 font-semibold transition"
+              class="inline-flex items-center justify-center gap-1 rounded-lg py-2 font-semibold transition"
+              :class="rightTab === 'checkin' ? 'bg-nanhu-jade text-white shadow-sm' : 'text-nanhu-ink-muted hover:text-nanhu-jade'"
+              @click="rightTab = 'checkin'"
+            >
+              <CreditCard class="h-3.5 w-3.5" />
+              <span>自助入住</span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center justify-center gap-1 rounded-lg py-2 font-semibold transition"
               :class="rightTab === 'alerts' ? 'bg-nanhu-jade text-white shadow-sm' : 'text-nanhu-ink-muted hover:text-nanhu-jade'"
               @click="rightTab = 'alerts'"
             >
               <Bell class="h-3.5 w-3.5" />
-              <span>人工接手告警</span>
+              <span>告警</span>
               <span
                 v-if="unackedCount > 0"
                 class="rounded-full bg-nanhu-cinnabar px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
@@ -387,7 +399,14 @@ async function handleCancelNav(returnOrigin: boolean) {
           @updated="loadWhitelist"
         />
 
-        <!-- Tab 2: Front Desk Alerts -->
+        <!-- Tab 2: Check-in Kiosk Companion Panel -->
+        <CheckinCompanionPanel
+          v-show="rightTab === 'checkin'"
+          :robot-online="Boolean(robot?.online)"
+          @updated="refreshBase"
+        />
+
+        <!-- Tab 3: Front Desk Alerts -->
         <section v-if="rightTab === 'alerts'" class="nanhu-card p-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h2 class="panel-heading">前台接手与安全告警</h2>
@@ -471,6 +490,8 @@ async function handleCancelNav(returnOrigin: boolean) {
             </article>
           </div>
         </section>
+
+        <HeadScreenPanel :robot-online="Boolean(robot?.online)" />
       </aside>
     </div>
 </template>

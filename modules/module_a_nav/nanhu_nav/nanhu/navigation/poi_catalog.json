@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "嘉兴南湖雷迪森酒店统一 POI 点位注册表",
-  "version": "1.1.0",
-  "description": "A(SLAM标定与goto)、C(看板统计)、D(语义意图识别)三端唯一事实来源。共11个标准点位。",
+  "version": "1.2.0",
+  "description": "A(SLAM标定与goto)、C(看板统计)、D(语义意图识别)三端唯一事实来源。共9个逻辑点位（其中luggage与front_desk合法共位、restaurant与elevator合法共位，物理标定仅需7点）。",
   "information_only": [
     {"aliases": ["南湖厅"], "floor": 13},
     {"aliases": ["云禾", "云禾中餐厅", "中餐厅", "禾小馆", "禾小馆平价海鲜餐厅"], "floor": 12},
-    {"aliases": ["户外草坪", "草坪", "儿童嬉水池", "户外儿童嬉水池", "嬉水池", "年代厅", "禾城会客厅"], "floor": 1},
-    {"aliases": ["中兴厅", "科创厅", "集贤厅", "科圣厅", "智慧厅", "菱舟厅", "菱舟会客厅"], "floor": 2}
+    {"aliases": ["户外草坪", "草坪", "儿童嬉水池", "户外儿童嬉水池", "嬉水池", "年代厅", "禾城会客厅", "曜大堂吧", "大堂吧"], "floor": 1},
+    {"aliases": ["中兴厅", "科创厅", "集贤厅", "科圣厅", "智慧厅", "菱舟厅", "菱舟会客厅", "二楼会议区", "二楼会议室", "2楼会议室"], "floor": 2}
   ],
   "pois": [
     {
@@ -68,34 +68,27 @@
     {
       "poi_id": "luggage",
       "name_zh": "行李寄存处",
-      "name_en": "Luggage Storage",
+      "guide_name_zh": "前台行李寄存处",
+      "guide_name_en": "Front Desk (luggage storage is handled there)",
+      "name_en": "Luggage Storage (Front Desk)",
       "floor": "1F",
       "category": "service",
       "is_origin": false,
+      "colocated_with": "front_desk",
       "next_workflow": null,
       "voice_triggers": ["行李寄存", "存包", "放行李", "寄行李", "luggage", "荷物預かり", "수하물"],
       "guide_targets": ["行李寄存处", "行李寄存", "存包", "放行李", "寄行李", "luggage", "荷物預かり", "수하물"]
     },
     {
-      "poi_id": "lobby_bar",
-      "name_zh": "曜大堂吧",
-      "name_en": "Yao Lobby Lounge",
-      "floor": "1F",
-      "category": "dining",
-      "is_origin": false,
-      "next_workflow": null,
-      "voice_triggers": ["曜大堂吧", "大堂吧", "喝咖啡", "下午茶", "lobby lounge", "lobby bar", "ロビーラウンジ", "로비 라운지"],
-      "guide_targets": ["曜大堂吧", "大堂吧", "lobby lounge", "lobby bar", "ロビーラウンジ", "로비 라운지"]
-    },
-    {
       "poi_id": "restaurant",
       "name_zh": "全日餐厅",
-      "guide_name_zh": "一楼全日餐厅乘梯指引点",
-      "guide_name_en": "first-floor dining elevator guide point",
+      "guide_name_zh": "一楼电梯口（餐厅在楼上，需自行乘电梯前往）",
+      "guide_name_en": "first-floor elevator lobby (dining is upstairs; please take the elevator)",
       "name_en": "Jia Cafe All-Day Dining (13F)",
       "floor": "1F → 13F",
       "category": "dining",
       "is_origin": false,
+      "colocated_with": "elevator",
       "next_workflow": null,
       "voice_triggers": ["全日餐厅", "早餐厅", "嘉咖啡", "嘉·咖啡西餐厅", "西餐厅", "all-day dining", "レストラン", "레스토랑"],
       "guide_targets": ["全日餐厅", "早餐厅", "嘉咖啡", "嘉·咖啡西餐厅", "西餐厅", "all-day dining", "レストラン", "레스토랑"]
@@ -103,26 +96,13 @@
     {
       "poi_id": "ballroom",
       "name_zh": "四季国际宴会厅",
-      "name_en": "Four Seasons Ballroom",
+      "name_en": "Four Seasons Ballroom / Meeting Room",
       "floor": "1F",
       "category": "event",
       "is_origin": false,
       "next_workflow": null,
-      "voice_triggers": ["四季国际宴会厅", "四季宴会厅", "四季厅", "四季A厅", "四季B厅", "四季C厅", "four seasons ballroom", "宴会場", "연회장"],
-      "guide_targets": ["四季国际宴会厅", "四季宴会厅", "四季厅", "四季A厅", "四季B厅", "四季C厅", "four seasons ballroom", "宴会場", "연회장"]
-    },
-    {
-      "poi_id": "meeting_stairs",
-      "name_zh": "二楼会议区指引口",
-      "guide_name_zh": "一楼通往二楼会议区的指引口",
-      "guide_name_en": "first-floor guide point for the second-floor meeting area",
-      "name_en": "2F Meeting Area Entrance",
-      "floor": "1F → 2F",
-      "category": "event",
-      "is_origin": false,
-      "next_workflow": null,
-      "voice_triggers": ["二楼会议区", "二楼会议室", "2楼会议室", "二楼会议区指引口", "2f meeting area entrance", "2階会議室", "2층 회의실"],
-      "guide_targets": ["二楼会议区指引口", "二楼会议区", "二楼会议室", "2楼会议室", "2f meeting area entrance", "2階会議室", "2층 회의실"]
+      "voice_triggers": ["四季国际宴会厅", "四季宴会厅", "四季厅", "四季A厅", "四季B厅", "四季C厅", "会议室", "four seasons ballroom", "meeting room", "宴会場", "会議室", "연회장", "회의실"],
+      "guide_targets": ["四季国际宴会厅", "四季宴会厅", "四季厅", "四季A厅", "四季B厅", "四季C厅", "会议室", "four seasons ballroom", "meeting room", "宴会場", "会議室", "연회장", "회의실"]
     },
     {
       "poi_id": "charging_station",

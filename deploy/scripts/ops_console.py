@@ -26,7 +26,6 @@ HERE = Path(__file__).resolve().parent
 HOME = ROOT / "runtime/hotelctl"
 DEFAULT_CLOUD_HUB_URL = "https://mozai.sparkrobot.cloud/hotel"
 DEFAULT_DASHBOARD_URL = "https://mozai.sparkrobot.cloud/hotel/"
-DEFAULT_SCREEN_URL = "https://mozai.sparkrobot.cloud/hotel/screen"
 SECRET_ENV_NAMES = (
     "HOTEL_HDU_BRIDGE_TOKEN",
     "ROBOT_DEVICE_TOKEN",
@@ -132,11 +131,9 @@ def _resolve_urls(target: str) -> list[tuple[str, str]]:
     ota_url = _ota_url()
     mapping = {
         "dashboard": [("云端看板", DEFAULT_DASHBOARD_URL)],
-        "screen": [("云端大屏", DEFAULT_SCREEN_URL)],
         "ota": [("本机 OTA 屏", ota_url)],
         "all": [
             ("云端看板", DEFAULT_DASHBOARD_URL),
-            ("云端大屏", DEFAULT_SCREEN_URL),
             ("本机 OTA 屏", ota_url),
         ],
     }
@@ -348,7 +345,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 )
 
     if args.open:
-        for label, url in _resolve_urls("dashboard") + _resolve_urls("screen"):
+        for label, url in _resolve_urls("dashboard"):
             webbrowser.open(url)
             print(f"已打开{label}：{url}")
     return 0 if ok else 1
@@ -482,11 +479,10 @@ def cmd_menu(_args: argparse.Namespace) -> int:
         print("  3  一键 6 项只读自检（stack-check）")
         print("  4  四端状态总览（D / 隧道 / A / 云端 Hub）")
         print(f"  5  打开公网店长看板（{DEFAULT_DASHBOARD_URL}）")
-        print(f"  6  打开公网大堂大屏（{DEFAULT_SCREEN_URL}）")
-        print(f"  7  打开本机 OTA 大屏（{_ota_url()}）")
-        print("  8  一键安全停机（停止 A-Live 控制器与隧道 + 本机 D）")
-        print("  9  一键完全停机（同上，并停止远端 HDU 桥接）")
-        print("  10 查看近期脱敏日志（D + A）")
+        print(f"  6  打开本机 OTA 调试屏（{_ota_url()}）")
+        print("  7  一键安全停机（停止 A-Live 控制器与隧道 + 本机 D）")
+        print("  8  一键完全停机（同上，并停止远端 HDU 桥接）")
+        print("  9  查看近期脱敏日志（D + A）")
         print("  0  退出菜单（保留后台运行）")
         try:
             choice = input("请选择 > ").strip()
@@ -509,17 +505,15 @@ def cmd_menu(_args: argparse.Namespace) -> int:
         elif choice == "5":
             cmd_open(argparse.Namespace(target="dashboard", dry_run=False))
         elif choice == "6":
-            cmd_open(argparse.Namespace(target="screen", dry_run=False))
-        elif choice == "7":
             cmd_open(argparse.Namespace(target="ota", dry_run=False))
-        elif choice == "8":
+        elif choice == "7":
             cmd_stop(argparse.Namespace(stop_remote_bridge=False, clear_stale=False, skip_d=False, skip_a=False))
-        elif choice == "9":
+        elif choice == "8":
             cmd_stop(argparse.Namespace(stop_remote_bridge=True, clear_stale=False, skip_d=False, skip_a=False))
-        elif choice == "10":
+        elif choice == "9":
             cmd_logs(argparse.Namespace(lines=30))
         else:
-            print(f"无效选项：{choice}（请输入 0–10）")
+            print(f"无效选项：{choice}（请输入 0–9）")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -562,8 +556,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--bindings", default="")
     p_check.add_argument("--json", action="store_true")
 
-    p_open = sub.add_parser("open", help="打开公网看板、公网大屏或本机 OTA 屏", allow_abbrev=False)
-    p_open.add_argument("--target", choices=("dashboard", "screen", "ota", "all"), default="all")
+    p_open = sub.add_parser("open", help="打开公网看板或本机 OTA 调试屏", allow_abbrev=False)
+    p_open.add_argument("--target", choices=("dashboard", "ota", "all"), default="all")
     p_open.add_argument("--dry-run", action="store_true")
 
     p_logs = sub.add_parser("logs", help="查看 D 与 A-Live 近期脱敏日志", allow_abbrev=False)

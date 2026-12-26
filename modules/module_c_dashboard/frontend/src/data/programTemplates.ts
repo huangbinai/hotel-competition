@@ -115,7 +115,7 @@ export const PRESET_PROGRAMS: ProgramRecord[] = [
         label: '嘉宾 3-2-1 合影留念',
         params: {
           countdown_sec: 3,
-          prompt_text: '请各位来宾面向大屏微笑，我们一起 3-2-1 合影留念！',
+          prompt_text: '请各位来宾面向机器人微笑，我们一起 3-2-1 合影留念！',
           pose_action_id: 'hand_heart'
         }
       }
@@ -343,7 +343,7 @@ export const PRESET_PROGRAMS: ProgramRecord[] = [
         label: '会务嘉宾合影倒计时',
         params: {
           countdown_sec: 3,
-          prompt_text: '请各位与会嘉宾面向大屏微笑，我们一起 3-2-1 留下会务合影！',
+          prompt_text: '请各位与会嘉宾面向机器人微笑，我们一起 3-2-1 留下会务合影！',
           pose_action_id: 'hand_heart'
         }
       }

@@ -118,7 +118,7 @@ def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = N
 def test_poi_matching_covers_all_11_standard_pois() -> None:
     poi_data, _, _ = _load_contracts()
     expected_ids = {p["poi_id"] for p in poi_data["pois"]}
-    assert len(expected_ids) == 11
+    assert len(expected_ids) == 9
     assert set(get_poi_catalog_map().keys()) == expected_ids
 
     samples = [
@@ -128,10 +128,9 @@ def test_poi_matching_covers_all_11_standard_pois() -> None:
         ("带我去电梯口上楼", "elevator"),
         ("请问WC在哪里", "restroom"),
         ("行李寄存处怎么走", "luggage"),
-        ("带我去曜大堂吧喝咖啡", "lobby_bar"),
         ("带我去全日餐厅吃早餐", "restaurant"),
         ("四季国际宴会厅在哪里", "ballroom"),
-        ("请带我去二楼会议室", "meeting_stairs"),
+        ("请带我去会议室", "ballroom"),
         ("带我去机器人充电桩", "charging_station"),
     ]
     matched_ids = set()
@@ -164,17 +163,17 @@ def test_async_metrics_push_and_schema_validation_with_hub(tmp_path: Path) -> No
         recorded = metrics.record(
             session_id="dlg_001",
             event_id="evt_d_001",
-            user_text="我叫张三，带我去二楼会议室",
-            normalized_text="我叫张三，带我去二楼会议室",
+            user_text="我叫张三，带我去会议室",
+            normalized_text="我叫张三，带我去会议室",
             route="rag_llm",
-            assistant_text="好的，我这就带您前往二楼会议区指引口。",
+            assistant_text="好的，我这就带您前往四季国际宴会厅。",
             elapsed_ms=420.5,
             wakeup_to_first_audio_ms=310.2,
             trigger_type="audio2llm",
         )
         assert recorded["wakeup_to_first_audio_ms"] == 310.2
         assert recorded["total_elapsed_ms"] == 420.5
-        assert recorded["nav_poi_hint"] == "meeting_stairs"
+        assert recorded["nav_poi_hint"] == "ballroom"
 
         assert bridge.flush(timeout=3.0) is True
         assert bridge.sent_count == 2
@@ -195,11 +194,11 @@ def test_async_metrics_push_and_schema_validation_with_hub(tmp_path: Path) -> No
         assert len(persisted_dialogue) == 1
         assert persisted_dialogue[0]["payload"]["wakeup_to_first_audio_ms"] == 310.2
         assert persisted_dialogue[0]["payload"]["total_elapsed_ms"] == 420.5
-        assert persisted_dialogue[0]["payload"]["nav_poi_hint"] == "meeting_stairs"
+        assert persisted_dialogue[0]["payload"]["nav_poi_hint"] == "ballroom"
 
         persisted_nav = hub_rx.db.list_events(event_type="nav_task_event")
         assert len(persisted_nav) == 1
-        assert persisted_nav[0]["payload"]["poi_id"] == "meeting_stairs"
+        assert persisted_nav[0]["payload"]["poi_id"] == "ballroom"
     finally:
         bridge.stop()
         hub_rx.close()

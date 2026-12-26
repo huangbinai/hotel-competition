@@ -33,11 +33,9 @@ _DEFAULT_POI_COORDS: dict[str, tuple[float, float, float]] = {
     "self_checkin": (3.2, -1.6, -0.35),
     "elevator": (9.8, 2.4, 1.57),
     "restroom": (11.5, -3.1, -1.57),
-    "luggage": (6.0, 3.0, 0.78),
-    "lobby_bar": (7.4, -4.5, -0.90),
-    "restaurant": (14.2, -2.0, 0.0),
+    "luggage": (4.5, 1.8, 0.52),
+    "restaurant": (9.8, 2.4, 1.57),
     "ballroom": (18.0, 5.5, 0.25),
-    "meeting_stairs": (12.6, 6.2, 1.10),
     "charging_station": (-1.5, -2.2, 3.14),
 }
 
@@ -128,6 +126,8 @@ class MockRobotClient:
         self.guest_floors: list[int] = [1, 2, 12, 13]
         self.staff_floors: list[int] = [1, 2, 12, 13, 18]
         self.whitelist_updated_at: str | None = None
+        self.head_screen_asset: str | None = None
+        self.head_screen_history: list[dict[str, Any]] = []
 
         # Test instrumentation flags and counters
         self.send_heartbeats: bool = True
@@ -434,6 +434,45 @@ class MockRobotClient:
             self.staff_floors = [int(f) for f in payload.get("staff_floors", [])]
             self.whitelist_updated_at = payload.get("updated_at")
             await self._send_ack(cmd_id, True, None)
+            return
+
+        if msg_type == "cmd.display_head_screen":
+            asset_id = str(payload.get("asset_id") or "")
+            repeat = payload.get("repeat", -1)
+            priority = payload.get("priority", 100)
+            if not asset_id or repeat not in (-1, 1) or type(priority) is not int or not (1 <= priority <= 1000):
+                await self._send_ack(cmd_id, False, "INVALID_PAYLOAD")
+                return
+            self.head_screen_asset = asset_id
+            self.head_screen_history.append(dict(payload))
+            await self._send_ack(cmd_id, True, None)
+            return
+
+        if msg_type == "cmd.check_floor_access":
+            role = str(payload.get("role") or "")
+            raw_floor = payload.get("target_floor")
+            task_id = str(payload.get("task_id") or "")
+            if role not in {"guest", "staff"} or type(raw_floor) is not int or not task_id:
+                await self._send_ack(cmd_id, False, "INVALID_PAYLOAD")
+                return
+            allowed_list = self.staff_floors if role == "staff" else self.guest_floors
+            allowed = raw_floor in allowed_list
+            role_label = "员工" if role == "staff" else "宾客"
+            await self._send_ack(cmd_id, True, None)
+            await self._send_frame(
+                "elevator.status",
+                {
+                    "task_id": task_id,
+                    "target_floor": raw_floor,
+                    "role": role,
+                    "phase": "ARRIVED_FLOOR" if allowed else "WHITELIST_BLOCKED",
+                    "detail": (
+                        f"{raw_floor}F 在{role_label}白名单内，本机权限核验放行（未启用物理梯控）"
+                        if allowed
+                        else "该楼层未授权，请联系前台。"
+                    ),
+                },
+            )
             return
 
         if msg_type == "cmd.check_clearance_2m":

@@ -12,7 +12,7 @@ from uuid import uuid4
 from ..nanhu_nav.nanhu.navigation.hub import client, protocol
 from ..nanhu_nav.nanhu.navigation.hub.journal import Journal, digest
 from .aimdk_actions import RESOURCE_MAP, AimdkActionDriver, action_state
-from .bridge_client import BridgeError, finite
+from .bridge_client import BridgeError, error_code, finite
 from .interfaces import ActionDriverProtocol, ActionState, BridgeClientProtocol
 from .nav_executor import CATALOG, NavExecutor, battery_pct, protection
 
@@ -41,6 +41,14 @@ def _poi_name(poi_id: str, lang: str = "zh") -> str:
 def _arrival_prompt_text(poi_id: str, lang: str, override: str = "") -> str:
     if override.strip():
         return override.strip()
+    if poi_id == "restaurant":
+        if lang == "en":
+            return "We have arrived at the first-floor elevator lobby. The restaurant is upstairs and I cannot enter the elevator—please take the elevator up. Enjoy your meal! I will return to the welcome origin now."
+        if lang == "ja":
+            return "1階のエレベーター前に到着しました。レストランは上の階にありロボットは乗れませんので、エレベーターでお上がりください。迎賓位置へ戻ります。"
+        if lang == "ko":
+            return "1층 엘리베이터 앞에 도착했습니다. 레스토랑은 위층에 있어 로봇은 탑승할 수 없으니 엘리베이터를 이용해 올라가 주세요. 환영 위치로 돌아가겠습니다."
+        return "已到达一楼电梯口。餐厅在楼上，机器人无法进电梯，请您自行乘电梯前往，祝您用餐愉快，我先返回迎宾位了。"
     name = _poi_name(poi_id, lang)
     if lang == "en":
         return f"We have arrived at the {name}. Have a wonderful time! I will return to the welcome origin now."
@@ -328,6 +336,22 @@ class LiveController:
             if not reason:
                 if kind == "sync_floor_whitelist":
                     reason = self.journal.sync(data)
+                elif kind == "check_floor_access":
+                    pass
+                elif kind == "display_head_screen":
+                    try:
+                        reply = self.bridge.head_screen_play(dict(
+                            cmd_id=cmd,
+                            asset_id=data["asset_id"],
+                            repeat=data["repeat"],
+                            priority=data.get("priority", 100),
+                        ))
+                        if reply.get("ok") is not True or reply.get("accepted") is not True:
+                            reason = error_code(reply, "HEAD_SCREEN_UNAVAILABLE")
+                    except BridgeError as exc:
+                        reason = exc.code or "HEAD_SCREEN_UNAVAILABLE"
+                    except (OSError, AttributeError):
+                        reason = "HEAD_SCREEN_UNAVAILABLE"
                 elif kind == "check_clearance_2m":
                     report = self.driver.check_clearance(2.0)
                     if report.min_obstacle_m is None:
@@ -360,7 +384,11 @@ class LiveController:
         # Commit the idempotency key before any non-idempotent hardware request.
         if not reason:
             with self.journal.db:
-                if kind == "goto_poi":
+                if kind == "display_head_screen":
+                    pass
+                elif kind == "check_floor_access":
+                    self._check_floor_access(data["task_id"], data["role"], data["target_floor"])
+                elif kind == "goto_poi":
                     self._navigation(self.nav.start(data, self._sample))
                 elif kind == "cancel_task":
                     return_origin = data.get("return_origin") is True
@@ -484,6 +512,32 @@ class LiveController:
     def floor_allowed(self, role: str, floor: int) -> bool:
         return (role in ("guest", "staff") and type(floor) is int
                 and floor in self.journal.policy().get(role + "_floors", []))
+
+    def _check_floor_access(self, task: str, role: str, floor: int) -> bool:
+        """Evaluate local floor allowlist without issuing any elevator or chassis motion."""
+        allowed = self.floor_allowed(role, floor)
+        role_label = "员工" if role == "staff" else "宾客"
+        if allowed:
+            detail = f"{floor}F 在{role_label}白名单内，本机权限核验放行（未启用物理梯控）"
+            with self.journal.db:
+                self.journal.escort_status(dict(
+                    task_id=task, role=role, target_floor=floor,
+                    phase="ARRIVED_FLOOR", detail=detail,
+                ))
+            return True
+        prompt = "该楼层未授权，请联系前台。"
+        with self.journal.db:
+            self.journal.escort_status(dict(
+                task_id=task, role=role, target_floor=floor,
+                phase="WHITELIST_BLOCKED", detail=prompt,
+            ))
+        if (self.nav is not None and self.driver is not None
+                and not self._inhibit(self._fresh(), starting=True)
+                and not self.driver.is_busy() and not self.nav.active):
+            self._prompt_id = uuid4().hex
+            self._progress(self.driver.start("play_tts", dict(
+                cmd_id=self._prompt_id, program_id=task, item_index=0, text=prompt, lang="zh", speed=1.0)))
+        return False
 
     def elevator(self, task, role, floor, phase, detail="") -> bool:
         """Local permission gate only. M10 has no physical elevator actuator."""

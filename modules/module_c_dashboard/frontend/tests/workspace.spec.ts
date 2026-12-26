@@ -15,7 +15,9 @@ vi.mock('@/services/api', () => ({
   withBase: (path: string) => path,
   api: {
     getDashboardSummary: vi.fn(), getHotelContent: vi.fn(), getHealth: vi.fn(), getEvents: vi.fn(), getFloorWhitelist: vi.fn(),
-    dispatchGotoPoi: vi.fn(), cancelRobotNav: vi.fn(), updateFloorWhitelist: vi.fn(),
+    dispatchGotoPoi: vi.fn(), cancelRobotNav: vi.fn(), updateFloorWhitelist: vi.fn(), checkFloorAccess: vi.fn(),
+    getHeadScreenAssets: vi.fn(), playHeadScreenAsset: vi.fn(),
+    getCheckinSessions: vi.fn(), startCheckin: vi.fn(), transitionCheckin: vi.fn(), handoffCheckin: vi.fn(),
     getAlerts: vi.fn(), acknowledgeAlert: vi.fn(), triggerRobotEstop: vi.fn(),
     getPrograms: vi.fn(), getProgramRuns: vi.fn(), stopActiveProgram: vi.fn(),
     createProgram: vi.fn(), updateProgram: vi.fn(), deleteProgram: vi.fn(), startProgram: vi.fn()
@@ -101,6 +103,8 @@ beforeEach(() => {
   mocks.getPrograms.mockResolvedValue({ items: [program] })
   mocks.getProgramRuns.mockResolvedValue({ items: [] })
   mocks.getFloorWhitelist.mockResolvedValue({ whitelist: null, elevator_events: [] })
+  mocks.getHeadScreenAssets.mockResolvedValue({ enabled: true, robot_online: true, last_asset_id: null, items: [] })
+  mocks.getCheckinSessions.mockResolvedValue({ items: [], count: 0 })
 })
 afterEach(() => {
   vi.restoreAllMocks()
@@ -190,7 +194,7 @@ it('keeps an observer locked without an E-stop alert banner even if it reports I
   expect(page.find('[role="alert"]').exists()).toBe(false)
   expect(page.text()).toContain('安全只读观察模式')
   const controls = page.findAll('button').filter(b => b.text() === '派往')
-  expect(controls).toHaveLength(11)
+  expect(controls).toHaveLength(9)
   for (const control of [...controls, button('回迎宾原点'), button('去充电桩')]) {
     expect(control.element.disabled).toBe(true)
     await control.trigger('click')
@@ -210,10 +214,10 @@ it('blocks manual show starts while the robot is observe-only', async () => {
 it('finds an older pending alert behind 40 handled alerts and clears it after acknowledgement', async () => {
   const { page, button, router } = await open('/security')
   expect(router.currentRoute.value.path).toBe('/dispatch')
-  await page.findAll('button').find(b => b.text().includes('人工接手告警'))!.trigger('click')
+  await page.findAll('button').find(b => b.text().includes('告警'))!.trigger('click')
   expect(mocks.getAlerts).toHaveBeenCalledWith(true, 500)
-  expect(page.get('aside section:last-child').text()).toContain('自助入住机缺卡')
-  expect(page.get('aside section:last-child').text()).toContain('自助入住机')
+  expect(page.findAll('aside section').find(s => s.text().includes('前台接手与安全告警'))!.text()).toContain('自助入住机缺卡')
+  expect(page.findAll('aside section').find(s => s.text().includes('前台接手与安全告警'))!.text()).toContain('自助入住机')
   expect(page.get('[aria-label*="查看告警"]').attributes('aria-label')).toContain('1 条待处理')
   mocks.acknowledgeAlert.mockResolvedValue({ ok: true, alert: { ...pending, acknowledged: true } })
   mocks.getAlerts.mockImplementation(async onlyPending => ({ items: onlyPending ? [] : history }))

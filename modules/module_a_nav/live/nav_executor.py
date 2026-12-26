@@ -22,8 +22,8 @@ from .interfaces import BridgeClientProtocol
 CATALOG = Path(__file__).resolve().parents[3] / "contracts" / "poi_catalog.json"
 ORIGIN = "welcome_origin"
 POI_IDS = frozenset((
-    ORIGIN, "front_desk", "self_checkin", "elevator", "restroom", "luggage",
-    "lobby_bar", "restaurant", "ballroom", "meeting_stairs", "charging_station",
+    ORIGIN, "front_desk", "self_checkin", "elevator", "restroom",
+    "luggage", "restaurant", "ballroom", "charging_station",
 ))
 
 
@@ -46,7 +46,7 @@ def _valid_id(value) -> bool:
 
 def validate_bindings(bindings: dict, catalog_path: Path = CATALOG) -> tuple[Any, dict]:
     rows = json.loads(Path(catalog_path).read_text(encoding="utf-8"))["pois"]
-    if (len(rows) != 11 or {row["poi_id"] for row in rows} != POI_IDS
+    if (len(rows) != 9 or {row["poi_id"] for row in rows} != POI_IDS
             or any(row.get("is_origin") is not (row["poi_id"] == ORIGIN) for row in rows)):
         raise ValueError("INVALID_POI_CATALOG")
     if not isinstance(bindings, dict) or not _valid_id(bindings.get("map_id")):

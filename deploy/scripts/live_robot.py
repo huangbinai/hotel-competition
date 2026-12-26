@@ -292,6 +292,68 @@ def deploy_bridge(args, env):
             print(redact(f"已校验 {host}:{dest}/{PROGRAM} SHA-256 {digest}", env))
 
 
+DEFAULT_HEAD_SCREEN_SRC = ROOT / "runtime" / "head_screen_assets"
+DEFAULT_HEAD_SCREEN_REMOTE = "/home/agi/Desktop/hotel-head-screen"
+
+
+def deploy_head_screen(args, env):
+    host = ssh_host(args.ssh_host if args.ssh_host is not None else env["HOTEL_HDU_SSH_HOST"])
+    src = Path(args.src).resolve()
+    dest = remote_dir(args.remote_dir)
+    manifest_path = src / "manifest.json"
+    if not manifest_path.is_file():
+        raise LiveError(f"未找到头屏素材清单：{manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    items = manifest.get("items")
+    if not isinstance(items, list) or len(items) != 21:
+        raise LiveError("头屏素材清单须包含 21 项标准素材。")
+    checks = []
+    rel_paths = ["manifest.json"]
+    for item in items:
+        name = str(item.get("name") or "")
+        md5 = str(item.get("md5") or "").lower()
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}", name) or not re.fullmatch(r"[0-9a-f]{32}", md5):
+            raise LiveError(f"头屏素材清单条目无效：{name!r}")
+        for fname in ("emoticon.mp4", "cover.png", "description.yaml"):
+            fpath = src / name / fname
+            if not fpath.is_file():
+                raise LiveError(f"缺少头屏素材文件：{fpath}")
+            rel_paths.append(f"{name}/{fname}")
+        mp4 = src / name / "emoticon.mp4"
+        actual_md5 = hashlib.md5(mp4.read_bytes()).hexdigest()
+        if actual_md5 != md5:
+            raise LiveError(f"本地素材 MD5 不一致：{name}/emoticon.mp4")
+        checks.append(f"{md5}  {name}/emoticon.mp4")
+
+    verify_lines = "\n".join(checks) + "\n"
+    remote_cmd = (
+        f'set -eu; umask 022; test "$(realpath -m -- {dest})" = {dest}; '
+        f'mkdir -p -- {dest}; tar -xzf - -C {dest}; cd {dest}; '
+        f"md5sum -c - <<'EOF'\n{verify_lines}EOF"
+    )
+    tar_cmd = ["tar", "-czf", "-", "-C", str(src), *rel_paths]
+    ssh_cmd = ["ssh", "-T", host, remote_cmd]
+    if args.dry_run:
+        print(redact(f"{shlex.join(tar_cmd)} | {shlex.join(['ssh', '-T', host, f'mkdir -p {dest} && tar -xzf - -C {dest} && md5sum -c ({len(checks)} items)'])}", env))
+        return
+    tar_proc = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert tar_proc.stdout is not None
+    try:
+        ssh_proc = subprocess.run(ssh_cmd, stdin=tar_proc.stdout, capture_output=True, text=True, timeout=180, check=False)
+        tar_proc.stdout.close()
+        tar_stderr = tar_proc.stderr.read().decode("utf-8", errors="replace") if tar_proc.stderr else ""
+        tar_rc = tar_proc.wait(timeout=10)
+    except Exception:
+        tar_proc.kill()
+        tar_proc.wait()
+        raise
+    if tar_rc != 0:
+        raise LiveError(f"打包头屏素材失败（rc={tar_rc}）：{tar_stderr.strip()[:200]}")
+    if ssh_proc.returncode != 0:
+        raise LiveError(f"上传或校验头屏素材失败（rc={ssh_proc.returncode}）：{(ssh_proc.stderr or '').strip()[:200]}")
+    print(redact(f"已上传并校验 {host}:{dest} 共 {len(checks)} 套头屏素材。", env))
+
+
 # The bridge token travels on SSH stdin, never in a command line or remote file.
 # These short programs run with the HDU's existing Python 3.11 standard library.
 REMOTE_START = """\
@@ -727,6 +789,11 @@ def build_parser():
     deploy.add_argument("--ssh-host")
     deploy.add_argument("--remote-dir")
     deploy.add_argument("--dry-run", action="store_true")
+    hs = commands.add_parser("deploy-head-screen", allow_abbrev=False)
+    hs.add_argument("--ssh-host")
+    hs.add_argument("--src", type=Path, default=DEFAULT_HEAD_SCREEN_SRC)
+    hs.add_argument("--remote-dir", default=DEFAULT_HEAD_SCREEN_REMOTE)
+    hs.add_argument("--dry-run", action="store_true")
     launch = commands.add_parser("start", allow_abbrev=False)
     launch.add_argument("--mode", choices=("observe", "live"), default="observe")
     launch.add_argument("--allow-live-motion", action="store_true", help="仅限现场监护且可随时硬件急停")
@@ -763,6 +830,8 @@ def main(argv=None, *, worker_run=None):
                 print(redact(f"{program} SHA-256 {digest}", env))
             elif args.action == "deploy-bridge":
                 deploy_bridge(args, env)
+            elif args.action == "deploy-head-screen":
+                deploy_head_screen(args, env)
             elif args.action == "start":
                 state = prepare_start(args, env, worker_run or uuid4().hex)
                 if worker_run:

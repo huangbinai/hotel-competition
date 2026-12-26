@@ -22,6 +22,15 @@ ACTIONS = (
 DANCES = (
     "simple_action_dance", "solo_dance_01", "welcome_dance_01", "wedding_celebration_01", "festival_dance_01",
 )
+HEAD_SCREEN_ASSETS = (
+    "hotel_expr_neutral", "hotel_expr_smile", "hotel_expr_welcome", "hotel_expr_happy",
+    "hotel_expr_love", "hotel_expr_celebrate", "hotel_expr_wink", "hotel_expr_guiding",
+    "hotel_expr_listening", "hotel_expr_farewell", "hotel_expr_apology",
+    "hotel_photo_countdown_321",
+    "hotel_ota_qr_zh", "hotel_ota_qr_en", "hotel_ota_qr_ja", "hotel_ota_qr_ko",
+    "hotel_banner_welcome", "hotel_banner_wedding", "hotel_banner_gala",
+    "hotel_banner_festival", "hotel_banner_clearance_warn",
+)
 PHASES = ("WHITELIST_BLOCKED", "CALLING_ELEVATOR", "ENTERING_CAR", "PRESSING_FLOOR",
           "ASKING_BYSTANDER", "ARRIVED_FLOOR", "EXITING_RETURNING", "FAILED")
 PROGRAM = ("play_tts", "set_expression", "play_action", "play_dance", "checkin_gesture")
@@ -124,6 +133,17 @@ def validate(kind, data):
             timestamp(data.get("updated_at"))
         except (ValueError, OverflowError):
             valid = False
+    elif kind == "check_floor_access":
+        valid = (identifier(data.get("task_id"))
+                 and data.get("role") in ("guest", "staff")
+                 and type(data.get("target_floor")) is int
+                 and -5 <= data["target_floor"] <= 100)
+    elif kind == "display_head_screen":
+        prio = data.get("priority", 100)
+        valid = (data.get("asset_id") in HEAD_SCREEN_ASSETS
+                 and data.get("repeat") in (-1, 1)
+                 and number(data.get("duration_sec")) and 0 <= data["duration_sec"] <= 3600
+                 and type(prio) is int and 1 <= prio <= 1000)
     else:
         return "UNSUPPORTED_COMMAND"
     return None if valid else "INVALID_PAYLOAD"

@@ -64,7 +64,7 @@ def test_information_only_names_cannot_redirect_to_unrelated_waypoints(turns, pl
 def test_official_audio_route_allows_named_front_desk_only_after_correct_reply(turns):
     from metrics_logger import direct_guide_reply
 
-    for n, text in enumerate(("带我去餐厅", "带我去会议室", "带我去汽车充电桩", "前台在哪里？", "带我去迎宾原点")):
+    for n, text in enumerate(("带我去餐厅", "带我去二楼会议室", "带我去曜大堂吧", "带我去汽车充电桩", "前台在哪里？", "带我去迎宾原点")):
         assert not direct_guide_reply(text, text)
         say(turns, str(n), text, trigger="audio2llm")
     assert not requests(turns)
@@ -122,7 +122,7 @@ def test_direct_reply_cannot_overtake_cancellation_or_replace_pending_confirmati
 
 def test_never_expand_single_turn_or_infer_ambiguous_destination(turns):
     # First turn offers restaurant (now supported by M12.5).
-    assert "一楼全日餐厅乘梯指引点" in say(turns, "r1", "全日餐厅在哪？能带我去吗？")
+    assert "一楼电梯口（餐厅在楼上，需自行乘电梯前往）" in say(turns, "r1", "全日餐厅在哪？能带我去吗？")
     say(turns, "r2", "取消")
     assert not requests(turns)
     for n, text in enumerate((

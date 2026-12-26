@@ -32,7 +32,7 @@ async def probe(path):
     for key, module in tuple(sys.modules.items()):
         if (key == "hub" or key.startswith(("hub.", "modules.module_"))) and getattr(module, "__file__", None):
             assert Path(module.__file__).resolve().is_relative_to(root), f"Non-candidate import: {key}"
-    assert len(load_poi_catalog()) == 11 and DEFAULT_FRONTEND_DIST.is_relative_to(root)
+    assert len(load_poi_catalog()) == 9 and DEFAULT_FRONTEND_DIST.is_relative_to(root)
     cfg = HubConfig(hub_db_path=path, public_base_url="https://127.0.0.1/hotel",
                     pms_public_view_url="https://127.0.0.1/hotel/pms/")
     app = create_app(cfg, start_background_tasks=False)
@@ -44,7 +44,7 @@ async def probe(path):
         assert app.state.mock_robot is None and not health["robot"]["online"]
         index = (DEFAULT_FRONTEND_DIST / "index.html").read_bytes()
         assert b"/hotel/assets/" in index
-        for url in ("/", "/lobby", "/screen"):
+        for url in ("/", "/lobby", "/dispatch"):
             assert (await client.get(url)).raise_for_status().content == index
         for asset in (DEFAULT_FRONTEND_DIST / "assets").iterdir():
             assert (await client.get("/assets/" + asset.name)).raise_for_status().content == asset.read_bytes()

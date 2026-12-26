@@ -139,7 +139,7 @@ def test_template_catalog_order_pnc_lf_no_overwrite(tmp_path, run):
     assert raw.endswith(b"\n") and b"\r" not in raw
     data = nav_executor.load_bindings(path)
     map_id, goals = nav_executor.validate_bindings(data)
-    assert map_id == 17 and list(goals) == NAMES and len(goals) == 11
+    assert map_id == 17 and list(goals) == NAMES and len(goals) == 9
     for index, goal in enumerate(goals.values(), 1):
         target = goal["target"]
         assert target == {"source": "uncalibrated_template", "id": index, "x": 0.0, "y": 0.0, "yaw": 0.0}
@@ -257,12 +257,12 @@ def test_capture_create_update_map_guard_and_reset(tmp_path, run, sample):
     assert target["source"] == "manual" and target["id"] == 99 and target["x"] == 2.25
     before = path.read_bytes()
     sample["map_id"] = 18
-    assert "MAP_MISMATCH" in run("capture", "--poi", "lobby_bar", "--out", path, rc=1)["error"]
+    assert "MAP_MISMATCH" in run("capture", "--poi", "ballroom", "--out", path, rc=1)["error"]
     assert path.read_bytes() == before
-    run("capture", "--poi", "lobby_bar", "--out", path, "--reset-map")
+    run("capture", "--poi", "ballroom", "--out", path, "--reset-map")
     map_id, goals = nav_executor.validate_bindings(nav_executor.load_bindings(path))
-    assert map_id == 18 and goals["lobby_bar"]["target"]["source"] == "live_capture"
-    assert all(row["target"]["source"] == cli.TEMPLATE for name, row in goals.items() if name != "lobby_bar")
+    assert map_id == 18 and goals["ballroom"]["target"]["source"] == "live_capture"
+    assert all(row["target"]["source"] == cli.TEMPLATE for name, row in goals.items() if name != "ballroom")
 
 
 def test_capture_rejects_unknown_poi_and_corrupt_file_before_contact(tmp_path, run):
@@ -298,8 +298,28 @@ def test_capture_entire_template_and_validate_with_custom_token(tmp_path, monkey
     for i, poi in enumerate(NAMES):
         replies["/api/v1/telemetry"]["pose"]["x"] = float(i)
         run("capture", "--poi", poi, "--out", path, "--bridge-url", BRIDGE, "--token-env", "MY_BRIDGE_TOKEN")
-    assert calls == ["/api/v1/telemetry"] * 11
+    assert calls == ["/api/v1/telemetry"] * 9
     run("validate", path, "--json")
+
+
+def test_colocated_capture_and_7_point_validation(tmp_path, monkeypatch, http_api, run):
+    replies, calls = http_api
+    monkeypatch.setenv("MY_BRIDGE_TOKEN", SECRET)
+    path = tmp_path / "bindings7.json"
+    run("init-template", "--map-id", 17, "--out", path)
+    physical_pois = [p for p in NAMES if p not in ("luggage", "restaurant")]
+    assert len(physical_pois) == 7
+    for i, poi in enumerate(physical_pois):
+        replies["/api/v1/telemetry"]["pose"]["x"] = float(i)
+        run("capture", "--poi", poi, "--out", path, "--bridge-url", BRIDGE, "--token-env", "MY_BRIDGE_TOKEN")
+    assert calls == ["/api/v1/telemetry"] * 7
+    data = nav_executor.load_bindings(path)
+    assert data["pois"]["luggage"]["target"]["x"] == data["pois"]["front_desk"]["target"]["x"]
+    assert data["pois"]["restaurant"]["target"]["x"] == data["pois"]["elevator"]["target"]["x"]
+    run("validate", path, "--json")
+    data["pois"]["elevator"]["target"]["x"] = data["pois"]["front_desk"]["target"]["x"]
+    write_json(path, data)
+    assert "0.05" in run("validate", path, "--json", rc=1)["error"]
 
 
 def test_validate_online_map_and_floor_even_with_allow_template(tmp_path, monkeypatch, http_api, run):

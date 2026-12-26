@@ -152,3 +152,9 @@ class BridgeClient:
 
     def estop(self, cmd_id: str, reason: str) -> dict:
         return self._request("estop", {"cmd_id": cmd_id, "reason": reason})
+
+    def head_screen_status(self) -> dict:
+        return self._request("head_screen/status")
+
+    def head_screen_play(self, payload: dict) -> dict:
+        return self._request("head_screen/play", payload)

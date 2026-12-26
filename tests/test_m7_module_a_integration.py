@@ -47,7 +47,7 @@ def _build_bound_demo_doc() -> dict:
             "elevator": "r:4",
             "luggage": "r:5",
             "restaurant": "r:6",
-            "meeting_stairs": "r:7",
+            "ballroom": "r:7",
             "restroom": "r:8",
             "charging_station": "r:9",
         },
@@ -66,7 +66,7 @@ def test_poi_catalog_and_hdu_sha256_integrity() -> None:
         (NANHU_NAV_ROOT / "nanhu" / "navigation" / "poi_catalog.json").read_text(encoding="utf-8")
     )
     assert module_a_pois == contract_pois
-    assert len(module_a_pois["pois"]) == 11
+    assert len(module_a_pois["pois"]) == 9
 
     checkin_spec = json.loads((CONTRACTS_DIR / "checkin_fsm.schema.json").read_text(encoding="utf-8"))
     expected_targets = {state["a_gesture"] for state in checkin_spec["states"].values()}

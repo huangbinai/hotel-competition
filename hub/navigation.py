@@ -46,9 +46,16 @@ async def dispatch_guide(
     if mutex.current_lease() is not acq.lease:
         raise GuideRejected("preempted")
     try:
+        default_intro = (
+            "餐厅在楼上，机器人无法乘梯，我先带您到一楼电梯口，请随我来。"
+            if poi_id == "restaurant"
+            else "行李寄存可在前台办理，请随我前往前台。"
+            if poi_id == "luggage"
+            else f"请随我前往{guide_name}"
+        )
         ack = await gateway.goto_poi(
             poi_id, task_id=task_id, auto_return_origin=effective_auto_return,
-            spoken_intro=spoken_intro.strip() or f"请随我前往{guide_name}",
+            spoken_intro=spoken_intro.strip() or default_intro,
             lang=norm_lang, wait_ack=True,
         )
     except (TimeoutError, asyncio.CancelledError) as exc:

@@ -78,7 +78,7 @@ def _bound_demo_doc() -> dict:
             "elevator": "r:4",
             "luggage": "r:5",
             "restaurant": "r:6",
-            "meeting_stairs": "r:7",
+            "ballroom": "r:7",
             "restroom": "r:8",
             "charging_station": "r:9",
         },
@@ -362,13 +362,13 @@ async def run_rehearsal() -> list[dict]:
                     {"track": "Track 3 (Challenge 1 + P1)", "status": "PASS", "ms": round((time.monotonic() - t0) * 1000)}
                 )
 
-                # ── TRACK 2: Base 2 (11 POIs + goto_poi + BMS low-battery gate) ─
+                # ── TRACK 2: Base 2 (9 POIs + goto_poi + BMS low-battery gate) ─
                 t0 = time.monotonic()
                 poi_ids = {
                     p["poi_id"]
                     for p in json.loads((CONTRACTS_DIR / "poi_catalog.json").read_text(encoding="utf-8"))["pois"]
                 }
-                assert len(poi_ids) == 11
+                assert len(poi_ids) == 9
                 assert {
                     "welcome_origin",
                     "front_desk",
@@ -376,10 +376,8 @@ async def run_rehearsal() -> list[dict]:
                     "elevator",
                     "restroom",
                     "luggage",
-                    "lobby_bar",
                     "restaurant",
                     "ballroom",
-                    "meeting_stairs",
                     "charging_station",
                 } == poi_ids
 

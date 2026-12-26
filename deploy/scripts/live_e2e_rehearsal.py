@@ -268,6 +268,9 @@ class _Tracks:
         self.hub, self.pms, self.hooks, self.tmp = hub, pms, hooks, tmp
         self.gateway, self.mutex = state.robot_gateway, state.mutex_lock
 
+    def commands_since(self, mark):
+        return [c for c in self.ctrl.commands[mark:] if c[0] != "cmd.display_head_screen"]
+
     def events(self, kind, source=None):
         return list(reversed(self.state.db.list_events(event_type=kind, source_module=source, limit=500)))
 
@@ -329,7 +332,7 @@ class _Tracks:
                    and e["payload"]["reason"] == "intent_only" for e in hints)
         assert len(self.ctrl.commands) == mark and self.mutex.is_idle
         assert (await self.d.turn("confirm", "确认去前台")).deadline is not None
-        (kind, body, ack), = self.ctrl.commands[mark:]
+        (kind, body, ack), = self.commands_since(mark)
         assert kind == "cmd.goto_poi" and ack["accepted"] and body["auto_return_origin"] and body["poi_id"] == "front_desk"
         dispatch, = [e for e in self.events("nav_task_event", "module_d") if e["payload"]["dispatch_requested"]]
         assert dispatch["task_id"] == body["task_id"] and dispatch["event_id"] == opaque_id("navreq", "rehearsal", "confirm")
@@ -348,7 +351,7 @@ class _Tracks:
         return result["task_id"]
 
     async def track2(self):
-        assert len(self.ctrl.nav.goals) == 11 and set(self.ctrl.nav.goals) == POI_IDS
+        assert len(self.ctrl.nav.goals) == 9 and set(self.ctrl.nav.goals) == POI_IDS
         for poi in sorted(POI_IDS - {ORIGIN}):
             await self.arrived(await self.goto(poi), poi)
         task = await self.goto("self_checkin")
@@ -401,7 +404,7 @@ class _Tracks:
         events = self.events("pms_task_event")
         assert [e["payload"]["pms_status"] for e in events] == ["acknowledged", "completed"]
         assert all(e["task_id"] == task for e in events) and self.state.pms_bridge.claimed_count == 1
-        greeting, navigation = self.ctrl.commands[mark:]
+        greeting, navigation = self.commands_since(mark)
         body = self.checked_action(greeting, "play_tts", task)
         assert events[0]["payload"]["guest_salutation"] in ("贵宾", "陈贵宾")
         assert events[0]["payload"]["guest_salutation"] in body["text"]
@@ -436,7 +439,7 @@ class _Tracks:
             state = "ERR_ESCALATE_HUMAN" if target == "ERR_RETRY" and current["retry_count"] == 2 else target
             assert current["current_state"] == state and current["gesture_status"] == "completed"
             assert current["prompt_status"] == "confirmed"
-            command, = self.ctrl.commands[mark:]
+            command, = self.commands_since(mark)
             cue, = self.d.cues[cues:]
             body = self.checked_action(command, "checkin_gesture", current["session_id"])
             assert body["state"] == cue["state"] == state and cue["session_id"] == current["session_id"]
@@ -521,7 +524,7 @@ class _Tracks:
         finished = await self.state.program_runner.wait_for_run(run, timeout=15.)
         assert finished["status"] == "COMPLETED" and self.mutex.is_idle
         await self.mute(False)
-        commands = self.ctrl.commands[mark:]
+        commands = self.commands_since(mark)
         assert len(commands) == 4
         for i, name in enumerate(MOTIONS):
             assert self.checked_action(commands[i], "play_action", "etiquette", i)["action_id"] == name
@@ -541,7 +544,7 @@ class _Tracks:
         stopped = await self.state.program_runner.wait_for_run(run)
         assert stopped["status"] == "STOPPED" and "unconfirmed" not in (stopped["error"] or "")
         await self.mute(False)
-        action, estop = self.ctrl.commands[mark:]
+        action, estop = self.commands_since(mark)
         assert estop[0] == "cmd.estop" and estop[2]["accepted"] is True
         await _until(lambda: self.gateway.state.estop is True and self.mutex.current_lease() is not None
                      and self.mutex.current_lease().priority == TaskPriority.ESTOP_FAULT)

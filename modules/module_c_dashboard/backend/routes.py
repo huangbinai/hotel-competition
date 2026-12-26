@@ -10,7 +10,7 @@ import time
 from contextlib import suppress
 from datetime import datetime
 from http.cookies import CookieError, SimpleCookie
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -89,6 +89,18 @@ class WhitelistUpdateBody(BaseModel):
     guest_floors: list[int] = Field(min_length=1)
     staff_floors: list[int] = Field(min_length=1)
     auto_sync: bool = True
+
+
+class FloorAccessCheckBody(BaseModel):
+    role: Literal["guest", "staff"]
+    target_floor: int = Field(ge=-5, le=100)
+
+
+class HeadScreenPlayBody(BaseModel):
+    asset_id: str = Field(min_length=1, max_length=128)
+    repeat: Literal[-1, 1] | None = None
+    duration_sec: float = Field(default=0.0, ge=0.0, le=3600.0)
+    priority: int = Field(default=100, ge=1, le=1000)
 
 
 class ProgramStartBody(BaseModel):
@@ -552,6 +564,41 @@ async def sync_floor_whitelist(
     manager: str = Depends(require_manager),
 ) -> dict[str, Any]:
     return await request.app.state.whitelist_sync.sync_to_robot()
+
+
+@router.post("/api/whitelist/floors/check")
+async def check_floor_access(
+    body: FloorAccessCheckBody,
+    request: Request,
+    manager: str = Depends(require_manager),
+) -> dict[str, Any]:
+    mgr = request.app.state.whitelist_sync
+    try:
+        return await mgr.check_floor_access(body.role, body.target_floor)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@router.get("/api/head-screen/assets", dependencies=_MANAGER_READ)
+async def list_head_screen_assets(request: Request) -> dict[str, Any]:
+    return request.app.state.head_screen.snapshot()
+
+
+@router.post("/api/head-screen/play")
+async def play_head_screen_asset(
+    body: HeadScreenPlayBody,
+    request: Request,
+    manager: str = Depends(require_manager),
+) -> dict[str, Any]:
+    try:
+        return await request.app.state.head_screen.play_asset(
+            body.asset_id,
+            repeat=body.repeat,
+            duration_sec=body.duration_sec,
+            priority=body.priority,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
 
 
 # --- Bonus P2 Program Timeline & Runner ---

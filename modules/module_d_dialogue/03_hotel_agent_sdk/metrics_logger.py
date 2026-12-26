@@ -28,13 +28,10 @@ _CONTRACTS_POI_PATH = (
     Path(__file__).resolve().parents[3] / "contracts" / "poi_catalog.json"
 )
 
-# Priority order prevents substring collisions (e.g. self_checkin before front_desk,
-# meeting_stairs before elevator, lobby_bar before restaurant).
+# Priority order prevents substring collisions (e.g. self_checkin before front_desk).
 _POI_MATCH_ORDER: tuple[str, ...] = (
     "welcome_origin",
     "self_checkin",
-    "meeting_stairs",
-    "lobby_bar",
     "restaurant",
     "charging_station",
     "front_desk",
@@ -76,11 +73,6 @@ _FALLBACK_POI_CATALOG: list[dict[str, Any]] = [
         "voice_triggers": ["行李寄存", "存包", "放行李", "寄行李", "luggage", "荷物預かり", "수하물"],
     },
     {
-        "poi_id": "lobby_bar",
-        "name_zh": "曜大堂吧",
-        "voice_triggers": ["曜大堂吧", "大堂吧", "喝咖啡", "下午茶", "lobby lounge", "lobby bar", "ロビーラウンジ", "로비 라운지"],
-    },
-    {
         "poi_id": "restaurant",
         "name_zh": "全日餐厅",
         "voice_triggers": ["全日餐厅", "早餐厅"],
@@ -88,12 +80,7 @@ _FALLBACK_POI_CATALOG: list[dict[str, Any]] = [
     {
         "poi_id": "ballroom",
         "name_zh": "四季国际宴会厅",
-        "voice_triggers": ["四季国际宴会厅", "四季宴会厅", "四季厅"],
-    },
-    {
-        "poi_id": "meeting_stairs",
-        "name_zh": "二楼会议区指引口",
-        "voice_triggers": ["二楼会议区", "2楼会议室"],
+        "voice_triggers": ["四季国际宴会厅", "四季宴会厅", "四季厅", "会议室"],
     },
     {
         "poi_id": "charging_station",
@@ -137,7 +124,7 @@ _GUIDE_PATTERNS = {
 }
 
 def load_poi_catalog() -> list[dict[str, Any]]:
-    """Load the 11 standard POIs from contracts/poi_catalog.json with built-in fallback."""
+    """Load the 9 standard POIs from contracts/poi_catalog.json with built-in fallback."""
     if _CONTRACTS_POI_PATH.exists():
         try:
             data = json.loads(_CONTRACTS_POI_PATH.read_text(encoding="utf-8"))
@@ -187,7 +174,7 @@ def _location_reply(text: str) -> str:
     if not match:
         return ""
     name = match[1].strip()
-    if name in {"餐厅", "会议室", "宴会厅", "会议区"}:
+    if name in {"餐厅", "宴会厅", "会议区"}:
         return "您想去的是哪一处？请告诉我具体名称，我可以先帮您确认位置。"
     if name in {"充电桩", "汽车充电桩", "新能源充电桩"}:
         return "如需车辆充电，请向前台确认停车场充电位置。"

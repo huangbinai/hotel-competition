@@ -66,7 +66,7 @@ def test_only_valid_first_audio_samples_are_reported(tmp_path, value, expected):
 
 @pytest.mark.parametrize(("text", "poi", "reply"), [
     ("请带我去自助入住机", "self_checkin", "我会尝试申请带您去自助入住机，请等候确认。"),
-    ("您好，带我去二楼会议室", "meeting_stairs", "我会尝试申请带您去一楼通往二楼会议区的指引口，请等候确认。"),
+    ("您好，带我去会议室", "ballroom", "我会尝试申请带您去四季国际宴会厅，请等候确认。"),
     ("Please guide me to the front desk.", "front_desk",
      "I will request guidance to the Front Desk. Please wait for confirmation."),
     ("フロントまで案内してください。", "front_desk", "フロントまでのご案内を申請します。確認をお待ちください。"),

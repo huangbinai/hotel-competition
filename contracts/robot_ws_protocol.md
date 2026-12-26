@@ -178,12 +178,14 @@
 | `cmd.play_dance` | 执行舞蹈动作（A 须先验 2m 净空，真机仅支持遥控器硬件急停，须现场监护） | `{"cmd_id", "program_id", "item_index", "dance_id", "require_clearance_2m": true}` |
 | `cmd.checkin_gesture` | 挑战 2 自助入住指路手势（Hub 等待超时放宽至 `25.0s` 以覆盖真机 `PlayMotion` 时长） | `{"cmd_id", "session_id", "state", "gesture_target": "kiosk_screen\|id_reader\|camera\|card_slot\|step_back_privacy\|wave_hands\|apology\|point_front_desk"}` |
 | `cmd.sync_floor_whitelist` | 同步客人/员工楼层白名单 | `{"cmd_id", "guest_floors": [1,2,12,13], "staff_floors": [1,2,12,13,18], "updated_at"}` |
+| `cmd.display_head_screen` | 驱动 A3-Ultra 头部曲面屏播放预渲染视频（零运动、不占动作槽位，`observe`/`live` 均可受理） | `{"cmd_id", "asset_id", "repeat": -1\|1, "duration_sec": 0, "priority": 100}`。经 HDU AimRT MQTT `/aimmaster/face/play`（`aimdk.protocol.HFAEmoction`）播发 21 个标准 `asset_id`：`hotel_expr_{neutral,smile,welcome,happy,love,celebrate,wink,guiding,listening,farewell,apology}`、`hotel_photo_countdown_321`、`hotel_ota_qr_{zh,en,ja,ko}`、`hotel_banner_{welcome,wedding,gala,festival,clearance_warn}` |
+| `cmd.check_floor_access` | 触发 A 本机楼层白名单验权测试（零物理运动，严禁物理进梯） | `{"cmd_id", "task_id", "role": "guest\|staff", "target_floor": 18}`。`observe`/`live` 均可受理：授权楼层上报 `elevator.status(phase="ARRIVED_FLOOR")`；越权上报 `elevator.status(phase="WHITELIST_BLOCKED", detail="该楼层未授权，请联系前台。")`，并在 `live` 空闲无抑制时播报拒绝提示音 |
 
 店长端一次急停请求至多下发一条 `cmd.estop`。抢占节目锁时同步中止节目，D 恢复主动问候不得阻塞急停发送。`robot_notified=true` 仅表示 A 已明确接受该命令。离线、超时或拒绝均返回 `false`，实际急停状态以 A 本机遥测为准。未确认时保留人工锁，允许重试，收到本机急停再复位的遥测后才恢复派发。缺失或未知的 `estop` 不能解除 P0，必须收到 `estop=false` 且离开 `ESTOP` / `FAULT`。新连接在第一次有效心跳前不接受自动派发。
 
 带路任务以 `task_id` 关联全部 `nav.status`。启用 `auto_return_origin` 时，目的地到达后继续等待 `welcome_origin` 到达或失败、取消回执。`cmd.ack` 只确认指令受理。失联后独立带路等待 A 补送 `CANCELLED`，接待业务另记 `failed` 并通知前台，重连不重派。取消必须等待 A 的终态，不能仅凭发送成功认定已取消。
 
-`POST /api/hub/events/nav-request` 使用 `event_id` 去重。`ok` 表示事件已接收，`dispatched` 表示本次派发已收到肯定 ACK，`reason` 说明未派发的原因，`task_id` 关联执行结果。未配置令牌、无明确带路请求、重复上报或机器人正忙时均不自动派发。D 可识别 11 个点位；其中 9 个对客点位可发起带路，`welcome_origin` 仅允许在二轮确认后携带 `origin_return_confirmed=true` 申请返航（`auto_return_origin=false`），`charging_station` 仍仅限运维端控制。
+`POST /api/hub/events/nav-request` 使用 `event_id` 去重。`ok` 表示事件已接收，`dispatched` 表示本次派发已收到肯定 ACK，`reason` 说明未派发的原因，`task_id` 关联执行结果。未配置令牌、无明确带路请求、重复上报或机器人正忙时均不自动派发。D 可识别 9 个逻辑点位（其中 `luggage` 与 `front_desk`、`restaurant` 与 `elevator` 合法共位，物理标定 7 点）；其中 7 个对客点位可发起带路，`welcome_origin` 仅允许在二轮确认后携带 `origin_return_confirmed=true` 申请返航（`auto_return_origin=false`），`charging_station` 仍仅限运维端控制。
 
 `POST /api/hub/events/nav-cancel` 供 D 上报语音中途取消意图，复用 `X-Hub-Token` 共享令牌鉴权、10 秒时间窗校验与 `event_id` 去重。`payload.action` 取值：`cancel_and_return`（取消并停稳播报后自动返航迎宾原点，下发 `cmd.cancel_task(return_origin=true)`）或 `stop_hold`（仅原地停稳，不自动返航，下发 `cmd.cancel_task(return_origin=false)`）。无在途带路任务时安全返回 `200 {"ok": true, "cancelled": false, "reason": "no_active_nav"}`。
 

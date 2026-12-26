@@ -114,7 +114,7 @@ class Controller:
                     clearance = self._clearance(data)
                     if kind == "play_dance" or clearance["min_obstacle_m"] is None:
                         reason = clearance["reason"]
-                if not reason and kind not in ("sync_floor_whitelist", "check_clearance_2m"):
+                if not reason and kind not in ("sync_floor_whitelist", "check_clearance_2m", "check_floor_access", "display_head_screen"):
                     reason = self._check(kind, data)
             task = data["task_id"] if kind == "goto_poi" and not reason else None
             self.journal.record(cmd, signature, reason, task)
@@ -168,7 +168,29 @@ class Controller:
                     min_obstacle_m=distance, reason=reason)
 
     def _execute(self, kind, data):
-        if kind == "goto_poi":
+        if kind == "display_head_screen":
+            return
+        if kind == "check_floor_access":
+            task = data["task_id"]
+            role = data["role"]
+            floor = data["target_floor"]
+            policy = self.journal.policy()
+            allowed = floor in policy.get(role + "_floors", [])
+            role_label = "员工" if role == "staff" else "宾客"
+            if allowed:
+                self.journal.escort_status(dict(
+                    task_id=task, role=role, target_floor=floor, phase="ARRIVED_FLOOR",
+                    detail=f"{floor}F 在{role_label}白名单内，本机权限核验放行（未启用物理梯控）",
+                ))
+            else:
+                prompt = "该楼层未授权，请联系前台。"
+                self.journal.escort_status(dict(
+                    task_id=task, role=role, target_floor=floor, phase="WHITELIST_BLOCKED",
+                    detail=prompt,
+                ))
+                if self.backend.simulation:
+                    self.backend.prompt(prompt)
+        elif kind == "goto_poi":
             self.nav = dict(task_id=data["task_id"], poi_id=data["poi_id"], cmd_id=data["cmd_id"],
                             started=self.clock(), run=self.backend.navigate(data), ticket=self.backend.agent.ticket,
                             arrived=False, auto=data["auto_return_origin"] and data["poi_id"] != "welcome_origin")

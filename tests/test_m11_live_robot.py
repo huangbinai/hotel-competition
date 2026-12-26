@@ -271,7 +271,7 @@ def test_reproducible_build_and_output_paths(lab, tmp_path, capsys):
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     assert (out / "SHA256SUMS").read_bytes() == f"{digest}  {archive.name}\n".encode()
     with ZipFile(archive) as app:
-        assert set(app.namelist()) == {"__main__.py", "hdu_bridge.py", "ros_rpc.py"}
+        assert set(app.namelist()) == {"__main__.py", "hdu_bridge.py", "ros_rpc.py", "hfa_face.py"}
     output = capsys.readouterr().out
     assert str(archive) in output and digest in output
     assert live.main(["build-bridge"]) == 0

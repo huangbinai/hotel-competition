@@ -29,7 +29,7 @@ def test_live_protocol_six_tracks():
     assert voice["stationary_frames_per_leg"] == 2 and voice["returned_to"] == "welcome_origin"
     assert voice["ota"] == checkin["ota"] == "SHOW_OTA_QR"
     catalog = json.loads((ROOT / "contracts/poi_catalog.json").read_text(encoding="utf-8"))
-    assert len(nav["pois"]) == 11 and set(nav["pois"]) == {p["poi_id"] for p in catalog["pois"]}
+    assert len(nav["pois"]) == 9 and set(nav["pois"]) == {p["poi_id"] for p in catalog["pois"]}
     assert nav["cancelled"] and nav["return_command"] == "welcome_origin" and nav["battery_gate"] == "LOW_BATTERY"
     assert pms["vip"] == "completed" and 0 <= pms["ack_ms"] < pms["sla_sec"] * 1000 == 15000
     assert pms["masked"] and pms["replenishment"] == "water"

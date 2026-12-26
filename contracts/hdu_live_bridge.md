@@ -93,6 +93,8 @@ All request and response bodies are UTF-8 JSON objects (`application/json`).
 | `GET /api/v1/clearance?radius_m=2.0` | Real 2m obstacle clearance | query `radius_m` (float, default `2.0`, `> 0`) | `ok`, `clearance_ok`, `min_obstacle_m`, `age_ms`, `source`, `reason`, `sample_count` |
 | `POST /api/v1/pnc/navigate` | Issue approved PNC goal | `task_id` (int > 0), `map_id` (int/str), `target` (`{source, id, x, y, yaw}`), `path`, `payload` | `ok`, `task_id`, `accepted`, `reply`, `error` |
 | `POST /api/v1/pnc/state` | Query PNC state (>=5s throttled) | `task_id` (int > 0) | `ok`, `task_id`, `state`, `cached`, `next_poll_in_ms`, `reply`, `error` |
+| `GET /api/v1/head_screen/status` | Head-screen MQTT status & assets (read-only, token-protected) | — | `ok`, `connected`, `mqtt_host`, `mqtt_port`, `asset_dirs`, `available_assets`, `current` |
+| `POST /api/v1/head_screen/play` | Play pre-rendered MP4 on A3-Ultra curved head screen via AimRT MQTT (zero motion, no lease required, token-protected) | `cmd_id`, `asset_id`, `repeat` (`-1` or `1`), `priority` (`1..1000`) | `ok`, `accepted`, `asset_id`, `e_path`, `repeat`, `priority`; errors: `ASSET_NOT_FOUND` (409), `HEAD_SCREEN_UNAVAILABLE` (503) |
 | `POST /api/v1/pnc/control` | Pause / resume / cancel PNC | `task_id` (int > 0), `action` (`"pause" \| "resume" \| "cancel"`) | `ok`, `task_id`, `action`, `accepted`, `reply`, `error` |
 | `POST /api/v1/aimdk/tts` | Play TTS or approved media | `trace_id`, `text` (or `file_name`), `lang`, `speed`, `priority_level`, `domain`, `is_interrupted` | `ok`, `trace_id`, `accepted`, `reply`, `error` |
 | `GET /api/v1/aimdk/tts/status?trace_id=...` | Poll TTS playback status | query `trace_id` | `ok`, `trace_id`, `tts_status`, `reply`, `error` |

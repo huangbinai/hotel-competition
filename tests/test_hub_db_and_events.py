@@ -36,7 +36,7 @@ def test_config_loads_env_and_11_pois(tmp_path: Path) -> None:
 
     pois = load_poi_catalog()
     poi_map = get_poi_map()
-    assert len(pois) == 11
+    assert len(pois) == 9
     assert {
         "welcome_origin",
         "front_desk",
@@ -44,10 +44,8 @@ def test_config_loads_env_and_11_pois(tmp_path: Path) -> None:
         "elevator",
         "restroom",
         "luggage",
-        "lobby_bar",
         "restaurant",
         "ballroom",
-        "meeting_stairs",
         "charging_station",
     } == set(poi_map.keys())
 

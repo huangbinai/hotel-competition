@@ -1755,7 +1755,7 @@ def test_standalone_zipapp_manifest_import_and_cli(tmp_path):
     digest = hashlib.sha256(program.read_bytes()).hexdigest()
     assert (tmp_path / "SHA256SUMS").read_bytes() == f"{digest}  {program.name}\n".encode()
     with ZipFile(program) as archive:
-        assert set(archive.namelist()) == {"__main__.py", "hdu_bridge.py", "ros_rpc.py"}
+        assert set(archive.namelist()) == {"__main__.py", "hdu_bridge.py", "ros_rpc.py", "hfa_face.py"}
         assert archive.testzip() is None
         assert all(b"\r" not in archive.read(name) for name in archive.namelist())
     for path in (LIVE / "hdu_bridge.py", LIVE / "ros_rpc.py", LIVE / "package_bridge.py", Path(__file__)):

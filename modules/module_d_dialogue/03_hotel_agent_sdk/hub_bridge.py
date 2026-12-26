@@ -50,10 +50,10 @@ CHECKIN_FSM_SPEECH_MAP: dict[str, dict[str, Any]] = {
         "trigger_ota": False,
         "create_front_desk_alert": False,
         "speech": {
-            "zh": "自助入住机就在这里，我来一步步引导您办理，整个过程很快，只需放身份证、人脸核验和取房卡三步。",
-            "en": "Here is the self-check-in kiosk. I will guide you step by step through ID scanning, facial verification, and picking up your key card.",
-            "ja": "こちらがセルフチェックイン機です。身分証の読み取り、顔認証、カードキーの受け取りまで順番にご案内いたします。",
-            "ko": "여기가 셀프 체크인 기기입니다. 신분증 인식, 얼굴 인증, 객실 카드 수령까지 단계별로 안내해 드리겠습니다.",
+            "zh": "忆客智能自助入住机就在这里！请您先在屏幕点击“有预订入住”或“团队入住”，接下来按提示依次放身份证、人脸核验和取房卡。",
+            "en": "Here is the Yike self-check-in kiosk. Please tap 'Reservation Check-in' or 'Group Check-in' on the screen first, then follow the steps for ID scan, face verification, and key card pickup.",
+            "ja": "こちらがセルフチェックイン機です。まず画面の「予約ありチェックイン」または「団体チェックイン」をタップし、身分証の読み取り、顔認証、カード受け取りの順にお進みください。",
+            "ko": "여기가 셀프 체크인 기기입니다. 먼저 화면에서 '예약 체크인' 또는 '단체 체크인'을 누르신 뒤 신분증 인식, 얼굴 인증, 카드 수령 순서로 진행해 주세요.",
         },
     },
     "WAIT_ID": {
