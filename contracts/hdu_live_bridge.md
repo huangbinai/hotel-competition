@@ -27,7 +27,8 @@
 | ResourceService | `10.42.10.10:51049` | `ResourceService/GetResourceList` (`Codex-1` `hdu_probe` confirms exact types & IDs) |
 | Mapping / Localization | `10.42.10.11:50807` | `MappingService/*`, `LocalizationService/*` |
 | PNC Navigation | `10.42.10.11:53176` | `PlanningNaviToGoal`, `PlanningNaviToPose2D`, `ActionGetState`, `ActionPause`, `ActionResume`, `ActionCancel` |
-| MotionControlAction | `10.42.10.12:56322` | `MotionControlActionService/GetAction` |
+| MotionControlAction | `10.42.10.12:56322` | `MotionControlActionService/GetAction`；`MotionControlMotionService/PlayMotion`（仅支持 9 个内置 `.npy` 动作） |
+| MotionCommandService (SkillPilot `.mcap`) | `10.42.10.12:52893` | `MotionCommandService/SendMotionCommand`（播放白名单 `/agibot/data/resources/(default\|custom)/motion/.../*.mcap`；取消发 `cmd_pause=true, cmd_reset=true`） |
 | HDS Alerts | `10.42.10.12:50587` | `HDSService/GetAlertList` |
 
 > Expression, action, dance, and gesture execution RPC paths and resource IDs are to be verified read-only by `Codex-1` (`hdu_probe`) before wiring live hardware execution. Until verified, unmapped actions must fail explicitly (`RESOURCE_UNMAPPED`).
@@ -54,11 +55,13 @@
      - Abort active expression/action/dance,
      - Latch `lease_expired = true`.
    - While `lease_expired` is `true`, new motion commands are rejected with HTTP `409` `{"ok": false, "error": "LEASE_EXPIRED"}` until a new session registers after stationary/safe check.
-4. **2-Meter Clearance Invariant**:
+4. **Two-Tier Clearance Invariant**:
    - Clearance uses real sensor data from ROS 2 `LaserScan` or `PointCloud2` in the robot frame:
      - Exclude self-footprint radius `<= 0.35 m`.
      - Exclude ground/ceiling points outside the configured Z band (for `PointCloud2`).
      - Reject `NaN`/`Inf` and negative readings.
+   - **Standard tier (`2.0 m`, default)**: strictly enforced for all `dance` routines and standard `action` / `checkin_gesture` commands.
+   - **Arrival-gesture tier (`0.5 m`, `clearance_tier="arrival_gesture"`)**: permitted **only** for whitelisted SkillPilot `52893` `.mcap` directional gestures on `kind="action"` (URDF elbow-flex reach `0.55–0.68 m`) **and** for `kind="checkin_gesture"` (Yike kiosk companion); `dance` and non-`.mcap` `action` commands attempting `clearance_tier="arrival_gesture"` are rejected with HTTP `400 INVALID_REQUEST`. Full safety gates (`estop=false`, `charging=false`, `motion_free=true`, `stationary=true`, `alerts=[]`, `blockers=[]`) remain mandatory; if blocked before start, guidance skips the gesture silently and completes speech normally. During playback, an in-flight clearance block (`< 0.5 m`), stale/missing sensor (`CLEARANCE_UNAVAILABLE`), or motion timeout (`MOTION_TIMEOUT`) triggers a **soft interrupt** (sending stop/reset to free the `action` channel) **without** latching `estop_latched=true`, so arrival TTS, check-in companion flow, and auto-return remain unblocked. Standard `2.0 m` dances and motions retain strict `estop_latched=true` latching on hazard.
    - If sensor data is missing, stale (`age_ms > 500`), or has no valid readings, the bridge MUST return:
      ```json
      {
@@ -73,9 +76,9 @@
      ```
    - Never fabricate a safe distance or silently bypass clearance checks.
    - If `Codex-1` (`hdu_probe`) confirms an existing `LaserScan` or `PointCloud2` topic on HDU, Wave 2 configures and enables it for `GET /api/v1/clearance` (unblocking `dance`); otherwise the endpoint remains fail-closed returning `CLEARANCE_UNAVAILABLE`.
-5. **Hard Estop Latch**:
+5. **Hard Estop Latch & Verified Operator Unlock**:
    - `POST /api/v1/estop` immediately cancels active PNC, stops active TTS/actions, and latches `estop_latched = true`.
-   - There is **no** remote unlock endpoint; recovery requires physical/operator reset on HDU and restarting the bridge after stationary verification.
+   - `POST /api/v1/estop/clear` allows explicit operator unlock only when `allow_motion=true`, no channel is active (`409 CHANNEL_BUSY`), and real hardware telemetry explicitly reports `estop=false` (rejects `409 HARDWARE_ESTOP_ACTIVE` if physical estop is pressed, `409 TELEMETRY_UNAVAILABLE` if unknown). On success, it clears software `_estop = false` and `_expired_session = None` so a fresh lease can be established.
 6. **PNC Poll Rate Limit**:
    - `POST /api/v1/pnc/state` enforces a minimum `5000 ms` interval between upstream `ActionGetState` calls; earlier calls return the cached state with `"cached": true`.
 
@@ -100,10 +103,11 @@ All request and response bodies are UTF-8 JSON objects (`application/json`).
 | `GET /api/v1/aimdk/tts/status?trace_id=...` | Poll TTS playback status | query `trace_id` | `ok`, `trace_id`, `tts_status`, `reply`, `error` |
 | `POST /api/v1/aimdk/tts/stop` | Stop active TTS trace | `trace_id` | `ok`, `trace_id`, `stopped`, `reply`, `error` |
 | `POST /api/v1/aimdk/expression` | Trigger facial expression | `cmd_id`, `program_id`, `item_index`, `expression_id`, `resource_id`, `duration_sec` | `ok`, `cmd_id`, `accepted`, `status`, `error` |
-| `POST /api/v1/aimdk/action` | Trigger action / dance / checkin gesture | `cmd_id`, `program_id`, `item_index`, `kind` (`"action" \| "dance" \| "checkin_gesture"`), `action_id` (or `dance_id` / `gesture_target`), `resource_id`, `require_clearance_2m` (bool) | `ok`, `cmd_id`, `accepted`, `status`, `clearance`, `error` |
+| `POST /api/v1/aimdk/action` | Trigger action / dance / checkin gesture | `cmd_id`, `program_id`, `item_index`, `kind` (`"action" \| "dance" \| "checkin_gesture"`), `action_id` (or `dance_id` / `gesture_target`), `resource_id`, `require_clearance_2m` (bool), optional `clearance_tier` (`"standard" \| "arrival_gesture"`), optional `duration_ms` (`1000..30000`, default `8000` for `.mcap`) | `ok`, `cmd_id`, `accepted`, `status`, `clearance`, `error` |
 | `GET /api/v1/aimdk/action/status?cmd_id=...` | Poll active action/expression status | query `cmd_id` | `ok`, `cmd_id`, `status` (`STARTED \| COMPLETED \| FAILED \| ABORTED`), `error` |
-| `POST /api/v1/aimdk/stop` | Stop active TTS/expression/action | `reason` | `ok`, `stopped_tts`, `stopped_action`, `error` |
+| `POST /api/v1/aimdk/stop` | Stop active TTS/expression/action | `reason`, optional `include_tts` (bool, default `true`; set `false` to stop active action without interrupting concurrent TTS) | `ok`, `stopped_tts`, `stopped_action`, `error` |
 | `POST /api/v1/estop` | Hard estop latch & immediate abort | `cmd_id`, `reason` | `ok`, `cmd_id`, `estop_latched`, `pnc_cancelled`, `tts_stopped`, `action_aborted`, `error` |
+| `POST /api/v1/estop/clear` | Verified operator unlock (clears software latch & lease expiry when hardware `estop=false`) | `cmd_id`, `reason` | `ok`, `cmd_id`, `estop_latched`, `lease_expired`; errors: `MOTION_NOT_AUTHORIZED` (403), `HARDWARE_ESTOP_ACTIVE` / `TELEMETRY_UNAVAILABLE` / `CHANNEL_BUSY` (409) |
 
 ---
 

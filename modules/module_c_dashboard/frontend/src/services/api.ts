@@ -242,6 +242,19 @@ export const api = {
     })
   },
 
+  unlockRobotSafety(reason = 'manager_unlock') {
+    return requestJson<{
+      ok: boolean
+      unlocked: boolean
+      robot_notified: boolean
+      reason: string | null
+      triggered_by: string
+    }>('/api/robot/unlock', {
+      method: 'POST',
+      body: JSON.stringify({ reason })
+    })
+  },
+
   dispatchGotoPoi(poiId: string, autoReturnOrigin = true, spokenIntro = '') {
     return requestJson<{
       ok: boolean

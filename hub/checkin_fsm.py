@@ -273,15 +273,21 @@ class CheckinFsmManager:
             await self._guard(session)
             if not isinstance(receipt, dict):
                 receipt = {}
+            gesture_outcome = "completed"
             if receipt.get("accepted") is not True or receipt.get("status") != "COMPLETED" or receipt.get("error"):
-                rejected = receipt.get("accepted") is False or receipt.get("status") in ("FAILED", "ABORTED")
-                return await self._close(session, "suspended", failure_reason, gesture="failed",
-                                         send="failed" if rejected else "unknown")
-            session.update(gesture_status="completed", prompt_status="sent")
+                gesture_err = str(receipt.get("reject_reason") or receipt.get("error") or "").upper()
+                if gesture_err == "CLEARANCE_BLOCKED":
+                    logger.warning("Check-in gesture skipped due to proximity clearance block (%s)", state)
+                    gesture_outcome = "skipped_protected"
+                else:
+                    rejected = receipt.get("accepted") is False or receipt.get("status") in ("FAILED", "ABORTED")
+                    return await self._close(session, "suspended", failure_reason, gesture="failed",
+                                             send="failed" if rejected else "unknown")
+            session.update(gesture_status=gesture_outcome, prompt_status="sent")
             ota = state == "DONE"
             # Mirror the existing D webhook's opaque_id("d_session", sid) for delayed replies.
             ota_ref = "d_session_" + hashlib.sha256(json.dumps([sid]).encode()).hexdigest()[:24]
-            self._mark(session, key, send_state="confirmed", gesture_status="completed", prompt_status="sent",
+            self._mark(session, key, send_state="confirmed", gesture_status=gesture_outcome, prompt_status="sent",
                        **({"ota_status": "sent", "ota_ref": ota_ref} if ota else {}))
             await self._guard(session)
             try:
@@ -293,8 +299,20 @@ class CheckinFsmManager:
                 reply = None
             await self._guard(session)
             if not isinstance(reply, dict) or reply.get("ok") is not True:
-                return await self._close(session, "suspended", failure_reason, gesture="completed",
+                return await self._close(session, "suspended", failure_reason, gesture=gesture_outcome,
                                          send="confirmed", prompt="unknown")
+            spoken = reply.get("speech_text")
+            if isinstance(spoken, str) and spoken.strip():
+                try:
+                    # Wait only for cmd.ack so HTTP transitions return immediately;
+                    # Module A cleanly preempts prior checkin_tts:* when the next step arrives.
+                    await self.robot_gateway.play_tts(
+                        spoken.strip(), lang=session["lang"],
+                        program_id=f"checkin_tts:{sid}", item_index=0,
+                        wait_ack=True, result_timeout_sec=None,
+                    )
+                except Exception as exc:  # noqa: BLE001 - best-effort vocalization
+                    logger.warning("Check-in TTS playback failed (%s): %s", state, type(exc).__name__)
             session.update(current_state=state, prompt_status="confirmed")
             if state == "ERR_ESCALATE_HUMAN":
                 session.update(lifecycle="handed_over", guidance_outcome="handed_over", escalated=True,

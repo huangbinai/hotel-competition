@@ -81,10 +81,58 @@ ACTION_METHODS = {
 PNC_GOALS = ("PlanningNaviToGoal", "PlanningNaviToPose2D")
 CONTROLS = {"pause": "ActionPause", "resume": "ActionResume", "cancel": "ActionCancel"}
 ACTION_STATES = ("STARTED", "COMPLETED", "FAILED", "ABORTED")
+SKILLPILOT_MOTION_METHOD = "SendMotionCommand"
+DEFAULT_MOTION_CLEARANCE_M = 2.0
+ARRIVAL_GESTURE_CLEARANCE_M = 0.5
+MCAP_DURATION_MIN_MS = 1000
+MCAP_DURATION_MAX_MS = 30_000
+MCAP_DEFAULT_DURATION_MS = 8000
+MCAP_PATH_RE = re.compile(
+    r"^/agibot/data/resources/(?:default|custom)/motion/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.mcap$"
+)
 MOTION_STOPS = {"PlayMotion": "StopMotion", "SelectDanceType": "SetMotionInterrupt",
                 ros_rpc.PLAYER_MOTION: "StopMotion",
-                ros_rpc.SEND_MOTION_COMMAND: ros_rpc.SEND_MOTION_COMMAND}
+                ros_rpc.SEND_MOTION_COMMAND: ros_rpc.SEND_MOTION_COMMAND,
+                SKILLPILOT_MOTION_METHOD: SKILLPILOT_MOTION_METHOD}
 ROS_PLAYERS = {"expression": ros_rpc.PLAYER_EMOTICON, "action": ros_rpc.PLAYER_MOTION}
+# Default hotel resource bindings used only by main() when --rpc-routes is omitted.
+DEFAULT_HOTEL_RESOURCES = {
+    "expression": {"smile": 3, "welcome": 11, "happy": 12, "apology": None, "neutral": 3},
+    "action": {
+        "wave_hands": "v32_danhui_Skeleton0_ta",
+        "bow_welcome": "v31_jugongzhixie2_Skeleton1",
+        "hand_heart": "v31_heart_pose",
+        "point_left": "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap",
+        "point_right": "/agibot/data/resources/custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap",
+        "point_front": "/agibot/data/resources/default/motion/guide_towards/wbc.mcap",
+        "photo_pose": "v31_heart_pose",
+        "greet_wave": "mc:见面招手.db",
+        "taiji_pose": "mc:打太极拳.db",
+        "shrug_apology": "mc:摊手.db",
+        "look_around": "mc:观望.db",
+    },
+    "dance": {
+        "simple_action_dance": "灵创-简单动作",
+        "solo_dance_01": "灵创-duwu",
+        "welcome_dance_01": "放克派对",
+        "wedding_celebration_01": "babyshark6_finetune",
+        "festival_dance_01": "灵创-太极",
+    },
+    "checkin_gesture": {
+        "kiosk_screen": "v32_danhui_Skeleton0_ta",
+        "id_reader": "v32_danhui_Skeleton0_ta",
+        "camera": "v32_danhui_Skeleton0_ta",
+        "card_slot": "v32_danhui_Skeleton0_ta",
+        "step_back_privacy": None,
+        "wave_hands": "v32_danhui_Skeleton0_ta",
+        "apology": "v31_jugongzhixie2_Skeleton1",
+        "point_front_desk": "v32_danhui_Skeleton0_ta",
+    },
+}
+
+
+def valid_mcap_path(value):
+    return isinstance(value, str) and ".." not in value and bool(MCAP_PATH_RE.fullmatch(value))
 # The longest dance observed in the V3.3 catalogue is 64 seconds. A timeout
 # is a reason to stop, never evidence that the robot completed a routine.
 MOTION_TIMEOUT_MS = 75_000
@@ -636,6 +684,7 @@ DEFAULT_ROUTES = {
     **{name: f"http://10.42.10.12:56322/rpc/aimdk.protocol.MotionControlMotionService/{name}"
        for name in ("SelectDanceType", "PlayMotion", "PauseMotion", "ResumeMotion", "StopMotion",
                     "SetMotionInterrupt")},
+    SKILLPILOT_MOTION_METHOD: "http://10.42.10.12:52893/rpc/aimdk.protocol.MotionCommandService/SendMotionCommand",
     "GetCurrentWorkingMap": "http://10.42.10.11:50807/rpc/aimdk.protocol.MappingService/GetCurrentWorkingMap",
     "GetAction": "http://10.42.10.12:56322/rpc/aimdk.protocol.MotionControlActionService/GetAction",
     "GetAlertList": "http://10.42.10.12:50587/rpc/aimdk.protocol.HDSService/GetAlertList",
@@ -836,6 +885,9 @@ class MotionJob(Job):
     stops_pending: int = 0
     interrupt_ms: int | None = None
     interrupt_idle: bool = False
+    clearance_radius_m: float = DEFAULT_MOTION_CLEARANCE_M
+    mcap_end_ms: int | None = None
+    soft_interrupt: bool = False
 
 
 @dataclass
@@ -991,7 +1043,7 @@ class Bridge:
     def _motion_hazard(self, job):
         if self.clock() >= job.deadline:
             return "MOTION_TIMEOUT"
-        clearance = self.sensor.report(2.0)
+        clearance = self.sensor.report(job.clearance_radius_m)
         if not clearance["clearance_ok"]:
             return clearance["reason"]
         if job.invalid or (job.name and self.ros.motion() is None):
@@ -1000,6 +1052,8 @@ class Bridge:
         # keeps renewing leases but stops polling cannot bypass the guard.
         if isinstance(self.rpc, HttpRpc) and "Telemetry" not in self.rpc.routes:
             sample = self.ros.snapshot()
+            if sample.get("estop") is True:
+                return "ESTOP"
             if sample.get("charging") is not False or sample.get("estop") is not False:
                 return "MOTION_UNSAFE"
         else:
@@ -1009,6 +1063,7 @@ class Bridge:
         return None
 
     def expire(self):
+        soft_reasons = ("CLEARANCE_BLOCKED", "CLEARANCE_UNAVAILABLE", "MOTION_TIMEOUT")
         with self._lock:
             if self._deadline is None:
                 return
@@ -1024,16 +1079,21 @@ class Bridge:
                 if job.interrupted:
                     # A refused or unconfirmed interrupt never frees the
                     # robot for another start. Continue guarding until idle.
-                    if reason:
+                    if reason and not (job.soft_interrupt and reason in soft_reasons):
                         self._estop = True
                     if job.interrupt_idle and not job.stops_pending:
                         self._finish("action", job, "FAILED")
                     return
                 if not reason:
-                    if job.ended and not job.pending:
+                    if job.method == SKILLPILOT_MOTION_METHOD and not job.pending and job.mcap_end_ms is not None:
+                        if self.clock() >= job.mcap_end_ms:
+                            job.ended = True
+                            self._finish("action", job, "COMPLETED")
+                    elif job.ended and not job.pending:
                         self._finish("action", job, "COMPLETED")
                     return
-                self._estop = True
+                if not (job.soft_interrupt and reason in soft_reasons):
+                    self._estop = True
                 job.interrupted = True
         if expired:
             self._abort("LEASE_EXPIRED")
@@ -1163,7 +1223,7 @@ class Bridge:
                 self._next_normalized_poll = self.clock() + TELEMETRY_RPC_POLL_MS
             return fields
 
-    def telemetry(self):
+    def telemetry(self, *, _include_soft_estop: bool = True):
         live = isinstance(self.rpc, HttpRpc) and "Telemetry" not in self.rpc.routes
         fields = self._live_fields() if live else self._normalized_fields()
         if not live:
@@ -1196,7 +1256,7 @@ class Bridge:
             pose = None
         alerts = fields.get("alerts")
         with self._lock:
-            estop = True if self._estop else boolean("estop")
+            estop = True if (_include_soft_estop and self._estop) else boolean("estop")
         result = dict(map_id=fields.get("map_id"), pose=pose,
                       localization_ok=boolean("localization_ok") if pose is not None else None,
                       stationary=boolean("stationary"), motion_free=boolean("motion_free"),
@@ -1259,6 +1319,28 @@ class Bridge:
             return dict(ok=True, session_id=session, ttl_ms=ttl, expires_in_ms=ttl,
                         lease_expired=False, estop_latched=self._estop)
 
+    def _clear_estop(self, data):
+        if not self.allow_motion:
+            raise BridgeError(403, "MOTION_NOT_AUTHORIZED")
+        if self._closed:
+            raise BridgeError(409, "BRIDGE_CLOSED")
+        cmd = text(data.get("cmd_id"))
+        text(data.get("reason", "operator_unlock"))
+        snapshot = self.telemetry(_include_soft_estop=False)
+        if snapshot.get("estop") is True:
+            raise BridgeError(409, "HARDWARE_ESTOP_ACTIVE")
+        if snapshot.get("estop") is not False:
+            raise BridgeError(409, "TELEMETRY_UNAVAILABLE")
+        with self._lock:
+            if self._active:
+                raise BridgeError(409, "CHANNEL_BUSY")
+            self._estop = False
+            self._expired_session = None
+            self._session = None
+            self._deadline = None
+            self._lock.notify_all()
+        return dict(ok=True, cmd_id=cmd, estop_latched=False, lease_expired=False)
+
     def _gate(self):
         if not self.allow_motion:
             raise BridgeError(403, "MOTION_NOT_AUTHORIZED")
@@ -1298,7 +1380,18 @@ class Bridge:
         payload = {key: identifier}
         native = isinstance(job, MotionJob)
         is_mc = native and job.method == ros_rpc.SEND_MOTION_COMMAND
-        if native and not is_mc:
+        is_http_mcap = native and job.method == SKILLPILOT_MOTION_METHOD
+        if is_http_mcap:
+            method = SKILLPILOT_MOTION_METHOD
+            payload = {
+                "motion_id": job.motion_cmd_id,
+                "duration_ms": 0,
+                "cmd_end": True,
+                "cmd_pause": True,
+                "cmd_reset": True,
+                "cmd_repeat": False,
+            }
+        elif native and not is_mc:
             method, payload = MOTION_STOPS[job.method], {}
         elif channel == "action" and not is_mc:
             if (isinstance(job, EmoticonJob) and isinstance(self.rpc, HttpRpc)
@@ -1325,8 +1418,11 @@ class Bridge:
         else:
             stopped = acknowledged(reply, stop=True) and matches_id(reply, key, identifier)
         if native:
-            stopped = (stopped and reply.get("state") == "CommonState_SUCCESS"
-                       and reply.get("error_message", "") == "" and "header" in reply)
+            if is_http_mcap:
+                stopped = stopped and "header" in reply and reply.get("error_message", "") == ""
+            else:
+                stopped = (stopped and reply.get("state") == "CommonState_SUCCESS"
+                           and reply.get("error_message", "") == "" and "header" in reply)
             with self._lock:
                 if stopped and job.interrupt_ms is not None:
                     # An RPC ack alone cannot prove that a dance stopped.
@@ -1349,11 +1445,11 @@ class Bridge:
             self._finish(channel, job, "ABORTED")
         return stopped, reply, None if stopped else "STOP_FAILED"
 
-    def _abort(self, reason, *, include_pnc=True):
+    def _abort(self, reason, *, include_pnc=True, include_tts=True):
         # Capture IDs under the lock. No I/O under this lock, even on a stuck start.
         with self._lock:
             targets = {key: job for key, job in self._active.items()
-                       if include_pnc or key != "pnc"}
+                       if (include_pnc or key != "pnc") and (include_tts or key != "tts")}
             native = isinstance(self._active.get("action"), MotionJob)
         result = dict(pnc=False, tts=False, action=False, error=None)
         if targets:
@@ -1399,7 +1495,8 @@ class Bridge:
         self._play_ros(ros_rpc.SEND_MOTION_COMMAND, motion_id, status=ros_rpc.MC_STATUS_STOP)
         return {"header": {"code": 0}, "state": "CommonState_SUCCESS", "error_message": ""}
 
-    def _submit(self, channel, identifier, method, payload, *, control=False):
+    def _submit(self, channel, identifier, method, payload, *, control=False,
+                clearance_radius_m=DEFAULT_MOTION_CLEARANCE_M, soft_interrupt=False):
         # Reserve before sending. If a stop overtakes the start, repeat the stop
         # after its reply to cover delivery in either order.
         player = method in ros_rpc.WRITE_SERVICES
@@ -1430,14 +1527,27 @@ class Bridge:
                     raise BridgeError(409, "CHANNEL_BUSY")
                 if native:
                     started = self.clock()
-                    if method == ros_rpc.SEND_MOTION_COMMAND:
+                    if method == SKILLPILOT_MOTION_METHOD:
+                        duration = payload["duration_ms"]
                         job = MotionJob(identifier, name=None, method=method,
                                         motion_cmd_id=payload["motion_id"], started_ms=started,
-                                        last_frame_ms=started, deadline=started + MOTION_TIMEOUT_MS)
+                                        last_frame_ms=started,
+                                        deadline=started + max(duration + 5000, MOTION_TIMEOUT_MS),
+                                        clearance_radius_m=clearance_radius_m,
+                                        mcap_end_ms=started + duration + 500,
+                                        soft_interrupt=bool(soft_interrupt))
+                    elif method == ros_rpc.SEND_MOTION_COMMAND:
+                        job = MotionJob(identifier, name=None, method=method,
+                                        motion_cmd_id=payload["motion_id"], started_ms=started,
+                                        last_frame_ms=started, deadline=started + MOTION_TIMEOUT_MS,
+                                        clearance_radius_m=clearance_radius_m,
+                                        soft_interrupt=bool(soft_interrupt))
                     else:
                         job = MotionJob(identifier, name=payload.get("motion_name", payload.get("dance_name")),
                                         method=method, started_ms=started,
-                                        last_frame_ms=started, deadline=started + MOTION_TIMEOUT_MS)
+                                        last_frame_ms=started, deadline=started + MOTION_TIMEOUT_MS,
+                                        clearance_radius_m=clearance_radius_m,
+                                        soft_interrupt=bool(soft_interrupt))
                     hazard = self._motion_hazard(job)
                     if hazard:
                         raise BridgeError(409, hazard)
@@ -1684,6 +1794,10 @@ class Bridge:
             if not motion_cmd_id or (not http and self._ros_client is None):
                 raise BridgeError(409, "RESOURCE_UNMAPPED")
             method = ros_rpc.SEND_MOTION_COMMAND
+        elif isinstance(resource, str) and (resource.endswith(".mcap") or resource.startswith("/")):
+            if kind not in ("action", "checkin_gesture") or not valid_mcap_path(resource):
+                raise BridgeError(409, "RESOURCE_UNMAPPED")
+            method = SKILLPILOT_MOTION_METHOD
         elif http:
             if kind == "dance" and "SelectDanceType" in self.rpc.routes:
                 method = "SelectDanceType"
@@ -1697,17 +1811,30 @@ class Bridge:
                 raise BridgeError(409, "RESOURCE_UNMAPPED")
             if (http and method not in self.rpc.routes) or (not http and self._ros_client is not None):
                 method = player
+        clearance_tier = data.get("clearance_tier")
+        require(clearance_tier in (None, "standard", "arrival_gesture"))
+        if clearance_tier == "arrival_gesture":
+            require(
+                not expression
+                and ((kind == "action" and method == SKILLPILOT_MOTION_METHOD) or kind == "checkin_gesture")
+            )
+        duration_ms = data.get("duration_ms")
+        if duration_ms is not None:
+            require(type(duration_ms) is int and MCAP_DURATION_MIN_MS <= duration_ms <= MCAP_DURATION_MAX_MS)
+        mcap_duration_ms = duration_ms if duration_ms is not None else MCAP_DEFAULT_DURATION_MS
+        clearance_radius = (ARRIVAL_GESTURE_CLEARANCE_M if clearance_tier == "arrival_gesture"
+                            else DEFAULT_MOTION_CLEARANCE_M)
         native = method in MOTION_STOPS
         check = data.get("require_clearance_2m", False)
         require(type(check) is bool)
         clearance = None
         if not expression and (check or kind == "dance" or native):
-            clearance = self.sensor.report(2.0)
+            clearance = self.sensor.report(clearance_radius)
             if not clearance["clearance_ok"]:
                 return dict(ok=False, cmd_id=cmd, accepted=False, status="FAILED",
                             clearance=clearance, error=clearance["reason"])
         if native:
-            if (http and method != ros_rpc.SEND_MOTION_COMMAND
+            if (http and method not in (ros_rpc.SEND_MOTION_COMMAND, SKILLPILOT_MOTION_METHOD)
                     and (MOTION_STOPS[method] not in self.rpc.routes
                          or not ({"GetAction", "ActionStatus"} & self.rpc.routes.keys()))):
                 raise BridgeError(409, "RESOURCE_UNMAPPED")
@@ -1720,11 +1847,18 @@ class Bridge:
                 payload = dict(resource_id=resource)
             elif method == ros_rpc.SEND_MOTION_COMMAND:
                 payload = dict(motion_id=motion_cmd_id)
+            elif method == SKILLPILOT_MOTION_METHOD:
+                payload = dict(motion_id=resource, duration_ms=mcap_duration_ms,
+                               cmd_end=True, cmd_pause=False, cmd_reset=False, cmd_repeat=False)
             elif method == "SelectDanceType":
                 payload = dict(dance_name=str(resource), disable_walk_after_dance=True)
             else:
                 payload = dict(motion_name=resource)
-            result = self._submit("action", cmd, method, payload)
+            result = self._submit(
+                "action", cmd, method, payload,
+                clearance_radius_m=clearance_radius,
+                soft_interrupt=(clearance_tier == "arrival_gesture"),
+            )
             return dict(result, cmd_id=cmd, status="STARTED" if result["accepted"] else "FAILED",
                         reply=motion_receipt(result["reply"]), clearance=clearance)
         payload = {k: data[k] for k in ("cmd_id", "program_id", "item_index", field, "duration_sec")
@@ -1754,6 +1888,12 @@ class Bridge:
                 raise BridgeError(409, "TASK_PENDING" if job.pending else "INTERRUPTED")
             if isinstance(job, MotionJob) and job.method == ros_rpc.SEND_MOTION_COMMAND:
                 return self._poll_motion_cmd_status(cmd, job)
+            if isinstance(job, MotionJob) and job.method == SKILLPILOT_MOTION_METHOD:
+                if job.mcap_end_ms is not None and self.clock() >= job.mcap_end_ms:
+                    job.ended = True
+                    self._finish("action", job, "COMPLETED")
+                    return dict(ok=True, cmd_id=cmd, status="COMPLETED", error=None)
+                return dict(ok=True, cmd_id=cmd, status="STARTED", error=None)
             if isinstance(job, MotionJob) and job.name:
                 # dispatch() already checked the lease, safety and completion.
                 # Neither GetAction nor the unrelated motion player supplies
@@ -1873,7 +2013,9 @@ class Bridge:
                 if path in ("/api/v1/aimdk/expression", "/api/v1/aimdk/action"):
                     return 200, self._action(data, path.endswith("/expression"))
                 if path == "/api/v1/aimdk/stop":
-                    result = self._abort(text(data.get("reason", "STOP")), include_pnc=False)
+                    include_tts = data.get("include_tts", True)
+                    require(type(include_tts) is bool)
+                    result = self._abort(text(data.get("reason", "STOP")), include_pnc=False, include_tts=include_tts)
                     return 200, dict(ok=not result["error"], stopped_tts=result["tts"],
                                      stopped_action=result["action"], error=result["error"],
                                      **({"motion_reply": result["motion_reply"]} if "motion_reply" in result else {}))
@@ -1886,6 +2028,8 @@ class Bridge:
                                      tts_stopped=result["tts"], action_aborted=result["action"],
                                      error=result["error"],
                                      **({"motion_reply": result["motion_reply"]} if "motion_reply" in result else {}))
+                if path == "/api/v1/estop/clear":
+                    return 200, self._clear_estop(data)
             raise BridgeError(404, "NOT_FOUND")
         except BridgeError as exc:
             return exc.status, dict(ok=False, error=exc.error)
@@ -1978,7 +2122,9 @@ def main(argv=None):
         config = decode_object(args.rpc_routes.read_bytes()) if args.rpc_routes else {}
         if set(config) - {"routes", "resources", "observe_motion_status"}:
             raise ValueError("unknown RPC configuration key")
-        resources = config.get("resources", {})
+        resources = config.get("resources") if args.rpc_routes else deepcopy(DEFAULT_HOTEL_RESOURCES)
+        if resources is None:
+            resources = {}
         observe = config.get("observe_motion_status", True)
         if (type(observe) is not bool or not isinstance(config.get("routes", {}), dict) or not isinstance(resources, dict)
                 or any(k not in ACTION_METHODS or not isinstance(v, dict) for k, v in resources.items())):

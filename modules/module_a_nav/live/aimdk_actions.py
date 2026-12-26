@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from pathlib import Path
+from time import monotonic
 
 from ..nanhu_nav.nanhu.navigation.hub import protocol
 from .bridge_client import BridgeError, checked_clearance, error_code, unavailable
@@ -37,14 +38,23 @@ def action_state(kind: str, data: dict, status: str, error=None) -> ActionState:
 
 
 class AimdkActionDriver:
-    def __init__(self, bridge: BridgeClientProtocol, resource_map=RESOURCE_MAP, *, before_send=None):
+    def __init__(self, bridge: BridgeClientProtocol, resource_map=RESOURCE_MAP, *, before_send=None,
+                 clock=monotonic, poll_retry_max: int = 3, poll_retry_window_sec: float = 3.5,
+                 poll_interval_sec: float = 1.0):
         self.bridge = bridge
         self.before_send = before_send
+        self.clock = clock
+        self.poll_retry_max = max(1, int(poll_retry_max))
+        self.poll_retry_window_sec = float(poll_retry_window_sec)
+        self.poll_interval_sec = float(poll_interval_sec)
         self.resources = (resource_map if isinstance(resource_map, dict) else
                           json.loads(Path(resource_map).read_text(encoding="utf-8")))
         self._active: ActionState | None = None
         self._tts_playing = False
         self._tts_missing = 0
+        self._poll_failures = 0
+        self._first_poll_failure_at: float | None = None
+        self._next_poll_at = float("-inf")
         self.stop_unconfirmed = False
         self.last_clearance: ClearanceReport | None = None
 
@@ -59,7 +69,7 @@ class AimdkActionDriver:
         entries = self.resources.get(group)
         return entries.get(data[key]) if isinstance(entries, dict) else None
 
-    def validate_command(self, kind: str, payload: dict) -> str | None:
+    def validate_command(self, kind: str, payload: dict, *, allow_preempt_checkin_tts: bool = False) -> str | None:
         if kind not in protocol.PROGRAM:
             return "UNSUPPORTED_COMMAND"
         if not protocol.identifier(payload.get("cmd_id")):
@@ -69,7 +79,15 @@ class AimdkActionDriver:
             return reason
         if self.stop_unconfirmed:
             return "STOP_UNCONFIRMED"
-        if self.is_busy():
+        active = self._active
+        preempting = (
+            allow_preempt_checkin_tts
+            and kind == "checkin_gesture"
+            and active is not None
+            and active.kind == "play_tts"
+            and active.program_id.startswith("checkin_tts:")
+        )
+        if self.is_busy() and not preempting:
             return "BUSY"
         if _privacy_hold(kind, payload):
             return None  # Telemetry only, independent of the gesture resource map.
@@ -112,9 +130,15 @@ class AimdkActionDriver:
 
         # A sensor read may cross the Hub deadline or lose the HDU lease.
         if self.before_send:
-            reason = self.before_send()
+            try:
+                reason = self.before_send(kind)
+            except TypeError:
+                reason = self.before_send()
             if reason:
                 return replace(state, status="FAILED", error=reason)
+        self._poll_failures = 0
+        self._first_poll_failure_at = None
+        self._next_poll_at = float("-inf")
         self._active = state
         try:
             if kind == "play_tts":
@@ -133,6 +157,8 @@ class AimdkActionDriver:
                 else:
                     request.update(kind=kind.removeprefix("play_"),
                                    require_clearance_2m=kind in ("play_action", "play_dance"))
+                    if kind == "checkin_gesture":
+                        request["clearance_tier"] = "arrival_gesture"
                     reply = self.bridge.aimdk_action(request)
             if reply.get("accepted") is False:
                 self._active = None
@@ -170,12 +196,38 @@ class AimdkActionDriver:
         return replace(state, status=status, error=None if status == "COMPLETED"
                        else error_code(reply, "ACTION_" + status))
 
+    def _retry_transient_poll(self, code: str) -> bool:
+        if code not in ("BRIDGE_TIMEOUT", "BRIDGE_UNAVAILABLE"):
+            return False
+        now = self.clock()
+        self._poll_failures += 1
+        if self._first_poll_failure_at is None:
+            self._first_poll_failure_at = now
+        if (self._poll_failures < self.poll_retry_max
+                and (now - self._first_poll_failure_at) < self.poll_retry_window_sec):
+            self._next_poll_at = now + self.poll_interval_sec
+            return True
+        return False
+
     def poll(self) -> ActionState | None:
         state = self._active
         if state is None:
             return None
+        now = self.clock()
+        if now < self._next_poll_at:
+            return None
         if state.kind in ("play_action", "play_dance"):
-            self.last_clearance = self.check_clearance(2.0)
+            try:
+                raw_report = self.bridge.clearance(2.0)
+            except (BridgeError, OSError) as exc:
+                code = getattr(exc, "code", "BRIDGE_UNAVAILABLE")
+                if self._retry_transient_poll(code):
+                    return None
+                return self.abort(code)
+            except (AttributeError, ValueError, TypeError):
+                self.last_clearance = unavailable()
+                return self.abort(self.last_clearance.reason)
+            self.last_clearance = checked_clearance(raw_report, 2.0)
             if not self.last_clearance.clearance_ok:
                 return self.abort(self.last_clearance.reason)
         try:
@@ -183,9 +235,16 @@ class AimdkActionDriver:
                 reply = self.bridge.aimdk_tts_status(state.cmd_id)
             else:
                 reply = self.bridge.aimdk_action_status(state.cmd_id)
-            return self._result(reply)
         except (BridgeError, OSError) as exc:
-            return self._fail(getattr(exc, "code", "BRIDGE_UNAVAILABLE"))
+            code = getattr(exc, "code", "BRIDGE_UNAVAILABLE")
+            if self._retry_transient_poll(code):
+                return None
+            return self._fail(code)
+        self._poll_failures = 0
+        self._first_poll_failure_at = None
+        if state.kind in ("play_action", "play_dance"):
+            self._next_poll_at = now + self.poll_interval_sec
+        return self._result(reply)
 
     def _fail(self, reason: str) -> ActionState:
         return replace(self.abort(reason), status="FAILED")

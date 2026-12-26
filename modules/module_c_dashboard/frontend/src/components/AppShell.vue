@@ -15,6 +15,7 @@ const props = defineProps<{
   robotOnline: boolean
   unackedCount: number
   estopNotice: string
+  unlockLoading?: boolean
   lastUpdatedAt: string
   observeOnly?: boolean
   toastMsg?: { ok: boolean; text: string } | null
@@ -25,6 +26,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   openAlerts: []
   openEstop: []
+  unlockSafety: []
   refresh: []
 }>()
 
@@ -176,10 +178,20 @@ onBeforeUnmount(() => {
       role="alert"
       class="sticky top-[64px] z-20 shrink-0 border-b border-red-200 bg-red-50/95 py-2.5 text-sm font-semibold text-red-900 shadow-sm backdrop-blur-sm lg:top-[68px]"
     >
-      <p class="shell-width flex items-center gap-2">
-        <AlertOctagon class="h-4 w-4 shrink-0 text-red-600" />
-        <span>{{ props.estopNotice }}</span>
-      </p>
+      <div class="shell-width flex flex-wrap items-center justify-between gap-3">
+        <p class="flex items-center gap-2">
+          <AlertOctagon class="h-4 w-4 shrink-0 text-red-600" />
+          <span>{{ props.estopNotice }}</span>
+        </p>
+        <button
+          type="button"
+          :disabled="props.unlockLoading"
+          class="shrink-0 rounded-lg border border-red-300 bg-white px-3 py-1 text-xs font-semibold text-red-700 shadow-sm transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+          @click="emit('unlockSafety')"
+        >
+          {{ props.unlockLoading ? '解锁中…' : '解除安全锁定' }}
+        </button>
+      </div>
     </div>
 
     <main :class="props.bleed ? 'flex w-full min-w-0 flex-1 flex-col' : 'shell-width min-w-0 flex-1'">

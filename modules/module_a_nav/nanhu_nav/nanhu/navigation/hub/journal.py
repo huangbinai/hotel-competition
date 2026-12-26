@@ -69,6 +69,9 @@ class Journal:
     def latch(self):
         self.db.execute("INSERT OR IGNORE INTO stops VALUES (1)")
 
+    def clear_latch(self):
+        self.db.execute("DELETE FROM stops WHERE id=1")
+
     def sync(self, data):
         stored = self.policy()
         if stored:

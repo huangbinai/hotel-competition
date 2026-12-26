@@ -1884,3 +1884,259 @@ def test_motion_command_mc_prefix_start_poll_stop_and_fail_closed():
     assert post(bridge, "aimdk/stop", reason="TEST")[1]["stopped_action"] is True
     assert calls[-1] == (hdu.ros_rpc.SEND_MOTION_COMMAND,
                          hdu.ros_rpc.encode_motion_command_request("见面招手.db", hdu.ros_rpc.MC_STATUS_STOP))
+
+
+def _skillpilot_bridge(monkeypatch):
+    rpc = hdu.HttpRpc({"Telemetry": "http://10.42.10.12:56322/test"})
+    adapter = Rpc()
+    adapter.replies.update(
+        Telemetry=dict(SAFE, motion_action="MotionControlAction_MOTION"),
+        SendMotionCommand={"header": {"code": "0", "msg": " transition succeed"}},
+        SelectDanceType={"header": {"code": "0"}, "state": "CommonState_SUCCESS"},
+        SetMotionInterrupt={"header": {"code": "0"}, "state": "CommonState_SUCCESS"},
+        PlayMotion={"header": {"code": "0"}, "state": "CommonState_SUCCESS"},
+        StopMotion={"header": {"code": "0"}, "state": "CommonState_SUCCESS"},
+        PlanningNaviToGoal={"header": {"code": "0"}, "state": "CommonState_SUCCESS"},
+        ActionCancel={"header": {"code": "0"}, "state": "CommonState_SUCCESS"},
+    )
+    monkeypatch.setattr(rpc, "call", adapter.call)
+    resources = {
+        "action": {
+            "point_left": "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap",
+            "wave_hands": "v32_danhui_Skeleton0_ta",
+            "bad_traversal": "/agibot/data/resources/custom/motion/../secret.mcap",
+            "bad_root": "/tmp/evil.mcap",
+            "bad_ext": "/agibot/data/resources/default/motion/a.npy",
+        },
+        "dance": {"short": "灵创-简单动作"},
+        "expression": {},
+        "checkin_gesture": {},
+    }
+    clock = Clock()
+    bridge = hdu.Bridge(rpc, allow_motion=True, resources=resources, clock=clock)
+    lease(bridge)
+    mc_update(bridge, 0)
+    return bridge, adapter, clock
+
+
+def test_skillpilot_mcap_start_complete_cancel_and_whitelist(monkeypatch):
+    bridge, rpc, clock = _skillpilot_bridge(monkeypatch)
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[0.9]))
+    mcap_path = "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap"
+
+    # Reject disallowed paths before any RPC call.
+    for bad_id in ("bad_traversal", "bad_root", "bad_ext"):
+        assert post(bridge, "aimdk/action", cmd_id=bad_id, kind="action", action_id=bad_id,
+                    program_id="p", item_index=0) == error(409, "RESOURCE_UNMAPPED")
+    assert "SendMotionCommand" not in rpc.methods
+
+    # Start valid .mcap with arrival_gesture tier at 0.9m.
+    code, started = post(
+        bridge, "aimdk/action", cmd_id="mcap1", kind="action", action_id="point_left",
+        resource_id=mcap_path, duration_ms=7090, clearance_tier="arrival_gesture",
+        require_clearance_2m=False, program_id="nav_arrived", item_index=0,
+    )
+    assert code == 200 and started["accepted"] is True and started["status"] == "STARTED"
+    assert started["clearance"]["clearance_ok"] is True
+    assert rpc.calls[-1] == ("SendMotionCommand", {
+        "motion_id": mcap_path,
+        "duration_ms": 7090,
+        "cmd_end": True,
+        "cmd_pause": False,
+        "cmd_reset": False,
+        "cmd_repeat": False,
+    })
+
+    # Still running before duration_ms + 500ms; channel busy blocks PNC.
+    assert get(bridge, "aimdk/action/status?cmd_id=mcap1")[1]["status"] == "STARTED"
+    assert post(bridge, "pnc/navigate", **GOAL) == error(409, "CHANNEL_BUSY")
+
+    # Auto-completes after duration_ms + 500ms (with lease kept alive) and frees channel.
+    for _ in range(3):
+        clock.now += 2600
+        bridge.sensor.update("scan", SimpleNamespace(ranges=[0.9]))
+        assert lease(bridge)[1]["ok"]
+    assert get(bridge, "aimdk/action/status?cmd_id=mcap1")[1]["status"] == "COMPLETED"
+    assert bridge.health()["active_action_cmd_id"] is None
+
+    # Mid-playback cancel sends cmd_pause=True, cmd_reset=True and accepts no-'state' SkillPilot receipt.
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[0.9]))
+    assert lease(bridge)[1]["ok"]
+    code, s2 = post(
+        bridge, "aimdk/action", cmd_id="mcap2", kind="action", action_id="point_left",
+        resource_id=mcap_path, duration_ms=7090, clearance_tier="arrival_gesture",
+        require_clearance_2m=False, program_id="nav_arrived", item_index=0,
+    )
+    assert code == 200 and s2["accepted"] is True
+    stop = post(bridge, "aimdk/stop", reason="nav_returning_origin")[1]
+    assert stop["stopped_action"] is True and stop["error"] is None
+    assert bridge.health()["estop_latched"] is False
+    assert bridge.health()["active_action_cmd_id"] is None
+    assert get(bridge, "aimdk/action/status?cmd_id=mcap2")[1]["status"] == "ABORTED"
+    assert rpc.calls[-1] == ("SendMotionCommand", {
+        "motion_id": mcap_path,
+        "duration_ms": 0,
+        "cmd_end": True,
+        "cmd_pause": True,
+        "cmd_reset": True,
+        "cmd_repeat": False,
+    })
+
+
+def test_two_tier_clearance_arrival_gesture_vs_dance_and_safety_gates(monkeypatch):
+    bridge, rpc, _ = _skillpilot_bridge(monkeypatch)
+    mcap_path = "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap"
+
+    # At 0.55m: dance blocked (2.0m), arrival_gesture tier rejected for dance & non-.mcap actions.
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[0.55]))
+    assert post(bridge, "aimdk/action", cmd_id="d1", kind="dance", dance_id="short",
+                program_id="p", item_index=0)[1]["error"] == "CLEARANCE_BLOCKED"
+    assert post(bridge, "aimdk/action", cmd_id="d2", kind="dance", dance_id="short",
+                clearance_tier="arrival_gesture", program_id="p", item_index=0) == error(400, "INVALID_REQUEST")
+    assert post(bridge, "aimdk/action", cmd_id="w1", kind="action", action_id="wave_hands",
+                clearance_tier="arrival_gesture", program_id="p", item_index=0) == error(400, "INVALID_REQUEST")
+
+    # At 0.45m: arrival_gesture .mcap is also blocked (< 0.5m).
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[0.45]))
+    blocked = post(bridge, "aimdk/action", cmd_id="mcap_near", kind="action", action_id="point_left",
+                   resource_id=mcap_path, duration_ms=7090, clearance_tier="arrival_gesture",
+                   require_clearance_2m=False, program_id="nav_arrived", item_index=0)[1]
+    assert blocked["accepted"] is False and blocked["error"] == "CLEARANCE_BLOCKED"
+
+    # At 0.55m: unsafe telemetry gates still block arrival_gesture with 409 MOTION_UNSAFE.
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[0.55]))
+    for bad in (
+        {"charging": True},
+        {"estop": True},
+        {"motion_action": "MotionControlAction_PASSIVE"},
+        {"alerts": [{"code": "TEST_ALERT"}]},
+    ):
+        rpc.replies["Telemetry"] = {**SAFE, "motion_action": "MotionControlAction_MOTION", **bad}
+        bridge._normalized_cache = None
+        assert post(bridge, "aimdk/action", cmd_id="mcap_unsafe", kind="action", action_id="point_left",
+                    resource_id=mcap_path, duration_ms=7090, clearance_tier="arrival_gesture",
+                    require_clearance_2m=False, program_id="nav_arrived", item_index=0) == error(409, "MOTION_UNSAFE")
+
+    # Restoring safe telemetry allows 1.00m arrival_gesture.
+    rpc.replies["Telemetry"] = dict(SAFE, motion_action="MotionControlAction_MOTION")
+    bridge._normalized_cache = None
+    assert post(bridge, "aimdk/action", cmd_id="mcap_ok", kind="action", action_id="point_left",
+                resource_id=mcap_path, duration_ms=7090, clearance_tier="arrival_gesture",
+                require_clearance_2m=False, program_id="nav_arrived", item_index=0)[1]["accepted"] is True
+
+
+def test_arrival_gesture_soft_interrupt_never_latches_estop_while_dance_still_latches(monkeypatch):
+    bridge, rpc, clock = _skillpilot_bridge(monkeypatch)
+    mcap_path = "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap"
+
+    # Start arrival gesture at 0.9m.
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[0.9]))
+    assert lease(bridge)[1]["ok"]
+    code, started = post(
+        bridge, "aimdk/action", cmd_id="mcap_soft", kind="action", action_id="point_left",
+        resource_id=mcap_path, duration_ms=7090, clearance_tier="arrival_gesture",
+        require_clearance_2m=False, program_id="nav_arrived", item_index=0,
+    )
+    assert code == 200 and started["accepted"] is True
+
+    # Passerby steps inside 0.5m during gesture -> soft-interrupts & frees channel WITHOUT estop latch.
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[0.4]))
+    bridge.expire()
+    assert bridge.health()["estop_latched"] is False
+    assert bridge.health()["active_action_cmd_id"] is None
+    assert rpc.calls[-1] == ("SendMotionCommand", {
+        "motion_id": mcap_path,
+        "duration_ms": 0,
+        "cmd_end": True,
+        "cmd_pause": True,
+        "cmd_reset": True,
+        "cmd_repeat": False,
+    })
+    # Subsequent PNC navigate (auto-return) is NOT blocked by estop or CHANNEL_BUSY.
+    assert post(bridge, "pnc/navigate", **GOAL)[1]["accepted"] is True
+    post(bridge, "pnc/control", task_id=GOAL["task_id"], action="cancel")
+
+    # Sensor goes stale during another arrival gesture -> still soft-interrupts without estop latch.
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[0.9]))
+    assert lease(bridge)[1]["ok"]
+    assert post(
+        bridge, "aimdk/action", cmd_id="mcap_stale", kind="action", action_id="point_left",
+        resource_id=mcap_path, duration_ms=7090, clearance_tier="arrival_gesture",
+        require_clearance_2m=False, program_id="nav_arrived", item_index=0,
+    )[1]["accepted"] is True
+    clock.now += 600
+    bridge.expire()
+    assert bridge.health()["estop_latched"] is False
+    assert bridge.health()["active_action_cmd_id"] is None
+
+    # Standard 2.0m dance STILL latches estop_latched=True on clearance violation.
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[2.5]))
+    mc_update(bridge, 100)
+    assert lease(bridge)[1]["ok"]
+    assert post(
+        bridge, "aimdk/action", cmd_id="dance_hard", kind="dance", dance_id="short",
+        program_id="p", item_index=0,
+    )[1]["accepted"] is True
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[1.2]))
+    bridge.expire()
+    assert bridge.health()["estop_latched"] is True
+
+
+def test_aimdk_stop_include_tts_false_keeps_tts_alive(monkeypatch):
+    bridge, rpc, _ = _skillpilot_bridge(monkeypatch)
+    mcap_path = "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap"
+    rpc.replies["PlayTTS"] = {"header": {"code": "0"}, "is_success": True, "trace_id": "t1"}
+    rpc.replies["GetAudioStatus"] = {"header": {"code": "0"}, "tts_status": {"tts_status": "TTSStatusType_Playing"}}
+    rpc.replies["StopTTSTraceId"] = {"header": {"code": "0"}, "is_success": True, "trace_id": "t1"}
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[0.9]))
+    assert lease(bridge)[1]["ok"]
+    assert post(bridge, "aimdk/tts", trace_id="t1", text="您好", domain="nanhu")[1]["accepted"] is True
+    assert post(
+        bridge, "aimdk/action", cmd_id="mcap_tts_safe", kind="action", action_id="point_left",
+        resource_id=mcap_path, duration_ms=7090, clearance_tier="arrival_gesture",
+        require_clearance_2m=False, program_id="nav_arrived", item_index=0,
+    )[1]["accepted"] is True
+
+    code, stopped = post(bridge, "aimdk/stop", reason="nav_returning_origin", include_tts=False)
+    assert code == 200 and stopped["stopped_action"] is True and stopped["stopped_tts"] is False
+    assert bridge.health()["active_action_cmd_id"] is None
+    assert bridge.health()["active_tts_trace_id"] == "t1"
+    assert "StopTTSTraceId" not in rpc.methods
+
+
+def test_checkin_gesture_arrival_tier_soft_interrupt_vs_default_2m(monkeypatch):
+    bridge, rpc = motion_bridge(monkeypatch)
+    # Default checkin_gesture (no clearance_tier) still requires 2.0m.
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[0.8]))
+    assert post(bridge, "aimdk/action", **WAVE_GESTURE)[1]["error"] == "CLEARANCE_BLOCKED"
+
+    # With clearance_tier="arrival_gesture", 0.8m succeeds and <0.5m soft-interrupts without estop latch.
+    assert lease(bridge)[1]["ok"]
+    code, started = post(bridge, "aimdk/action", **WAVE_GESTURE, clearance_tier="arrival_gesture")
+    assert code == 200 and started["accepted"] is True
+    mc_update(bridge, running=True, motion_name=WAVE_GESTURE["resource_id"])
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[0.4]))
+    bridge.expire()
+    assert bridge.health()["estop_latched"] is False
+    assert rpc.methods[-1] == "StopMotion"
+
+
+def test_estop_clear_unlocks_soft_estop_and_rejects_hardware_estop():
+    bridge = live()
+    assert post(bridge, "estop", cmd_id="e1", reason="manager_estop")[1]["estop_latched"] is True
+    assert bridge.health()["estop_latched"] is True
+
+    # Hardware estop pressed -> strictly rejected.
+    bridge.rpc.replies["Telemetry"] = {"data": SAFE | {"estop": True}}
+    bridge._next_normalized_poll = 0
+    assert post(bridge, "estop/clear", cmd_id="u1", reason="manager_unlock") == error(409, "HARDWARE_ESTOP_ACTIVE")
+    assert bridge.health()["estop_latched"] is True
+
+    # Hardware estop released -> soft latch & expired lease cleared cleanly.
+    bridge.rpc.replies["Telemetry"] = {"data": SAFE | {"estop": False}}
+    bridge._next_normalized_poll = 0
+    bridge._expired_session = "stale_session"
+    code, cleared = post(bridge, "estop/clear", cmd_id="u2", reason="manager_unlock")
+    assert code == 200 and cleared["ok"] is True
+    assert cleared["estop_latched"] is False and cleared["lease_expired"] is False
+    assert bridge.health()["estop_latched"] is False and bridge.health()["lease_expired"] is False

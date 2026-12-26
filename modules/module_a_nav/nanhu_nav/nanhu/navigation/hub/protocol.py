@@ -114,13 +114,13 @@ def validate(kind, data):
                  and (data.get("spoken_intro") == "" or text(data.get("spoken_intro"), 500))
                  and (lang is None or lang in VALID_LANGS)
                  and (arrival is None or arrival == "" or text(arrival, 500)))
-    elif kind in ("cancel_task", "estop"):
+    elif kind in ("cancel_task", "estop", "clear_estop"):
         lang = data.get("lang")
         ret = data.get("return_origin")
         valid = (text(data.get("reason"), 500)
-                 and (kind == "estop" or (identifier(data.get("task_id"))
-                                          and (ret is None or type(ret) is bool)
-                                          and (lang is None or lang in VALID_LANGS))))
+                 and (kind in ("estop", "clear_estop") or (identifier(data.get("task_id"))
+                                                           and (ret is None or type(ret) is bool)
+                                                           and (lang is None or lang in VALID_LANGS))))
     elif kind == "check_clearance_2m":
         valid = identifier(data.get("program_id")) and data.get("radius_m") == 2
     elif kind in PROGRAM:

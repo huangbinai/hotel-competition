@@ -18,7 +18,7 @@ _DESTINATIONS = frozenset({
 })
 _CONFIRM_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
     "ballroom": ("宴会厅", "四季厅", "会议室", "ballroom", "meeting room"),
-    "welcome_origin": ("迎宾原点", "迎宾位", "原点", "welcome origin"),
+    "welcome_origin": ("迎宾原点", "迎宾位", "原点", "welcome origin", "迎賓原点", "환영 위치"),
     "luggage": ("存包", "放行李", "寄行李", "行李处"),
     "restaurant": ("餐厅", "早餐厅", "西餐厅"),
 }
@@ -47,6 +47,26 @@ _STOP_HOLD_REPLY = {
     "ja": "承知いたしました。ここで停止してお待ちします。",
     "ko": "알겠습니다. 이 자리에 멈춰 있겠습니다.",
 }
+_NAV_CANCEL_IDLE_REPLY = {
+    "zh": "好的，我目前在原地待命，有需要随时叫我。",
+    "en": "Okay, I am standing by right here. Let me know anytime if you need help.",
+    "ja": "承知いたしました。こちらで待機しております。ご用がございましたらいつでもお声がけください。",
+    "ko": "알겠습니다. 이곳에서 대기하고 있겠습니다. 필요하시면 언제든 불러 주세요.",
+}
+_NAV_CANCEL_FAILED_REPLY = {
+    "zh": "抱歉，暂时未能确认导航取消状态，如需立即停止请告知现场工作人员。",
+    "en": "Sorry, I could not confirm the navigation cancellation right now. Please alert nearby staff if you need an immediate stop.",
+    "ja": "申し訳ございません。案内の中止を確認できませんでした。すぐ停止が必要な場合はお近くのスタッフにお知らせください。",
+    "ko": "죄송합니다. 안내 취소 상태를 확인하지 못했습니다. 즉시 정지가 필요하시면 근처 직원에게 알려 주세요.",
+}
+
+
+def nav_cancel_idle_reply(lang: str) -> str:
+    return _NAV_CANCEL_IDLE_REPLY.get(lang, _NAV_CANCEL_IDLE_REPLY["zh"])
+
+
+def nav_cancel_failed_reply(lang: str) -> str:
+    return _NAV_CANCEL_FAILED_REPLY.get(lang, _NAV_CANCEL_FAILED_REPLY["zh"])
 
 # Safety exclusions: never offer motion for quoted, conditional, negated, multi-stop, or upper-floor escort text.
 _QUOTE_RE = re.compile(r'["“”「」]|什么意思|what\s+does\b.{0,40}\bmean', re.IGNORECASE)
@@ -66,7 +86,7 @@ _LUGGAGE_INTENT_RE = re.compile(r"寄存.{0,3}行李|存包|放行李|寄行李"
 _CHARGING_NON_POI_RE = re.compile(r"汽车充电|新能源|电车充电")
 
 _GUIDE_ACTION_RE = {
-    "zh": re.compile(r"带我去|带我到|带我过去|带我走|带路|领我去|领我过去|引路"),
+    "zh": re.compile(r"带我去|带我到|带我过去|带我走|带路|领我去|领我过去|引路|带我找|带我一趟"),
     "en": re.compile(r"\b(?:guide|take|lead|escort|walk)\s+me\s+to\b|\bshow\s+me\s+the\s+way\s+to\b", re.IGNORECASE),
     "ja": re.compile(r"案内して(?:もらえ|いただけ|くれ|ください)|連れて行(?:って|き)"),
     "ko": re.compile(r"안내해\s*(?:주실|주세요|줘|줄)|데려다\s*(?:주실|주세요|줘|줄)"),
@@ -169,21 +189,78 @@ def _offer_reply(poi: str, lang: str, name: str) -> str:
 
 
 def _confirmed_reply(poi: str, lang: str, name: str) -> str:
+    return direct_guide_accepted_reply(poi, lang, name)
+
+
+def direct_guide_accepted_reply(poi: str, lang: str, name: str) -> str:
+    """Natural 4-language departure speech emitted only after Hub accepts the nav command."""
     if poi == "welcome_origin":
         if lang == "en":
-            return "I will request returning to the welcome origin. Please wait for confirmation."
+            return "Okay, returning to the welcome origin now."
         if lang == "ja":
-            return "迎賓原点へ戻る申請をします。確認をお待ちください。"
+            return "承知いたしました。迎賓原点へ戻ります。"
         if lang == "ko":
-            return "환영 위치로 복귀를 요청하겠습니다. 확인을 기다려 주세요."
-        return "我会尝试申请返回迎宾原点，请等候确认。"
+            return "알겠습니다. 환영 위치로 돌아가겠습니다."
+        return "好的，我先返回迎宾原点。"
+    if poi == "restaurant":
+        if lang == "en":
+            return "The restaurant is upstairs—let me guide you to the first-floor elevator lobby. Please follow me."
+        if lang == "ja":
+            return "レストランは上の階にございます。まず1階のエレベーター前までご案内いたします。どうぞお越しください。"
+        if lang == "ko":
+            return "레스토랑은 위층에 있어 먼저 1층 엘리베이터 앞까지 안내해 드리겠습니다. 따라오세요."
+        return "餐厅在楼上，我先带您到一楼电梯口，请随我来。"
+    if poi == "luggage":
+        if lang == "en":
+            return "Luggage storage is handled at the front desk. Please follow me to the front desk."
+        if lang == "ja":
+            return "お荷物のお預かりはフロントで承ります。フロントまでご案内いたします。"
+        if lang == "ko":
+            return "수하물 보관은 프런트에서 도와드립니다. 프런트로 안내해 드리겠습니다."
+        return "行李寄存可在前台办理，请随我前往前台。"
     if lang == "en":
-        return f"I will request guidance to the {name}. Please wait for confirmation."
+        return f"Sure, please follow me to the {name}."
     if lang == "ja":
-        return f"{name}までのご案内を申請します。確認をお待ちください。"
+        return f"承知いたしました。{name}までご案内いたします。どうぞお越しください。"
     if lang == "ko":
-        return f"{name} 안내를 요청하겠습니다. 확인을 기다려 주세요."
-    return f"我会尝试申请带您去{name}，请等候确认。"
+        return f"네, {name}(으)로 안내해 드리겠습니다. 따라오세요."
+    return f"好的，请随我前往{name}。"
+
+
+def guide_rejected_reply(poi: str, lang: str, name: str, reason: str | None) -> str:
+    """Truthful 4-language fallback speech when Hub/A rejects or times out on a nav request."""
+    code = str(reason or "").strip()
+    if code in {"robot_busy", "BUSY", "preempted"}:
+        if lang == "en":
+            return "Sorry, I am currently busy with another task and cannot guide you right now. Please try again shortly."
+        if lang == "ja":
+            return "申し訳ございません。ただいま別の作業中のためご案内できません。少し経ってからもう一度お声がけください。"
+        if lang == "ko":
+            return "죄송합니다. 현재 다른 작업을 수행 중이라 안내가 어렵습니다. 잠시 후 다시 요청해 주세요."
+        return "抱歉，当前我正在执行其他任务，暂时无法带路，请稍后再试。"
+    if code in {"robot_offline", "hub_disabled", "hub_unreachable", "hub_timeout", "dispatch_disabled", "stale_request"}:
+        if poi == "welcome_origin":
+            if lang == "en":
+                return "Sorry, the navigation system is temporarily unavailable, so I cannot return automatically right now."
+            if lang == "ja":
+                return "申し訳ございません。現在ナビゲーションに接続できないため、自動で戻ることができません。"
+            if lang == "ko":
+                return "죄송합니다. 내비게이션 시스템에 일시적으로 연결되지 않아 자동으로 복귀할 수 없습니다."
+            return "抱歉，导航系统暂时未连接，我暂时无法自动返航。"
+        if lang == "en":
+            return f"Sorry, the navigation system is temporarily unavailable. The {name} is in the 1F lobby—please ask the front desk if you need assistance."
+        if lang == "ja":
+            return f"申し訳ございません。ただいまナビゲーションに応答がありません。{name}は1階ロビーにございます。ご用がございましたらフロントまでお尋ねください。"
+        if lang == "ko":
+            return f"죄송합니다. 현재 내비게이션 응답이 없어 안내가 어렵습니다. {name}은(는) 1층 로비에 있으며 도움이 필요하시면 프런트에 문의해 주세요."
+        return f"抱歉，导航系统暂时未响应，暂时无法带路。{name}在一楼大堂，如需帮助请咨询前台。"
+    if lang == "en":
+        return "Sorry, I am not ready to move right now and cannot guide you. Please ask our front desk staff for assistance."
+    if lang == "ja":
+        return "申し訳ございません。ただいま移動できる状態ではないためご案内できません。1階フロントスタッフにお声がけください。"
+    if lang == "ko":
+        return "죄송합니다. 현재 이동할 수 있는 상태가 아니라 안내가 어렵습니다. 1층 프런트 직원에게 문의해 주세요."
+    return "抱歉，当前机器人暂不满足移动条件，暂时无法带路，请联系一楼前台工作人员协助。"
 
 
 def _has_confirmation_blocker(text: str) -> bool:
@@ -370,6 +447,7 @@ class GuideTurn:
     direct_allowed: bool = False
     lang: str = "zh"
     nav_control: str | None = None
+    dispatch_ready: bool = False
 
 
 def turn_key(session_id, event_id, user_text, normalized_text, trigger_type):
@@ -392,6 +470,12 @@ class GuideConfirmation:
         self._lock = Lock()
         self._current = self._pending = None
         self._seen = {}
+
+    def label_for(self, poi: str, lang: str) -> str:
+        labels = self._labels.get(poi)
+        if not labels:
+            return poi
+        return labels.get(lang) or self._names.get(poi, poi)
 
     def clear(self):
         with self._lock:
@@ -443,7 +527,7 @@ class GuideConfirmation:
                         turn = GuideTurn(
                             key, session, epoch,
                             _confirmed_reply(earlier.poi, earlier.lang, name),
-                            earlier.poi, deadline, lang=earlier.lang,
+                            earlier.poi, deadline, lang=earlier.lang, dispatch_ready=True,
                         )
                     else:
                         declined = _DECLINED_BY_LANG.get(lang, _DECLINED_BY_LANG["zh"])
@@ -451,25 +535,32 @@ class GuideConfirmation:
                 elif _is_confirmation_attempt(text, has_pending=bool(pending)):
                     declined = _DECLINED_BY_LANG.get(lang, _DECLINED_BY_LANG["zh"])
                     turn = GuideTurn(key, session, epoch, declined, lang=lang)
-                elif not is_direct_command:
+                elif pending and _strip_declarative_end(text).lower() in _CANCEL_WORDS:
+                    declined = _DECLINED_BY_LANG.get(lang, _DECLINED_BY_LANG["zh"])
+                    turn = GuideTurn(key, session, epoch, declined, lang=lang)
+                else:
                     candidate = extract_guide_request(text, lang, self._catalog, info_only_aliases)
-                    if candidate is not None and (hint is None or hint == candidate):
+                    if candidate == "welcome_origin" and (hint is None or hint == candidate):
                         name = self._labels[candidate][lang]
                         turn = GuideTurn(
                             key, session, epoch,
                             _offer_reply(candidate, lang, name),
                             candidate, lang=lang,
                         )
-                    elif pending and _strip_declarative_end(text).lower() in _CANCEL_WORDS:
-                        declined = _DECLINED_BY_LANG.get(lang, _DECLINED_BY_LANG["zh"])
-                        turn = GuideTurn(key, session, epoch, declined, lang=lang)
-                elif pending and _strip_declarative_end(text).lower() in _CANCEL_WORDS:
-                    declined = _DECLINED_BY_LANG.get(lang, _DECLINED_BY_LANG["zh"])
-                    turn = GuideTurn(key, session, epoch, declined, lang=lang)
+                    elif candidate in _DESTINATIONS and (hint is None or hint == candidate):
+                        name = self._labels[candidate][lang]
+                        turn = GuideTurn(
+                            key, session, epoch,
+                            direct_guide_accepted_reply(candidate, lang, name),
+                            candidate, now + WINDOW, direct_allowed=True,
+                            lang=lang, dispatch_ready=True,
+                        )
+                    elif is_direct_command:
+                        turn = GuideTurn(key, session, epoch, direct_allowed=bool(not pending), lang=lang)
             self._current = turn
             return turn
 
-    def finish(self, turn, key, success, reply, mute):
+    def finish(self, turn, key, success, reply, mute, *, already_dispatched: bool = False):
         """Consume the turn once. A later input or mute transition invalidates slow replies."""
         with self._lock:
             if self._current is not turn:
@@ -477,13 +568,32 @@ class GuideConfirmation:
             self._current = None
             if not success or turn.key != key or mute != (False, turn.epoch):
                 return False, None
-            if turn.nav_control is not None:
+            if turn.nav_control is not None or already_dispatched:
                 return False, None
-            if not turn.poi or reply != turn.reply:
+            if not turn.poi or (not turn.dispatch_ready and reply != turn.reply):
                 return turn.direct_allowed, None
             now = time.monotonic()
             if turn.deadline is None:
                 self._pending = (turn, now + WINDOW)
+            elif turn.dispatch_ready:
+                if reply == turn.reply and now <= turn.deadline:
+                    return False, turn.poi
+                return False, None
             elif now <= turn.deadline:
                 return False, turn.poi
             return False, None
+
+    def consume_for_sync_dispatch(self, turn, key, mute) -> str | None:
+        """Consume a dispatch_ready turn before calling Hub synchronously."""
+        with self._lock:
+            if self._current is not turn:
+                return None
+            self._current = None
+            if (
+                not turn.dispatch_ready or not turn.poi or turn.key != key
+                or mute != (False, turn.epoch)
+            ):
+                return None
+            if turn.deadline is not None and time.monotonic() > turn.deadline:
+                return None
+            return turn.poi

@@ -1002,6 +1002,81 @@ class RobotWSGateway:
             if wait_ack:
                 self._discard_pending_ack(cid)
 
+    async def send_clear_estop(
+        self,
+        *,
+        reason: str = "manager_unlock",
+        cmd_id: str | None = None,
+        wait_ack: bool = True,
+    ) -> dict[str, Any]:
+        cid = cmd_id or f"cmd_{uuid4().hex[:12]}"
+        try:
+            return await self.send_command(
+                "cmd.clear_estop", {"reason": reason}, cmd_id=cid, wait_ack=wait_ack,
+            )
+        finally:
+            if wait_ack:
+                self._discard_pending_ack(cid)
+
+    async def clear_safety_lock(
+        self,
+        *,
+        manager: str,
+        reason: str = "manager_unlock",
+    ) -> dict[str, Any]:
+        """Unlock software estop/fault lock after operator safety confirmation."""
+        if not self.is_online:
+            lease = self.mutex_lock.current_lease()
+            if lease is not None and lease.task_kind == "manual_estop":
+                await self.mutex_lock.release(lease.task_id, generation=lease.generation)
+                return {
+                    "ok": True,
+                    "unlocked": True,
+                    "robot_notified": False,
+                    "reason": "cloud_lock_cleared_robot_offline",
+                }
+            return {
+                "ok": False,
+                "unlocked": False,
+                "robot_notified": False,
+                "reason": "robot_offline",
+            }
+        ack: dict[str, Any] | None = None
+        try:
+            ack = await asyncio.wait_for(self.send_clear_estop(reason=reason), timeout=3.0)
+        except (TimeoutError, RobotOfflineError, RuntimeError, OSError):
+            return {
+                "ok": False,
+                "unlocked": False,
+                "robot_notified": False,
+                "reason": "robot_unlock_timeout",
+            }
+        if not isinstance(ack, dict) or ack.get("accepted") is not True:
+            reject = (ack.get("reject_reason") if isinstance(ack, dict) else None) or "robot_unlock_rejected"
+            return {
+                "ok": False,
+                "unlocked": False,
+                "robot_notified": False,
+                "reason": str(reject),
+            }
+        lease = self.mutex_lock.current_lease()
+        if lease is not None and lease.task_kind in ("manual_estop", "estop_fault"):
+            await self.mutex_lock.release(lease.task_id, generation=lease.generation)
+        self._estop_active = False
+        self._business_hold = False
+        self._stop_unconfirmed = False
+        self._startup_hold = False
+        self.state.estop = False
+        self.state.active_mode = "IDLE"
+        self.state.alerts = []
+        logger.info("Safety lock cleared by %s (reason=%s)", manager, reason)
+        return {
+            "ok": True,
+            "unlocked": True,
+            "robot_notified": True,
+            "reason": None,
+        }
+
     def _discard_pending_ack(self, cmd_id: str) -> None:
         record = self._cmd_records.get(cmd_id)
         if record is not None and record.future is not None and not record.future.done():

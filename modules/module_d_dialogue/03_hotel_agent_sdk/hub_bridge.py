@@ -480,7 +480,7 @@ class HubBridge:
         ota_url = os.getenv("OTA_SCREEN_WEBHOOK_URL", DEFAULT_OTA_WEBHOOK_URL).strip()
         nav_url = os.getenv("HUB_NAV_REQUEST_URL", DEFAULT_NAV_REQUEST_URL).strip()
         raw_cancel = os.getenv("HUB_NAV_CANCEL_URL")
-        nav_cancel_url = raw_cancel.strip() if raw_cancel is not None else None
+        nav_cancel_url = (raw_cancel.strip() or None) if raw_cancel is not None else None
         ingest_token = os.getenv("HUB_INGEST_TOKEN", "").strip()
         try:
             timeout = float(os.getenv("HUB_PUSH_TIMEOUT_SEC", "2.0"))
@@ -541,6 +541,114 @@ class HubBridge:
 
     def push_nav_cancel(self, event: dict[str, Any]) -> bool:
         return self._enqueue(self.nav_cancel_url, event)
+
+    def dispatch_nav_request_sync(
+        self,
+        event: dict[str, Any],
+        *,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Synchronously dispatch a confirmed nav request to Hub and return its ACK."""
+        if not self.nav_request_url:
+            return {"ok": False, "dispatched": False, "reason": "hub_disabled", "task_id": None}
+        timeout = max(0.2, float(timeout_sec if timeout_sec is not None else self.timeout_sec))
+        data = json.dumps(event, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.ingest_token:
+            headers["X-Hub-Token"] = self.ingest_token
+        req = urllib.request.Request(
+            self.nav_request_url,
+            data=data,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = int(getattr(resp, "status", 200))
+                raw = resp.read()
+            if not (200 <= status < 300):
+                with self._lock:
+                    self.failed_count += 1
+                logger.warning("hub_nav_sync_non_2xx status=%s", status)
+                return {"ok": False, "dispatched": False, "reason": "hub_unreachable", "task_id": None}
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+            if not isinstance(body, dict):
+                raise ValueError("hub response is not a JSON object")
+            with self._lock:
+                self.sent_count += 1
+            return {
+                "ok": bool(body.get("ok", True)),
+                "dispatched": body.get("dispatched") is True,
+                "reason": body.get("reason"),
+                "task_id": body.get("task_id"),
+            }
+        except TimeoutError:
+            with self._lock:
+                self.failed_count += 1
+            logger.warning("hub_nav_sync_timeout timeout_sec=%.2f", timeout)
+            return {"ok": False, "dispatched": False, "reason": "hub_timeout", "task_id": None}
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
+            with self._lock:
+                self.failed_count += 1
+            if isinstance(getattr(exc, "reason", None), TimeoutError):
+                logger.warning("hub_nav_sync_timeout timeout_sec=%.2f", timeout)
+                return {"ok": False, "dispatched": False, "reason": "hub_timeout", "task_id": None}
+            logger.warning("hub_nav_sync_failed error_type=%s", type(exc).__name__)
+            return {"ok": False, "dispatched": False, "reason": "hub_unreachable", "task_id": None}
+
+    def dispatch_nav_cancel_sync(
+        self,
+        event: dict[str, Any],
+        *,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Synchronously dispatch a nav-cancel event to Hub and return its confirmation."""
+        if not self.nav_cancel_url:
+            return {"ok": False, "cancelled": False, "return_origin": False, "reason": "hub_disabled"}
+        timeout = max(0.2, float(timeout_sec if timeout_sec is not None else self.timeout_sec))
+        data = json.dumps(event, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.ingest_token:
+            headers["X-Hub-Token"] = self.ingest_token
+        req = urllib.request.Request(
+            self.nav_cancel_url,
+            data=data,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = int(getattr(resp, "status", 200))
+                raw = resp.read()
+            if not (200 <= status < 300):
+                with self._lock:
+                    self.failed_count += 1
+                logger.warning("hub_nav_cancel_sync_non_2xx status=%s", status)
+                return {"ok": False, "cancelled": False, "return_origin": False, "reason": "hub_unreachable"}
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+            if not isinstance(body, dict):
+                raise ValueError("hub response is not a JSON object")
+            with self._lock:
+                self.sent_count += 1
+            return {
+                "ok": bool(body.get("ok", True)),
+                "cancelled": body.get("cancelled") is True,
+                "return_origin": body.get("return_origin") is True,
+                "reason": body.get("reason"),
+            }
+        except TimeoutError:
+            with self._lock:
+                self.failed_count += 1
+            logger.warning("hub_nav_cancel_sync_timeout timeout_sec=%.2f", timeout)
+            return {"ok": False, "cancelled": False, "return_origin": False, "reason": "hub_timeout"}
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
+            with self._lock:
+                self.failed_count += 1
+            if isinstance(getattr(exc, "reason", None), TimeoutError):
+                logger.warning("hub_nav_cancel_sync_timeout timeout_sec=%.2f", timeout)
+                return {"ok": False, "cancelled": False, "return_origin": False, "reason": "hub_timeout"}
+            logger.warning("hub_nav_cancel_sync_failed error_type=%s", type(exc).__name__)
+            return {"ok": False, "cancelled": False, "return_origin": False, "reason": "hub_unreachable"}
 
     def _post_json(self, url: str, payload: dict[str, Any]) -> bool:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")

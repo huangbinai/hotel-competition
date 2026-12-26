@@ -78,10 +78,10 @@ class BusinessHandler(BaseHandler):
             messages = self.llm.build_messages(text, history=context.history)
             dynamic_additions = [build_language_lock_directive(text)]
             if context.guide_ack:
-                # This optional wording comes from D's POI catalog, never from a guest or a knowledge file.
+                # Optional deterministic wording from D's POI catalog (kept for backward compatibility).
                 dynamic_additions.append(
-                    "仅当本轮可以为客人申请带路时，完整回复以下原句，不加其他正文。"
-                    "这只表示尝试申请，不代表机器人已接受。拒绝或不确定时请正常说明，不要使用原句。\n"
+                    "【最高优先级】本轮1楼大堂带路目标已由系统确定性校验通过。"
+                    "请且仅请原样逐字输出下面这一行原句，前后严禁添加任何楼层说明、位置介绍、道歉、反问或多余标点。\n"
                     + context.guide_ack
                 )
 

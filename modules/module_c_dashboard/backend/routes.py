@@ -765,6 +765,43 @@ async def trigger_robot_estop(
     }
 
 
+@router.post("/api/robot/unlock")
+async def unlock_robot_safety(
+    request: Request,
+    body: RobotEstopBody | None = None,
+    manager: str = Depends(require_manager),
+) -> dict[str, Any]:
+    """Manager-initiated unlock of software estop/fault lock after on-site verification."""
+    reason = (body.reason if body is not None else "manager_unlock") or "manager_unlock"
+    gw = request.app.state.robot_gateway
+    result = await gw.clear_safety_lock(manager=manager, reason=reason)
+    if result.get("unlocked"):
+        message = (
+            "管理员已确认现场安全并解除安全锁定。"
+            if result.get("robot_notified")
+            else "机器人当前离线，已仅解除云端手动锁定。"
+        )
+        await request.app.state.event_bus.publish(
+            make_event(
+                "robot_health_alert",
+                "module_c",
+                {
+                    "device_id": gw.state.device_id,
+                    "online": gw.is_online,
+                    "battery_pct": gw.state.battery_pct,
+                    "charging": gw.state.charging,
+                    "estop": gw.state.estop,
+                    "localization_ok": gw.state.localization_ok,
+                    "active_mode": gw.state.active_mode,
+                    "alerts": [{"code": "MANAGER_UNLOCK", "severity": "info", "message": message}],
+                },
+                status="succeeded",
+            )
+        )
+        return {**result, "reason": result.get("reason") or reason, "triggered_by": manager}
+    return {**result, "triggered_by": manager}
+
+
 @router.post("/api/robot/goto-poi")
 async def dispatch_robot_goto_poi(
     body: GotoPoiBody,

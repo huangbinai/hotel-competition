@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import random
 import threading
@@ -191,12 +192,38 @@ class HotelDialogueEngine:
         self.tts_state: str | None = None
         self.tts_state_updated_at: float | None = None
         self._last_reply_chars: int = 0
+        self._tts_echo_guard_until: float = 0.0
+        self._last_pose: tuple[float, float, float] | None = None
+        self._moving_until: float = 0.0
+        self._turn_lock = threading.Lock()
+
+    def _ignore_while_speaking_enabled(self) -> bool:
+        ignore_flag = os.getenv("HOTEL_IGNORE_WHILE_SPEAKING", "true").strip().lower()
+        return ignore_flag not in {"false", "0", "no", "off"}
+
+    def _arm_tts_echo_guard(self, sec: float = 2.0) -> None:
+        self._tts_echo_guard_until = max(
+            getattr(self, "_tts_echo_guard_until", 0.0),
+            time.monotonic() + max(0.0, float(sec)),
+        )
+
+    def is_speaking_or_echo_guard(self) -> bool:
+        if not self._ignore_while_speaking_enabled():
+            return False
+        if self._is_tts_actively_playing():
+            return True
+        return time.monotonic() < getattr(self, "_tts_echo_guard_until", 0.0)
+
+    def _is_robot_moving(self) -> bool:
+        flag = os.getenv("HOTEL_IGNORE_WHILE_MOVING", "true").strip().lower()
+        if flag in {"false", "0", "no", "off"}:
+            return False
+        return time.monotonic() < getattr(self, "_moving_until", 0.0)
 
     def _is_tts_actively_playing(self) -> bool:
         if self.tts_state != "playing":
             return False
-        ignore_flag = os.getenv("HOTEL_IGNORE_WHILE_SPEAKING", "").strip().lower()
-        if ignore_flag in {"false", "0", "no", "off"}:
+        if not self._ignore_while_speaking_enabled():
             logger.info("tts_barge_in_allowed")
             self.tts_state = "interrupted"
             self.tts_state_updated_at = time.monotonic()
@@ -261,7 +288,20 @@ class HotelDialogueEngine:
         logger.debug("agent_state_received state_name=%s", state_name)
         if state_name == "robot_pose":
             pose = json.loads(state_value)
-            logger.info("robot_pose x=%s y=%s yaw=%s", pose.get("x"), pose.get("y"), pose.get("yaw"))
+            px, py = pose.get("x"), pose.get("y")
+            if (
+                isinstance(px, (int, float)) and isinstance(py, (int, float))
+                and not isinstance(px, bool) and not isinstance(py, bool)
+                and math.isfinite(px) and math.isfinite(py)
+            ):
+                now = time.monotonic()
+                prev = getattr(self, "_last_pose", None)
+                if prev is not None:
+                    ox, oy, ots = prev
+                    if 0.0 <= (now - ots) <= 5.0 and math.hypot(px - ox, py - oy) >= 0.12:
+                        self._moving_until = max(getattr(self, "_moving_until", 0.0), now + 3.0)
+                self._last_pose = (float(px), float(py), now)
+            logger.info("robot_pose x=%s y=%s yaw=%s", px, py, pose.get("yaw"))
         elif state_name == "tts_status":
             tts = json.loads(state_value)
             tts_state = tts.get("state")
@@ -269,6 +309,10 @@ class HotelDialogueEngine:
                 previous = self.tts_state
                 self.tts_state = tts_state
                 self.tts_state_updated_at = time.monotonic()
+                if tts_state == "playing":
+                    self._arm_tts_echo_guard(1.5)
+                elif previous == "playing" and tts_state in ("finished", "idle", "interrupted"):
+                    self._arm_tts_echo_guard(1.2)
                 logger.info("tts_state_changed previous=%s current=%s", previous, self.tts_state)
         elif state_name == "robot_form":
             logger.info("robot_form_updated")
@@ -284,9 +328,39 @@ class HotelDialogueEngine:
         trigger_type: str = "asr2llm",
         asr_ms: float | None = None,
         normalized_text: str | None = None,
+        captured_during_tts: bool = False,
+    ) -> None:
+        lock = getattr(self, "_turn_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._turn_lock = lock
+        with lock:
+            self._handle_text_request_locked(
+                agent_id=agent_id,
+                event_id=event_id,
+                raw_text=raw_text,
+                param=param,
+                response=response,
+                trigger_type=trigger_type,
+                asr_ms=asr_ms,
+                normalized_text=normalized_text,
+                captured_during_tts=captured_during_tts,
+            )
+
+    def _handle_text_request_locked(
+        self,
+        *,
+        agent_id: str,
+        event_id: str,
+        raw_text: str,
+        param: Any,
+        response: UnifiedResponseAdapter,
+        trigger_type: str = "asr2llm",
+        asr_ms: float | None = None,
+        normalized_text: str | None = None,
+        captured_during_tts: bool = False,
     ) -> None:
         if not raw_text or not raw_text.strip():
-            self.metrics.clear_guide()
             logger.info("asr_text_empty")
             return
 
@@ -351,10 +425,21 @@ class HotelDialogueEngine:
             return
 
         if getattr(guide, "nav_control", None) is not None:
+            cancelled, cancel_reason, spoken = self.metrics.dispatch_nav_cancel_sync(
+                session_id=agent_id,
+                event_id=event_id,
+                guide_turn=guide,
+                timeout_sec=2.0,
+            )
+            logger.info(
+                "nav_cancel_sync action=%s cancelled=%s reason=%s",
+                guide.nav_control, cancelled, cancel_reason or "ok",
+            )
             response.on_interrupt(event_id, "chat", None)
-            response.on_vlm_item_delta(event_id, item_id, guide.reply)
+            response.on_vlm_item_delta(event_id, item_id, spoken)
             response.on_vlm_item_done(event_id, item_id)
             response.on_vlm_done(event_id)
+            self._arm_tts_echo_guard(2.0)
             body = response.completed_body(event_id, item_id)
             if body:
                 self._last_reply_chars = len(body)
@@ -364,6 +449,7 @@ class HotelDialogueEngine:
                 route="business", assistant_text=body, elapsed_ms=(time.perf_counter() - started_at) * 1000,
                 reply_succeeded=bool(body),
                 trigger_type=trigger_type, guide_turn=guide, mute=self.control_state.guide_mute_state,
+                nav_dispatched_sync=True,
             )
             return
 
@@ -372,8 +458,15 @@ class HotelDialogueEngine:
             response.on_interrupt(event_id, "chat", None)
             return
 
-        if self._is_tts_actively_playing():
-            logger.info("request_ignored_while_speaking route=%s", current_route)
+        if self._is_tts_actively_playing() or (captured_during_tts and self._ignore_while_speaking_enabled()):
+            logger.info(
+                "request_ignored_while_speaking route=%s echo_capture=%s",
+                current_route, captured_during_tts,
+            )
+            return
+
+        if self._is_robot_moving():
+            logger.info("request_ignored_while_moving route=%s", current_route)
             return
 
         if route_result.route is ScopeRoute.SKILL:
@@ -417,10 +510,44 @@ class HotelDialogueEngine:
             return
 
         response.on_interrupt(event_id, "chat", None)
+        if getattr(guide, "dispatch_ready", False) and current_route in {"business", "rag_llm"}:
+            dispatched, reject_reason, spoken = self.metrics.dispatch_guide_sync(
+                session_id=agent_id,
+                event_id=event_id,
+                user_text=raw_text,
+                normalized_text=text,
+                trigger_type=trigger_type,
+                guide_turn=guide,
+                mute=self.control_state.guide_mute_state,
+                timeout_sec=2.0,
+            )
+            logger.info(
+                "guide_sync_dispatch poi=%s dispatched=%s reason=%s",
+                guide.poi, dispatched, reject_reason or "ok",
+            )
+            response.on_vlm_item_delta(event_id, item_id, spoken)
+            response.on_vlm_item_done(event_id, item_id)
+            response.on_vlm_done(event_id)
+            self._arm_tts_echo_guard(2.0)
+            body = response.completed_body(event_id, item_id)
+            if body:
+                self._last_reply_chars = len(body)
+                self.conversation.add_turn(agent_id, user_text=text, assistant_text=body)
+            self.metrics.record(
+                session_id=agent_id, event_id=event_id, user_text=raw_text, normalized_text=text,
+                route=current_route, assistant_text=body,
+                elapsed_ms=(time.perf_counter() - started_at) * 1000,
+                reply_succeeded=bool(body),
+                trigger_type=trigger_type, guide_turn=guide,
+                mute=self.control_state.guide_mute_state,
+                nav_dispatched_sync=True,
+            )
+            return
         if guide.reply and current_route in {"business", "rag_llm"}:
             response.on_vlm_item_delta(event_id, item_id, guide.reply)
             response.on_vlm_item_done(event_id, item_id)
             response.on_vlm_done(event_id)
+            self._arm_tts_echo_guard(2.0)
             body = response.completed_body(event_id, item_id)
             if body:
                 self._last_reply_chars = len(body)
@@ -487,6 +614,7 @@ class HotelDialogueEngine:
         body = response.completed_body(event_id, item_id)
         if body:
             self._last_reply_chars = len(body)
+            self._arm_tts_echo_guard(2.0)
         if body and not reply_failed:
             self.conversation.add_turn(agent_id, user_text=text, assistant_text=body)
         elif body and send_fallback:
@@ -607,14 +735,15 @@ class HotelAudio2LlmCallback(Audio2LlmCallback):
         super().__init__(agent_sdk)
         self._engine = engine
         self._asr = asr
-        self._sessions: dict[str, tuple[float, VolcRealtimeAsrSession]] = {}
+        self._sessions: dict[str, list[Any]] = {}
         self._lock = threading.Lock()
 
     def _cleanup_stale(self) -> list[VolcRealtimeAsrSession]:
         now = time.monotonic()
         expired: list[VolcRealtimeAsrSession] = []
         for key in list(self._sessions):
-            ts, sess = self._sessions[key]
+            entry = self._sessions[key]
+            ts, sess = entry[0], entry[1]
             if now - ts > 60.0:
                 self._sessions.pop(key, None)
                 expired.append(sess)
@@ -628,8 +757,11 @@ class HotelAudio2LlmCallback(Audio2LlmCallback):
             if item is None:
                 sess = self._asr.create_session(sample_rate=sr)
                 sess.start()
-                self._sessions[event_id] = (time.monotonic(), sess)
+                captured = self._engine.is_speaking_or_echo_guard()
+                self._sessions[event_id] = [time.monotonic(), sess, captured]
             else:
+                if self._engine.tts_state == "playing" and self._engine._ignore_while_speaking_enabled():
+                    item[2] = True
                 sess = item[1]
         for old in expired:
             old.abort()
@@ -646,11 +778,12 @@ class HotelAudio2LlmCallback(Audio2LlmCallback):
     ) -> None:
         if flag == 0:
             sr = extract_sample_rate(param, default=16000)
+            captured = self._engine.is_speaking_or_echo_guard()
             with self._lock:
                 expired = self._cleanup_stale()
                 previous = self._sessions.pop(event_id, None)
                 sess = self._asr.create_session(sample_rate=sr)
-                self._sessions[event_id] = (time.monotonic(), sess)
+                self._sessions[event_id] = [time.monotonic(), sess, captured]
             for old in expired:
                 old.abort()
             if previous is not None:
@@ -670,9 +803,14 @@ class HotelAudio2LlmCallback(Audio2LlmCallback):
         if flag == 2:
             with self._lock:
                 item = self._sessions.pop(event_id, None)
-            sess = item[1] if item is not None else self._asr.create_session(
-                sample_rate=extract_sample_rate(param, default=16000),
-            )
+            if item is not None:
+                sess = item[1]
+                captured_during_tts = bool(item[2])
+            else:
+                sess = self._asr.create_session(
+                    sample_rate=extract_sample_rate(param, default=16000),
+                )
+                captured_during_tts = self._engine.is_speaking_or_echo_guard()
             try:
                 raw_text, asr_ms, total_bytes = sess.finish(final_chunk=buf)
                 logger.info(
@@ -680,11 +818,9 @@ class HotelAudio2LlmCallback(Audio2LlmCallback):
                     total_bytes, asr_ms, bool(raw_text),
                 )
                 if not raw_text or not raw_text.strip():
-                    self._engine.metrics.clear_guide()
                     logger.info("audio_asr_empty")
                     return
                 if is_spurious_asr_fragment(raw_text):
-                    self._engine.metrics.clear_guide()
                     logger.info("audio_asr_fragment_ignored")
                     return
                 normalized = self._engine.asr_corrector.normalize(raw_text)
@@ -703,6 +839,7 @@ class HotelAudio2LlmCallback(Audio2LlmCallback):
                 trigger_type="audio2llm",
                 asr_ms=asr_ms,
                 normalized_text=normalized,
+                captured_during_tts=captured_during_tts,
             )
 
     def on_face_info(self, agent_id: str, event_id: str, param: AgentParam) -> None:

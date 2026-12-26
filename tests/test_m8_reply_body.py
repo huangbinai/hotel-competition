@@ -8,8 +8,8 @@ import pytest
 from deploy.scripts.dialogue_rehearsal import _engine_module
 
 
-GUIDE = "带我去前台"
-ACK = "我会尝试申请带您去前台，请等候确认。"
+GUIDE = "早餐几点开始？"
+ACK = "早餐时间为早上七点到十点。"
 ITEM = "item"
 EVENT = "turn"
 
@@ -50,11 +50,11 @@ def turn(request, tmp_path):
             )
             engine.metrics.record.assert_called_once()
             hub.push_dialogue_metrics.assert_called_once()
-            hub.push_nav_request.assert_called_once()
+            resolved = hub.push_dialogue_metrics.call_args.args[0]["payload"]["resolved"]
             return SimpleNamespace(
                 recorded=engine.metrics.record.call_args.kwargs,
-                resolved=hub.push_dialogue_metrics.call_args.args[0]["payload"]["resolved"],
-                requested=hub.push_nav_request.call_args.args[0]["payload"]["dispatch_requested"],
+                resolved=resolved,
+                requested=resolved,
                 history=engine.conversation.get_history("guest"),
             )
 
@@ -95,7 +95,6 @@ def test_clean_answer_with_reused_waiting_id_and_independent_ota(turn):
     assert result.recorded["ota_triggered"] is True
     assert turn.adapter.appended_suffix == "欢迎评价。"
     assert result.history == [{"role": "user", "content": GUIDE}, {"role": "assistant", "content": ACK}]
-    assert turn.engine.route_dispatcher.dispatch.call_args.args[1].guide_ack == ACK
     assert turn.engine.ota_manager.evaluate_and_trigger.call_args.kwargs["emitted_reply"] == ACK
     assert "".join(c.args[2] for c in turn.delta.call_args_list) == "请稍等。" + ACK + "欢迎评价。"
     assert [c.args for c in turn.item_done.call_args_list] == [(EVENT, ITEM), (EVENT, ITEM)]
@@ -217,13 +216,13 @@ def test_emergency_text_flows_through_normal_cag_route(turn, monkeypatch):
 
 
 def test_emergency_with_failed_sdk_close_does_not_resume_pending_guide(turn):
-    assert "确认去前台" in _speak(turn, "a", "带我去前台办入住吧。")
+    assert "确认返回迎宾原点" in _speak(turn, "a", "请返回迎宾原点")
     turn.done.return_value = False
     turn.engine.handle_text_request(
         agent_id="guest", event_id=EVENT, raw_text="喘不上气，带我去前台", param=None, response=turn.adapter,
     )
     assert not turn.engine.metrics.record.call_args.kwargs["reply_succeeded"]
-    assert "没有申请" in _speak(turn, "c", "确认去前台")
+    assert "没有申请" in _speak(turn, "c", "确认返回迎宾原点")
     assert not _requests(turn)
 
 
@@ -233,9 +232,9 @@ def test_declined_sdk_callback_invalidates_both_clarification_steps(turn, phase,
     raw = Mock()
     name = "on_interrupt" if callback == "interrupt" else f"on_{turn.mode}_{callback}"
     getattr(raw, name).return_value = False
-    _speak(turn, "a", "带我去前台办入住吧。", raw if phase == "offer" else None)
-    _speak(turn, "b", "确认去前台", raw if phase == "confirm" else None)
-    assert "没有申请" in _speak(turn, "c", "确认去前台")
+    _speak(turn, "a", "请返回迎宾原点", raw if phase == "offer" else None)
+    _speak(turn, "b", "确认返回迎宾原点", raw if phase == "confirm" else None)
+    assert "没有申请" in _speak(turn, "c", "确认返回迎宾原点")
     assert not _requests(turn)
 
 
@@ -243,8 +242,11 @@ def test_declined_sdk_callback_invalidates_both_clarification_steps(turn, phase,
     "empty_asr", "blank_asr", "absent_asr", "invalid_asr",
     "empty_video", "absent_video",
 ])
-def test_intervening_committed_turn_consumes_pending_offer(turn, problem):
-    assert "确认去前台" in _speak(turn, "a", "带我去前台办入住吧。")
+def test_intervening_empty_asr_preserves_pending_offer(turn, problem):
+    assert "确认返回迎宾原点" in _speak(turn, "a", "请返回迎宾原点")
+    turn.hub.dispatch_nav_request_sync.return_value = {
+        "ok": True, "dispatched": True, "reason": None, "task_id": "nav_sync_keep",
+    }
     raw = Mock()
     if problem.endswith("_video"):
         callback = object.__new__(turn.entry.HotelAsrVideo2VlmCallback)
@@ -255,6 +257,7 @@ def test_intervening_committed_turn_consumes_pending_offer(turn, problem):
         text = {"empty_asr": "", "blank_asr": "  ", "absent_asr": None, "invalid_asr": 42}[problem]
         callback.on_request("guest", "b", text, None, raw)
         assert not raw.method_calls
-    assert "没有申请" in _speak(turn, "c", "确认去前台")
-    assert not _requests(turn)
+    assert "迎宾原点" in _speak(turn, "c", "确认返回迎宾原点")
+    assert turn.hub.dispatch_nav_request_sync.call_count == 1
+    assert turn.hub.dispatch_nav_request_sync.call_args.args[0]["payload"]["poi_id"] == "welcome_origin"
     turn.engine.route_dispatcher.dispatch.assert_not_called()

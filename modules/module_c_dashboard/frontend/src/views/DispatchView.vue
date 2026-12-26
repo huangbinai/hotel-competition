@@ -48,6 +48,7 @@ const {
   alertNotice,
   observeOnly,
   estopPending,
+  unlockLoading,
   mergedEvents,
   unackedCount,
   wsConnected,
@@ -55,7 +56,8 @@ const {
   showToast,
   refreshBase,
   requestRefresh,
-  handleAcknowledge
+  handleAcknowledge,
+  handleUnlockSafety
 } = useHotelWorkspace({
   eventLimit: 18,
   onRefresh: loadWhitelist,
@@ -85,6 +87,9 @@ const isRobotReady = computed(
 const dispatchHint = computed(() => {
   if (isRobotReady.value) return null
   if (robot.value?.estop || estopPending.value) {
+    if (robot.value?.online && robot.value.estop === false && robot.value.active_mode === 'FAULT') {
+      return { tone: 'danger' as const, title: '安全锁定中（链路或保护）', desc: '未检测到硬件急停；现场确认安全后可直接点击右侧“解除安全锁定”。' }
+    }
     return { tone: 'danger' as const, title: '安全急停锁定中', desc: '请先现场确认机器人停稳并解除安全锁定后再派发带路任务。' }
   }
   if (observing.value) {
@@ -279,9 +284,20 @@ async function handleCancelNav(returnOrigin: boolean) {
               :is="dispatchHint.tone === 'warn' || dispatchHint.tone === 'danger' ? ShieldAlert : Info"
               class="mt-0.5 h-4 w-4 shrink-0"
             />
-            <div class="min-w-0 leading-relaxed">
-              <strong class="font-semibold">{{ dispatchHint.title }}：</strong>
-              <span>{{ dispatchHint.desc }}</span>
+            <div class="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2 leading-relaxed">
+              <div>
+                <strong class="font-semibold">{{ dispatchHint.title }}：</strong>
+                <span>{{ dispatchHint.desc }}</span>
+              </div>
+              <button
+                v-if="dispatchHint.tone === 'danger'"
+                type="button"
+                :disabled="unlockLoading"
+                class="shrink-0 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-semibold text-red-700 shadow-sm transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+                @click="handleUnlockSafety"
+              >
+                {{ unlockLoading ? '解锁中…' : '解除安全锁定' }}
+              </button>
             </div>
           </div>
 

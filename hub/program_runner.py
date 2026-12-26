@@ -595,6 +595,8 @@ class ProgramRunner:
                     _require_completed(await self.robot_gateway.play_action(action_id, **action))
 
                 elif item_type == "dance":
+                    # Real A3-Ultra dances run up to 64s; align timeout with HDU MOTION_TIMEOUT_MS (75s).
+                    action["result_timeout_sec"] = _result_timeout(max(duration_sec, 70.0))
                     clearance = await self._verify_dance_clearance(
                         run_id=run_id,
                         program_id=program_id,

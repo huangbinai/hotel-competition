@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections import deque
 import json
-from threading import Event, Thread
+import logging
+from threading import Event, Lock, Thread
 from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
@@ -15,6 +16,28 @@ from .aimdk_actions import RESOURCE_MAP, AimdkActionDriver, action_state
 from .bridge_client import BridgeError, error_code, finite
 from .interfaces import ActionDriverProtocol, ActionState, BridgeClientProtocol
 from .nav_executor import CATALOG, NavExecutor, battery_pct, protection
+
+
+logger = logging.getLogger(__name__)
+
+LEASE_FAIL_SEC = 3.5
+TELEMETRY_ACTIVE_MAX_AGE_SEC = 3.0
+_FATAL_LEASE_ERRORS = frozenset({
+    "ESTOP", "ESTOP_LATCHED", "LEASE_EXPIRED", "LEASE_BUSY", "MOTION_NOT_AUTHORIZED",
+})
+
+_STALL_WARN_PROMPTS: dict[str, str] = {
+    "zh": "前方通道受阻，请借过一下，谢谢。",
+    "en": "The path ahead is blocked—please excuse me for a moment, thank you.",
+    "ja": "前方がふさがっております。恐れ入りますが少しお通りいただけますでしょうか。",
+    "ko": "앞쪽 통로가 막혀 있습니다. 잠시만 비켜 주시면 감사하겠습니다.",
+}
+_NAV_STALL_FAIL_PROMPTS: dict[str, str] = {
+    "zh": "抱歉，前方通道持续受阻，本次带路暂已停止，如需帮助请随时叫我或联系前台。",
+    "en": "Sorry, the path ahead remains blocked, so guidance has stopped. Please let me know or contact the front desk if you need help.",
+    "ja": "申し訳ございません。前方が進めない状態が続いておりますため、ご案内を停止いたしました。ご用がございましたらフロントまでお声がけください。",
+    "ko": "죄송합니다. 앞쪽 통로가 계속 막혀 있어 안내를 중단했습니다. 도움이 필요하시면 프런트에 문의해 주세요.",
+}
 
 
 def _poi_name(poi_id: str, lang: str = "zh") -> str:
@@ -38,25 +61,82 @@ def _poi_name(poi_id: str, lang: str = "zh") -> str:
     return poi_id
 
 
+ARRIVAL_GESTURE_BY_POI: dict[str, str] = {
+    "restroom": "/agibot/data/resources/default/motion/guide_towards/wbc.mcap",
+    "front_desk": "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap",
+    "luggage": "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap",
+    "self_checkin": "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap",
+    "elevator": "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap",
+    "restaurant": "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap",
+    "ballroom": "/agibot/data/resources/custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap",
+}
+ARRIVAL_GESTURE_META: dict[str, tuple[str, int]] = {
+    "/agibot/data/resources/default/motion/guide_towards/wbc.mcap": ("point_front", 7480),
+    "/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap": ("point_left", 7090),
+    "/agibot/data/resources/custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap": ("point_right", 6770),
+}
+
+_ARRIVAL_PROMPTS: dict[str, dict[str, str]] = {
+    "restroom": {
+        "zh": "洗手间就在前方通道内，您直接往里走即可，有需要随时叫我。",
+        "en": "The restroom is right down the hallway ahead—please go straight in. Let me know anytime if you need assistance.",
+        "ja": "お手洗いは前方の通路を進んだ先にございます。ご用がございましたらいつでもお声がけください。",
+        "ko": "화장실은 앞쪽 통로 안쪽에 있습니다. 그대로 들어가시면 됩니다. 도움이 필요하시면 언제든 불러 주세요.",
+    },
+    "front_desk": {
+        "zh": "已到达前台，请您在此办理入住、退房或咨询，祝您入住愉快，有需要随时叫我。",
+        "en": "We have arrived at the Front Desk. You can check in, check out, or ask for assistance here. Enjoy your stay!",
+        "ja": "フロントに到着いたしました。チェックインやお手続きはこちらで承ります。どうぞごゆっくりお過ごしください。",
+        "ko": "프런트에 도착했습니다. 체크인 및 각종 문의는 이곳에서 도와드립니다. 즐거운 투숙 되세요.",
+    },
+    "luggage": {
+        "zh": "已到达前台，行李寄存可直接请前台工作人员为您办理，有需要随时叫我。",
+        "en": "We have arrived at the Front Desk—our staff here will be happy to store your luggage. Let me know if you need anything else!",
+        "ja": "フロントに到着いたしました。お荷物のお預かりはフロントスタッフにお申し付けください。",
+        "ko": "프런트에 도착했습니다. 수하물 보관은 프런트 직원에게 바로 요청하시면 됩니다.",
+    },
+    "self_checkin": {
+        "zh": "已到达自助入住机，请在屏幕点击“有预订入住”并按提示刷身份证办理，祝您办理顺利。",
+        "en": "We have arrived at the Self Check-in Kiosk. Please tap check-in on the screen and follow the prompts to scan your ID.",
+        "ja": "セルフチェックイン機に到着いたしました。画面の案内に沿って手続きを進めてください。",
+        "ko": "셀프 체크인 기기에 도착했습니다. 화면 안내에 따라 신분증을 스캔하고 체크인을 진행해 주세요.",
+    },
+    "elevator": {
+        "zh": "已到达一楼电梯口，请您乘梯前往对应楼层，祝您入住愉快，有需要随时叫我。",
+        "en": "We have arrived at the first-floor elevator lobby. Please take the elevator to your floor. Enjoy your stay!",
+        "ja": "1階のエレベーター前に到着いたしました。目的の階までエレベーターでお上がりください。",
+        "ko": "1층 엘리베이터 앞에 도착했습니다. 원하시는 층으로 엘리베이터를 이용해 이동해 주세요.",
+    },
+    "restaurant": {
+        "zh": "已到达一楼电梯口。餐厅在楼上，机器人无法进电梯，请您自行乘电梯前往，祝您用餐愉快。",
+        "en": "We have arrived at the first-floor elevator lobby. The restaurant is upstairs and I cannot enter the elevator—please take the elevator up. Enjoy your meal!",
+        "ja": "1階のエレベーター前に到着しました。レストランは上の階にありロボットは乗れませんので、エレベーターでお上がりください。お食事をお楽しみください。",
+        "ko": "1층 엘리베이터 앞에 도착했습니다. 레스토랑은 위층에 있어 로봇은 탑승할 수 없으니 엘리베이터를 이용해 올라가 주세요. 즐거운 식사 되세요.",
+    },
+    "ballroom": {
+        "zh": "已到达四季国际宴会厅，请向前进入会议与宴会区域，祝您参会愉快，有需要随时叫我。",
+        "en": "We have arrived at the Four Seasons Ballroom. Please head right inside for the conference and banquet area. Have a wonderful event!",
+        "ja": "フォーシーズンズ宴会場に到着いたしました。前方の会議・宴会エリアへお進みください。",
+        "ko": "포시즌스 연회장에 도착했습니다. 앞쪽 회의 및 연회 구역으로 입장해 주세요. 즐거운 행사 되세요.",
+    },
+}
+
+
 def _arrival_prompt_text(poi_id: str, lang: str, override: str = "") -> str:
     if override.strip():
         return override.strip()
-    if poi_id == "restaurant":
-        if lang == "en":
-            return "We have arrived at the first-floor elevator lobby. The restaurant is upstairs and I cannot enter the elevator—please take the elevator up. Enjoy your meal! I will return to the welcome origin now."
-        if lang == "ja":
-            return "1階のエレベーター前に到着しました。レストランは上の階にありロボットは乗れませんので、エレベーターでお上がりください。迎賓位置へ戻ります。"
-        if lang == "ko":
-            return "1층 엘리베이터 앞에 도착했습니다. 레스토랑은 위층에 있어 로봇은 탑승할 수 없으니 엘리베이터를 이용해 올라가 주세요. 환영 위치로 돌아가겠습니다."
-        return "已到达一楼电梯口。餐厅在楼上，机器人无法进电梯，请您自行乘电梯前往，祝您用餐愉快，我先返回迎宾位了。"
-    name = _poi_name(poi_id, lang)
-    if lang == "en":
-        return f"We have arrived at the {name}. Have a wonderful time! I will return to the welcome origin now."
-    if lang == "ja":
-        return f"{name}に到着しました。どうぞごゆっくりお過ごしください。迎賓位置へ戻ります。"
-    if lang == "ko":
-        return f"{name}에 도착했습니다. 즐거운 시간 보내세요. 환영 위치로 돌아가겠습니다."
-    return f"已到达{name}，祝您一切顺利，我先返回迎宾位了。"
+    norm_lang = lang if lang in ("zh", "en", "ja", "ko") else "zh"
+    prompts = _ARRIVAL_PROMPTS.get(poi_id)
+    if prompts:
+        return prompts[norm_lang]
+    name = _poi_name(poi_id, norm_lang)
+    if norm_lang == "en":
+        return f"We have arrived at the {name}. Enjoy your stay, and let me know anytime if you need assistance."
+    if norm_lang == "ja":
+        return f"{name}に到着いたしました。ご用がございましたらいつでもお声がけください。"
+    if norm_lang == "ko":
+        return f"{name}에 도착했습니다. 도움이 필요하시면 언제든 불러 주세요."
+    return f"已到达{name}，祝您一切顺利，有需要随时叫我。"
 
 
 def _cancel_return_prompt_text(lang: str) -> str:
@@ -79,6 +159,7 @@ class _Lease:
         self.deadline = 0.0
         self.renewed = None
         self.error = None
+        self.last_error = None
 
     def renew(self):
         started = self.clock()
@@ -95,8 +176,13 @@ class _Lease:
                 self.error = "LEASE_UNCONFIRMED"
             else:
                 self.renewed = started
+                self.last_error = None
         except (BridgeError, OSError) as exc:
-            self.error = getattr(exc, "code", "LEASE_UNAVAILABLE")
+            code = getattr(exc, "code", "LEASE_UNAVAILABLE")
+            if code in _FATAL_LEASE_ERRORS:
+                self.error = code
+            else:
+                self.last_error = code
 
     def start(self, deadline):
         self.deadline = deadline
@@ -106,7 +192,12 @@ class _Lease:
 
     def _run(self):
         # No SQLite access or WSS/PNC blocking on this thread.
-        while not self.error and not self.done.wait(max(0, self.renewed + .5 - self.clock())):
+        while not self.error:
+            wait = 0.5 if self.last_error or self.renewed is None else max(
+                0.1, min(0.5, self.renewed + 0.5 - self.clock())
+            )
+            if self.done.wait(wait):
+                return
             if self.clock() >= self.deadline:
                 return
             self.renew()
@@ -114,24 +205,29 @@ class _Lease:
     def failure(self):
         if self.error:
             return self.error
-        if self.done.is_set() or self.renewed is None or self.clock() - self.renewed >= 1:
-            return "LEASE_UNAVAILABLE"
+        if self.done.is_set() or self.renewed is None:
+            return self.last_error or "LEASE_UNAVAILABLE"
+        if self.clock() - self.renewed >= LEASE_FAIL_SEC:
+            return self.last_error or "LEASE_UNAVAILABLE"
         return None
 
 
 class LiveController:
     def __init__(self, device: str, path, bridge: BridgeClientProtocol, *, mode="observe",
                  bindings=None, driver: ActionDriverProtocol | None = None, resource_map=RESOURCE_MAP,
-                 clock=monotonic, return_dwell_sec: float = 0.0):
+                 clock=monotonic, return_dwell_sec: float = 0.0, arrival_gesture_enabled: bool = False):
         if mode not in ("observe", "live") or not protocol.identifier(device):
             raise ValueError("Invalid mode or device")
         self.device, self.bridge, self.mode, self.clock = device, bridge, mode, clock
         self.backend = SimpleNamespace(simulation=False)  # nanhu_nav.client session contract
-        self.nav = (NavExecutor(bridge, bindings, clock=clock, return_dwell_sec=return_dwell_sec)
-                    if mode == "live" else None)
+        self.nav = (NavExecutor(
+            bridge, bindings, clock=clock, return_dwell_sec=return_dwell_sec,
+            before_return=lambda: self._stop_arrival_gesture("nav_returning_origin"),
+        ) if mode == "live" else None)
         self.driver = driver if driver is not None else AimdkActionDriver(
-            bridge, resource_map, before_send=lambda: self._inhibit(self._fresh(), starting=True))
+            bridge, resource_map, before_send=self._before_action_send, clock=clock)
         self.journal = Journal(path, device, False)
+        self._state_lock = Lock()
         self._session_id = uuid4().hex
         self.pending, self.sent = self.journal.pending, self.journal.sent
         self.latched = self.journal.stopped()
@@ -142,6 +238,8 @@ class LiveController:
         self._health_error = None
         self._session_ready = False
         self._prompt_id = None
+        self.arrival_gesture_enabled = bool(arrival_gesture_enabled)
+        self._arrival_gesture_active = False
 
     def __enter__(self):
         return self
@@ -192,14 +290,22 @@ class LiveController:
         if sample.get("estop") is True and not self.latched:
             self._latch()
         stamp = sample.get("timestamp_ms")
-        if sample.get("ok") is not True or type(stamp) is not int or stamp < 0:
-            self._sample = {}
-        elif stamp > self._sample.get("timestamp_ms", -1):
-            self._sample_at = self.clock()
-            self._sample = sample
+        with self._state_lock:
+            if sample.get("ok") is not True or type(stamp) is not int or stamp < 0:
+                self._sample = {}
+            elif stamp > self._sample.get("timestamp_ms", -1):
+                self._sample_at = self.clock()
+                self._sample = sample
 
-    def _fresh(self):
-        return self._sample if self.clock() - self._sample_at < 1 else {}
+    def _fresh(self, *, active: bool = False):
+        max_age = TELEMETRY_ACTIVE_MAX_AGE_SEC if active else 1.0
+        with self._state_lock:
+            return self._sample if self.clock() - self._sample_at < max_age else {}
+
+    def _before_action_send(self, kind: str = ""):
+        is_tts = (kind == "play_tts")
+        sample = self._fresh(active=bool(is_tts and self.nav and self.nav.active))
+        return self._inhibit(sample, starting=not is_tts)
 
     def _latch(self):
         self.latched = True
@@ -267,9 +373,9 @@ class LiveController:
 
     def heartbeat(self):
         # client.session reads this on a worker. Do not touch the SQLite connection here.
-        sample = self._fresh()
         job = self.nav.active if self.nav else None
         action = self.driver.active_action()
+        sample = self._fresh(active=bool(job))
         reason = self._inhibit(sample, starting=not (job or action))
         mode = "IDLE"
         if self.latched or sample.get("estop") is True:
@@ -279,7 +385,12 @@ class LiveController:
         elif job:
             mode = "NAVIGATING"
         elif action:
-            mode = "CHECKIN_GUIDE" if action.kind == "checkin_gesture" else "PROGRAM_PERFORMING"
+            mode = (
+                "CHECKIN_GUIDE"
+                if (action.kind == "checkin_gesture"
+                    or (action.kind == "play_tts" and action.program_id.startswith("checkin_tts:")))
+                else "PROGRAM_PERFORMING"
+            )
         elif reason and self.nav:
             mode = "FAULT"
         codes = ["OBSERVE_ONLY"] if self.mode == "observe" else []
@@ -366,6 +477,33 @@ class LiveController:
                     except (BridgeError, OSError):
                         reason = "ESTOP_UNCONFIRMED"
                     self._stop("ESTOP")
+                elif kind == "clear_estop" and self.nav:
+                    try:
+                        result = self.bridge.clear_estop(cmd, data["reason"])
+                        if (result.get("ok") is not True
+                                or result.get("estop_latched") is not False
+                                or result.get("lease_expired") is not False):
+                            reason = error_code(result, "UNLOCK_UNCONFIRMED")
+                    except BridgeError as exc:
+                        reason = exc.code or "UNLOCK_FAILED"
+                    except (OSError, AttributeError):
+                        reason = "BRIDGE_UNAVAILABLE"
+                    if not reason:
+                        self.latched = False
+                        self.journal.clear_latch()
+                        self._health_error = None
+                        self.nav.stop_unconfirmed = False
+                        if hasattr(self.driver, "stop_unconfirmed"):
+                            self.driver.stop_unconfirmed = False
+                        if self.lease is not None:
+                            self.lease.done.set()
+                        self._session_id = uuid4().hex
+                        self.lease = _Lease(self.bridge, self.clock, self._session_id)
+                        self.lease.start((self.last_pong if self.last_pong is not None else self.clock()) + 5)
+                        with self._state_lock:
+                            self._sample = {}
+                            self._sample_at = float("-inf")
+                        self._refresh()
                 else:
                     reason = self._check(kind, data)
                     if not reason and kind == "play_dance":
@@ -393,13 +531,19 @@ class LiveController:
                 elif kind == "cancel_task":
                     return_origin = data.get("return_origin") is True
                     lang = data.get("lang")
-                    if not return_origin and self._prompt_id is not None:
-                        self.driver.abort("HUB_CANCELLED")
+                    cancel_reason = "nav_returning_origin" if return_origin else "HUB_CANCELLED"
+                    self._stop_arrival_gesture(cancel_reason)
+                    if self._prompt_id is not None:
+                        self.driver.abort(cancel_reason)
                         self._prompt_id = None
                     self._navigation(self.nav.cancel_task(
                         data["task_id"], return_origin=return_origin, lang=lang,
                     ))
                 elif kind in protocol.PROGRAM:
+                    if kind == "checkin_gesture" and self._is_checkin_tts_active():
+                        aborted = self.driver.abort("CHECKIN_NEXT_STEP")
+                        if aborted:
+                            self._progress(aborted)
                     state = self.driver.start(kind, data)
                     report = getattr(self.driver, "last_clearance", None) or report
                     if kind == "play_dance" and report is not None:
@@ -409,6 +553,14 @@ class LiveController:
         self.watchdog()
         return self.ack(cmd, reason)
 
+    def _is_checkin_tts_active(self) -> bool:
+        active = self.driver.active_action()
+        return (
+            active is not None
+            and active.kind == "play_tts"
+            and active.program_id.startswith("checkin_tts:")
+        )
+
     def _check(self, kind, data):
         if not self.nav:
             return "OBSERVE_ONLY"
@@ -416,7 +568,8 @@ class LiveController:
             if not self.nav.active or self.nav.active.task_id != data["task_id"]:
                 return "TASK_NOT_ACTIVE"
             return None
-        if self.nav.active or self.driver.is_busy():
+        preempt_checkin_tts = (kind == "checkin_gesture" and self._is_checkin_tts_active())
+        if self.nav.active or (self.driver.is_busy() and not preempt_checkin_tts):
             return "BUSY"
         sample = self._fresh()
         reason = self._inhibit(sample, starting=True)
@@ -426,21 +579,109 @@ class LiveController:
             if self.journal.known_task(data["task_id"]):
                 return "TASK_ID_CONFLICT"
             return self.nav.validate_command(data, sample)
-        return self.driver.validate_command(kind, data)
+        return self.driver.validate_command(kind, data, allow_preempt_checkin_tts=preempt_checkin_tts)
+
+    def _trigger_arrival_gesture(self, cmd_id: str, poi_id: str) -> None:
+        if not self.arrival_gesture_enabled or self.mode != "live":
+            return
+        resource_id = ARRIVAL_GESTURE_BY_POI.get(poi_id)
+        if not resource_id:
+            return
+        action_id, duration_ms = ARRIVAL_GESTURE_META[resource_id]
+        try:
+            reply = self.bridge.aimdk_action({
+                "cmd_id": f"{cmd_id}:arrived_gesture",
+                "program_id": "nav_arrived",
+                "item_index": 0,
+                "kind": "action",
+                "action_id": action_id,
+                "resource_id": resource_id,
+                "duration_ms": duration_ms,
+                "require_clearance_2m": False,
+                "clearance_tier": "arrival_gesture",
+            })
+            self._arrival_gesture_active = bool(isinstance(reply, dict) and reply.get("accepted") is True)
+        except (BridgeError, OSError, RuntimeError, ValueError):
+            self._arrival_gesture_active = False
+
+    def _stop_arrival_gesture(self, reason: str) -> None:
+        if not self._arrival_gesture_active:
+            return
+        self._arrival_gesture_active = False
+        try:
+            self.bridge.aimdk_stop(reason, include_tts=False)
+        except TypeError:
+            try:
+                self.bridge.aimdk_stop(reason)
+            except (BridgeError, OSError, RuntimeError, ValueError):
+                pass
+        except (BridgeError, OSError, RuntimeError, ValueError):
+            pass
 
     def _navigation(self, event):
         self._check_stop_receipt()
         status = event.payload.get("status")
         reason = event.payload.get("reason")
+        poi_id = event.payload.get("poi_id")
+        logger.info(
+            "nav_event task=%s poi=%s status=%s reason=%s elapsed_ms=%s",
+            event.payload.get("task_id"), poi_id, status, reason, event.payload.get("elapsed_ms"),
+        )
         cancel_returning = (reason == "CANCEL_RETURNING_ORIGIN" and not event.terminal)
+        if status == "RETURNING_ORIGIN" or cancel_returning:
+            self._stop_arrival_gesture("nav_returning_origin")
         if not cancel_returning:
             self.journal.emit("nav.status", event.payload, event.cmd_id, active=not event.terminal)
-        poi_id = event.payload.get("poi_id")
+        if (
+            status == "AVOIDING_OBSTACLE"
+            and reason in ("STALL_PROMPT", "PNC_PAUSED_STALL")
+            and self.nav and not self.driver.is_busy()
+        ):
+            active = self.nav.active
+            lang = active.lang if active and active.lang in _STALL_WARN_PROMPTS else "zh"
+            try:
+                warn_cmd = f"{event.cmd_id}:stallwarn:{int(self.clock() * 1000)}"
+                state = self.driver.start("play_tts", {
+                    "cmd_id": warn_cmd,
+                    "program_id": "nav_stall",
+                    "item_index": 0,
+                    "text": _STALL_WARN_PROMPTS[lang],
+                    "lang": lang,
+                    "speed": 1.0,
+                })
+                if state and state.status == "STARTED":
+                    self._prompt_id = warn_cmd
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        if (
+            status == "FAILED"
+            and reason in ("NAV_STALL_TIMEOUT", "PNC_PAUSED_TIMEOUT", "PNC_FAILED")
+            and not self.latched and self.nav and not self.driver.is_busy()
+        ):
+            lang = self.nav.last_lang if self.nav.last_lang in _NAV_STALL_FAIL_PROMPTS else "zh"
+            try:
+                fail_cmd = f"{event.cmd_id}:navfail"
+                state = self.driver.start("play_tts", {
+                    "cmd_id": fail_cmd,
+                    "program_id": "nav_stall",
+                    "item_index": 0,
+                    "text": _NAV_STALL_FAIL_PROMPTS[lang],
+                    "lang": lang,
+                    "speed": 1.0,
+                })
+                if state and state.status == "STARTED":
+                    self._prompt_id = fail_cmd
+            except Exception:  # noqa: BLE001
+                pass
+            return
         should_arrived_prompt = (
             status == "ARRIVED" and poi_id != "welcome_origin"
             and not event.terminal and self.nav and self.nav.return_dwell_sec > 0
         )
         if (should_arrived_prompt or cancel_returning) and self.nav and not self.driver.is_busy():
+            if should_arrived_prompt:
+                self._trigger_arrival_gesture(event.cmd_id, str(poi_id or ""))
             active = self.nav.active
             lang = active.lang if active else "zh"
             override = active.arrival_spoken if (active and should_arrived_prompt) else ""
@@ -477,6 +718,7 @@ class LiveController:
         self.journal.emit("action.progress", state.to_payload(), state.cmd_id, active=state.status == "STARTED")
 
     def _stop(self, reason):
+        self._stop_arrival_gesture(reason)
         with self.journal.db:
             if self.nav and self.nav.active:
                 self._navigation(self.nav.abort(reason))
@@ -492,11 +734,16 @@ class LiveController:
         self._refresh()
         if not self.watchdog() or not self.nav:
             return
-        sample = self._fresh()
+        sample = self._fresh(active=bool(self.nav.active))
         reason = self._inhibit(sample)
         if reason == "ESTOP" and not self.latched:
             self._latch()
         if reason and not (reason == "LOCAL_PROTECTION" and self.nav.active):
+            if self.nav.active:
+                logger.warning(
+                    "nav_inhibit_stop task=%s poi=%s reason=%s",
+                    self.nav.active.task_id, self.nav.active.poi_id, reason,
+                )
             self._stop(reason)
             return
         with self.journal.db:

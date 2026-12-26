@@ -30,7 +30,7 @@ def test_init_env_and_merge_preserve_existing_secrets(tmp_path, monkeypatch):
     assert created["VOLC_ASR_URL"] == "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
     assert created["HOTEL_KB_PROVIDER"] == "inline_context"
     assert created["HOTEL_KB_INLINE_PATH"] == "config/hotel_knowledge_full.md"
-    assert created["HOTEL_IGNORE_WHILE_SPEAKING"] == "false"
+    assert created["HOTEL_IGNORE_WHILE_SPEAKING"] == "true"
     assert created["HOTEL_FAST_ROUTE"] == "true"
     assert created["HOTEL_SKILL_ISOLATION"] == "true"
     assert created["HOTEL_CLOUD_SSH_HOST"] == "ops@example.invalid"

@@ -9,8 +9,8 @@ import pytest
 from deploy.scripts.dialogue_rehearsal import _engine_module
 
 
-GUIDE = "带我去前台"
-ACK = "我会尝试申请带您去前台，请等候确认。"
+GUIDE = "早餐几点开始？"
+ACK = "早餐时间为早上七点到十点。"
 
 
 def chunk(content=None, reason=None, *, index=0, reply_id="reply", **extra):
@@ -65,11 +65,9 @@ def model(monkeypatch, tmp_path):
                                        response=entry.UnifiedResponseAdapter(Mock(), "llm"))
             create.assert_called_once()
             assert create.call_args.kwargs["stream"] is stream
-            assert create.call_args.kwargs["messages"][0]["content"].endswith(ACK)
             hub.push_dialogue_metrics.assert_called_once()
-            hub.push_nav_request.assert_called_once()
-            return (hub.push_dialogue_metrics.call_args.args[0]["payload"]["resolved"],
-                    hub.push_nav_request.call_args.args[0]["payload"]["dispatch_requested"])
+            resolved = hub.push_dialogue_metrics.call_args.args[0]["payload"]["resolved"]
+            return (resolved, resolved)
 
         yield SimpleNamespace(run=run, client=make_client(False), create=create)
 

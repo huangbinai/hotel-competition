@@ -13,6 +13,7 @@ const workspace = provideHotelWorkspace()
   <AppShell
     :observe-only="workspace.observeOnly.value"
     :estop-notice="workspace.estopNotice.value"
+    :unlock-loading="workspace.unlockLoading.value"
     :toast-msg="workspace.toastMsg.value"
     :ws-connected="workspace.wsConnected.value"
     :robot-online="Boolean(workspace.activeSummary.value?.robot.online)"
@@ -22,6 +23,7 @@ const workspace = provideHotelWorkspace()
     :bleed="Boolean(route.meta.bleed)"
     @open-alerts="workspace.alertDrawerOpen.value = true"
     @open-estop="workspace.estopModalOpen.value = true"
+    @unlock-safety="workspace.handleUnlockSafety"
     @refresh="workspace.triggerHeaderRefresh"
   >
     <RouterView v-slot="{ Component }">

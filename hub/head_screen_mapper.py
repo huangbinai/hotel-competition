@@ -117,6 +117,8 @@ class HeadScreenCoordinator:
         self.last_asset_id: str | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._revert_task: asyncio.Task[None] | None = None
+        self._send_lock = asyncio.Lock()
+        self._seq: int = 0
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -131,7 +133,7 @@ class HeadScreenCoordinator:
             self._revert_task.cancel()
         self._revert_task = None
 
-    def _schedule_revert(self, duration_sec: float, asset_id: str) -> None:
+    def _schedule_revert(self, duration_sec: float, asset_id: str, *, seq: int) -> None:
         self._cancel_revert()
         if duration_sec <= 0 or asset_id == "hotel_expr_neutral":
             return
@@ -139,8 +141,8 @@ class HeadScreenCoordinator:
         async def _revert() -> None:
             try:
                 await asyncio.sleep(duration_sec)
-                if self.robot_gateway.is_online:
-                    await self._send_safe("hotel_expr_neutral", repeat=-1, duration_sec=0.0)
+                if seq == self._seq and self.robot_gateway.is_online:
+                    await self._send_safe("hotel_expr_neutral", repeat=-1, duration_sec=0.0, seq=seq)
             except asyncio.CancelledError:
                 raise
 
@@ -150,24 +152,29 @@ class HeadScreenCoordinator:
         except RuntimeError:
             pass
 
-    async def _send_safe(self, asset_id: str, *, repeat: int, duration_sec: float, priority: int = 100) -> dict[str, Any]:
-        try:
-            ack = await self.robot_gateway.display_head_screen(
-                asset_id,
-                repeat=repeat,
-                duration_sec=duration_sec,
-                priority=priority,
-            )
-            if ack.get("accepted") is True:
-                self.last_asset_id = asset_id
-                return {"ok": True, "asset_id": asset_id, "repeat": repeat, "duration_sec": duration_sec}
-            reason = str(ack.get("reject_reason") or "command_rejected")
-            logger.warning("head_screen_rejected asset=%s reason=%s", asset_id, reason)
-            return {"ok": False, "asset_id": asset_id, "reason": reason}
-        except Exception as exc:
-            reason = type(exc).__name__
-            logger.warning("head_screen_send_failed asset=%s err=%s", asset_id, reason)
-            return {"ok": False, "asset_id": asset_id, "reason": reason}
+    async def _send_safe(
+        self, asset_id: str, *, repeat: int, duration_sec: float, priority: int = 100, seq: int | None = None,
+    ) -> dict[str, Any]:
+        async with self._send_lock:
+            if seq is not None and seq != self._seq:
+                return {"ok": False, "asset_id": asset_id, "reason": "superseded"}
+            try:
+                ack = await self.robot_gateway.display_head_screen(
+                    asset_id,
+                    repeat=repeat,
+                    duration_sec=duration_sec,
+                    priority=priority,
+                )
+                if ack.get("accepted") is True:
+                    self.last_asset_id = asset_id
+                    return {"ok": True, "asset_id": asset_id, "repeat": repeat, "duration_sec": duration_sec}
+                reason = str(ack.get("reject_reason") or "command_rejected")
+                logger.warning("head_screen_rejected asset=%s reason=%s", asset_id, reason)
+                return {"ok": False, "asset_id": asset_id, "reason": reason}
+            except Exception as exc:
+                reason = type(exc).__name__
+                logger.warning("head_screen_send_failed asset=%s err=%s", asset_id, reason)
+                return {"ok": False, "asset_id": asset_id, "reason": reason}
 
     def handle_screen_action(self, payload: dict[str, Any]) -> None:
         """Non-blocking hook invoked from EventBus `ui_screen_action` handler."""
@@ -176,8 +183,10 @@ class HeadScreenCoordinator:
         mapped = map_screen_action_to_head_screen(payload, last_asset_id=self.last_asset_id)
         if mapped is None:
             return
+        self._seq += 1
+        seq = self._seq
         self.last_asset_id = mapped["asset_id"]
-        self._schedule_revert(mapped["duration_sec"], mapped["asset_id"])
+        self._schedule_revert(mapped["duration_sec"], mapped["asset_id"], seq=seq)
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -187,6 +196,7 @@ class HeadScreenCoordinator:
                 mapped["asset_id"],
                 repeat=mapped["repeat"],
                 duration_sec=mapped["duration_sec"],
+                seq=seq,
             ),
             name=f"hub-head-screen-{mapped['asset_id']}",
         )
@@ -212,10 +222,14 @@ class HeadScreenCoordinator:
             raise ValueError("duration_sec must be between 0 and 3600")
         if not self.robot_gateway.is_online:
             return {"ok": False, "asset_id": asset_id, "reason": "robot_offline"}
+        self._seq += 1
+        seq = self._seq
         self._cancel_revert()
-        result = await self._send_safe(asset_id, repeat=use_repeat, duration_sec=float(duration_sec), priority=priority)
-        if result.get("ok") and float(duration_sec) > 0:
-            self._schedule_revert(float(duration_sec), asset_id)
+        result = await self._send_safe(
+            asset_id, repeat=use_repeat, duration_sec=float(duration_sec), priority=priority, seq=seq,
+        )
+        if result.get("ok") and float(duration_sec) > 0 and seq == self._seq:
+            self._schedule_revert(float(duration_sec), asset_id, seq=seq)
         return result
 
     async def close(self) -> None:

@@ -171,6 +171,7 @@
 | `cmd.goto_poi` | 启动 `goto(poi)` 引导状态机 | `{"cmd_id", "task_id", "poi_id", "auto_return_origin": true, "spoken_intro", "lang": "zh\|en\|ja\|ko", "arrival_spoken"}`（`lang` 与 `arrival_spoken` 可选） |
 | `cmd.cancel_task` | 随时取消当前任务 | `{"cmd_id", "task_id", "reason", "return_origin": false, "lang": "zh\|en\|ja\|ko"}`（`return_origin=true` 表示停稳播报后自动返航迎宾原点，`false` 仅原地停稳不返航；`return_origin`/`lang` 可选） |
 | `cmd.estop` | 云端软急停/紧急中止演出 | `{"cmd_id", "reason"}` |
+| `cmd.clear_estop` | 现场确认安全后解除软件安全锁定（须 HDU 硬件急停未按下） | `{"cmd_id", "reason"}` |
 | `cmd.check_clearance_2m` | 触发周围 2 米净空扫描 | `{"cmd_id", "program_id", "radius_m": 2.0}` |
 | `cmd.play_tts` | 本机播报主持词/提示语 | `{"cmd_id", "program_id", "item_index", "text", "lang": "zh", "speed": 1.0}` |
 | `cmd.set_expression` | 切换机器人面部表情 | `{"cmd_id", "program_id", "item_index", "expression_id", "duration_sec"}` |
@@ -182,6 +183,8 @@
 | `cmd.check_floor_access` | 触发 A 本机楼层白名单验权测试（零物理运动，严禁物理进梯） | `{"cmd_id", "task_id", "role": "guest\|staff", "target_floor": 18}`。`observe`/`live` 均可受理：授权楼层上报 `elevator.status(phase="ARRIVED_FLOOR")`；越权上报 `elevator.status(phase="WHITELIST_BLOCKED", detail="该楼层未授权，请联系前台。")`，并在 `live` 空闲无抑制时播报拒绝提示音 |
 
 店长端一次急停请求至多下发一条 `cmd.estop`。抢占节目锁时同步中止节目，D 恢复主动问候不得阻塞急停发送。`robot_notified=true` 仅表示 A 已明确接受该命令。离线、超时或拒绝均返回 `false`，实际急停状态以 A 本机遥测为准。未确认时保留人工锁，允许重试，收到本机急停再复位的遥测后才恢复派发。缺失或未知的 `estop` 不能解除 P0，必须收到 `estop=false` 且离开 `ESTOP` / `FAULT`。新连接在第一次有效心跳前不接受自动派发。
+
+管理员在现场确认安全后可通过 `POST /api/robot/unlock` 触发解锁，Hub 向在线机器人发送 `cmd.clear_estop`。A 端调用 HDU 桥接 `POST /api/v1/estop/clear`；若硬件急停按钮仍按下（`HARDWARE_ESTOP_ACTIVE`）或遥测未知（`TELEMETRY_UNAVAILABLE`）或通道忙（`CHANNEL_BUSY`），A 端直接拒绝。确认解锁成功后，A 端清除本机锁存与 `stop_unconfirmed`、重建租约并在下次心跳恢复上报 `IDLE`，Hub 同步释放 `manual_estop`/`estop_fault` 锁。
 
 带路任务以 `task_id` 关联全部 `nav.status`。启用 `auto_return_origin` 时，目的地到达后继续等待 `welcome_origin` 到达或失败、取消回执。`cmd.ack` 只确认指令受理。失联后独立带路等待 A 补送 `CANCELLED`，接待业务另记 `failed` 并通知前台，重连不重派。取消必须等待 A 的终态，不能仅凭发送成功认定已取消。
 

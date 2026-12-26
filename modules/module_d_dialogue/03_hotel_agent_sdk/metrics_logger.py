@@ -9,7 +9,15 @@ from typing import Any
 from uuid import uuid4
 
 from controlled_policy import detect_policy_language
-from guide_confirmation import GuideConfirmation, GuideTurn, turn_key as guide_key
+from guide_confirmation import (
+    GuideConfirmation,
+    GuideTurn,
+    direct_guide_accepted_reply,
+    guide_rejected_reply,
+    nav_cancel_failed_reply,
+    nav_cancel_idle_reply,
+    turn_key as guide_key,
+)
 from hub_bridge import (
     HubBridge,
     VALID_TRIGGER_TYPES,
@@ -55,7 +63,7 @@ _FALLBACK_POI_CATALOG: list[dict[str, Any]] = [
     {
         "poi_id": "self_checkin",
         "name_zh": "自助入住机",
-        "voice_triggers": ["自助入住机", "自助入住", "自助机", "刷身份证机", "房卡机", "self-check-in", "kiosk", "セルフチェックイン", "셀프 체크인"],
+        "voice_triggers": ["自助入住机", "入住机", "自助入住", "自助机", "刷身份证机", "房卡机", "self-check-in", "kiosk", "セルフチェックイン", "셀프 체크인"],
     },
     {
         "poi_id": "elevator",
@@ -80,7 +88,7 @@ _FALLBACK_POI_CATALOG: list[dict[str, Any]] = [
     {
         "poi_id": "ballroom",
         "name_zh": "四季国际宴会厅",
-        "voice_triggers": ["四季国际宴会厅", "四季宴会厅", "四季厅", "会议室"],
+        "voice_triggers": ["四季国际宴会厅", "宴会厅", "四季宴会厅", "四季厅", "会议室", "ballroom"],
     },
     {
         "poi_id": "charging_station",
@@ -101,6 +109,12 @@ _NAV_INTENT_TRIGGERS: tuple[str, ...] = (
     "去哪里",
     "前往",
     "回原点",
+    "返回迎宾原点",
+    "回到迎宾原点",
+    "回迎宾原点",
+    "返回迎宾位",
+    "回到迎宾位",
+    "回迎宾位",
     "归位",
     "guide me",
     "show me the way",
@@ -170,11 +184,29 @@ _INFO_ONLY = _read_information_only()
 
 
 def _location_reply(text: str) -> str:
-    match = re.fullmatch(_GUIDE_PATTERNS["zh"], text.strip().rstrip("。！.!"))
-    if not match:
+    cleaned = text.strip().rstrip("。！.!?？")
+    match = re.fullmatch(_GUIDE_PATTERNS["zh"], cleaned)
+    if match:
+        name = match[1].strip()
+    elif re.search(r"带我去|带我到|带我过去|带路|领我去|带我找|带我一趟", cleaned) and not re.search(
+        r"在哪|哪里|几楼|几层|怎么走", cleaned
+    ):
+        # Catch natural phrasings around ambiguous or info-only targets (e.g. "麻烦带我去一下南湖厅").
+        if re.search(r"汽车充电|新能源充电|电车充电|充电桩", cleaned):
+            name = "充电桩"
+        else:
+            hit = next((alias for alias in sorted(_INFO_ONLY, key=len, reverse=True) if alias in cleaned), "")
+            if hit:
+                name = hit
+            elif "会议区" in cleaned:
+                name = "会议区"
+            elif "餐厅" in cleaned and not any(k in cleaned for k in ("全日餐厅", "早餐厅")):
+                name = "餐厅"
+            else:
+                return ""
+    else:
         return ""
-    name = match[1].strip()
-    if name in {"餐厅", "宴会厅", "会议区"}:
+    if name in {"餐厅", "会议区"}:
         return "您想去的是哪一处？请告诉我具体名称，我可以先帮您确认位置。"
     if name in {"充电桩", "汽车充电桩", "新能源充电桩"}:
         return "如需车辆充电，请向前台确认停车场充电位置。"
@@ -247,6 +279,7 @@ def detect_nav_poi(text: str) -> str | None:
 
 def direct_guide_reply(raw: str, normalized: str) -> str:
     """Use only catalog names. Allow ASR-corrected normalized text when it names a unique guidable POI."""
+    del raw
     poi = explicit_guide_target(normalized)
     if not poi or detect_nav_poi(normalized) != poi:
         return ""
@@ -254,18 +287,16 @@ def direct_guide_reply(raw: str, normalized: str) -> str:
     entry = _CATALOG[poi]
     if lang == "zh":
         name = entry.get("guide_name_zh") or entry.get("name_zh")
-        return f"我会尝试申请带您去{name}，请等候确认。" if name else ""
+        return direct_guide_accepted_reply(poi, lang, str(name)) if name else ""
     if lang == "en":
         name = entry.get("guide_name_en") or entry.get("name_en")
-        return f"I will request guidance to the {name}. Please wait for confirmation." if name else ""
+        return direct_guide_accepted_reply(poi, lang, str(name)) if name else ""
     # For Japanese and Korean, use the first localized label in the POI contract.
     script = r"[\u3040-\u30ff]" if lang == "ja" else r"[\uac00-\ud7af]"
     name = next((s for s in entry["voice_triggers"] if re.search(script, s)), None)
     if not name:
         return ""
-    if lang == "ja":
-        return f"{name}までのご案内を申請します。確認をお待ちください。"
-    return f"{name} 안내를 요청하겠습니다. 확인을 기다려 주세요."
+    return direct_guide_accepted_reply(poi, lang, str(name))
 
 
 class MetricsLogger:
@@ -301,6 +332,82 @@ class MetricsLogger:
     def clear_guide(self):
         self._guide.clear()
 
+    def dispatch_guide_sync(
+        self,
+        *,
+        session_id: str,
+        event_id: str,
+        user_text: str,
+        normalized_text: str,
+        trigger_type: str = "asr2llm",
+        guide_turn: GuideTurn,
+        mute: tuple[bool, int] = (False, 0),
+        timeout_sec: float = 2.0,
+    ) -> tuple[bool, str | None, str]:
+        """Synchronously dispatch a ready guide turn to Hub and return (dispatched, reason, speech)."""
+        key = guide_key(session_id, event_id, user_text, normalized_text, trigger_type)
+        poi = self._guide.consume_for_sync_dispatch(guide_turn, key, mute)
+        lang = guide_turn.lang
+        if poi is None:
+            fallback_poi = guide_turn.poi or ""
+            label = self._guide.label_for(fallback_poi, lang) if fallback_poi else ""
+            return False, "dispatch_invalidated", guide_rejected_reply(fallback_poi, lang, label, "dispatch_disabled")
+        label = self._guide.label_for(poi, lang)
+        if self._hub_bridge is None:
+            return False, "hub_disabled", guide_rejected_reply(poi, lang, label, "hub_disabled")
+        stable_turn = bool(session_id.strip() and event_id.strip())
+        session_key = opaque_id("d_session", session_id)
+        turn_id = event_id if stable_turn else uuid4().hex
+        poi_meta = get_poi_catalog_map().get(poi, {})
+        ts = datetime.now(CN_TZ).isoformat(timespec="seconds")
+        nav_event = build_nav_request_event(
+            poi_id=poi,
+            poi_name=str(poi_meta.get("name_zh") or poi),
+            session_id=session_key,
+            event_id=opaque_id("navreq", session_id, turn_id),
+            dispatch_requested=True,
+            origin_return_confirmed=(poi == "welcome_origin"),
+            lang=lang,
+            timestamp=ts,
+        )
+        ack = self._hub_bridge.dispatch_nav_request_sync(nav_event, timeout_sec=timeout_sec)
+        if isinstance(ack, dict) and ack.get("dispatched") is True:
+            return True, None, guide_turn.reply
+        reason = ack.get("reason") if isinstance(ack, dict) else "hub_unreachable"
+        return False, str(reason or "hub_unreachable"), guide_rejected_reply(poi, lang, label, reason)
+
+    def dispatch_nav_cancel_sync(
+        self,
+        *,
+        session_id: str,
+        event_id: str,
+        guide_turn: GuideTurn,
+        timeout_sec: float = 2.0,
+    ) -> tuple[bool, str | None, str]:
+        """Synchronously send nav-cancel to Hub so idle hosts never claim 'guidance cancelled'."""
+        lang = guide_turn.lang
+        action = guide_turn.nav_control or "stop_hold"
+        if self._hub_bridge is None:
+            return False, "hub_disabled", nav_cancel_failed_reply(lang)
+        stable_turn = bool(session_id.strip() and event_id.strip())
+        session_key = opaque_id("d_session", session_id)
+        turn_id = event_id if stable_turn else uuid4().hex
+        ts = datetime.now(CN_TZ).isoformat(timespec="seconds")
+        cancel_event = build_nav_cancel_event(
+            action=action,
+            session_id=session_key,
+            event_id=opaque_id("navcan", session_id, turn_id),
+            lang=lang,
+            timestamp=ts,
+        )
+        ack = self._hub_bridge.dispatch_nav_cancel_sync(cancel_event, timeout_sec=timeout_sec)
+        if isinstance(ack, dict) and ack.get("cancelled") is True:
+            return True, ack.get("reason"), guide_turn.reply
+        if isinstance(ack, dict) and ack.get("reason") == "no_active_nav":
+            return False, "no_active_nav", nav_cancel_idle_reply(lang)
+        reason = ack.get("reason") if isinstance(ack, dict) else "hub_unreachable"
+        return False, str(reason or "hub_unreachable"), nav_cancel_failed_reply(lang)
+
     def record(
         self,
         *,
@@ -318,6 +425,7 @@ class MetricsLogger:
         reply_succeeded: bool = True,
         guide_turn: GuideTurn | None = None,
         mute: tuple[bool, int] = (False, 0),
+        nav_dispatched_sync: bool = False,
     ) -> dict[str, Any]:
         lang = detect_language(normalized_text)
         total_ms = round(max(0.0, float(elapsed_ms)), 1)
@@ -340,7 +448,7 @@ class MetricsLogger:
             cand_control = guide_turn.nav_control
             direct, confirmed = self._guide.finish(
                 guide_turn, guide_key(session_id, event_id, user_text, normalized_text, trigger_type),
-                eligible, assistant_text, mute,
+                eligible, assistant_text, mute, already_dispatched=nav_dispatched_sync,
             )
             if cand_control and eligible and assistant_text.strip() == guide_turn.reply and mute == (False, guide_turn.epoch):
                 nav_control_action = cand_control
@@ -348,6 +456,8 @@ class MetricsLogger:
             self.clear_guide()
         if confirmed:
             nav_poi_hint, demand_category = confirmed, "大堂带路"
+        elif nav_dispatched_sync and guide_turn is not None and guide_turn.poi:
+            nav_poi_hint, demand_category = guide_turn.poi, "大堂带路"
         expected_reply = (direct_guide_reply(user_text, normalized_text)
                           if eligible and direct and nav_poi_hint else "")
         dispatch_requested = confirmed is not None or bool(expected_reply and assistant_text.strip() == expected_reply)
@@ -403,7 +513,7 @@ class MetricsLogger:
             )
             self._hub_bridge.push_dialogue_metrics(hub_event)
 
-            if nav_control_action is not None:
+            if nav_control_action is not None and not nav_dispatched_sync:
                 cancel_event = build_nav_cancel_event(
                     action=nav_control_action,
                     session_id=session_key,
@@ -412,7 +522,7 @@ class MetricsLogger:
                     timestamp=ts,
                 )
                 self._hub_bridge.push_nav_cancel(cancel_event)
-            elif nav_poi_hint is not None:
+            elif nav_poi_hint is not None and not nav_dispatched_sync:
                 poi_meta = get_poi_catalog_map().get(nav_poi_hint, {})
                 nav_lang = (guide_turn.lang if (confirmed and guide_turn is not None) else lang)
                 nav_event = build_nav_request_event(

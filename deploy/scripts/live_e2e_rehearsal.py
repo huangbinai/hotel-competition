@@ -319,23 +319,23 @@ class _Tracks:
         metrics = self.events("dialogue_turn_metrics", "module_d")
         assert len(metrics) == 4 and {e["payload"]["lang"] for e in metrics} == {"zh", "en", "ja", "ko"}
         assert all(e["payload"]["resolved"] and e["payload"]["wakeup_to_first_audio_ms"] is None for e in metrics)
-        await self.d.turn("refused", "请带我去自助入住机", "抱歉，我无法带路。")
-        offer = "带我去前台办入住吧。"
-        assert "确认去前台" in (await self.d.turn("decline_offer", offer)).reply
+        # 2-turn safety check still applies to explicit return-to-origin requests.
+        origin_offer = "请返回迎宾原点"
+        assert "确认返回迎宾原点" in (await self.d.turn("decline_offer", origin_offer)).reply
         assert (await self.d.turn("decline", "取消")).poi is None
-        assert (await self.d.turn("stale", "确认去前台")).poi is None
-        assert (await self.d.turn("offer", offer)).poi == "front_desk"
+        assert (await self.d.turn("stale", "确认返回迎宾原点")).poi is None
         hints = self.events("nav_task_event", "module_d")
-        assert {opaque_id("navreq", "rehearsal", turn) for turn in ("refused", "decline_offer", "offer")} <= {
-            e["event_id"] for e in hints}
+        assert opaque_id("navreq", "rehearsal", "decline_offer") in {e["event_id"] for e in hints}
         assert all(e["task_id"] is None and not e["payload"]["dispatch_requested"]
                    and e["payload"]["reason"] == "intent_only" for e in hints)
         assert len(self.ctrl.commands) == mark and self.mutex.is_idle
-        assert (await self.d.turn("confirm", "确认去前台")).deadline is not None
+        # Explicit 1F guide request now dispatches directly in 1 turn.
+        direct_turn = await self.d.turn("direct_front_desk", "带我去前台办入住吧。")
+        assert direct_turn.dispatch_ready is True and direct_turn.poi == "front_desk"
         (kind, body, ack), = self.commands_since(mark)
         assert kind == "cmd.goto_poi" and ack["accepted"] and body["auto_return_origin"] and body["poi_id"] == "front_desk"
         dispatch, = [e for e in self.events("nav_task_event", "module_d") if e["payload"]["dispatch_requested"]]
-        assert dispatch["task_id"] == body["task_id"] and dispatch["event_id"] == opaque_id("navreq", "rehearsal", "confirm")
+        assert dispatch["task_id"] == body["task_id"] and dispatch["event_id"] == opaque_id("navreq", "rehearsal", "direct_front_desk")
         await self.arrived(body["task_id"], "front_desk", auto=True)
         await _until(lambda: self.d.ota_manager.get_snapshot()["total_triggers"] == 1)
         await self.d.flush()
@@ -439,14 +439,20 @@ class _Tracks:
             state = "ERR_ESCALATE_HUMAN" if target == "ERR_RETRY" and current["retry_count"] == 2 else target
             assert current["current_state"] == state and current["gesture_status"] == "completed"
             assert current["prompt_status"] == "confirmed"
-            command, = self.commands_since(mark)
+            cmds = self.commands_since(mark)
+            command = cmds[0]
             cue, = self.d.cues[cues:]
             body = self.checked_action(command, "checkin_gesture", current["session_id"])
+            if len(cmds) > 1:
+                assert len(cmds) == 2 and cmds[1][0] == "cmd.play_tts"
+                assert cmds[1][1]["program_id"] == f"checkin_tts:{current['session_id']}"
+                assert cmds[1][1]["text"] == cue["speech_text"] and cmds[1][1]["lang"] == lang
             assert body["state"] == cue["state"] == state and cue["session_id"] == current["session_id"]
             assert cue["lang"] == lang and cue["d_speech_key"] == spec[state]["d_speech_key"]
             gesture = spec[state]["a_gesture"]
             assert body["gesture_target"] == cue["a_gesture"] == gesture
-            writes = [(m, p) for m, p in self.rpc.calls[rpc_mark:] if m != "Telemetry"]
+            writes = [(m, p) for m, p in self.rpc.calls[rpc_mark:]
+                      if m not in ("Telemetry", "PlayTTS", "GetAudioStatus", "StopTTSTraceId")]
             if gesture == "step_back_privacy":
                 assert not writes and self.ctrl.bridge.telemetry()["stationary"] is True
             else:
@@ -472,6 +478,7 @@ class _Tracks:
                     escalation=assist["category"], outcome=done["guidance_outcome"], ota=screen["action"])
 
     async def track5(self):
+        await _until(self.gateway.business_ready)
         result = await _request(self.hub, "PUT", "/api/whitelist/floors",
                                 dict(guest_floors=[1, 2, 12], staff_floors=[1, 2, 12, 18], auto_sync=True))
         policy = result["whitelist"]

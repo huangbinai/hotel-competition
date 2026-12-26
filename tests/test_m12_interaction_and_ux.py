@@ -163,47 +163,61 @@ def _nav_cancels(logger):
     return [c.args[0] for c in logger.hub_bridge.push_nav_cancel.call_args_list]
 
 
-@pytest.mark.parametrize("ask,confirm,expected_poi,expected_lang", [
-    ("带我去前台办入住吧。", "好的", "front_desk", "zh"),
-    ("带我去前台办入住吧。", "行", "front_desk", "zh"),
-    ("带我去前台办入住吧。", "走吧", "front_desk", "zh"),
-    ("带我去前台办入住吧。", "好的，去总台", "front_desk", "zh"),
-    ("麻烦带我去会议室吧。", "确认去会议室", "ballroom", "zh"),
-    ("帮我带路去四季宴会厅吧。", "没问题，去宴会厅", "ballroom", "zh"),
-    ("帮我带路去行李寄存处吧。", "行，去存包", "luggage", "zh"),
-    ("麻烦带我去全日餐厅吧。", "好的", "restaurant", "zh"),
-    ("带我去嘉咖啡早餐厅吧。", "确认去早餐厅", "restaurant", "zh"),
-    ("Can you guide me to the front desk?", "ok", "front_desk", "en"),
-    ("Can you guide me to the front desk?", "yes please", "front_desk", "en"),
-    ("フロントまで案内してもらえますか？", "はい", "front_desk", "ja"),
-    ("프런트로 안내해 주실 수 있나요?", "네", "front_desk", "ko"),
+@pytest.mark.parametrize("ask,expected_poi,expected_lang,expected_kw", [
+    ("带我去前台办入住吧。", "front_desk", "zh", "前台"),
+    ("麻烦带我去会议室吧。", "ballroom", "zh", "四季国际宴会厅"),
+    ("帮我带路去四季宴会厅吧。", "ballroom", "zh", "四季国际宴会厅"),
+    ("帮我带路去行李寄存处吧。", "luggage", "zh", "前台"),
+    ("麻烦带我去全日餐厅吧。", "restaurant", "zh", "电梯口"),
+    ("带我去嘉咖啡早餐厅吧。", "restaurant", "zh", "电梯口"),
+    ("Can you guide me to the front desk?", "front_desk", "en", "Front Desk"),
+    ("フロントまで案内してもらえますか？", "front_desk", "ja", "フロント"),
+    ("프런트로 안내해 주실 수 있나요?", "front_desk", "ko", "프런트"),
 ])
-def test_pure_affirmation_and_alias_confirmations(tmp_path, ask, confirm, expected_poi, expected_lang):
+def test_direct_guide_dispatches_in_one_turn_with_natural_reply(tmp_path, ask, expected_poi, expected_lang, expected_kw):
     logger = MetricsLogger(tmp_path / "m.jsonl", hub_bridge=Mock(spec=HubBridge))
-    offer = _say(logger, "ask-1", ask)
-    assert offer.poi == expected_poi
-    assert not _nav_reqs(logger)
-    confirmed = _say(logger, "yes-1", confirm)
-    assert confirmed.poi == expected_poi
+    turn = _say(logger, "ask-1", ask)
+    assert turn.dispatch_ready is True
+    assert turn.poi == expected_poi
+    assert expected_kw in turn.reply
     reqs = _nav_reqs(logger)
     assert len(reqs) == 1
     assert reqs[0]["payload"]["poi_id"] == expected_poi
     assert reqs[0]["payload"]["lang"] == expected_lang
 
 
+@pytest.mark.parametrize("confirm", ["好的", "行", "走吧", "好的，回迎宾原点"])
+def test_pure_affirmation_and_alias_confirmations_for_origin_return(tmp_path, confirm):
+    logger = MetricsLogger(tmp_path / "m.jsonl", hub_bridge=Mock(spec=HubBridge))
+    offer = _say(logger, "ask-1", "请返回迎宾原点")
+    assert offer.poi == "welcome_origin"
+    assert not _nav_reqs(logger)
+    confirmed = _say(logger, "yes-1", confirm)
+    assert confirmed.poi == "welcome_origin"
+    reqs = _nav_reqs(logger)
+    assert len(reqs) == 1
+    assert reqs[0]["payload"]["poi_id"] == "welcome_origin"
+    assert reqs[0]["payload"]["origin_return_confirmed"] is True
+
+
 def test_wrong_destination_and_asr_correction_handling(tmp_path):
     logger = MetricsLogger(tmp_path / "m.jsonl", hub_bridge=Mock(spec=HubBridge))
-    # ASR corrected text can now enter direct guide AND 2-turn guide.
-    assert direct_guide_reply("带我去钱台", "带我去前台") != ""
-    offer = _say(logger, "asr-1", "带我去钱台办入住", normalized="带我去前台办入住")
-    assert offer.poi == "front_desk"
-    # Wrong destination must be rejected even with polite prefix.
+    # ASR corrected text enters 1-turn direct guide with natural accepted wording.
+    assert direct_guide_reply("带我去钱台", "带我去前台") == "好的，请随我前往前台。"
+    assert direct_guide_reply("带我去宴会厅", "带我去宴会厅") == "好的，请随我前往四季国际宴会厅。"
+    assert direct_guide_reply("带我去入住机", "带我去入住机") == "好的，请随我前往自助入住机。"
+    assert direct_guide_reply("带我去餐厅", "带我去餐厅") == ""
+    direct_ballroom = _begin(logger, "direct-ballroom", "带我去宴会厅")
+    logger.record(**{**direct_ballroom, "assistant_text": direct_guide_reply("带我去宴会厅", "带我去宴会厅")})
+    assert [r["payload"]["poi_id"] for r in _nav_reqs(logger)] == ["ballroom"]
+    turn_asr = _say(logger, "asr-1", "带我去钱台办入住", normalized="带我去前台办入住")
+    assert turn_asr.poi == "front_desk" and turn_asr.dispatch_ready is True
+    assert [r["payload"]["poi_id"] for r in _nav_reqs(logger)] == ["ballroom", "front_desk"]
+    # Wrong destination must be rejected on 2-turn origin return.
+    offer_origin = _say(logger, "orig-1", "请返回迎宾原点")
+    assert offer_origin.poi == "welcome_origin"
     _say(logger, "bad-1", "好的，去洗手间")
-    assert not _nav_reqs(logger)
-    # Re-offer and confirm with ASR-corrected text.
-    _say(logger, "asr-2", "带我去钱台办入住", normalized="带我去前台办入住")
-    _say(logger, "yes-2", "好的去钱台", normalized="好的去前台")
-    assert [r["payload"]["poi_id"] for r in _nav_reqs(logger)] == ["front_desk"]
+    assert [r["payload"]["poi_id"] for r in _nav_reqs(logger)] == ["ballroom", "front_desk"]
 
 
 def test_idle_origin_return_requires_two_turn_confirmation(tmp_path):

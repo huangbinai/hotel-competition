@@ -17,7 +17,8 @@ from hub_bridge import DialogueControlState, HubBridge
 from metrics_logger import MetricsLogger
 
 
-ASK, YES = "带我去前台办入住吧。", "确认去前台"
+ASK, YES = "请返回迎宾原点", "确认返回迎宾原点"
+ACK = "好的，请随我前往前台。"
 
 
 @pytest.fixture
@@ -43,7 +44,7 @@ def say(logger, seq, text, **kwargs):
     return args["guide_turn"].reply
 
 
-ACK = "我会尝试申请带您去前台，请等候确认。"
+ACK_ORIGIN = "好的，我先返回迎宾原点。"
 
 
 @pytest.mark.parametrize("place,floor", [
@@ -114,31 +115,36 @@ def test_direct_reply_cannot_overtake_cancellation_or_replace_pending_confirmati
     slow = {**begin(turns, "a", "带我去前台"), "assistant_text": ACK}
     say(turns, "b", "取消")
     turns.record(**slow)
+    assert not requests(turns)
+    # A new explicit 1F direct guide supersedes the pending welcome_origin offer without confirming origin.
     assert YES in say(turns, "c", ASK)
     turns.record(**{**begin(turns, "d", "带我去前台"), "assistant_text": ACK})
     say(turns, "e", YES)
-    assert not requests(turns)
+    assert [e["payload"]["poi_id"] for e in requests(turns)] == ["front_desk"]
 
 
 def test_never_expand_single_turn_or_infer_ambiguous_destination(turns):
-    # First turn offers restaurant (now supported by M12.5).
-    assert "一楼电梯口（餐厅在楼上，需自行乘电梯前往）" in say(turns, "r1", "全日餐厅在哪？能带我去吗？")
-    say(turns, "r2", "取消")
-    assert not requests(turns)
+    # Explicit 1F restaurant request now dispatches directly in 1 turn (pointing to 1F elevator lobby).
+    turn = begin(turns, "r1", "全日餐厅在哪？能带我去吗？")
+    assert turn["guide_turn"].dispatch_ready is True
+    assert "电梯口" in turn["guide_turn"].reply
+    turns.record(**turn)
+    assert [e["payload"]["poi_id"] for e in requests(turns)] == ["restaurant"]
+    turns.hub_bridge.push_nav_request.reset_mock()
     for n, text in enumerate((
         "我不想带我去前台办入住", "带我去前台办入住，再去洗手间", "如果有空请带我去前台办入住",
         "“请带我去前台办入住”是什么意思？", "前台在哪里？", "充电桩在哪？能带我去吗？",
-        "迎宾原点在哪？能带路吗？", "行李寄存处还是前台？能带我过去吗？",
-        "我想先寄存一下行李，前台在哪？能带我去吗？", "如果我说确认去前台呢", "确认去前台",
+        "行李寄存处还是前台？能带我过去吗？",
+        "如果我说确认去前台呢", "确认去前台",
     )):
         assert "请说" not in say(turns, f"a{n}", text)
-        say(turns, f"b{n}", YES)
+        say(turns, f"b{n}", "确认去前台")
         assert not requests(turns)
 
 
 @pytest.mark.parametrize("reply", [
-    "取消", "确认去洗手间", "确认去前台吗", "不确认去前台", "确认去前台再上楼",
-    "确认去前台？", "“确认去前台”", "带我去洗手间", "我想问一下",
+    "取消", "确认去洗手间", "确认返回迎宾原点吗", "不确认返回迎宾原点", "确认返回迎宾原点再上楼",
+    "确认返回迎宾原点？", "“确认返回迎宾原点”", "我想问一下",
 ])
 def test_other_turn_consumes_the_offer(turns, reply):
     assert YES in say(turns, "a", ASK)
@@ -194,15 +200,16 @@ def test_deadline_supersession_retries_and_privacy(turns, monkeypatch, tmp_path)
     clock.now += 21
     turns.record(**slow)
     assert not requests(turns)
-    assert "大堂电梯口" in say(turns, "m", "我要去12楼吃饭，电梯口在哪？能带路吗？")
-    confirm = begin(turns, "private-n", "确认去电梯口。")
+    # Return-to-origin offer confirmed within deadline dispatches once without leaking raw text.
+    assert YES in say(turns, "m", ASK)
+    confirm = begin(turns, "private-n", YES)
     for _ in range(2):
         turns.record(**confirm)
-    say(turns, "private-n", "确认去电梯口。")
+    say(turns, "private-n", YES)
     event, = requests(turns)
-    assert event["payload"]["poi_id"] == "elevator"
+    assert event["payload"]["poi_id"] == "welcome_origin"
     saved = (tmp_path / "turn.jsonl").read_text("utf-8") + str(turns.hub_bridge.mock_calls)
-    assert all(s not in saved for s in ["guest-private", "private-n", ASK, YES, "我要去12楼吃饭"])
+    assert all(s not in saved for s in ["guest-private", "private-n", ASK, YES])
 
 
 @pytest.fixture
@@ -231,6 +238,9 @@ def engine(monkeypatch, turns):
     eng.llm_waiting_replies = {}
     eng.route_dispatcher = Mock()
     eng.route_dispatcher.dispatch.side_effect = AssertionError("Unexpected external reply route")
+    turns.hub_bridge.dispatch_nav_request_sync.return_value = {
+        "ok": True, "dispatched": True, "reason": None, "task_id": "nav_sync_1",
+    }
 
     def speak(seq, text, raw=None):
         raw = raw or Mock()
@@ -244,7 +254,7 @@ def engine(monkeypatch, turns):
 def test_engine_emits_clarification_then_requires_an_uninterrupted_reply(engine, turns):
     eng, speak, entry = engine
     assert YES in speak("a", ASK)
-    assert not requests(turns)
+    assert turns.hub_bridge.dispatch_nav_request_sync.call_count == 0
     eng.control_state.set_proactive_mute(True)
     eng.control_state.set_proactive_mute(False)
     assert "没有申请" in speak("b", YES)
@@ -259,15 +269,18 @@ def test_engine_emits_clarification_then_requires_an_uninterrupted_reply(engine,
     eng.tts_state = None
     speak("h", YES)
     speak("i", ASK)
-    raw = Mock()
-    raw.on_llm_done.side_effect = RuntimeError("aborted response")
-    with pytest.raises(RuntimeError):
-        speak("j", YES, raw)
-    speak("k", YES)
-    assert not requests(turns)
+    turns.hub_bridge.dispatch_nav_request_sync.return_value = {
+        "ok": False, "dispatched": False, "reason": "robot_busy", "task_id": None,
+    }
+    assert "其他任务" in speak("j", YES)
+    assert turns.hub_bridge.dispatch_nav_request_sync.call_count == 1
+    turns.hub_bridge.dispatch_nav_request_sync.return_value = {
+        "ok": True, "dispatched": True, "reason": None, "task_id": "nav_sync_2",
+    }
     assert YES in speak("l", ASK)
-    assert "尝试申请" in speak("m", YES)
-    assert [e["payload"]["poi_id"] for e in requests(turns)] == ["front_desk"]
+    assert ACK_ORIGIN in speak("m", YES)
+    assert turns.hub_bridge.dispatch_nav_request_sync.call_count == 2
+    assert turns.hub_bridge.dispatch_nav_request_sync.call_args.args[0]["payload"]["poi_id"] == "welcome_origin"
     eng.route_dispatcher.dispatch.assert_not_called()
 
 
@@ -288,17 +301,14 @@ def test_partial_or_fallback_model_reply_never_authorizes_a_direct_command(engin
 
     handler.llm.stream_messages.side_effect = partial
     eng.route_dispatcher.dispatch.side_effect = lambda route, ctx: handler.handle(ctx)
-    assert speak("a", "带我去前台") == "请稍后重试"
+    assert speak("a", "早餐几点开始？") == "请稍后重试"
     assert not requests(turns)
     assert turns.hub_bridge.push_dialogue_metrics.call_args.args[0]["payload"]["resolved"] is False
-    handler.llm.stream_messages.side_effect = lambda *args: iter(["收到"])
-    speak("b", "带我去前台")
-    assert not requests(turns)
-    ack = "我会尝试申请带您去前台，请等候确认。"
-    handler.llm.stream_messages.side_effect = lambda *args: iter([ack[:6], ack[6:]])
-    assert speak("c", "带我去前台") == ack
-    assert handler.llm.stream_messages.call_args.args[0][0]["content"].endswith(ack)
-    assert len(requests(turns)) == 1
+    # Direct 1F guide command now bypasses LLM completely and calls sync Hub dispatch.
+    eng.route_dispatcher.dispatch.side_effect = AssertionError("direct guide must bypass LLM")
+    assert speak("c", "带我去前台") == ACK
+    assert turns.hub_bridge.dispatch_nav_request_sync.call_count == 1
+    assert turns.hub_bridge.dispatch_nav_request_sync.call_args.args[0]["payload"]["poi_id"] == "front_desk"
 
 
 @pytest.mark.parametrize("error", [TimeoutError, RuntimeError])
@@ -328,17 +338,15 @@ def test_chat_failure_cannot_count_as_completed_text_even_after_a_full_sentence(
 
 
 @pytest.mark.parametrize("ask,confirm", [
-    ("带我去前台办入住吧。", "好的，确认去前台"),
-    ("带我去前台办入住吧。", "嗯，确认去前台吧"),
-    ("带我去前台办入住吧。", "请确认去前台"),
-    ("带我去前台办入住吧。", "我确认去前台"),
-    ("带我去前台办入住吧。", "确认前往前台"),
-    ("带我去前台办入住吧。", "确认，去前台"),
-    ("带我去前台办入住吧。", "好的，去前台"),
-    ("带我去前台办入住吧。", "是的，去前台，谢谢"),
-    ("Can you guide me to the front desk?", "Yes, confirm going to front desk, please."),
-    ("フロントまで案内してもらえますか？", "はい、フロントへ案内を確認します。"),
-    ("프런트로 안내해 주실 수 있나요?", "네, 프런트 안내 확인합니다."),
+    (ASK, "好的，确认返回迎宾原点"),
+    (ASK, "嗯，确认返回迎宾原点吧"),
+    (ASK, "请确认返回迎宾原点"),
+    (ASK, "我确认返回迎宾原点"),
+    (ASK, "好的，返回迎宾原点"),
+    (ASK, "是的，回迎宾原点，谢谢"),
+    ("Please return to the welcome origin.", "Yes, confirm returning to the welcome origin, please."),
+    ("迎賓原点に戻ってください", "はい、迎賓原点へ戻ることを確認します。"),
+    ("환영 위치로 돌아가 주세요", "네, 환영 위치 복귀 확인합니다."),
 ])
 def test_natural_polite_destination_confirmations_dispatch_once(turns, ask, confirm):
     offer = say(turns, "offer-1", ask, trigger="audio2llm")
@@ -346,14 +354,13 @@ def test_natural_polite_destination_confirmations_dispatch_once(turns, ask, conf
     assert not requests(turns)
     reply = say(turns, "confirm-1", confirm, trigger="audio2llm")
     assert reply
-    assert [e["payload"]["poi_id"] for e in requests(turns)] == ["front_desk"]
+    assert [e["payload"]["poi_id"] for e in requests(turns)] == ["welcome_origin"]
 
 
 @pytest.mark.parametrize("bad_confirm", [
-    "好的，确认去前台吗？",
-    "好的，不要确认去前台",
+    "好的，确认返回迎宾原点吗？",
+    "好的，不要确认返回迎宾原点",
     "好的，去洗手间",
-    "请带我去前台",
     "去前台",
 ])
 def test_unsafe_or_ambiguous_natural_confirmations_still_fail(turns, bad_confirm):
@@ -369,26 +376,22 @@ def test_affirm_go_without_pending_offer_is_not_treated_as_decline(turns):
     assert not requests(turns)
 
 
-@pytest.mark.parametrize("text,expected_prompt,confirm,expected_poi", [
-    ("麻烦带我去一下1楼洗手间。", "确认去洗手间", "确认去洗手间", "restroom"),
-    ("帮我带路去四季宴会厅吧。", "确认去四季国际宴会厅", "确认去四季国际宴会厅", "ballroom"),
-    ("Can you guide me to the self-check-in kiosk?", "confirm going to Self Check-in Kiosk", "confirm going to Self Check-in Kiosk", "self_checkin"),
-    ("フロントまで案内してもらえますか？", "フロントへ案内を確認", "フロントへ案内を確認", "front_desk"),
-    ("셀프 체크인 기계로 안내해 주실 수 있나요?", "셀프 체크인 안내 확인", "셀프 체크인 안내 확인", "self_checkin"),
+@pytest.mark.parametrize("text,expected_poi,expected_kw", [
+    ("麻烦带我去一下1楼洗手间。", "restroom", "洗手间"),
+    ("帮我带路去四季宴会厅吧。", "ballroom", "四季国际宴会厅"),
+    ("Can you guide me to the self-check-in kiosk?", "self_checkin", "Self Check-in Kiosk"),
+    ("フロントまで案内してもらえますか？", "front_desk", "フロント"),
+    ("셀프 체크인 기계로 안내해 주실 수 있나요?", "self_checkin", "셀프 체크인"),
 ])
-def test_generalized_multilingual_guide_requests_require_confirmation(
-    turns, text, expected_prompt, confirm, expected_poi,
+def test_generalized_multilingual_guide_requests_dispatch_directly(
+    turns, text, expected_poi, expected_kw,
 ):
-    offer = say(turns, "m1", text, trigger="audio2llm")
-    assert expected_prompt in offer
-    assert not requests(turns)
-    # Explicit cancellation consumes the offer without moving.
-    say(turns, "m2", "cancel" if expected_poi == "self_checkin" and "confirm" in expected_prompt else "取消", trigger="audio2llm")
-    say(turns, "m3", confirm, trigger="audio2llm")
-    assert not requests(turns)
-    # Exact localized confirmation after a fresh offer dispatches once.
-    assert expected_prompt in say(turns, "m4", text, trigger="audio2llm")
-    say(turns, "m5", confirm, trigger="audio2llm")
+    args = begin(turns, "m1", text, trigger="audio2llm")
+    turn = args["guide_turn"]
+    assert turn.dispatch_ready is True
+    assert turn.poi == expected_poi
+    assert expected_kw in turn.reply
+    turns.record(**args)
     assert [e["payload"]["poi_id"] for e in requests(turns)] == [expected_poi]
 
 

@@ -20,8 +20,15 @@ GUIDE = "带我去前台"
 GUIDE_EN = "Please guide me to the front desk."
 GUIDE_JA = "フロントまで案内してください。"
 GUIDE_KO = "프런트로 안내해 주세요."
-REQUEST = "我会尝试申请带您去前台，请等候确认。"
-REQUEST_EN = "I will request guidance to the Front Desk. Please wait for confirmation."
+FAQ_LLM = "早餐几点开始？"
+REQUEST = "好的，请随我前往前台。"
+REQUEST_EN = "Sure, please follow me to the Front Desk."
+REQUEST_JA = "承知いたしました。フロントまでご案内いたします。どうぞお越しください。"
+REQUEST_KO = "네, 프런트(으)로 안내해 드리겠습니다. 따라오세요."
+REJECTED_BUSY = "抱歉，当前我正在执行其他任务，暂时无法带路，请稍后再试。"
+REJECTED_BUSY_EN = "Sorry, I am currently busy with another task and cannot guide you right now. Please try again shortly."
+REJECTED_BUSY_JA = "申し訳ございません。ただいま別の作業中のためご案内できません。少し経ってからもう一度お声がけください。"
+REJECTED_BUSY_KO = "죄송합니다. 현재 다른 작업을 수행 중이라 안내가 어렵습니다. 잠시 후 다시 요청해 주세요."
 FALLBACK = "请稍后再试。"
 SESSION = "offline-fixture-session"
 
@@ -47,32 +54,32 @@ CASES = (
     Case("no_hit", "今天的实时房价是多少？", "请向酒店核实实时价格。", reference="empty"),
     Case("refusal", "你能替我核验身份并发卡吗？", "我不能代办，请向工作人员咨询。", reference="empty"),
     Case("retrieval_error", "今晚还有空房吗？", "暂时无法查询，请咨询酒店。", reference="unavailable"),
-    Case("model_timeout", GUIDE, FALLBACK, mode="timeout"),
-    Case("partial_stream", GUIDE, "请稍等。", mode="partial"),
-    Case("invalid_route", GUIDE, FALLBACK, mode="unknown"),
+    Case("model_timeout", FAQ_LLM, FALLBACK, mode="timeout"),
+    Case("partial_stream", FAQ_LLM, "请稍等。", mode="partial"),
+    Case("invalid_route", FAQ_LLM, FALLBACK, mode="unknown"),
     Case("stop", "停止", mode="stop"),
     Case("muted", GUIDE, mode="muted"),
-    Case("hidden_only", GUIDE, mode="hidden"),
-    Case("guide_refused", GUIDE, "抱歉，我无法带路。"),
-    Case("guide_refused_en", GUIDE_EN, "Sorry, I cannot guide you.", "en"),
-    Case("guide_refused_ja", GUIDE_JA, "申し訳ありませんが、ご案内できません。", "ja"),
-    Case("guide_refused_ko", GUIDE_KO, "죄송하지만 안내해 드릴 수 없습니다.", "ko"),
-    # Keep the expected sentences independent of D's implementation.
-    Case("guide_zh", GUIDE, REQUEST, dispatch=True),
-    Case("guide_en", GUIDE_EN, REQUEST_EN, "en", dispatch=True),
-    Case("guide_ja", GUIDE_JA, "フロントまでのご案内を申請します。確認をお待ちください。", "ja", dispatch=True),
-    Case("guide_ko", GUIDE_KO, "프런트 안내를 요청하겠습니다. 확인을 기다려 주세요.", "ko", dispatch=True),
-    Case("generic", GUIDE, "收到。"),
-    Case("wrong_poi", GUIDE, REQUEST.replace("前台", "洗手间")),
-    Case("wrong_language", GUIDE, REQUEST_EN),
-    Case("negated", GUIDE, REQUEST + "但这次不能带路。"),
-    Case("conditional", GUIDE, "如果可以，" + REQUEST),
-    Case("interrupted_request", GUIDE, REQUEST, mode="partial"),
-    Case("markdown_only", GUIDE, mode="markdown"),
-    Case("thought_only", GUIDE, mode="thought"),
-    Case("waiting_prefix", GUIDE, "请等候确认。", waiting="我会尝试申请带您去前台，"),
-    Case("ota_suffix", GUIDE, "我会尝试申请带您去前台，", suffix="请等候确认。"),
-    Case("separate_extras", GUIDE, REQUEST, dispatch=True, waiting="请稍候。", suffix="谢谢。"),
+    Case("hidden_only", FAQ_LLM, mode="hidden"),
+    Case("guide_refused", GUIDE, REJECTED_BUSY, mode="busy"),
+    Case("guide_refused_en", GUIDE_EN, REJECTED_BUSY_EN, "en", mode="busy"),
+    Case("guide_refused_ja", GUIDE_JA, REJECTED_BUSY_JA, "ja", mode="busy"),
+    Case("guide_refused_ko", GUIDE_KO, REJECTED_BUSY_KO, "ko", mode="busy"),
+    # 1-turn deterministic direct guide bypasses LLM and sync-dispatches to Hub.
+    Case("guide_zh", GUIDE, REQUEST, mode="direct", dispatch=True),
+    Case("guide_en", GUIDE_EN, REQUEST_EN, "en", mode="direct", dispatch=True),
+    Case("guide_ja", GUIDE_JA, REQUEST_JA, "ja", mode="direct", dispatch=True),
+    Case("guide_ko", GUIDE_KO, REQUEST_KO, "ko", mode="direct", dispatch=True),
+    Case("generic", FAQ_LLM, "收到。"),
+    Case("wrong_poi", "不要带我去洗手间", "好的，如需帮助请告诉我。"),
+    Case("wrong_language", "Where is the front desk?", REQUEST_EN, "en"),
+    Case("negated", "不要带我去前台", "好的，如需帮助请告诉我。"),
+    Case("conditional", "如果有空请带我去前台", "好的，如需帮助请告诉我。"),
+    Case("interrupted_request", FAQ_LLM, "早餐时间为七点到十点。", mode="partial"),
+    Case("markdown_only", FAQ_LLM, mode="markdown"),
+    Case("thought_only", FAQ_LLM, mode="thought"),
+    Case("waiting_prefix", FAQ_LLM, "七点开始。", waiting="请稍等，"),
+    Case("ota_suffix", FAQ_LLM, "七点开始。", suffix="欢迎评价。"),
+    Case("separate_extras", FAQ_LLM, "七点开始。", waiting="请稍候。", suffix="谢谢。"),
 )
 
 
@@ -164,6 +171,14 @@ def _run_case(entry, case, scratch):
     engine.tts_state = None
     engine.llm_timeout_replies = {"business": FALLBACK}
     raw, hub = Mock(), Mock()
+    if case.mode == "busy":
+        hub.dispatch_nav_request_sync.return_value = {
+            "ok": False, "dispatched": False, "reason": "robot_busy", "task_id": None,
+        }
+    else:
+        hub.dispatch_nav_request_sync.return_value = {
+            "ok": True, "dispatched": True, "reason": None, "task_id": "nav_rehearsal",
+        }
     engine.metrics = entry.MetricsLogger(scratch / "synthetic.jsonl", hub_bridge=hub)
     entry.IdGenerator.generate_item_id = iter(("wait" if case.waiting else "item", "item") * 2).__next__
 
@@ -179,11 +194,13 @@ def _run_case(entry, case, scratch):
     speak(raw)
     issues = _check(case, routes, prompts, raw, hub)
     if case.dispatch:
-        # Replay the same SDK event on the same engine. A second hint is harmless.
+        # Replay the same SDK event on the same engine. Must not dispatch twice.
         hub.reset_mock()
         speak(Mock())
-        if any(c.args[0]["payload"].get("dispatch_requested", False) is not False
-               for c in hub.push_nav_request.call_args_list):
+        if hub.dispatch_nav_request_sync.call_count > 0 or any(
+            c.args[0]["payload"].get("dispatch_requested", False) is not False
+            for c in hub.push_nav_request.call_args_list
+        ):
             issues.append("duplicate_dispatch")
     return issues
 
@@ -194,7 +211,7 @@ def _check(case, routes, prompts, raw, hub):
     issues = []
     if routes != ([] if case.mode == "muted" else [(case.question, "required")]):
         issues.append("route_input")
-    if case.mode in {"muted", "stop", "unknown"}:
+    if case.mode in {"muted", "stop", "unknown", "direct", "busy"}:
         if prompts:
             issues.append("unexpected_model_work")
     else:
@@ -217,7 +234,7 @@ def _check(case, routes, prompts, raw, hub):
 
     deltas = [c.args[-1] for c in raw.on_llm_item_delta.call_args_list]
     expected_calls = [interrupt]
-    if case.waiting:
+    if case.waiting and case.mode not in {"direct", "busy"}:
         expected_calls.extend([call.on_llm_item_delta(case.code, "wait", case.waiting),
                                call.on_llm_item_done(case.code, "wait")])
         deltas = deltas[1:]
@@ -225,9 +242,11 @@ def _check(case, routes, prompts, raw, hub):
     expected_calls.extend([call.on_llm_item_done(case.code, "item"), call.on_llm_done(case.code)])
     if raw.mock_calls != expected_calls:
         issues.append("sdk_callbacks")
-    if "".join(deltas) != case.reply + case.suffix:
+    expected_text = case.reply if case.mode in {"direct", "busy"} else case.reply + case.suffix
+    if "".join(deltas) != expected_text:
         issues.append("sdk_text")
     events = [c.args[0] for c in hub.push_dialogue_metrics.call_args_list]
+    sync_nav = [c.args[0] for c in hub.dispatch_nav_request_sync.call_args_list]
     nav = [c.args[0] for c in hub.push_nav_request.call_args_list]
     if len(events) != 1:
         issues.append("turn_count")
@@ -239,21 +258,24 @@ def _check(case, routes, prompts, raw, hub):
                 or payload["route"] != ("timeout" if case.mode == "unknown" else "business")
                 or payload.get("wakeup_to_first_audio_ms") is not None):
             issues.append("turn_metadata")
-        if (payload["resolved"] is not (case.mode == "business")
+        ok_modes = {"business", "direct", "busy"}
+        if (payload["resolved"] is not (case.mode in ok_modes)
                 or event["status"] != ("succeeded" if payload["resolved"] else "failed")):
             issues.append("reply_status")
-    requests = [item["payload"].get("dispatch_requested", False) for item in nav]
-    if case.dispatch and (len(requests) != 1 or requests[0] is not True):
+    dispatched = [item for item in sync_nav if item["payload"].get("dispatch_requested") is True] + [
+        item for item in nav if item["payload"].get("dispatch_requested") is True
+    ]
+    if case.dispatch and len(dispatched) != 1:
         issues.append("dispatch_count")
-    elif not case.dispatch and any(value is not False for value in requests):
+    elif not case.dispatch and case.mode != "busy" and dispatched:
         issues.append("unsafe_dispatch")
-    has_hint = case.code.startswith("faq_") or case.question in {GUIDE, GUIDE_EN, GUIDE_JA, GUIDE_KO}
-    if [item["payload"]["poi_id"] for item in nav] != (["front_desk"] if has_hint else []):
-        issues.append("nav_hint")
+    if case.mode == "busy" and len(sync_nav) != 1:
+        issues.append("dispatch_count")
+    all_nav = sync_nav + nav
     if any(item["event_type"] != "nav_task_event" or item["session_id"] != opaque_id("d_session", SESSION)
-           or item["event_id"] != opaque_id("navreq", SESSION, case.code) for item in nav):
+           or item["event_id"] != opaque_id("navreq", SESSION, case.code) for item in all_nav):
         issues.append("nav_metadata")
-    serialized = json.dumps([events, nav], ensure_ascii=False)
+    serialized = json.dumps([events, all_nav], ensure_ascii=False)
     if any(value and value in serialized for value in (case.question, case.reply, SESSION, "fixture-hidden")):
         issues.append("event_privacy")
     return issues

@@ -130,3 +130,17 @@
   .\hotelctl.cmd live-a stop --clear-stale
   ```
 - **撤场顺序**：确认机器人停稳 → `一键总控台.cmd` 选 **`9`**（停止 A-Live 控制器、隧道、本机 D 及远端 HDU 桥接）→ 关闭浏览器大屏与看板。
+
+---
+
+## 7. M13.5 现场实测补充（`nanhu_hotel` 9 点位 / SkillPilot `52893` `.mcap` 与分级净空）
+
+- **地图与绑定**：酒店独立工作图 `nanhu_hotel`（`map_id=1798259668456`，基于官方原图克隆并保留 5 条虚拟墙 + `#16` 背后放宽 `0.40 m`），绑定 9 个逻辑点位 / 7 个物理点位（`luggage ↔ front_desk`、`restaurant ↔ elevator` 合法共位），直连原厂 `PlanningNaviToGoal`；切换 `live` 前务必确认已完成重定位且 `localization_ok: true`。
+- **SkillPilot `52893` `.mcap` 到点指引动作**：
+  - `POST http://10.42.10.12:52893/rpc/aimdk.protocol.MotionCommandService/SendMotionCommand`（白名单 `/agibot/data/resources/(default|custom)/motion/.../*.mcap`；取消发 `cmd_pause=true, cmd_reset=true`）。
+  - `restroom` → `default/motion/guide_towards/wbc.mcap`（`7.48 s`）
+  - `front_desk` / `luggage` / `self_checkin` / `elevator` / `restaurant` → `custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap`（`7.09 s`）
+  - `ballroom` → `custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap`（`6.77 s`）
+- **两级净空规则**（URDF 实算肩侧偏 `0.207 m` + 肩到腕 `0.516 m`，屈肘礼仪手势外探约 `0.55–0.68 m`）：
+  - 舞蹈（`dance`）与常规/节目表演动作严格保持 **`2.0 m`** 净空；
+  - 到点 `.mcap` 指引手势（`clearance_tier="arrival_gesture"`）允许 **`0.5 m`** 净空门槛，仍强制校验 `estop=false`、`charging=false`、`motion_free=true`、`stationary=true`、`alerts=[]`，不满足时静默跳过动作、正常完成四语语音播报。

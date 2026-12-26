@@ -45,7 +45,8 @@ _FAST_SKILL_RE = re.compile(
 _FAST_NOISE_FRAGMENT_RE = re.compile(
     r"[¡¿]"
     r"|^\s*[!！]*\s*(?:chau|chao|ciao|hola|gracias|merci|bonjour)\s*[!！.。?？]*\s*$"
-    r"|^\s*(?:试试|试一下|请问|嗯+|啊+|哦+|呃+|喂+)\s*[.。!！?？,，]*\s*$",
+    r"|^\s*(?:试试|试一下|请问|嗯+|啊+|哦+|呃+|喂+|ええ+|あ[ーぁあ]+|うーん+|어+)\s*[.。!！?？,，、]*\s*$"
+    r"|^[\s.。!！?？,，、;；:：…·\-—~～()（）\[\]【】\"'“”‘’]+$",
     re.IGNORECASE,
 )
 _NON_FOUR_LANG_SCRIPT_RE = re.compile(

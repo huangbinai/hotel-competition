@@ -26,6 +26,7 @@ function createWorkspaceCore(eventLimit = 18) {
   const alertDrawerOpen = ref(false)
   const estopModalOpen = ref(false)
   const estopLoading = ref(false)
+  const unlockLoading = ref(false)
   const estopResult = ref<'sent' | 'unconfirmed' | 'failed' | null>(null)
   const ackingId = ref<string | null>(null)
   const toastMsg = ref<{ ok: boolean; text: string } | null>(null)
@@ -89,7 +90,12 @@ function createWorkspaceCore(eventLimit = 18) {
     }
     if (estopResult.value === 'sent') return '机器人已受理软急停，尚未确认机器人急停状态。请立即现场确认停稳。'
     if (lock?.task_kind === 'manual_estop') return '云端已锁定任务，机器人急停状态未确认。请现场核实。'
-    if (lock?.priority === 0 && lock?.task_kind !== 'observe_only') return '机器人安全锁定中，请现场核实急停或故障状态。'
+    if (lock?.priority === 0 && lock?.task_kind !== 'observe_only') {
+      if (robot?.online && robot.estop === false && robot.active_mode === 'FAULT') {
+        return '机器人安全锁定中（链路租约超时或保护触发），现场确认安全后可点击解锁。'
+      }
+      return '机器人安全锁定中，请现场核实急停或故障状态。'
+    }
     return ''
   })
 
@@ -213,6 +219,33 @@ function createWorkspaceCore(eventLimit = 18) {
     }
   }
 
+  async function handleUnlockSafety() {
+    if (unlockLoading.value) return
+    unlockLoading.value = true
+    try {
+      const res = await api.unlockRobotSafety('manager_unlock')
+      if (res.ok && res.unlocked) {
+        estopResult.value = null
+        showToast(true, res.robot_notified ? '已解除安全锁定，机器人正在恢复待命' : '已解除云端手动锁定（机器人当前离线）')
+      } else {
+        const msgMap: Record<string, string> = {
+          HARDWARE_ESTOP_ACTIVE: '硬件物理急停按钮仍处于按下状态，请先现场旋开急停按钮后再解锁。',
+          TELEMETRY_UNAVAILABLE: '暂无法确认机器人硬件急停状态，请稍后重试。',
+          CHANNEL_BUSY: '机器人仍有活动任务通道，请先停止任务后再解锁。',
+          OBSERVE_ONLY: '当前处于只读观察模式，无法远程解锁。',
+          robot_offline: '机器人当前离线，请恢复连接后再解锁。',
+          robot_unlock_timeout: '等待机器人确认解锁超时，请检查链路后重试。'
+        }
+        showToast(false, msgMap[res.reason || ''] || `解除安全锁定失败（${res.reason || '未知原因'}）`)
+      }
+    } catch {
+      showToast(false, '解除安全锁定请求失败，请检查网络或登录后重试。')
+    } finally {
+      unlockLoading.value = false
+      void refreshBase()
+    }
+  }
+
   function subscribeEvents(fn: EventListenerFn) {
     eventListeners.add(fn)
     return () => { eventListeners.delete(fn) }
@@ -251,6 +284,7 @@ function createWorkspaceCore(eventLimit = 18) {
     alertDrawerOpen,
     estopModalOpen,
     estopLoading,
+    unlockLoading,
     ackingId,
     toastMsg,
     showToast,
@@ -262,6 +296,7 @@ function createWorkspaceCore(eventLimit = 18) {
     requestRefresh,
     handleAcknowledge,
     handleEstopConfirm,
+    handleUnlockSafety,
     subscribeEvents,
     registerRefresh,
     registerProgramStopped,

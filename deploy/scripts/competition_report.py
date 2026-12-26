@@ -101,23 +101,28 @@ def requested(events):
 
 
 def check_confirmation(logger, capture, question, case_id, expected, name):
-    """Run each reply against a fresh pending intent. No answer text leaves this function."""
+    """Verify explicit 1F direct dispatch and 2-turn origin-return confirmation guards."""
     result = {"id": case_id, "expected": expected, "prompt_only": True}
-    for branch, reply in (("confirmed", "确认去" + name), ("generic_blocked", "我想问一下"), ("cancel_blocked", "取消")):
-        session = f"offline-{case_id}-{branch}"
-        prompt, first = run_turn(logger, capture, session, 1, question)
-        prompt_ok = (name in prompt and len(first) == 1 and first[0]["payload"].get("poi_id") == expected
-                     and not requested(first))
-        result["prompt_only"] &= prompt_ok
+    # 1-turn direct guide dispatches immediately for valid 1F POIs.
+    _, first = run_turn(logger, capture, f"offline-{case_id}-direct", 1, question)
+    direct_reqs = requested(first)
+    direct_ok = (len(direct_reqs) == 1 and direct_reqs[0]["payload"].get("poi_id") == expected)
+    result["prompt_only"] = direct_ok
+    for branch, reply in (("confirmed", "确认返回迎宾原点"), ("generic_blocked", "我想问一下"), ("cancel_blocked", "取消")):
+        session = f"offline-{case_id}-origin-{branch}"
+        prompt, offer_events = run_turn(logger, capture, session, 1, "请返回迎宾原点")
+        offer_ok = ("迎宾原点" in prompt and len(offer_events) == 1
+                    and offer_events[0]["payload"].get("poi_id") == ORIGIN and not requested(offer_events))
         _, followup = run_turn(logger, capture, session, 2, reply)
         requests = requested(followup)
         if branch == "confirmed":
             result[branch] = bool(
-                prompt_ok and len(requests) == 1 and requests[0]["payload"].get("poi_id") == expected
-                and requests[0].get("event_id") and requests[0]["event_id"] != first[0].get("event_id")
+                direct_ok and offer_ok and len(requests) == 1
+                and requests[0]["payload"].get("poi_id") == ORIGIN
+                and requests[0].get("event_id") and requests[0]["event_id"] != offer_events[0].get("event_id")
             )
         else:
-            result[branch] = prompt_ok and not requests
+            result[branch] = offer_ok and not requests
     return result
 
 

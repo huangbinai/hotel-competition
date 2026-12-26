@@ -9,7 +9,9 @@ The path and payload pair can be omitted for a bridge that builds requests from 
 from __future__ import annotations
 
 import json
+import math
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
@@ -137,6 +139,20 @@ class Leg:
     tts_deadline: float | None = None
     cancel_returning: bool = False
     return_at: float | None = None
+    poll_failures: int = 0
+    first_poll_failure_at: float | None = None
+    progress_pose: tuple[float, float] | None = None
+    progress_at: float = 0.0
+    stall_warned: bool = False
+    pnc_paused_since: float | None = None
+    pnc_resume_attempted: bool = False
+
+
+def _pose_xy(sample: dict) -> tuple[float, float] | None:
+    pose = sample.get("pose")
+    if isinstance(pose, dict) and finite(pose.get("x")) and finite(pose.get("y")):
+        return (float(pose["x"]), float(pose["y"]))
+    return None
 
 
 @dataclass(frozen=True)
@@ -148,14 +164,25 @@ class NavEvent:
 
 class NavExecutor:
     def __init__(self, bridge: BridgeClientProtocol, bindings: dict, *, clock=monotonic,
-                 catalog_path=CATALOG, return_dwell_sec: float = 0.0):
+                 catalog_path=CATALOG, return_dwell_sec: float = 0.0,
+                 before_return: Callable[[], None] | None = None,
+                 stall_warn_sec: float = 12.0, stall_abort_sec: float = 30.0,
+                 stall_move_m: float = 0.20, poll_retry_max: int = 3,
+                 poll_retry_window_sec: float = 4.0):
         if not finite(return_dwell_sec) or return_dwell_sec < 0:
             raise ValueError("INVALID_RETURN_DWELL")
         self.bridge = bridge
         self.clock = clock
         self.return_dwell_sec = float(return_dwell_sec)
+        self.before_return = before_return
+        self.stall_warn_sec = float(stall_warn_sec)
+        self.stall_abort_sec = float(stall_abort_sec)
+        self.stall_move_m = float(stall_move_m)
+        self.poll_retry_max = max(1, int(poll_retry_max))
+        self.poll_retry_window_sec = float(poll_retry_window_sec)
         self.map_id, self.goals = validate_bindings(bindings, catalog_path)
         self.active: Leg | None = None
+        self.last_lang: str = "zh"
         self._ticket = secrets.randbelow(2**31 - 1)
         self.next_poll = 0.0
         self.stop_unconfirmed = False
@@ -185,9 +212,12 @@ class NavExecutor:
         raw_lang = data.get("lang")
         lang = raw_lang if raw_lang in VALID_LANGS else "zh"
         arrival_spoken = str(data.get("arrival_spoken") or "").strip()
+        now = self.clock()
+        self.last_lang = lang
         self.active = Leg(data["cmd_id"], data["task_id"], name,
-                          data["auto_return_origin"] and name != ORIGIN, self.clock(),
-                          lang=lang, arrival_spoken=arrival_spoken)
+                          data["auto_return_origin"] and name != ORIGIN, now,
+                          lang=lang, arrival_spoken=arrival_spoken,
+                          progress_pose=_pose_xy(sample), progress_at=now)
         return self._launch(sample["timestamp_ms"], "STARTED")
 
     def begin_tts_wait(self, timeout_sec: float = 10.0) -> None:
@@ -305,7 +335,11 @@ class NavExecutor:
         if job.return_at is not None:
             if self.clock() < job.return_at:
                 return []
-            self.active = Leg(job.cmd_id, job.task_id, ORIGIN, False, job.started, lang=job.lang)
+            if self.before_return is not None:
+                self.before_return()
+            now = self.clock()
+            self.active = Leg(job.cmd_id, job.task_id, ORIGIN, False, job.started, lang=job.lang,
+                              progress_pose=_pose_xy(sample), progress_at=now)
             return [self._launch(sample["timestamp_ms"], "RETURNING_ORIGIN")]
         if job.arrived:
             stamp = sample["timestamp_ms"]
@@ -324,15 +358,59 @@ class NavExecutor:
                     job.arrived = False
                     job.return_at = self.clock() + self.return_dwell_sec
                 else:
-                    self.active = Leg(job.cmd_id, job.task_id, ORIGIN, False, job.started)
+                    if self.before_return is not None:
+                        self.before_return()
+                    now = self.clock()
+                    self.active = Leg(job.cmd_id, job.task_id, ORIGIN, False, job.started,
+                                      progress_pose=_pose_xy(sample), progress_at=now)
                     events.append(self._launch(stamp, "RETURNING_ORIGIN"))
             return events
-        if self.clock() < self.next_poll:
-            return []
+        now = self.clock()
+        events: list[NavEvent] = []
+        pose_xy = _pose_xy(sample)
+        if pose_xy is not None:
+            if job.progress_pose is None:
+                job.progress_pose = pose_xy
+                job.progress_at = now
+            elif math.hypot(pose_xy[0] - job.progress_pose[0], pose_xy[1] - job.progress_pose[1]) >= self.stall_move_m:
+                job.progress_pose = pose_xy
+                job.progress_at = now
+                job.stall_warned = False
+                job.avoiding = False
+                job.pnc_paused_since = None
+                job.pnc_resume_attempted = False
+            elif sample.get("stationary") is True:
+                stalled = now - job.progress_at
+                if stalled >= self.stall_abort_sec:
+                    return [self.abort("NAV_STALL_TIMEOUT")]
+                if stalled >= self.stall_warn_sec and not job.stall_warned:
+                    job.stall_warned = True
+                    job.avoiding = True
+                    events.append(self._event("AVOIDING_OBSTACLE", "STALL_PROMPT"))
+        if now < self.next_poll:
+            return events
         try:
             reply = self.bridge.pnc_state(job.ticket)
         except (BridgeError, OSError) as exc:
-            return [self.abort(getattr(exc, "code", "BRIDGE_UNAVAILABLE"))]
+            code = getattr(exc, "code", "BRIDGE_UNAVAILABLE")
+            if code == "POLL_RATE_LIMITED":
+                job.poll_failures += 1
+                if job.first_poll_failure_at is None:
+                    job.first_poll_failure_at = now
+                if job.poll_failures < self.poll_retry_max:
+                    self.next_poll = now + 5.0
+                    return events
+            elif code in ("BRIDGE_TIMEOUT", "BRIDGE_UNAVAILABLE"):
+                job.poll_failures += 1
+                if job.first_poll_failure_at is None:
+                    job.first_poll_failure_at = now
+                if (job.poll_failures < self.poll_retry_max
+                        and (now - job.first_poll_failure_at) < self.poll_retry_window_sec):
+                    self.next_poll = now + 1.0
+                    return events
+            return [self.abort(code)]
+        job.poll_failures = 0
+        job.first_poll_failure_at = None
         # The HDU starts its five-second throttle after the upstream RPC returns.
         self.next_poll = self.clock() + 5
         if (reply.get("ok") is not True or type(reply.get("task_id")) is not int
@@ -345,18 +423,36 @@ class NavExecutor:
             if job.awaiting_state:
                 return [self.abort("PNC_STATE_UNCONFIRMED" if reply["cached"] else "PNC_IDLE_TIMEOUT")]
             job.awaiting_state = True
-            return []
+            return events
         job.awaiting_state = False
         if state in ("ARRIVED", "SUCCEEDED", PncState.SUCCESS.value):
             job.arrived = True
             job.last_stamp = sample["timestamp_ms"]
+            job.pnc_paused_since = None
+            job.pnc_resume_attempted = False
         elif state == "AVOIDING_OBSTACLE":
             if not job.avoiding:
                 job.avoiding = True
-                return [self._event(state)]
-        elif state in ("STARTED", "RUNNING", "NAVIGATING", "PAUSED", "PENDING", "ACTIVE",
-                       PncState.RUNNING.value, PncState.PAUSED.value):
+                events.append(self._event(state))
+        elif state in ("PAUSED", PncState.PAUSED.value):
+            if job.pnc_paused_since is None:
+                job.pnc_paused_since = now
+            paused_for = now - job.pnc_paused_since
+            if paused_for >= self.stall_abort_sec:
+                return [self.abort("PNC_PAUSED_TIMEOUT")]
+            if paused_for >= self.stall_warn_sec:
+                if not job.pnc_resume_attempted:
+                    job.pnc_resume_attempted = True
+                    self._control("resume")
+                if not job.stall_warned:
+                    job.stall_warned = True
+                    job.avoiding = True
+                    events.append(self._event("AVOIDING_OBSTACLE", "PNC_PAUSED_STALL"))
+        elif state in ("STARTED", "RUNNING", "NAVIGATING", "PENDING", "ACTIVE",
+                       PncState.RUNNING.value):
             job.avoiding = False
+            job.pnc_paused_since = None
+            job.pnc_resume_attempted = False
         elif state in ("CANCELLED", "CANCELED"):
             return [self._event("CANCELLED", "PNC_CANCELLED", terminal=True)]
         elif state in ("FAILED", PncState.FAILED.value):
@@ -366,4 +462,4 @@ class NavExecutor:
             return [self.abort(error_code(reply, "PNC_UNDEFINED"))]
         else:
             return [self.abort(error_code(reply, "PNC_STATE_UNCONFIRMED"))]
-        return []
+        return events

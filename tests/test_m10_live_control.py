@@ -131,6 +131,14 @@ class FakeBridge:
         self.latched = True
         return dict(ok=True, cmd_id=cmd_id, estop_latched=True)
 
+    def clear_estop(self, cmd_id, reason="operator_unlock"):
+        self.calls.append(("clear_estop", cmd_id))
+        if self.sample.get("estop") is True:
+            raise http.BridgeError("HARDWARE_ESTOP_ACTIVE", 409)
+        self.latched = False
+        self.expired = False
+        return dict(ok=True, cmd_id=cmd_id, estop_latched=False, lease_expired=False)
+
 
 @pytest.mark.parametrize("url", [
     "https://127.0.0.1:1", "http://127.0.0.2:80", "http://[::1]:80", "http://localhost.evil:80",
@@ -384,8 +392,9 @@ def test_pnc_progress_then_success_needs_two_fresh_still_frames(progress):
     nav = NavExecutor(b, bindings(), clock=clock)
     nav.start(goto(auto=False), b.telemetry())
     ticket = nav.active.ticket
-    for status in [*progress, "PncServiceState_SUCCESS"]:
+    for idx, status in enumerate([*progress, "PncServiceState_SUCCESS"], 1):
         b.status = status
+        b.sample["pose"]["x"] = float(idx)
         clock.now += 5
         assert not nav.tick(b.telemetry())
         assert nav.active.arrived is (status == "PncServiceState_SUCCESS")
@@ -610,8 +619,9 @@ def test_probe_resource_map_and_unmapped_apology_expression():
     assert driver.resources == raw == {
         "actions": dict(bow_welcome="v31_jugongzhixie2_Skeleton1", wave_hands="v32_danhui_Skeleton0_ta",
                         photo_pose="v31_heart_pose", hand_heart="v31_heart_pose",
-                        point_front="v32_danhui_Skeleton0_ta", point_left="v32_danhui_Skeleton0_ta",
-                        point_right="v32_danhui_Skeleton0_ta",
+                        point_front="/agibot/data/resources/default/motion/guide_towards/wbc.mcap",
+                        point_left="/agibot/data/resources/custom/motion/zuoqing_Skeleton0/zuoqing_Skeleton0.mcap",
+                        point_right="/agibot/data/resources/custom/motion/youqing_Skeleton0/youqing_Skeleton0.mcap",
                         greet_wave="mc:见面招手.db", taiji_pose="mc:打太极拳.db",
                         shrug_apology="mc:摊手.db", look_around="mc:观望.db"),
         "dances": dict(simple_action_dance="灵创-简单动作", solo_dance_01="灵创-duwu",
@@ -961,7 +971,7 @@ def test_ongoing_action_local_protection(failure):
         assert drain(c)[-1]["payload"]["status"] == "ABORTED"
 
 
-def test_transient_telemetry_timeout_keeps_fresh_sample_until_1s_expiry():
+def test_transient_telemetry_timeout_keeps_fresh_sample_until_3s_expiry():
     b, clock = FakeBridge(), Clock()
     with hub(b, clock) as c:
         c.connected()
@@ -970,11 +980,11 @@ def test_transient_telemetry_timeout_keeps_fresh_sample_until_1s_expiry():
                                        "auto_return_origin": False, "spoken_intro": ""})["accepted"]
         original = b.telemetry
         b.telemetry = lambda: (_ for _ in ()).throw(http.BridgeError("BRIDGE_TIMEOUT", "telemetry"))
-        clock.now = .25
+        clock.now = 1.5
         c.lease.renew()
         c.tick()
         assert c.nav.active is not None and not b.records("cancel")
-        clock.now = 1.05
+        clock.now = 3.05
         c.lease.renew()
         c.tick()
         assert c.nav.active is None and b.records("cancel")
@@ -1037,3 +1047,49 @@ def test_live_requires_bridge_authorization_even_with_safe_telemetry():
         pong(c)
         assert command(c, "goto_poi", goto())["reject_reason"] == "MOTION_NOT_AUTHORIZED"
         assert not b.records("lease") and not b.records("navigate")
+
+
+def test_checkin_gesture_preempts_active_checkin_tts():
+    b, clock = FakeBridge(), Clock()
+    with hub(b, clock) as c:
+        c.connected()
+        pong(c)
+        tts_ack = command(c, "play_tts", dict(
+            item("play_tts"), cmd_id="tts_1", program_id="checkin_tts:chk_1",
+        ))
+        assert tts_ack["accepted"] is True
+        assert c.heartbeat()["payload"]["active_mode"] == "CHECKIN_GUIDE"
+        gesture_ack = command(c, "checkin_gesture", dict(
+            gesture("ARRIVED"), cmd_id="ges_2", session_id="chk_1",
+        ))
+        assert gesture_ack["accepted"] is True
+        assert b.records("stop_tts") == ["tts_1"]
+        assert b.records("action") and b.records("action")[-1]["cmd_id"] == "ges_2"
+        events = [e["payload"] for e in drain(c) if e["type"] == "action.progress"]
+        assert any(p["cmd_id"] == "tts_1" and p["status"] == "ABORTED" and p["error"] == "CHECKIN_NEXT_STEP"
+                   for p in events)
+        assert any(p["cmd_id"] == "ges_2" and p["status"] == "STARTED" for p in events)
+
+
+def test_clear_estop_unlocks_and_rejects_hardware_estop(tmp_path):
+    b, clock = FakeBridge(), Clock()
+    path = tmp_path / "unlock.sqlite"
+    with hub(b, clock, path) as c:
+        c.connected()
+        pong(c)
+        assert command(c, "estop", dict(cmd_id="stop1", reason="manager_estop"))["accepted"] is True
+        assert c.latched is True and c.journal.stopped() is True
+        assert c.heartbeat()["payload"]["active_mode"] == "ESTOP"
+
+        # Hardware estop still active -> reject clear_estop and keep latch.
+        b.sample["estop"] = True
+        rejected = command(c, "clear_estop", dict(cmd_id="clr1", reason="manager_unlock"))
+        assert rejected["accepted"] is False and rejected["reject_reason"] == "HARDWARE_ESTOP_ACTIVE"
+        assert c.latched is True and c.journal.stopped() is True
+
+        # Hardware estop released -> clear latch, recreate lease, return IDLE.
+        b.sample["estop"] = False
+        accepted = command(c, "clear_estop", dict(cmd_id="clr2", reason="manager_unlock"))
+        assert accepted["accepted"] is True
+        assert c.latched is False and c.journal.stopped() is False
+        assert c.heartbeat()["payload"]["active_mode"] == "IDLE"

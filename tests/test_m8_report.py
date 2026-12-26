@@ -37,7 +37,8 @@ def test_default_runs_real_d_rules_with_no_network_or_dataset_changes(tmp_path, 
         "zh": 105, "en": 5, "ja": 5, "ko": 5,
     }
     assert sum(group["total"] for group in dataset["categories"].values()) == 120
-    assert dataset["guide_rules"] == {"total": 6, "correct_hints": 6, "correct_requests": 0, "other_requests": 0}
+    # All 6 nav_intent baseline cases + 3 multilingual ACTION:goto cases (EVAL-118..120) dispatch in 1 turn.
+    assert dataset["guide_rules"] == {"total": 6, "correct_hints": 6, "correct_requests": 6, "other_requests": 3}
     assert [r["id"] for r in dataset["cases"] if "expected" in r] == [
         "EVAL-096", "EVAL-097", "EVAL-111", "EVAL-112", "EVAL-113", "EVAL-114",
     ]
@@ -53,7 +54,7 @@ def test_default_runs_real_d_rules_with_no_network_or_dataset_changes(tmp_path, 
     for key in ("simulation", "field"):
         assert doc[key]["first_audio"]["mean_ms"] is None
         assert doc[key]["navigation"]["completion_pct"] is None
-    assert "0/6" in md.read_text("utf-8")
+    assert "6/6" in md.read_text("utf-8")
     with template.open(encoding="utf-8-sig") as stream:
         assert len(list(csv.DictReader(stream))) == 120
     assert report.evaluate(template)["scores"] == dataset["scores"]
@@ -64,7 +65,7 @@ def test_confirmation_rejects_duplicate_or_misdirected_requests(monkeypatch):
 
     def faulty_request(self, event):
         if event["payload"].get("dispatch_requested"):
-            if event["payload"]["poi_id"] == "front_desk":
+            if event["payload"]["poi_id"] == "welcome_origin":
                 original(self, event)
             if event["payload"]["poi_id"] == "restroom":
                 event["payload"]["poi_id"] = "front_desk"
@@ -72,11 +73,10 @@ def test_confirmation_rejects_duplicate_or_misdirected_requests(monkeypatch):
 
     monkeypatch.setattr(report.Capture, "push_nav_request", faulty_request)
     dataset = report.evaluate(None)
-    assert dataset["confirmation"]["confirmed"] == 4
-    assert {r["id"] for r in dataset["confirmation"]["cases"] if not r["confirmed"]} == {
-        "EVAL-096", "EVAL-097",
-    }
-    assert dataset["guide_rules"]["correct_requests"] == 0
+    assert dataset["confirmation"]["confirmed"] == 0
+    assert dataset["confirmation"]["prompt_only"] == 5
+    assert {r["id"] for r in dataset["confirmation"]["cases"] if not r["prompt_only"]} == {"EVAL-097"}
+    assert dataset["guide_rules"]["correct_requests"] == 5
     assert dataset["scores"]["untested"] == 120
 
 
@@ -97,7 +97,7 @@ def test_confirmation_needs_a_real_prompt_and_distinct_turns(monkeypatch):
 
     monkeypatch.setattr(report, "run_turn", simulated_turn)
     result = report.check_confirmation(None, None, "原题", "EVAL-096", "front_desk", "前台")
-    assert len(sessions) == 3
+    assert len(sessions) == 4
     # Reusing the first event ID, moving on "好的", and a missing prompt must all fail.
     assert all(result[key] is False for key in report.CONFIRM_CHECKS)
 

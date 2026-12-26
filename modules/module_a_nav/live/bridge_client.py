@@ -54,7 +54,7 @@ def checked_clearance(report: ClearanceReport, radius_m: float) -> ClearanceRepo
 
 
 class BridgeClient:
-    def __init__(self, base_url: str = DEFAULT_URL, token: str | None = None, *, timeout: float = 1.5):
+    def __init__(self, base_url: str = DEFAULT_URL, token: str | None = None, *, timeout: float = 2.0):
         match = re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):([0-9]{1,5})/?", base_url)
         if not match or not 1 <= int(match[1]) <= 65535:
             raise ValueError("Bridge 仅允许 http://127.0.0.1:端口 或 http://localhost:端口")
@@ -68,7 +68,7 @@ class BridgeClient:
                 raise ValueError("Bridge 令牌格式无效")
             self._headers["X-Bridge-Token"] = token
 
-    def _request(self, endpoint: str, payload: dict | None = None, **query) -> dict[str, Any]:
+    def _request(self, endpoint: str, payload: dict | None = None, *, timeout: float | None = None, **query) -> dict[str, Any]:
         path = "/api/v1/" + endpoint
         if query:
             path += "?" + urlencode(query)
@@ -76,7 +76,8 @@ class BridgeClient:
             body = None if payload is None else json.dumps(payload, allow_nan=False).encode("utf-8")
         except (ValueError, TypeError, RecursionError):
             raise BridgeError("INVALID_PAYLOAD", endpoint) from None
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)
+        effective_timeout = self.timeout if timeout is None else timeout
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=effective_timeout)
         try:
             connection.request("GET" if body is None else "POST", path, body, self._headers)
             response = connection.getresponse()
@@ -109,7 +110,7 @@ class BridgeClient:
         return self._request("lease", {"session_id": session_id, "ttl_ms": ttl_ms})
 
     def telemetry(self) -> dict:
-        return self._request("telemetry")
+        return self._request("telemetry", timeout=min(self.timeout, 0.6))
 
     def clearance(self, radius_m: float = 2.0) -> ClearanceReport:
         if not finite(radius_m) or radius_m <= 0:
@@ -124,7 +125,7 @@ class BridgeClient:
         return self._request("pnc/navigate", payload)
 
     def pnc_state(self, task_id: int) -> dict:
-        return self._request("pnc/state", {"task_id": task_id})
+        return self._request("pnc/state", {"task_id": task_id}, timeout=min(self.timeout, 1.0))
 
     def pnc_control(self, task_id: int, action: str) -> dict:
         return self._request("pnc/control", {"task_id": task_id, "action": action})
@@ -147,11 +148,17 @@ class BridgeClient:
     def aimdk_action_status(self, cmd_id: str) -> dict:
         return self._request("aimdk/action/status", cmd_id=cmd_id)
 
-    def aimdk_stop(self, reason: str) -> dict:
-        return self._request("aimdk/stop", {"reason": reason})
+    def aimdk_stop(self, reason: str, *, include_tts: bool = True) -> dict:
+        payload: dict[str, Any] = {"reason": reason}
+        if not include_tts:
+            payload["include_tts"] = False
+        return self._request("aimdk/stop", payload)
 
     def estop(self, cmd_id: str, reason: str) -> dict:
         return self._request("estop", {"cmd_id": cmd_id, "reason": reason})
+
+    def clear_estop(self, cmd_id: str, reason: str = "operator_unlock") -> dict:
+        return self._request("estop/clear", {"cmd_id": cmd_id, "reason": reason})
 
     def head_screen_status(self) -> dict:
         return self._request("head_screen/status")

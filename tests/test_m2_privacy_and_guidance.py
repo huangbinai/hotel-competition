@@ -65,12 +65,12 @@ def test_only_valid_first_audio_samples_are_reported(tmp_path, value, expected):
 
 
 @pytest.mark.parametrize(("text", "poi", "reply"), [
-    ("请带我去自助入住机", "self_checkin", "我会尝试申请带您去自助入住机，请等候确认。"),
-    ("您好，带我去会议室", "ballroom", "我会尝试申请带您去四季国际宴会厅，请等候确认。"),
+    ("请带我去自助入住机", "self_checkin", "好的，请随我前往自助入住机。"),
+    ("您好，带我去会议室", "ballroom", "好的，请随我前往四季国际宴会厅。"),
     ("Please guide me to the front desk.", "front_desk",
-     "I will request guidance to the Front Desk. Please wait for confirmation."),
-    ("フロントまで案内してください。", "front_desk", "フロントまでのご案内を申請します。確認をお待ちください。"),
-    ("프런트로 안내해 주세요", "front_desk", "프런트 안내를 요청하겠습니다. 확인을 기다려 주세요."),
+     "Sure, please follow me to the Front Desk."),
+    ("フロントまで案内してください。", "front_desk", "承知いたしました。フロントまでご案内いたします。どうぞお越しください。"),
+    ("프런트로 안내해 주세요", "front_desk", "네, 프런트(으)로 안내해 드리겠습니다. 따라오세요."),
 ])
 def test_explicit_guidance_is_idempotent_per_turn(tmp_path, text, poi, reply):
     bridge = Mock(spec=HubBridge)

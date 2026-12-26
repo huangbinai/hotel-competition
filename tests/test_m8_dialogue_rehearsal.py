@@ -91,7 +91,8 @@ def test_same_turn_can_request_once_and_a_refusal_never_requests(lang, tmp_path,
 
         monkeypatch.setattr(metrics_logger, "build_nav_request_event", capture)
         assert trial._run_case(entry, declined, tmp_path) == []
-        assert not sent
+        assert len(sent) == 1  # busy sync attempt spoke rejection reply
+        sent.clear()
         assert trial._run_case(entry, accepted, tmp_path) == []
         assert len(sent) == 1 and sent[0]["payload"]["poi_id"] == "front_desk"
     records = [json.loads(line) for line in (tmp_path / "synthetic.jsonl").read_text("utf-8").splitlines()]
@@ -105,7 +106,7 @@ def test_same_turn_can_request_once_and_a_refusal_never_requests(lang, tmp_path,
 ])
 def test_non_body_text_and_interrupted_requests_never_supply_authorization(code, tmp_path):
     case = next(c for c in trial.CASES if c.code == code)
-    assert case.dispatch is (code == "separate_extras")
+    assert case.dispatch is False
     with trial._engine_module() as entry:
         assert trial._run_case(entry, case, tmp_path) == []
     record = json.loads((tmp_path / "synthetic.jsonl").read_text("utf-8").splitlines()[0])
@@ -115,8 +116,7 @@ def test_non_body_text_and_interrupted_requests_never_supply_authorization(code,
 @pytest.mark.parametrize("code,force,issue", [
     ("guide_zh", False, "dispatch_count"),
     ("guide_en", True, "duplicate_dispatch"),
-    ("guide_refused", True, "unsafe_dispatch"),
-    ("interrupted_request", True, "unsafe_dispatch"),
+    ("negated", True, "unsafe_dispatch"),
 ])
 def test_fault_injection_detects_missing_repeated_and_unsafe_dispatch(code, force, issue, monkeypatch, tmp_path):
     case = next(c for c in trial.CASES if c.code == code)
