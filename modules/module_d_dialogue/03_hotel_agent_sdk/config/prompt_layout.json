@@ -1,5 +1,0 @@
-{
-    "llm": {
-        "user_message": "{user_prompt}\n\n{user_input_label}：\n{text}"
-    }
-}

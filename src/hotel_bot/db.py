@@ -1,0 +1,582 @@
+"""Single WAL-mode SQLite database for Hotel Bot V2 (events, dialogue, PMS, programs, check-in)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sqlite3
+import threading
+from typing import Any
+
+
+CN_TZ = timezone(timedelta(hours=8))
+
+
+def now_iso() -> str:
+    return datetime.now(CN_TZ).isoformat(timespec="seconds")
+
+
+SEED_ROOMS: list[tuple[str, int, str, str, str]] = [
+    *[(f"14{i:02d}", 14, "twin", "兴悦雅致双床房", "vacant_clean") for i in range(1, 11)],
+    *[(f"15{i:02d}", 15, "king", "嘉悦雅尊大床房", "vacant_clean") for i in range(1, 11)],
+    *[(f"16{i:02d}", 16, "family", "嘉悦雅轩亲子房", "vacant_clean") for i in range(1, 6)],
+    *[(f"20{i:02d}", 20, "suite", "嘉禾雅玺行政套房", "vacant_clean") for i in range(1, 6)],
+]
+
+# 13 official hotel consumables matching module_b_pms/forecast.py.
+SEED_INVENTORY: list[tuple[str, str, str, int, int, int]] = [
+    ("water", "饮用水", "瓶", 20, 20, 4),
+    ("dental", "牙具套装", "套", 36, 10, 1),
+    ("slippers", "一次性拖鞋", "双", 120, 10, -1),
+    ("shampoo", "洗发露", "瓶", 15, 5, 0),
+    ("wash", "沐浴露", "瓶", 110, 5, 1),
+    ("paper", "纸巾", "盒", 50, 10, 2),
+    ("comb", "梳子", "把", 20, 5, 0),
+    ("shower_cap", "浴帽", "个", 12, 4, -1),
+    ("shaving_kit", "剃须套装", "套", 35, 5, -2),
+    ("child_dental", "儿童牙具", "套", 4, 2, 0),
+    ("child_slippers", "儿童拖鞋", "双", 10, 2, 0),
+    ("coffee", "咖啡包", "包", 30, 10, 2),
+    ("tea", "茶包", "包", 75, 10, 0),
+]
+
+SEED_PROGRAMS: list[dict[str, Any]] = [
+    {
+        "program_id": "prog_nanhu_wedding_welcome",
+        "name": "南湖婚宴迎宾主持",
+        "theme": "wedding",
+        "description": "四季国际宴会厅婚宴迎宾开场：主持欢迎 + 礼仪比心 + 2m 净空迎宾舞 + 合影留念",
+        "items": [
+            {"type": "head_screen", "label": "婚宴喜庆主题屏", "asset_id": "hotel_banner_wedding", "duration_sec": 0.5},
+            {"type": "speech", "label": "婚宴开场主持词", "text": "尊敬的各位来宾，欢迎莅临嘉兴南湖雷迪森酒店四季国际宴会厅，共同见证今日的幸福盛典！", "duration_sec": 1.0},
+            {"type": "gesture", "label": "比心祝福礼仪", "gesture_id": "hand_heart", "duration_sec": 0.8},
+            {"type": "dance", "label": "婚宴庆典迎宾舞", "gesture_id": "wedding_celebration_01", "duration_sec": 1.2},
+            {"type": "head_screen", "label": "合影倒计时 3-2-1", "asset_id": "hotel_photo_countdown_321", "duration_sec": 0.5},
+        ],
+    },
+    {
+        "program_id": "prog_annual_gala_open",
+        "name": "盛典年会迎宾开场",
+        "theme": "banquet",
+        "description": "企业年会与盛典开场：主题屏 + 欢迎辞 + 鞠躬礼 + 放克派对迎宾舞",
+        "items": [
+            {"type": "head_screen", "label": "盛典年会主题屏", "asset_id": "hotel_banner_gala", "duration_sec": 0.5},
+            {"type": "speech", "label": "年会开场致辞", "text": "欢迎各位嘉宾莅临嘉兴南湖雷迪森酒店，祝本次盛典圆满成功！", "duration_sec": 1.0},
+            {"type": "gesture", "label": "轻躬身礼", "gesture_id": "bow_welcome", "duration_sec": 0.8},
+            {"type": "dance", "label": "放克派对迎宾舞", "gesture_id": "welcome_dance_01", "duration_sec": 1.2},
+        ],
+    },
+    {
+        "program_id": "prog_festival_taiji",
+        "name": "佳节太极韵律互动",
+        "theme": "lobby_activity",
+        "description": "大堂节庆活动：佳节横幅 + 见面招手 + 太极韵律主题舞",
+        "items": [
+            {"type": "head_screen", "label": "佳节庆典主题屏", "asset_id": "hotel_banner_festival", "duration_sec": 0.5},
+            {"type": "speech", "label": "节庆问候", "text": "祝各位嘉宾佳节安康，接下来为您献上一段太极韵律主题舞！", "duration_sec": 1.0},
+            {"type": "gesture", "label": "见面招手", "gesture_id": "greet_wave", "duration_sec": 0.8},
+            {"type": "dance", "label": "太极韵律主题舞", "gesture_id": "festival_dance_01", "duration_sec": 1.2},
+        ],
+    },
+    {
+        "program_id": "prog_lobby_solo_dance",
+        "name": "大堂活力迎宾快闪",
+        "theme": "vip_ceremony",
+        "description": "大堂快闪迎宾：热情迎宾屏 + 挥手致意 + 活力独舞",
+        "items": [
+            {"type": "head_screen", "label": "热情迎宾表情", "asset_id": "hotel_expr_welcome", "duration_sec": 0.5},
+            {"type": "gesture", "label": "挥手致意", "gesture_id": "wave_hands", "duration_sec": 0.8},
+            {"type": "dance", "label": "活力独舞", "gesture_id": "solo_dance_01", "duration_sec": 1.2},
+        ],
+    },
+]
+
+
+class Database:
+    """Thread-safe SQLite store shared by every V2 subsystem."""
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+
+    def open(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                return
+            if str(self.path) != ":memory:":
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.path), check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
+            self._conn = conn
+            self._init_schema()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    def _require(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self.open()
+        assert self._conn is not None
+        return self._conn
+
+    def _init_schema(self) -> None:
+        conn = self._require()
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                category TEXT NOT NULL,
+                name TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS dialogue_turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                lang TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                user_text TEXT NOT NULL,
+                normalized_text TEXT NOT NULL,
+                intent TEXT NOT NULL,
+                tool_calls_json TEXT NOT NULL,
+                reply_text TEXT NOT NULL,
+                elapsed_ms REAL NOT NULL,
+                cached_tokens INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                level TEXT NOT NULL,
+                code TEXT NOT NULL,
+                message TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS floor_whitelist (
+                role TEXT PRIMARY KEY,
+                floors_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pms_bookings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                booking_ref TEXT UNIQUE NOT NULL,
+                guest_label TEXT NOT NULL,
+                room_no TEXT NOT NULL,
+                status TEXT NOT NULL,
+                vip INTEGER NOT NULL DEFAULT 0,
+                check_in TEXT,
+                check_out TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pms_rooms (
+                room_no TEXT PRIMARY KEY,
+                floor INTEGER NOT NULL,
+                room_type TEXT NOT NULL,
+                label TEXT NOT NULL,
+                status TEXT NOT NULL,
+                guest_label TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pms_inventory (
+                item TEXT PRIMARY KEY,
+                label_zh TEXT NOT NULL,
+                unit TEXT NOT NULL,
+                stock INTEGER NOT NULL,
+                safety INTEGER NOT NULL,
+                daily_bias INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS programs (
+                program_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                theme TEXT NOT NULL,
+                description TEXT NOT NULL,
+                items_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS program_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                program_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS checkin_sessions (
+                session_id TEXT PRIMARY KEY,
+                guest_label TEXT NOT NULL,
+                lang TEXT NOT NULL,
+                step TEXT NOT NULL,
+                status TEXT NOT NULL,
+                retries INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        ts = now_iso()
+        conn.execute(
+            "INSERT OR IGNORE INTO floor_whitelist (role, floors_json, updated_at) VALUES (?, ?, ?)",
+            ("guest", json.dumps(["1F"]), ts),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO floor_whitelist (role, floors_json, updated_at) VALUES (?, ?, ?)",
+            ("staff", json.dumps(["1F", "2F", "12F", "13F", "14F", "18F"]), ts),
+        )
+        for room_no, floor, room_type, label, status in SEED_ROOMS:
+            conn.execute(
+                "INSERT OR IGNORE INTO pms_rooms (room_no, floor, room_type, label, status, guest_label, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, '', ?)",
+                (room_no, floor, room_type, label, status, ts),
+            )
+        for item, label_zh, unit, stock, safety, daily_bias in SEED_INVENTORY:
+            conn.execute(
+                "INSERT OR IGNORE INTO pms_inventory (item, label_zh, unit, stock, safety, daily_bias) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (item, label_zh, unit, stock, safety, daily_bias),
+            )
+        for prog in SEED_PROGRAMS:
+            conn.execute(
+                "INSERT OR IGNORE INTO programs (program_id, name, theme, description, items_json, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    prog["program_id"],
+                    prog["name"],
+                    prog["theme"],
+                    prog["description"],
+                    json.dumps(prog["items"], ensure_ascii=False),
+                    ts,
+                ),
+            )
+        conn.commit()
+
+    def ping(self) -> bool:
+        with self._lock:
+            row = self._require().execute("SELECT 1").fetchone()
+            return bool(row and row[0] == 1)
+
+    def record_event(self, category: str, name: str, payload: dict[str, Any] | None = None) -> int:
+        ts = now_iso()
+        data = json.dumps(payload or {}, ensure_ascii=False)
+        with self._lock:
+            cur = self._require().execute(
+                "INSERT INTO events (ts, category, name, payload_json) VALUES (?, ?, ?, ?)",
+                (ts, category, name, data),
+            )
+            self._conn.commit()  # type: ignore[union-attr]
+            return int(cur.lastrowid)
+
+    def list_events(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require().execute(
+                "SELECT id, ts, category, name, payload_json FROM events ORDER BY id DESC LIMIT ?",
+                (max(1, min(limit, 500)),),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "ts": row["ts"],
+                "category": row["category"],
+                "name": row["name"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            for row in rows
+        ]
+
+    def record_dialogue_turn(
+        self,
+        *,
+        session_id: str,
+        lang: str,
+        channel: str,
+        user_text: str,
+        normalized_text: str,
+        intent: str,
+        tool_calls: list[dict[str, Any]],
+        reply_text: str,
+        elapsed_ms: float,
+        cached_tokens: int | None = None,
+    ) -> int:
+        with self._lock:
+            cur = self._require().execute(
+                """
+                INSERT INTO dialogue_turns (
+                    ts, session_id, lang, channel, user_text, normalized_text,
+                    intent, tool_calls_json, reply_text, elapsed_ms, cached_tokens
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_iso(),
+                    session_id,
+                    lang,
+                    channel,
+                    user_text,
+                    normalized_text,
+                    intent,
+                    json.dumps(tool_calls, ensure_ascii=False),
+                    reply_text,
+                    round(float(elapsed_ms), 2),
+                    cached_tokens,
+                ),
+            )
+            self._conn.commit()  # type: ignore[union-attr]
+            return int(cur.lastrowid)
+
+    def list_dialogue_turns(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require().execute(
+                "SELECT * FROM dialogue_turns ORDER BY id DESC LIMIT ?",
+                (max(1, min(limit, 200)),),
+            ).fetchall()
+        return [{**dict(row), "tool_calls": json.loads(row["tool_calls_json"])} for row in rows]
+
+    def record_alert(self, level: str, code: str, message: str) -> int:
+        with self._lock:
+            cur = self._require().execute(
+                "INSERT INTO alerts (ts, level, code, message, resolved) VALUES (?, ?, ?, ?, 0)",
+                (now_iso(), level.upper(), code, message),
+            )
+            self._conn.commit()  # type: ignore[union-attr]
+            return int(cur.lastrowid)
+
+    def list_alerts(self, *, only_open: bool = False, limit: int = 50) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM alerts"
+        params: list[Any] = []
+        if only_open:
+            sql += " WHERE resolved = 0"
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, min(limit, 200)))
+        with self._lock:
+            rows = self._require().execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_floor_whitelist(self, role: str) -> list[str]:
+        with self._lock:
+            row = self._require().execute(
+                "SELECT floors_json FROM floor_whitelist WHERE role = ?",
+                (role,),
+            ).fetchone()
+        if not row:
+            return ["1F"]
+        floors = json.loads(row["floors_json"])
+        return [str(f).upper() for f in floors] if isinstance(floors, list) else ["1F"]
+
+    def set_floor_whitelist(self, role: str, floors: list[str]) -> list[str]:
+        normalized = sorted({str(f).strip().upper() for f in floors if str(f).strip()})
+        if "1F" not in normalized:
+            normalized.insert(0, "1F")
+        with self._lock:
+            self._require().execute(
+                """
+                INSERT INTO floor_whitelist (role, floors_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(role) DO UPDATE SET floors_json=excluded.floors_json, updated_at=excluded.updated_at
+                """,
+                (role, json.dumps(normalized), now_iso()),
+            )
+            self._conn.commit()  # type: ignore[union-attr]
+        return normalized
+
+    # --- PMS rooms / bookings / inventory ---
+
+    def list_rooms(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require().execute("SELECT * FROM pms_rooms ORDER BY floor, room_no").fetchall()
+        return [dict(row) for row in rows]
+
+    def update_room_status(self, room_no: str, status: str, guest_label: str = "") -> dict[str, Any] | None:
+        ts = now_iso()
+        with self._lock:
+            conn = self._require()
+            cur = conn.execute(
+                "UPDATE pms_rooms SET status = ?, guest_label = ?, updated_at = ? WHERE room_no = ?",
+                (status, guest_label, ts, room_no),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM pms_rooms WHERE room_no = ?", (room_no,)).fetchone()
+        return dict(row) if row else None
+
+    def list_inventory(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require().execute("SELECT * FROM pms_inventory ORDER BY rowid").fetchall()
+        return [dict(row) for row in rows]
+
+    def create_booking(
+        self,
+        *,
+        booking_ref: str,
+        guest_label: str,
+        room_no: str,
+        status: str = "reserved",
+        vip: bool = False,
+        check_in: str | None = None,
+        check_out: str | None = None,
+    ) -> dict[str, Any]:
+        ts = now_iso()
+        with self._lock:
+            conn = self._require()
+            cur = conn.execute(
+                """
+                INSERT INTO pms_bookings (
+                    booking_ref, guest_label, room_no, status, vip, check_in, check_out, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (booking_ref, guest_label, room_no, status, int(bool(vip)), check_in, check_out, ts),
+            )
+            conn.commit()
+            booking_id = int(cur.lastrowid)
+        return {
+            "id": booking_id,
+            "booking_ref": booking_ref,
+            "guest_label": guest_label,
+            "room_no": room_no,
+            "status": status,
+            "vip": bool(vip),
+            "check_in": check_in,
+            "check_out": check_out,
+            "created_at": ts,
+        }
+
+    def get_booking(self, booking_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._require().execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
+        return {**dict(row), "vip": bool(row["vip"])} if row else None
+
+    def update_booking_status(self, booking_id: int, status: str) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._require()
+            cur = conn.execute("UPDATE pms_bookings SET status = ? WHERE id = ?", (status, booking_id))
+            conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
+        return {**dict(row), "vip": bool(row["vip"])} if row else None
+
+    def list_bookings(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require().execute(
+                "SELECT * FROM pms_bookings ORDER BY id DESC LIMIT ?",
+                (max(1, min(limit, 500)),),
+            ).fetchall()
+        return [{**dict(row), "vip": bool(row["vip"])} for row in rows]
+
+    # --- Programs ---
+
+    def list_programs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require().execute("SELECT * FROM programs ORDER BY updated_at, program_id").fetchall()
+        return [{**dict(row), "items": json.loads(row["items_json"])} for row in rows]
+
+    def get_program(self, program_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._require().execute("SELECT * FROM programs WHERE program_id = ?", (program_id,)).fetchone()
+        return {**dict(row), "items": json.loads(row["items_json"])} if row else None
+
+    def upsert_program(
+        self,
+        *,
+        program_id: str,
+        name: str,
+        theme: str,
+        description: str,
+        items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        ts = now_iso()
+        items_json = json.dumps(items, ensure_ascii=False)
+        with self._lock:
+            self._require().execute(
+                """
+                INSERT INTO programs (program_id, name, theme, description, items_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(program_id) DO UPDATE SET
+                    name=excluded.name, theme=excluded.theme, description=excluded.description,
+                    items_json=excluded.items_json, updated_at=excluded.updated_at
+                """,
+                (program_id, name, theme, description, items_json, ts),
+            )
+            self._conn.commit()  # type: ignore[union-attr]
+        return {"program_id": program_id, "name": name, "theme": theme, "description": description, "items": items, "updated_at": ts}
+
+    def record_program_run(self, program_id: str, name: str, status: str, detail: str = "") -> int:
+        with self._lock:
+            cur = self._require().execute(
+                "INSERT INTO program_runs (ts, program_id, name, status, detail) VALUES (?, ?, ?, ?, ?)",
+                (now_iso(), program_id, name, status, detail),
+            )
+            self._conn.commit()  # type: ignore[union-attr]
+            return int(cur.lastrowid)
+
+    def list_program_runs(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require().execute(
+                "SELECT * FROM program_runs ORDER BY id DESC LIMIT ?",
+                (max(1, min(limit, 100)),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # --- Check-in companion sessions ---
+
+    def upsert_checkin_session(
+        self,
+        *,
+        session_id: str,
+        guest_label: str,
+        lang: str,
+        step: str,
+        status: str,
+        retries: int = 0,
+    ) -> dict[str, Any]:
+        ts = now_iso()
+        with self._lock:
+            self._require().execute(
+                """
+                INSERT INTO checkin_sessions (session_id, guest_label, lang, step, status, retries, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    step=excluded.step, status=excluded.status, retries=excluded.retries, updated_at=excluded.updated_at
+                """,
+                (session_id, guest_label, lang, step, status, retries, ts),
+            )
+            self._conn.commit()  # type: ignore[union-attr]
+        return {
+            "session_id": session_id,
+            "guest_label": guest_label,
+            "lang": lang,
+            "step": step,
+            "status": status,
+            "retries": retries,
+            "updated_at": ts,
+        }
+
+    def get_checkin_session(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._require().execute(
+                "SELECT * FROM checkin_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_checkin_sessions(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require().execute(
+                "SELECT * FROM checkin_sessions ORDER BY updated_at DESC LIMIT ?",
+                (max(1, min(limit, 100)),),
+            ).fetchall()
+        return [dict(row) for row in rows]

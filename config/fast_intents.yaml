@@ -1,0 +1,189 @@
+# Declarative Fast Channel configuration for Hotel Bot V2.
+# High-confidence deterministic rules run in <50ms without calling the LLM.
+# Any query hitting `guardrails` or non-1F `information_only` falls through cleanly to Slow Channel.
+
+pending_confirm_ttl_sec: 20
+
+noise_patterns:
+  - "[¡¿]"
+  - "^\\s*[!！]*\\s*(?:chau|chao|ciao|hola|gracias|merci|bonjour)\\s*[!！.。?？]*\\s*$"
+  - "^\\s*(?:试试|试一下|请问|嗯+|啊+|哦+|呃+|喂+|ええ+|あ[ーぁあ]+|うーん+|어+)\\s*[.。!！?？,，、]*\\s*$"
+  - "^[\\s.。!！?？,，、;；:：…·\\-—~～()（）\\[\\]【】\"'“”‘’]+$"
+
+guardrails:
+  negation_patterns:
+    - "不要|不用|别带|别去|不需要|不想|不用带|不去|取消|算了|先不|暂时不"
+    - "\\b(?:don't|do not|no need|not now|never mind|skip)\\b"
+    - "行かない|案内しないで|不要|いらない|大丈夫"
+    - "가지\\s*마|안내하지\\s*마|필요\\s*없"
+  quote_patterns:
+    - "[\"“”「」]|什么意思|怎么说|怎么读|如何表达|举例|翻译"
+    - "\\b(?:what does|how do you say|translate|mean)\\b"
+    - "どういう意味|とは何"
+    - "무슨\\s*뜻|번역"
+  multi_stop_patterns:
+    - "先去.{1,10}(?:再去|然后|接着)"
+    - "以及|顺便再去|两个地方"
+    - "\\bthen\\s+(?:to|go)\\b|\\bfirst\\b.{1,20}\\bthen\\b"
+
+nav_cancel:
+  cancel_return:
+    patterns:
+      - "(?:取消|停止|结束|终止)(?:一下)?(?:带路|引导|导航)"
+      - "不用(?:再)?(?:带了|带路|引导)"
+      - "\\b(?:cancel|stop)\\s+(?:guiding|guidance|navigation|the\\s+guide)\\b"
+      - "案内を(?:中止|キャンセル)|もう案内はいい"
+      - "안내\\s*(?:취소|중단|그만)"
+    replies:
+      zh: "好的，已取消本次带路，我先返回迎宾原点。"
+      en: "Okay, guidance is cancelled. I will return to the welcome origin now."
+      ja: "承知いたしました。ご案内を中止し、ウェルカム原点へ戻ります。"
+      ko: "알겠습니다. 안내를 취소하고 환영 위치로 돌아가겠습니다."
+  stop_hold:
+    patterns:
+      - "^\\s*(?:停一下|别动|先停下?|停住|站住|等一下|在这(?:里|儿)?停(?:一下)?)\\s*[。！!.\\s]*$"
+      - "^\\s*(?:hold\\s+on|stop\\s+here|stay\\s+here|wait\\s+a\\s+moment)\\s*[!.\\s]*$"
+      - "^\\s*(?:ここで止まって|ちょっと止まって|止まって|待って)\\s*[!！。\\s]*$"
+      - "^\\s*(?:잠깐\\s*멈춰|여기서\\s*멈춰|멈춰요?|기다려)\\s*[!！。\\s]*$"
+    replies:
+      zh: "好的，我先停在这里等您，有需要随时叫我。"
+      en: "Okay, I will stop and wait right here. Let me know anytime."
+      ja: "承知いたしました。ここで停止してお待ちいたします。"
+      ko: "알겠습니다. 이 자리에서 멈춰 기다리겠습니다."
+  stop_speech:
+    patterns:
+      - "^\\s*(?:停止|别说了|别讲(?:了)?|闭嘴|安静|静音|暂停|取消|算了|不用了|不要了)\\s*[。！!.\\s]*$"
+      - "别讲.{0,8}了|停止播报"
+      - "^\\s*(?:stop|quiet|mute|cancel|shut\\s+up|never\\s+mind)[!.\\s]*$"
+      - "^\\s*(?:やめ(?:て)?|黙って|キャンセル)[!！。\\s]*$"
+      - "^\\s*(?:그만|조용히?|취소)[!！。\\s]*$"
+    replies:
+      zh: "好的，我先不打扰您了。"
+      en: "Okay, I will pause here."
+      ja: "承知いたしました。いったん静かにいたします。"
+      ko: "알겠습니다. 잠시 멈추겠습니다."
+
+guide:
+  action_patterns:
+    zh: "带我去|带我到|带我过去|带我走|带路|领我去|领我过去|引路|带我找|带我一趟|怎么走去"
+    en: "\\b(?:guide|take|lead|escort|walk)\\s+me\\s+to\\b|\\bshow\\s+me\\s+the\\s+way\\s+to\\b"
+    ja: "案内して(?:もらえ|いただけ|くれ|ください)|連れて行(?:って|き)"
+    ko: "안내해\\s*(?:주실|주세요|줘|줄)|데려다\\s*(?:주실|주세요|줘|줄)"
+  confirm_positive_patterns:
+    - "^\\s*(?:好[的呀啊啦]?|行[的啊]?|可以|确认|嗯+|走吧|出发|麻烦你了?|辛苦了?|请带路|是[的啊]?|没问题|ok|okay|yes|sure|please|go\\s+ahead|let'?s\\s+go)\\s*[!！.。~～]*\\s*$"
+    - "^\\s*(?:はい|お願い(?:します)?|いいですよ|了解|進めてください|案内してください)\\s*[!！.。]*\\s*$"
+    - "^\\s*(?:네|좋아요|알겠습니다|부탁합니다|안내해\\s*주세요|가요)\\s*[!！.。]*\\s*$"
+  departure_replies:
+    default:
+      zh: "好的，我带您前往{name}，请随我来。"
+      en: "Okay, I will guide you to the {name}. Please follow me."
+      ja: "承知いたしました。{name}までご案内いたします。どうぞお越しください。"
+      ko: "알겠습니다. {name}(으)로 안내해 드리겠습니다. 따라오세요."
+    welcome_origin:
+      zh: "好的，我先返回迎宾原点。"
+      en: "Okay, returning to the welcome origin now."
+      ja: "承知いたしました。ウェルカム原点へ戻ります。"
+      ko: "알겠습니다. 환영 위치로 돌아가겠습니다."
+    restaurant:
+      zh: "餐厅在楼上，我先带您到一楼电梯口，请随我来。"
+      en: "The restaurant is upstairs—let me guide you to the first-floor elevator lobby. Please follow me."
+      ja: "レストランは上の階にございます。まず1階のエレベーター前までご案内いたします。どうぞお越しください。"
+      ko: "레스토랑은 위층에 있어 먼저 1층 엘리베이터 앞까지 안내해 드리겠습니다. 따라오세요."
+    luggage:
+      zh: "行李寄存在一楼前台办理，我带您过去，请随我来。"
+      en: "Luggage storage is handled at the front desk. Please follow me."
+      ja: "お荷物のお預かりは1階フロントで承ります。ご案内いたします。"
+      ko: "수하물 보관은 1층 프런트에서 도와드립니다. 따라오세요."
+
+gestures:
+  - id: hand_heart
+    clearance_m: 2.0
+    triggers: ["比心", "做个心", "双手比心", "hand heart", "make a heart", "ハート", "하트"]
+    replies:
+      zh: "给您比个心，欢迎光临嘉兴南湖雷迪森酒店。"
+      en: "Sending you a heart. Welcome to Landison Hotel Jiaxing Nanhu."
+      ja: "ハートをお送りします。ジャシン・ナンフ・レディソンホテルへようこそ。"
+      ko: "하트를 보내드립니다. 자싱 난후 랜디슨 호텔에 오신 것을 환영합니다."
+  - id: wave_hands
+    clearance_m: 2.0
+    triggers: ["挥手", "挥挥手", "招手", "打个招呼", "wave", "wave hands", "手を振", "손 흔들"]
+    replies:
+      zh: "您好，向您挥挥手，祝您今天愉快。"
+      en: "Hello there, waving to you. Have a wonderful day."
+      ja: "こんにちは、手を振ってご挨拶します。素敵な一日をお過ごしください。"
+      ko: "안녕하세요, 손을 흔들어 인사드립니다. 좋은 하루 되세요."
+  - id: bow_welcome
+    clearance_m: 2.0
+    triggers: ["鞠躬", "行礼", "致意", "bow", "おじぎ", "인사"]
+    replies:
+      zh: "欢迎光临嘉兴南湖雷迪森酒店，竭诚为您服务。"
+      en: "Welcome to Landison Hotel Jiaxing Nanhu. It is my pleasure to serve you."
+      ja: "ジャシン・ナンフ・レディソンホテルへようこそ。心より歓迎いたします。"
+      ko: "자싱 난후 랜디슨 호텔에 오신 것을 진심으로 환영합니다."
+  - id: welcome_dance_01
+    clearance_m: 2.0
+    triggers: ["跳舞", "跳个舞", "跳支舞", "来段舞", "dance", "踊って", "춤"]
+    replies:
+      zh: "好的，请确认周围两米安全净空，马上为您表演迎宾舞。"
+      en: "Sure, once the 2-meter area around me is clear, I will perform a welcome dance."
+      ja: "かしこまりました。周囲2メートルの安全が確認でき次第、ウェルカムダンスをご披露します。"
+      ko: "좋습니다. 주변 2미터 안전 공간이 확보되면 환영 댄스를 선보이겠습니다."
+  - id: greet_wave
+    clearance_m: 2.0
+    triggers: ["见面招手", "握手", "say hi", "greet"]
+    replies:
+      zh: "您好，很高兴见到您。"
+      en: "Hello, very nice to meet you."
+      ja: "こんにちは、お会いできて嬉しいです。"
+      ko: "안녕하세요, 만나서 반갑습니다."
+
+faqs:
+  - id: checkin_checkout_time
+    triggers: ["几点退房", "退房时间", "最晚几点退房", "什么时候退房", "check-out time", "checkout time"]
+    replies:
+      zh: "正常退房时间为次日中午12点。前台24小时在岗，凌晨0点至6点到店按前一天订单入住，退房后可免费在大堂休息等候。"
+      en: "Standard check-out time is 12:00 noon the next day. Our front desk is open 24/7, and you are welcome to relax in the lobby after check-out."
+      ja: "チェックアウトは翌日正午12時です。フロントは24時間対応しており、チェックアウト後もロビーでお休みいただけます。"
+      ko: "체크아웃은 다음 날 낮 12시입니다. 프런트는 24시간 운영하며 체크아웃 후에도 로비에서 편히 대기하실 수 있습니다."
+  - id: breakfast_hours
+    triggers: ["早餐几点", "几点吃早饭", "早饭时间", "早餐时间", "breakfast hours", "breakfast time"]
+    replies:
+      zh: "自助早餐在13楼嘉咖啡西餐厅。周一至周五7点至10点，周末及节假日7点至10点30分；1点2米以下儿童免费，1点2至1点5米半价。"
+      en: "Buffet breakfast is served at Jia Cafe on the 13th floor, from 7:00 to 10:00 on weekdays and 7:00 to 10:30 on weekends and holidays."
+      ja: "朝食ビュッフェは13階ジア・カフェです。平日は7時から10時、土日祝は7時から10時30分まで営業しています。"
+      ko: "조식 뷔페는 13층 자 카페에서 제공됩니다. 평일은 7시부터 10시, 주말 및 공휴일은 7시부터 10시 30분까지입니다."
+  - id: unrecorded_wifi
+    triggers: ["wifi密码", "wi-fi密码", "无线网密码", "wifi password", "wi-fi password"]
+    replies:
+      zh: "Wi-Fi密码暂未收录在我的资料中。请向1楼24小时前台确认获取。"
+      en: "I do not have the Wi-Fi password on file. Please check with our 24-hour front desk on the first floor."
+      ja: "Wi-Fiパスワードは私の資料に未登録です。1階の24時間フロントへご確認ください。"
+      ko: "Wi-Fi 비밀번호는 자료에 등록되어 있지 않습니다. 1층 24시간 프런트에 문의해 주세요."
+  - id: unrecorded_room_rate
+    triggers: ["多少钱一晚", "今天房价", "今日房价", "还有空房吗", "room rate", "how much per night"]
+    replies:
+      zh: "实时房价和当日空房暂未收录在我的资料中。请前往1楼24小时前台或通过预订平台查询。"
+      en: "Real-time room rates and availability are not on file. Please check with our 24-hour front desk on the first floor or your booking platform."
+      ja: "リアルタイムの宿泊料金と空室状況は未登録です。1階の24時間フロントまたは予約サイトでご確認ください。"
+      ko: "실시간 객실 요금과 잔여 객실은 등록되어 있지 않습니다. 1층 24시간 프런트나 예약 플랫폼에서 확인해 주세요."
+  - id: gym_hours
+    triggers: ["健身房几点", "健身房在哪", "健身房时间", "gym hours", "where is the gym"]
+    replies:
+      zh: "健身房位于13楼，每天6点至22点开放。住店客人免费使用，无需预约，全年无休。"
+      en: "The gym is on the 13th floor and opens daily from 6:00 to 22:00. It is free for in-house guests with no reservation needed."
+      ja: "ジムは13階にあり、毎日6時から22時までご利用いただけます。ご宿泊のお客様は予約不要で無料です。"
+      ko: "피트니스 센터는 13층에 있으며 매일 6시부터 22시까지 운영합니다. 투숙객은 예약 없이 무료로 이용하실 수 있습니다."
+  - id: laundry_hours
+    triggers: ["洗衣房在哪", "洗衣房几点", "自助洗衣", "laundry room"]
+    replies:
+      zh: "自助洗衣房位于18楼，每天8点至22点开放。配有洗衣机、烘干机、熨烫机和洗涤用品。"
+      en: "The self-service laundry room is on the 18th floor, open daily from 8:00 to 22:00, with washers, dryers, irons, and detergent."
+      ja: "セルフランドリーは18階にあり、毎日8時から22時までご利用いただけます。洗濯機・乾燥機・アイロンを備えています。"
+      ko: "셀프 세탁실은 18층에 있으며 매일 8시부터 22시까지 운영합니다. 세탁기, 건조기, 다리미와 세제가 구비되어 있습니다."
+  - id: smoke_free_policy
+    triggers: ["哪里可以抽烟", "能抽烟吗", "吸烟区", "where can i smoke", "smoking area"]
+    replies:
+      zh: "酒店全域无烟，客房、大堂及大堂吧等所有室内公共区域均禁止吸烟。室外指定吸烟区信息暂未收录，如需确认请咨询1楼前台。"
+      en: "The entire hotel is smoke-free, including all rooms, the lobby, and the lobby bar. Please check with the first-floor front desk for any designated outdoor guidance."
+      ja: "ホテルは全館禁煙で、客室・ロビー・ロビーバーなど室内共用部はすべて禁煙です。屋外の喫煙場所については1階フロントへご確認ください。"
+      ko: "호텔은 전 구역 금연으로 객실, 로비, 로비 바 등 모든 실내 공용 공간에서 흡연할 수 없습니다. 실외 흡연 안내가 필요하시면 1층 프런트에 문의해 주세요."

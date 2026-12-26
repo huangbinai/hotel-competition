@@ -1,5 +1,6 @@
 # Environment secrets (NEVER commit real credentials)
 .env
+.env.local
 .env.*
 !.env.example
 *.secret
@@ -37,10 +38,11 @@ htmlcov/
 
 # Node / Frontend artifacts
 node_modules/
-modules/module_c_dashboard/frontend/dist/
-modules/module_c_dashboard/frontend/.vite/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
 
-# Local AI model weights & large archives
+# Local AI model weights, bridge bundles & archives
 models/
 *.onnx
 *.bin
@@ -50,9 +52,7 @@ models/
 *.tar.gz
 *.tgz
 *.zip
-
-# Keep official SDK wheel in D delivery package
-!modules/module_d_dialogue/03_hotel_agent_sdk/wheels/*.whl
+*.pyz
 
 # OS & IDE files
 .DS_Store

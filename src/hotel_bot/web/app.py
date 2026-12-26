@@ -1,0 +1,421 @@
+"""Single-process FastAPI app: zero-login Dashboard API, WS, Dialogue, Robot, PMS, Workflows."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import logging
+import time
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from ..config import Settings
+from ..db import Database
+from ..dialogue.asr_corrector import AsrCorrector
+from ..dialogue.engine import DialogueEngine
+from ..dialogue.fast_channel import FastChannel
+from ..dialogue.linksoul_adapter import LinkSoulAdapter
+from ..dialogue.slow_channel import LlmCaller, SlowChannel
+from ..logging_setup import get_ring_buffer, setup_logging
+from ..pms.adapter import EmbeddedPmsAdapter
+from ..robot.backend import HduHttpBackend, MockRobotBackend, RobotBackend
+from ..robot.service import DANCE_CATALOG, GESTURE_CATALOG, HEAD_SCREEN_CATALOG, RobotService
+from ..robot.ssh_tunnel import SshTunnelManager
+from ..state import AppState
+from ..workflows import WorkflowManager
+
+
+logger = logging.getLogger(__name__)
+
+
+class MotionPauseBody(BaseModel):
+    paused: bool
+    reason: str = ""
+
+
+class VoiceMuteBody(BaseModel):
+    muted: bool
+
+
+class EstopBody(BaseModel):
+    reason: str = "dashboard_estop"
+
+
+class GotoBody(BaseModel):
+    poi_id: str
+    lang: str = "zh"
+
+
+class CancelBody(BaseModel):
+    return_origin: bool = True
+    lang: str = "zh"
+
+
+class ActionBody(BaseModel):
+    gesture_id: str
+    lang: str = "zh"
+
+
+class HeadScreenPlayBody(BaseModel):
+    asset_id: str
+    repeat: int | None = None
+    priority: int = 100
+
+
+class WhitelistUpdateBody(BaseModel):
+    guest_floors: list[str]
+    staff_floors: list[str]
+
+
+class FloorCheckBody(BaseModel):
+    role: str = "guest"
+    floor: str
+
+
+class DialogueTestBody(BaseModel):
+    text: str = Field(..., min_length=1)
+    session_id: str = "dev"
+
+
+class BookingCreateBody(BaseModel):
+    booking_ref: str = Field(..., min_length=1)
+    guest_label: str = Field(..., min_length=1)
+    room_no: str = Field(..., min_length=1)
+    status: str = "reserved"
+    vip: bool = False
+    check_in: str | None = None
+    check_out: str | None = None
+
+
+class RoomStatusBody(BaseModel):
+    status: str
+    guest_label: str = ""
+
+
+class ProgramCreateBody(BaseModel):
+    name: str = Field(..., min_length=1)
+    theme: str = "custom"
+    description: str = ""
+    items: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class CheckinStartBody(BaseModel):
+    guest_label: str = "贵宾"
+    lang: str = "zh"
+
+
+class CheckinHandoffBody(BaseModel):
+    reason: str = "需要前台人工协助"
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    mock: bool | None = None,
+    enable_voice: bool | None = None,
+    llm_caller: LlmCaller | None = None,
+) -> FastAPI:
+    cfg = settings or Settings.load()
+    use_mock = cfg.mock if mock is None else bool(mock)
+    use_voice = (cfg.voice_enabled and not use_mock) if enable_voice is None else bool(enable_voice)
+    boot_monotonic = time.monotonic()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        ring = setup_logging(cfg)
+        db = Database(cfg.db_path)
+        db.open()
+        pois_data = cfg.load_pois()
+        pois = [p for p in pois_data.get("pois", []) if isinstance(p, dict)]
+
+        state = AppState(db, pois=pois, mock=use_mock)
+        state.bind_loop(asyncio.get_running_loop())
+
+        tunnel: SshTunnelManager | None = None
+        backend: RobotBackend
+        if use_mock:
+            backend = MockRobotBackend()
+            logger.info("robot_backend_ready mode=mock")
+        else:
+            if cfg.ssh_host:
+                tunnel = SshTunnelManager(cfg.ssh_host, cfg.bridge_url, secrets=cfg.secret_values())
+                try:
+                    tunnel.start()
+                except Exception:
+                    logger.exception("ssh_tunnel_start_failed")
+            backend = HduHttpBackend(cfg.bridge_url, cfg.bridge_token, secrets=cfg.secret_values())
+            logger.info("robot_backend_ready mode=real bridge_url=%s", cfg.bridge_url)
+
+        robot = RobotService(backend, state, db, pois=pois, bindings_path=cfg.bindings_path)
+        fast = FastChannel.from_files(cfg.fast_intents_path, cfg.pois_path)
+        slow = SlowChannel.from_settings(cfg, llm_caller=llm_caller)
+        corrector = AsrCorrector.from_file(cfg.asr_corrections_path)
+        dialogue = DialogueEngine(
+            fast_channel=fast,
+            slow_channel=slow,
+            asr_corrector=corrector,
+            robot_service=robot,
+            state=state,
+            db=db,
+        )
+        pms = EmbeddedPmsAdapter(db, robot_service=robot, state=state)
+        workflows = WorkflowManager(db, robot, state)
+
+        voice_cfg = Settings(**{**cfg.__dict__, "voice_enabled": use_voice})
+        voice = LinkSoulAdapter(voice_cfg, dialogue)
+        voice_active = voice.start() if use_voice else False
+
+        app.state.settings = cfg
+        app.state.ring_buffer = ring
+        app.state.db = db
+        app.state.state = state
+        app.state.backend = backend
+        app.state.robot = robot
+        app.state.dialogue = dialogue
+        app.state.pms = pms
+        app.state.workflows = workflows
+        app.state.voice = voice
+        app.state.voice_active = voice_active
+        app.state.mock = use_mock
+
+        logger.info("hotel_bot_v2_started mock=%s voice_active=%s db=%s", use_mock, voice_active, cfg.db_path)
+        try:
+            yield
+        finally:
+            workflows.stop_program()
+            voice.stop()
+            if tunnel is not None:
+                tunnel.stop()
+            db.close()
+            logger.info("hotel_bot_v2_stopped")
+
+    app = FastAPI(title="Hotel Bot V2", version="2.0.0", lifespan=lifespan)
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        robot_status = app.state.robot.get_status()
+        return {
+            "status": "ok",
+            "version": "2.0.0",
+            "mode": "mock" if app.state.mock else "real",
+            "mock": bool(app.state.mock),
+            "robot_online": bool(robot_status.get("online")),
+            "motion_paused": bool(app.state.state.motion_paused),
+            "proactive_muted": bool(app.state.state.proactive_muted),
+            "voice_enabled": bool(app.state.voice_active),
+            "db_ok": bool(app.state.db.ping()),
+            "uptime_sec": round(time.monotonic() - boot_monotonic, 2),
+        }
+
+    @app.get("/api/state")
+    def get_state() -> dict[str, Any]:
+        snap = app.state.state.snapshot()
+        snap["robot_status"] = app.state.robot.get_status()
+        snap["pms_summary"] = app.state.pms.summary()
+        snap["open_alerts"] = app.state.db.list_alerts(only_open=True, limit=20)
+        return snap
+
+    @app.get("/api/catalog")
+    def get_catalog() -> dict[str, Any]:
+        return {
+            "pois": app.state.state.pois,
+            "gestures": GESTURE_CATALOG,
+            "dances": DANCE_CATALOG,
+            "head_screen": HEAD_SCREEN_CATALOG,
+        }
+
+    @app.get("/api/debug/logs")
+    def debug_logs(limit: int = Query(100, ge=1, le=500), level: str | None = Query(None)) -> dict[str, Any]:
+        ring = getattr(app.state, "ring_buffer", None) or get_ring_buffer()
+        items = ring.tail(limit, level=level)
+        return {"count": len(items), "logs": items}
+
+    @app.post("/api/voice/mute")
+    def set_voice_mute(body: VoiceMuteBody) -> dict[str, Any]:
+        app.state.state.proactive_muted = bool(body.muted)
+        event = app.state.state.publish_event("voice", "mute_changed", {"muted": bool(body.muted)})
+        return {"ok": True, "proactive_muted": app.state.state.proactive_muted, "event": event}
+
+    @app.post("/api/robot/motion-pause")
+    def set_motion_pause(body: MotionPauseBody) -> dict[str, Any]:
+        event = app.state.state.set_motion_paused(body.paused, body.reason)
+        return {"ok": True, "motion_paused": app.state.state.motion_paused, "reason": app.state.state.motion_pause_reason, "event": event}
+
+    @app.post("/api/robot/estop")
+    def robot_estop(body: EstopBody) -> dict[str, Any]:
+        app.state.workflows.stop_program()
+        return app.state.robot.trigger_estop(body.reason)
+
+    @app.post("/api/robot/unlock")
+    def robot_unlock(body: EstopBody) -> dict[str, Any]:
+        return app.state.robot.clear_estop(body.reason)
+
+    @app.post("/api/robot/goto")
+    def robot_goto(body: GotoBody) -> dict[str, Any]:
+        return app.state.robot.goto_poi(body.poi_id, lang=body.lang)
+
+    @app.post("/api/robot/cancel")
+    def robot_cancel(body: CancelBody) -> dict[str, Any]:
+        return app.state.robot.cancel_nav(return_origin=body.return_origin, lang=body.lang)
+
+    @app.post("/api/robot/action")
+    def robot_action(body: ActionBody) -> dict[str, Any]:
+        return app.state.robot.perform_gesture(body.gesture_id, lang=body.lang)
+
+    @app.get("/api/head-screen/assets")
+    def list_head_screen() -> dict[str, Any]:
+        return {"assets": HEAD_SCREEN_CATALOG, "last_asset_id": app.state.robot.last_head_screen}
+
+    @app.post("/api/head-screen/play")
+    def play_head_screen(body: HeadScreenPlayBody) -> dict[str, Any]:
+        return app.state.robot.play_head_screen(body.asset_id, repeat=body.repeat, priority=body.priority)
+
+    @app.get("/api/whitelist/floors")
+    def get_whitelist() -> dict[str, Any]:
+        return app.state.robot.get_floor_whitelist()
+
+    @app.put("/api/whitelist/floors")
+    def update_whitelist(body: WhitelistUpdateBody) -> dict[str, Any]:
+        return {"ok": True, **app.state.robot.update_floor_whitelist(body.guest_floors, body.staff_floors)}
+
+    @app.post("/api/robot/floor-check")
+    def robot_floor_check(body: FloorCheckBody) -> dict[str, Any]:
+        return app.state.robot.check_floor_access(body.role, body.floor)
+
+    @app.post("/api/dialogue/test")
+    def dialogue_test(body: DialogueTestBody) -> dict[str, Any]:
+        return app.state.dialogue.handle_text(body.session_id, body.text).to_dict()
+
+    @app.get("/api/dialogue/turns")
+    def dialogue_turns(limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
+        items = app.state.db.list_dialogue_turns(limit=limit)
+        return {"count": len(items), "turns": items}
+
+    # --- Programs ---
+
+    @app.get("/api/programs")
+    def list_programs() -> dict[str, Any]:
+        return {"programs": app.state.workflows.list_programs()}
+
+    @app.post("/api/programs")
+    def create_program(body: ProgramCreateBody) -> dict[str, Any]:
+        return {"ok": True, "program": app.state.workflows.create_program(**body.model_dump())}
+
+    @app.post("/api/programs/{program_id}/start")
+    def start_program(program_id: str) -> dict[str, Any]:
+        return app.state.workflows.start_program(program_id)
+
+    @app.post("/api/programs/stop")
+    def stop_program() -> dict[str, Any]:
+        return app.state.workflows.stop_program()
+
+    @app.get("/api/programs/runs")
+    def list_program_runs(limit: int = Query(30, ge=1, le=100)) -> dict[str, Any]:
+        return {"runs": app.state.workflows.list_runs(limit=limit)}
+
+    # --- Check-in companion ---
+
+    @app.get("/api/checkin/sessions")
+    def list_checkin_sessions() -> dict[str, Any]:
+        return {"sessions": app.state.workflows.list_checkin_sessions()}
+
+    @app.post("/api/checkin/sessions")
+    def start_checkin(body: CheckinStartBody) -> dict[str, Any]:
+        return app.state.workflows.start_checkin(body.guest_label, body.lang)
+
+    @app.post("/api/checkin/sessions/{session_id}/step")
+    def advance_checkin(session_id: str) -> dict[str, Any]:
+        return app.state.workflows.advance_checkin(session_id)
+
+    @app.post("/api/checkin/sessions/{session_id}/handoff")
+    def handoff_checkin(session_id: str, body: CheckinHandoffBody) -> dict[str, Any]:
+        return app.state.workflows.handoff_checkin(session_id, body.reason)
+
+    @app.post("/api/checkin/sessions/{session_id}/cancel")
+    def cancel_checkin(session_id: str) -> dict[str, Any]:
+        return app.state.workflows.cancel_checkin(session_id)
+
+    # --- Native PMS ---
+
+    @app.get("/api/pms/overview")
+    def pms_overview() -> dict[str, Any]:
+        return app.state.pms.overview()
+
+    @app.patch("/api/pms/rooms/{room_no}")
+    def pms_update_room(room_no: str, body: RoomStatusBody) -> dict[str, Any]:
+        room = app.state.pms.update_room_status(room_no, body.status, body.guest_label)
+        if room is None:
+            raise HTTPException(status_code=404, detail="room_not_found")
+        return {"ok": True, "room": room}
+
+    @app.get("/api/pms/bookings")
+    def list_bookings(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
+        items = app.state.pms.list_bookings(limit=limit)
+        return {"count": len(items), "bookings": items}
+
+    @app.post("/api/pms/bookings")
+    def create_booking(body: BookingCreateBody) -> dict[str, Any]:
+        try:
+            created = app.state.pms.create_booking(**body.model_dump())
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"booking_create_failed: {exc}") from exc
+        app.state.state.publish_event("pms", "booking_created", {"booking_ref": body.booking_ref, "room_no": body.room_no})
+        return {"ok": True, "booking": created}
+
+    @app.post("/api/pms/bookings/{booking_id}/checkin")
+    def pms_checkin(booking_id: int) -> dict[str, Any]:
+        return app.state.pms.checkin_booking(booking_id)
+
+    @app.post("/api/pms/bookings/{booking_id}/checkout")
+    def pms_checkout(booking_id: int) -> dict[str, Any]:
+        return app.state.pms.checkout_booking(booking_id)
+
+    @app.post("/api/pms/bookings/{booking_id}/vip-welcome")
+    def pms_vip_welcome(booking_id: int) -> dict[str, Any]:
+        return app.state.pms.dispatch_vip_welcome(booking_id)
+
+    # --- Realtime WS ---
+
+    @app.websocket("/ws")
+    async def ws_events(websocket: WebSocket) -> None:
+        await websocket.accept()
+        q = app.state.state.subscribe()
+        try:
+            await websocket.send_json({"type": "snapshot", "data": app.state.state.snapshot()})
+            while True:
+                event = await q.get()
+                await websocket.send_json({"type": "event", "data": event})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            app.state.state.unsubscribe(q)
+
+    # --- Single static Vue 3 SPA ---
+
+    dist_dir = cfg.frontend_dist_dir.resolve()
+    index_file = dist_dir / "index.html"
+    if index_file.is_file():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="v2-frontend-assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def spa_fallback(full_path: str):
+            clean = full_path.lstrip("/")
+            if clean == "api" or clean.startswith("api/") or clean == "ws":
+                raise HTTPException(status_code=404, detail="not_found")
+            if clean:
+                candidate = (dist_dir / clean).resolve()
+                if candidate != index_file and candidate.is_relative_to(dist_dir) and candidate.is_file():
+                    return FileResponse(candidate)
+            return FileResponse(index_file, headers={"Cache-Control": "no-store"})
+    else:
+        @app.get("/", response_class=HTMLResponse, include_in_schema=False)
+        async def fallback_home() -> HTMLResponse:
+            return HTMLResponse("<h1>Hotel Bot V2 running</h1><p>Frontend dist not built yet. Visit <a href='/docs'>/docs</a>.</p>")
+
+    return app
