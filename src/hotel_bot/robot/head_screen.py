@@ -118,7 +118,7 @@ class HeadScreenCoordinator:
         except Exception:
             logger.exception("head_screen_ttl_reconcile_failed")
 
-    def _reconcile(self, *, force_one_shot_source: str | None = None) -> dict[str, Any]:
+    def _reconcile(self, *, requested_source: str | None = None) -> dict[str, Any]:
         with self._lock:
             if self._closed:
                 return {
@@ -132,12 +132,18 @@ class HeadScreenCoordinator:
             now = self._clock()
             source, asset_id, repeat, wire_prio, layer = self._pick_winner_locked(now)
             self._reschedule_timer_locked(now)
+            if requested_source is not None and requested_source != source:
+                return {"ok": True, "deferred": True, "active_source": source,
+                        "active_asset_id": asset_id, "active_layer": layer}
             same_loop = (
                 repeat == -1
                 and self._applied_repeat == -1
                 and self._applied_asset_id == asset_id
             )
-            if same_loop and force_one_shot_source is None:
+            # A lower-priority TTL expiry must not restart an active countdown.
+            same_one_shot = (requested_source is None and self._applied_repeat == repeat == 1
+                             and source == self._applied_source and asset_id == self._applied_asset_id)
+            if same_loop or same_one_shot:
                 self._applied_source = source
                 self._applied_layer = layer
                 return {
@@ -151,11 +157,22 @@ class HeadScreenCoordinator:
 
         # Invoke hardware play outside lock so I/O never blocks other slots or timers.
         res = self._play_fn(asset_id, repeat, wire_prio)
+        if res.get("ok") is not True or res.get("accepted") is False or res.get("error"):
+            return {"ok": False, "error": res.get("error") or "SCREEN_REJECTED",
+                    "detail": res.get("detail") or "头屏未接受播放请求", "result": res}
         with self._lock:
             self._applied_source = source
             self._applied_asset_id = asset_id
             self._applied_repeat = repeat
             self._applied_layer = layer
+            latest = self._pick_winner_locked(self._clock())
+        if latest[:3] != (source, asset_id, repeat):
+            # A late hardware reply must not leave a cleared or preempted
+            # program covering the winning safety slot. Never lock around I/O.
+            current = self._reconcile()
+            if requested_source is not None and current.get("ok"):
+                return {**current, "deferred": True, "active_source": current.get("source")}
+            return current
         if self._on_played is not None:
             try:
                 self._on_played(asset_id, repeat, source, layer)
@@ -190,7 +207,7 @@ class HeadScreenCoordinator:
             self._prune_locked(now)
             self._seq += 1
             expires_at = (now + eff_ttl) if eff_ttl is not None else None
-            self._slots[clean_source] = _ScreenSlot(
+            requested = _ScreenSlot(
                 source=clean_source,
                 asset_id=asset_id,
                 repeat=int(repeat),
@@ -199,9 +216,12 @@ class HeadScreenCoordinator:
                 expires_at=expires_at,
                 seq=self._seq,
             )
-            win_source, win_asset, win_repeat, _, win_layer = self._pick_winner_locked(now)
-            self._reschedule_timer_locked(now)
+            self._slots[clean_source] = requested
+            win_source, win_asset, _, _, win_layer = self._pick_winner_locked(now)
             if win_source != clean_source:
+                # Deferred content ages in the queue. Do not reveal an old
+                # promotion after a higher priority show has finished.
+                self._reschedule_timer_locked(now)
                 return {
                     "ok": True,
                     "asset_id": asset_id,
@@ -211,41 +231,18 @@ class HeadScreenCoordinator:
                     "active_source": win_source,
                     "active_layer": win_layer,
                 }
-            # Winner is this slot.
-            if int(repeat) == -1 and self._applied_repeat == -1 and self._applied_asset_id == asset_id:
-                self._applied_source = clean_source
-                self._applied_layer = eff_layer
-                return {
-                    "ok": True,
-                    "asset_id": asset_id,
-                    "repeat": -1,
-                    "deduped": True,
-                    "source": clean_source,
-                    "layer": eff_layer,
-                }
-            target_asset = win_asset
-            target_repeat = win_repeat
-            target_prio = int(wire_priority)
-
-        res = self._play_fn(target_asset, target_repeat, target_prio)
-        with self._lock:
-            self._applied_source = clean_source
-            self._applied_asset_id = target_asset
-            self._applied_repeat = target_repeat
-            self._applied_layer = eff_layer
-        if self._on_played is not None:
-            try:
-                self._on_played(target_asset, target_repeat, clean_source, eff_layer)
-            except Exception:
-                logger.exception("head_screen_on_played_failed asset=%s source=%s", target_asset, clean_source)
-        return {
-            "ok": True,
-            "asset_id": target_asset,
-            "repeat": target_repeat,
-            "source": clean_source,
-            "layer": eff_layer,
-            "result": res,
-        }
+            # A winning safety banner must have its full display interval
+            # even if dispatch or the HDU acknowledgement is slow.
+            requested.expires_at = None
+        try:
+            return self._reconcile(requested_source=clean_source)
+        finally:
+            if eff_ttl is not None:
+                with self._lock:
+                    if self._slots.get(clean_source) is requested:
+                        now = self._clock()
+                        requested.expires_at = now + eff_ttl
+                        self._reschedule_timer_locked(now)
 
     def clear_source(self, source: str) -> dict[str, Any]:
         """Remove a single source slot and reconcile to the next highest slot or neutral."""

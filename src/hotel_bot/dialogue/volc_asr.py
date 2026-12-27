@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import select
 import struct
 import sys
 import threading
@@ -461,42 +462,137 @@ class VolcRealtimeAsrSession:
     def _send_binary(self, ws: Any, frame: bytes) -> None:
         ws.send_binary(frame)
 
-    def _run_reader(self, ws: Any) -> None:
+    def _sanitize_error_detail(self, exc: BaseException) -> str:
+        msg = str(exc) or ""
+        key = self._config.api_key.strip()
+        if key:
+            msg = msg.replace(key, "***")
+        return msg[:180]
+
+    def _handle_server_frame(self, raw: Any) -> bool:
+        """Process one binary server frame. Returns True when stream reached terminal state."""
+        if not raw:
+            return True
+        if not isinstance(raw, (bytes, bytearray)):
+            return False
+        resp = parse_sauc_response(bytes(raw))
+        if resp.code != 0:
+            with self._state_lock:
+                self._error_code = str(resp.code)
+            err_msg = ""
+            if isinstance(resp.payload_msg, dict):
+                raw_msg = resp.payload_msg.get("message") or resp.payload_msg.get("error") or ""
+                if isinstance(raw_msg, str):
+                    err_msg = raw_msg[:180]
+            logger.warning("volc_asr_server_error code=%s msg=%s", resp.code, err_msg)
+            self._ack_event.set()
+            self._done_event.set()
+            return True
+        self._ack_event.set()
+        text = _extract_result_text(resp.payload_msg)
+        if text:
+            with self._state_lock:
+                self._latest_text = text
+        if resp.is_last_package:
+            with self._state_lock:
+                self._final_text = text or self._latest_text
+            self._done_event.set()
+            return True
+        return False
+
+    def _is_recv_ready(self, ws: Any) -> bool:
+        """Non-blocking readiness check on the single I/O thread (SSL-safe)."""
+        has_pending = getattr(ws, "has_pending_recv", None)
+        if callable(has_pending):
+            try:
+                return bool(has_pending())
+            except Exception:  # noqa: BLE001
+                return False
+        sock = getattr(ws, "sock", None)
+        if sock is None:
+            return False
+        pending_fn = getattr(sock, "pending", None)
+        if callable(pending_fn):
+            try:
+                if pending_fn() > 0:
+                    return True
+            except Exception:  # noqa: BLE001
+                return False
+        fileno_fn = getattr(sock, "fileno", None)
+        if not callable(fileno_fn):
+            return False
+        try:
+            fd = fileno_fn()
+            if not isinstance(fd, int) or fd < 0:
+                return False
+            readable, _, _ = select.select([sock], [], [], 0.0)
+            return bool(readable)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _drain_readable(self, ws: Any) -> bool:
+        """Drain immediately available server frames on the single I/O thread.
+
+        Returns True when stream terminated (last package, server error, or close).
+        """
         while not self._abort_event.is_set() and not self._done_event.is_set():
+            if not self._is_recv_ready(ws):
+                return False
             try:
                 raw = ws.recv()
             except Exception as exc:  # noqa: BLE001
                 exc_name = type(exc).__name__
-                if "Timeout" in exc_name:
+                if "Timeout" in exc_name or exc_name == "SSLWantReadError":
+                    return False
+                detail = self._sanitize_error_detail(exc)
+                with self._state_lock:
+                    self._error_code = exc_name
+                if self._abort_event.is_set():
+                    logger.debug("volc_asr_recv_aborted exc=%s detail=%s", exc_name, detail)
+                elif not self._done_event.is_set():
+                    logger.warning("volc_asr_recv_closed exc=%s detail=%s", exc_name, detail)
+                self._done_event.set()
+                return True
+            if self._handle_server_frame(raw):
+                return True
+        return True
+
+    def _wait_for_ack_and_final(self, ws: Any, *, deadline: float, wait_for_final: bool) -> bool:
+        """Read synchronously on the single I/O thread until ACK (or final package)."""
+        while not self._abort_event.is_set() and not self._done_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                ws.settimeout(min(0.5, max(0.05, remaining)))
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                raw = ws.recv()
+            except Exception as exc:  # noqa: BLE001
+                exc_name = type(exc).__name__
+                if "Timeout" in exc_name or exc_name == "SSLWantReadError":
                     continue
-                if not self._done_event.is_set() and not self._abort_event.is_set():
-                    logger.warning("volc_asr_recv_closed")
-                break
-            if not raw:
-                break
-            if not isinstance(raw, (bytes, bytearray)):
-                continue
-            resp = parse_sauc_response(bytes(raw))
-            if resp.code != 0:
+                detail = self._sanitize_error_detail(exc)
                 with self._state_lock:
-                    self._error_code = str(resp.code)
-                logger.warning("volc_asr_server_error code=%s", resp.code)
-                self._ack_event.set()
+                    self._error_code = exc_name
+                if self._abort_event.is_set():
+                    logger.debug("volc_asr_recv_aborted exc=%s detail=%s", exc_name, detail)
+                elif not self._done_event.is_set():
+                    logger.warning("volc_asr_recv_closed exc=%s detail=%s", exc_name, detail)
                 self._done_event.set()
-                break
-            self._ack_event.set()
-            text = _extract_result_text(resp.payload_msg)
-            if text:
-                with self._state_lock:
-                    self._latest_text = text
-            if resp.is_last_package:
-                with self._state_lock:
-                    self._final_text = text or self._latest_text
-                self._done_event.set()
-                break
+                return True
+            terminal = self._handle_server_frame(raw)
+            if terminal:
+                return True
+            if not wait_for_final and self._ack_event.is_set():
+                return True
+        return self._done_event.is_set()
 
     def _run_sender(self) -> None:
+        """Single-threaded SSL-safe I/O loop: coalesces PCM chunks and interleaves non-blocking recv."""
         ws = None
+        seq = 1
         try:
             headers = [
                 f"X-Api-Key: {self._config.api_key}",
@@ -510,63 +606,112 @@ class VolcRealtimeAsrSession:
             )
             with self._state_lock:
                 self._ws = ws
-            try:
-                ws.settimeout(0.1)
-            except Exception:  # noqa: BLE001
-                pass
-            self._reader = threading.Thread(
-                target=self._run_reader,
-                args=(ws,),
-                name="volc-asr-recv",
-                daemon=True,
-            )
-            self._reader.start()
 
-            seq = 1
             self._send_binary(ws, build_full_client_request(seq, self._build_full_client_payload()))
             seq += 1
-            if not self._ack_event.wait(timeout=self._config.timeout_seconds):
+            ack_deadline = time.monotonic() + self._config.timeout_seconds
+            self._wait_for_ack_and_final(ws, deadline=ack_deadline, wait_for_final=False)
+            if not self._ack_event.is_set():
                 with self._state_lock:
-                    self._error_code = "full_request_timeout"
-                logger.warning("volc_asr_ack_timeout")
+                    if not self._error_code:
+                        self._error_code = "full_request_timeout"
+                if self._abort_event.is_set():
+                    logger.debug("volc_asr_ack_aborted")
+                else:
+                    logger.warning("volc_asr_ack_timeout")
                 return
             if self._abort_event.is_set() or self._done_event.is_set():
                 return
 
+            pending_send = bytearray()
+            last_send_at = time.monotonic()
+            final_seen = False
+
             while not self._abort_event.is_set() and not self._done_event.is_set():
                 try:
-                    kind, data = self._queue.get(timeout=0.1)
+                    kind, data = self._queue.get(timeout=0.02)
                 except queue.Empty:
-                    continue
-                if kind == "chunk":
-                    for offset in range(0, len(data), _PCM_CHUNK_BYTES):
-                        part = data[offset : offset + _PCM_CHUNK_BYTES]
-                        self._send_binary(ws, build_audio_only_request(seq, part, is_last=False))
-                        seq += 1
-                elif kind == "final":
-                    if data:
+                    kind, data = "", b""
+
+                # Drain immediately queued items without blocking so bursts coalesce cleanly.
+                pending_items: list[tuple[str, bytes]] = [(kind, data)] if kind else []
+                while len(pending_items) < 64:
+                    try:
+                        pending_items.append(self._queue.get_nowait())
+                    except queue.Empty:
+                        break
+
+                for item_kind, item_data in pending_items:
+                    if item_data:
+                        pending_send.extend(item_data)
+                    if item_kind == "final":
+                        final_seen = True
+
+                if self._drain_readable(ws):
+                    break
+
+                if final_seen:
+                    if pending_send:
                         parts = [
-                            data[offset : offset + _PCM_CHUNK_BYTES]
-                            for offset in range(0, len(data), _PCM_CHUNK_BYTES)
+                            bytes(pending_send[offset : offset + _PCM_CHUNK_BYTES])
+                            for offset in range(0, len(pending_send), _PCM_CHUNK_BYTES)
                         ]
+                        pending_send.clear()
                         for part in parts[:-1]:
                             self._send_binary(ws, build_audio_only_request(seq, part, is_last=False))
                             seq += 1
-                        self._send_binary(ws, build_audio_only_request(seq, parts[-1], is_last=True))
+                            if self._drain_readable(ws):
+                                break
+                        if not self._done_event.is_set() and not self._abort_event.is_set():
+                            self._send_binary(ws, build_audio_only_request(seq, parts[-1], is_last=True))
+                            seq += 1
                     else:
                         self._send_binary(ws, build_audio_only_request(seq, b"", is_last=True))
-                    self._done_event.wait(timeout=self._config.timeout_seconds)
+                        seq += 1
+                    final_deadline = time.monotonic() + self._config.timeout_seconds
+                    self._wait_for_ack_and_final(ws, deadline=final_deadline, wait_for_final=True)
                     break
+
+                now = time.monotonic()
+                while len(pending_send) >= _PCM_CHUNK_BYTES:
+                    part = bytes(pending_send[:_PCM_CHUNK_BYTES])
+                    del pending_send[:_PCM_CHUNK_BYTES]
+                    self._send_binary(ws, build_audio_only_request(seq, part, is_last=False))
+                    seq += 1
+                    last_send_at = now
+                    if self._drain_readable(ws):
+                        break
+                if self._done_event.is_set() or self._abort_event.is_set():
+                    break
+                if pending_send and (len(pending_send) >= 3200 or (now - last_send_at) >= 0.12):
+                    part = bytes(pending_send)
+                    pending_send.clear()
+                    self._send_binary(ws, build_audio_only_request(seq, part, is_last=False))
+                    seq += 1
+                    last_send_at = now
+                self._drain_readable(ws)
         except Exception as exc:  # noqa: BLE001
+            exc_name = type(exc).__name__
+            detail = self._sanitize_error_detail(exc)
             with self._state_lock:
-                self._error_code = type(exc).__name__
-            logger.warning("volc_asr_transport_failed error=%s", type(exc).__name__)
+                self._error_code = exc_name
+            is_expected_abort = self._abort_event.is_set() and (
+                isinstance(exc, (BrokenPipeError, ConnectionError, OSError, EOFError))
+                or "WebSocketConnectionClosed" in exc_name
+                or "WebSocketException" in exc_name
+                or "ConnectionClosed" in exc_name
+            )
+            if is_expected_abort:
+                logger.debug("volc_asr_transport_aborted error=%s detail=%s seq=%d", exc_name, detail, seq)
+            else:
+                logger.warning("volc_asr_transport_failed error=%s detail=%s seq=%d", exc_name, detail, seq)
         finally:
             self._done_event.set()
             if ws is not None:
                 _close_ws_fast(ws)
-            if self._reader is not None and self._reader.is_alive():
-                self._reader.join(timeout=1.0)
+            with self._state_lock:
+                if self._ws is ws:
+                    self._ws = None
 
     def finish(
         self,

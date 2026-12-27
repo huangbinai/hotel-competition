@@ -14,7 +14,7 @@ flowchart LR
         Slow["Slow Channel (Ark LLM + Prefix Cache + Tools)"]
         Safety["RobotService Safety Interlocks + motion_paused"]
         PMS["Native PMS (30 Rooms + 13 Consumables Forecast)"]
-        WF["Workflows (4 Programs + Yike Check-in Companion)"]
+        WF["Workflows (Program Studio, Live Director, Schedules, Check-in Companion)"]
         DB[("SQLite (WAL)")]
         Logs["Redacted Ring-Buffer + File Logs"]
     end
@@ -42,8 +42,8 @@ Every physical motion checks in strict order:
 1. `state.motion_paused` → deny (`MOTION_PAUSED`). Never blocks TTS, cancel, or stop.
 2. `telemetry.estop` → deny (`ESTOP_ACTIVE`).
 3. `telemetry.charging` → deny (`ROBOT_CHARGING`).
-4. `telemetry.floor != "1F"` → deny (`NON_1F_FLOOR`).
-5. Clearance check: `>= 2.0 m` for dances and regular actions; `>= 0.5 m` for arrival `.mcap` pointing gestures.
+4. Require confirmed localization and `telemetry.pose.floor == "1F"`. A missing floor denies motion with `FLOOR_UNCONFIRMED`. Other floors deny motion with `NON_1F_FLOOR`. A known low battery also blocks motion.
+5. Require valid clearance of at least 2.0 m for every program or manual action, including pointing gestures. Only automatic `.mcap` gestures on arrival during navigation use the 0.5 m threshold.
 
 ## 4. Directory Layout
 
@@ -51,4 +51,20 @@ Every physical motion checks in strict order:
 - `config/` — Single source of truth (`pois.json`, `fast_intents.yaml`, `prompts.yaml`, `hotel_knowledge.md`, `asr_corrections.json`).
 - `frontend/` — Single zero-login Vue 3 + Tailwind Vite app (5 views: Dashboard, Dispatch/Check-in/Head-Screen/Whitelist, Programs/Dances/Gestures, Native PMS, Dialogue Lab & Live Logs).
 - `hdu_bridge/` — ARM64 HDU bridge, `ros_rpc.py`, `hfa_face.py`, `resource_map.json`, `map_manager.py`, `package_bridge.py`, and `deploy_hdu.py`.
-- `tests/` — Fast (< 3s) offline test suite.
+- `tests/` — Offline tests plus an explicit, real-clock, loopback rehearsal in `acceptance_p2_wedding.py`.
+
+## 5. Program Studio and Live Director
+
+`WorkflowManager` hosts `ProgramManager` in the V2 process. `src/hotel_bot/programs/` compiles legacy and new steps, estimates durations, tracks revisions and schedules, and coordinates one immutable show snapshot at a time. The same compiler drives editor validation and browser-only rehearsal. The rehearsal does not start a workflow or acquire the robot.
+
+An AI request reuses the configured slow channel without device tools. A validated draft stays pending until the operator previews and confirms that revision. A physical performance with movement requires separate supervision. Each recurring occurrence requires a new confirmation within ten minutes of its start. The scheduler claims each occurrence in SQLite before dispatch and never preempts an occupied robot.
+
+The editor renders three tracks for the head display, TTS and motion. Each ordinary track can use `time` (the default cue clock), `speech_start`, `speech_end` or `motion_end` in its `*_trigger` field. The `*_delay_sec` value is relative to that event and defaults to zero. The compiler rejects missing sources, self-references and cycles. It derives `speech_sec`, `motion_sec` and the estimated end of the longest chain for scheduling. The editor and local rehearsal share the projected timeline. Photo cues own their prompt, countdown and pose timing.
+
+`RobotPreview.vue` loads a simplified A3 Ultra T3D0 GLB and three.js on demand. `tools/build_robot_preview.py` converts the matching upstream URDF and visual meshes plus five selected MCAP recordings offline. The upstream revision and license ship under `frontend/public/robot-preview/`. The dashboard interpolates upper-body samples across the estimated cue duration, with illustrative joint poses for actions without recordings. No preview angles reach a controller. The display video serves both the enlarged view and the face texture. The 20 silent hotel videos under `preview-media/` are separate from the bridge's ten countdown resources under `program-media/`. Browser speech uses only local voices. Full-line audition leaves the timeline paused. The browser never calls the physical speech API for a preview.
+
+Playback timestamps the first playing status for the current speech command. Queued and accepted states do not release followers. A short utterance can report completion without an intermediate playing status, in which case both events use the completion time. End events require success. A fresh playback instance owns each attempt and rechecks safety before a delayed motion. In static mode, direct followers of a removed motion use their configured delay from cue start. Other links remain intact.
+
+The default display stays active until replacement or show cleanup. Trimming a display sets `screen_end` to `timed` and `duration_sec` to the explicit display length. Timing starts at display acceptance. A theme-to-expression cut is relative to that start and leaves at least one second for the expression. The end event clears only the program's display slot, even while speech or motion continues. No display timer can shorten another track.
+
+The director controls a specific owner and step version. Speech and motion use HDU completion receipts. The single head display accepts one clip at a time, with safety content taking priority over the show. Its acknowledgement confirms acceptance only. Clearance failure stops progression until the operator retries, skips, ends or chooses a motion-free remainder. See [operator guide](P2-OPERATIONS.md) and [acceptance record](P2-ACCEPTANCE.md).

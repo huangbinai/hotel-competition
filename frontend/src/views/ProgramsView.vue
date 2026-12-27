@@ -1,56 +1,28 @@
 <script setup lang="ts">
-import {
-  AlertOctagon,
-  AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  CalendarClock,
-  Camera,
-  Copy,
-  Hand,
-  History,
-  MessageSquareText,
-  MonitorPlay,
-  Music2,
-  Pencil,
-  Play,
-  Plus,
-  Save,
-  ShieldAlert,
-  ShieldCheck,
-  Smile,
-  Sparkles,
-  Trash2,
-  X
-} from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { AlertTriangle, CalendarClock, ClipboardCheck, Copy, Hand, Heart, History, LayoutTemplate, MonitorPlay, Music2, Pencil, Play, Plus, ShieldAlert, Sparkles, Trash2, X } from 'lucide-vue-next'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
+import ProgramDirector from '@/components/programs/ProgramDirector.vue'
+import ProgramComposer from '@/components/programs/ProgramComposer.vue'
+import ProgramReview from '@/components/programs/ProgramReview.vue'
+import ProgramSchedules from '@/components/programs/ProgramSchedules.vue'
+import ProgramStudio from '@/components/programs/ProgramStudio.vue'
+import ProgramRehearsal from '@/components/programs/ProgramRehearsal.vue'
+import { draftOf, stepMeta, stepChipLabel } from '@/components/programs/steps'
 import ClearanceBlockedModal from '@/components/ClearanceBlockedModal.vue'
 import { useBotState } from '@/composables/useBotState'
-import {
-  DANCE_OPTIONS,
-  EXPRESSION_OPTIONS,
-  formatGestureName,
-  formatHeadScreenName,
-  formatThemeLabel,
-  GESTURE_OPTIONS,
-  HEAD_SCREEN_OPTIONS,
-  THEME_OPTIONS
-} from '@/data/hotelCatalog'
-import {
-  api,
-  formatApiError,
-  type CatalogItem,
-  type ProgramItem,
-  type ProgramItemType,
-  type ProgramRecord,
-  type ProgramRun
-} from '@/services/api'
+import { formatThemeLabel } from '@/data/hotelCatalog'
+import { api, formatApiError, type CatalogItem, type HeadScreenAsset, type ProgramRecord, type ProgramRun } from '@/services/api'
 
-const { activeTask, motionPaused, estopActive, showToast, refreshAll } = useBotState()
+const { activeTask, motionPaused, estopActive, showToast, refreshAll, health, programEvent } = useBotState()
 
-const activeTab = ref<'programs' | 'actions'>('programs')
+const activeTab = ref<'programs' | 'actions' | 'schedules' | 'templates'>('programs')
 
 const programs = ref<ProgramRecord[]>([])
+const builtins = ref<ProgramRecord[]>([])
+const aiAvailable = ref(false)
+const composing = ref(false)
+const reviewing = ref<ProgramRecord>()
 const runs = ref<ProgramRun[]>([])
 const dances = ref<CatalogItem[]>([])
 const gestures = ref<CatalogItem[]>([])
@@ -58,22 +30,27 @@ const loading = ref(true)
 const loadError = ref('')
 
 const startingId = ref<string | null>(null)
-const stopping = ref(false)
+const director = ref<InstanceType<typeof ProgramDirector>>()
+const calendar = ref<InstanceType<typeof ProgramSchedules>>()
+const screens = ref<HeadScreenAsset[]>([])
+const studio = ref<InstanceType<typeof ProgramStudio>>()
+const editing = ref<ProgramRecord | null>()
+const asCopy = ref(false)
+const rehearsal = ref<ProgramRecord>()
+const shows = computed(() => programs.value.filter(p => !p.is_template))
+const templates = computed(() => [...builtins.value, ...programs.value.filter(p => p.is_template)])
+const demo = computed(() => builtins.value.find(p => p.program_id === 'preset_nanhu_romance'))
+const editable = computed(() => editing.value !== undefined)
+const browsing = computed(() => !editable.value && !rehearsal.value && !composing.value && !reviewing.value)
+const recentId = ref('')
+const visiblePrograms = computed(() => {
+  const list = activeTab.value === 'templates' ? templates.value : shows.value
+  const recent = list.find(p => p.program_id === recentId.value)
+  return recent ? [recent, ...list.filter(p => p !== recent)] : list
+})
 const saving = ref(false)
 const triggeringActionId = ref<string | null>(null)
 const runsDrawerOpen = ref(false)
-
-// Visual Timeline Program Editor Drawer state
-const editorOpen = ref(false)
-const editingProgramId = ref<string | null>(null)
-const draft = ref<{ name: string; theme: string; description: string; items: ProgramItem[] }>({
-  name: '',
-  theme: 'lobby_activity',
-  description: '',
-  items: []
-})
-const expandedStepIdx = ref<number | null>(0)
-const dragSource = ref<number | null>(null)
 
 // Clearance blocked modal state
 const clearanceModal = ref<{
@@ -93,96 +70,41 @@ const clearanceModal = ref<{
 })
 
 let followUpTimer: number | undefined
+let loadEpoch = 0
+let runsEpoch = 0
 
 const isProgramRunning = computed(() => activeTask.value?.kind === 'program')
 const runningProgramId = computed(() => (isProgramRunning.value ? String(activeTask.value?.program_id || '') : ''))
-const runningProgressPct = computed(() => {
-  if (!isProgramRunning.value) return 0
-  const raw = Number(activeTask.value?.progress_pct ?? 0)
-  return Number.isFinite(raw) ? Math.min(100, Math.max(0, raw)) : 0
-})
-const runningProgramLabel = computed(() => {
-  if (!isProgramRunning.value) return ''
-  const name = String(activeTask.value?.name || '大堂迎宾演出')
-  const stepNum = Number(activeTask.value?.step_number ?? 0)
-  const total = Number(activeTask.value?.total_steps ?? 0)
-  const stepLabel = String(activeTask.value?.step_label || '')
-  if (total > 0 && stepNum > 0) {
-    return `正在演出《${name}》· 第 ${stepNum}/${total} 步${stepLabel ? `（${stepLabel}）` : ''}`
-  }
-  return `正在演出《${name}》（主动问候已自动静音）`
-})
+const editingDisabled = computed(() => saving.value || Boolean(startingId.value))
+const startBlocked = computed(() => estopActive.value || motionPaused.value || isProgramRunning.value ||
+  health.value?.robot_online !== true || director.value?.verifiedIdle !== true)
+const channelNames: Record<string, string> = { speech: '语音', screen: '头屏', motion: '动作', inventory: '素材核对' }
+const channelOutcomes: Record<string, string> = {
+  completed: '完成', started: '已下发', accepted: '已接收', omitted: '已省略', failed: '失败', interrupted: '中断', blocked: '拦截'
+}
 
-const editingDisabled = computed(() => saving.value || Boolean(startingId.value) || stopping.value)
-const startBlocked = computed(() => estopActive.value || motionPaused.value || isProgramRunning.value)
-
-const editorThemeOptions = THEME_OPTIONS.filter((opt) => opt.value !== 'vip_ceremony')
+function schedule(prog: ProgramRecord) {
+  activeTab.value = 'schedules'
+  calendar.value?.open(prog.program_id)
+}
 
 watch(isProgramRunning, (running, wasRunning) => {
   if (wasRunning && !running) {
     void loadRunsOnly()
   }
 })
-
-function stepMeta(type: unknown) {
-  switch (String(type || '')) {
-    case 'speech':
-      return { name: '语音播报', short: '播报', badge: 'bg-sky-50 text-sky-800 border-sky-200', icon: MessageSquareText }
-    case 'head_screen':
-      return { name: '曲面头屏', short: '头屏', badge: 'bg-indigo-50 text-indigo-800 border-indigo-200', icon: MonitorPlay }
-    case 'expression':
-      return { name: '面部表情', short: '表情', badge: 'bg-purple-50 text-purple-800 border-purple-200', icon: Smile }
-    case 'gesture':
-      return { name: '礼仪动作', short: '礼仪', badge: 'bg-nanhu-mist text-nanhu-jade border-nanhu-celadon', icon: Hand }
-    case 'dance':
-      return { name: '迎宾舞蹈', short: '迎宾舞', badge: 'bg-nanhu-gold-wash text-nanhu-gold-dark border-nanhu-gold/40', icon: Music2 }
-    case 'countdown_photo':
-      return { name: '倒计时合影', short: '合影', badge: 'bg-nanhu-cinnabar-wash text-nanhu-cinnabar border-nanhu-cinnabar/30', icon: Camera }
-    default:
-      return { name: '互动环节', short: '互动', badge: 'bg-nanhu-paper text-nanhu-ink-muted border-nanhu-border', icon: Sparkles }
-  }
-}
-
-function stepChipLabel(step: ProgramItem): string {
-  const raw = (step.label || '').trim()
-  if (raw && raw.length <= 7) return raw
-  if (step.type === 'dance') return '迎宾舞'
-  if (step.type === 'gesture') return formatGestureName(step.gesture_id)
-  return stepMeta(step.type).short
-}
-
-function summarizeStep(step: ProgramItem): string {
-  if (step.type === 'speech') {
-    const txt = String(step.text || '').trim()
-    return txt ? `“${txt.slice(0, 24)}${txt.length > 24 ? '…' : ''}”` : '主持人欢迎辞'
-  }
-  if (step.type === 'head_screen') {
-    return formatHeadScreenName(step.asset_id)
-  }
-  if (step.type === 'expression') {
-    const found = EXPRESSION_OPTIONS.find((e) => e.value === step.expression_id || e.asset_id === step.asset_id)
-    return found ? found.label : formatHeadScreenName(step.asset_id)
-  }
-  if (step.type === 'gesture') {
-    return formatGestureName(step.gesture_id)
-  }
-  if (step.type === 'dance') {
-    return `${formatGestureName(step.gesture_id)}（2m 净空保护）`
-  }
-  if (step.type === 'countdown_photo') {
-    return `${Number(step.countdown_sec ?? 3)}-2-1 嘉宾合影留念`
-  }
-  return step.label || '演出环节'
-}
-
-function totalDuration(items: ProgramItem[]): number {
-  return items.reduce((sum, it) => sum + Math.max(0.5, Number(it.duration_sec) || 1), 0)
-}
+watch(programEvent, event => {
+  if (event && ['program_generated', 'program_approved', 'program_created', 'program_deleted', 'program_updated'].includes(event.name)) void loadAll()
+  if (event?.name === 'schedule_triggered' || (runsDrawerOpen.value && event?.name === 'step_finished')) void loadRunsOnly()
+})
 
 function runStatusBadge(status: string): { label: string; cls: string } {
   const key = status.toLowerCase()
   if (key === 'completed' || key === 'succeeded') {
     return { label: '圆满完成', cls: 'bg-emerald-50 text-emerald-800 border-emerald-200' }
+  }
+  if (['missed','partial','interrupted','degraded'].includes(key)) {
+    return { label: resultLabel(key), cls: 'bg-amber-50 text-amber-900' }
   }
   if (key === 'blocked') {
     return { label: '净空拦截', cls: 'bg-nanhu-cinnabar-wash text-nanhu-cinnabar border-nanhu-cinnabar/30' }
@@ -196,181 +118,97 @@ function runStatusBadge(status: string): { label: string; cls: string } {
   return { label: '进行中', cls: 'bg-nanhu-mist text-nanhu-jade border-nanhu-celadon' }
 }
 
-function cloneItems(items: ProgramItem[]): ProgramItem[] {
-  return items.map((it) => ({
-    ...it,
-    ...(it.type === 'speech' && !it.lang ? { lang: 'zh' } : {})
-  }))
+function resultLabel(key: string) {
+  const names: Record<string, string> = { completed: '完成', paused: '暂停', stopped: '中止', failed: '异常', blocked: '拦截',
+    static: '静态完成', skipped: '跳过', replayed: '重播', missed: '错过开场', partial: '含跳过环节', interrupted: '服务中断', degraded: '静态完成' }
+  return names[key] || key
 }
 
 async function loadRunsOnly() {
+  const request = ++runsEpoch
   try {
-    runs.value = (await api.getProgramRuns()).runs
+    const result = await api.getProgramRuns()
+    if (request === runsEpoch) runs.value = result.runs
   } catch {
-    // Non-blocking.
+    if (request === runsEpoch) showToast('演出记录暂时无法更新', 'warn')
   }
 }
 
 async function loadAll() {
+  const request = ++loadEpoch
+  const runRequest = ++runsEpoch
   loading.value = true
   loadError.value = ''
   try {
     const [p, r, cat] = await Promise.all([api.getPrograms(), api.getProgramRuns(), api.getCatalog()])
+    if (request !== loadEpoch) return
     programs.value = p.programs
-    runs.value = r.runs
+    builtins.value = p.templates || []
+    aiAvailable.value = !!p.ai_available
+    if (runRequest === runsEpoch) runs.value = r.runs
     dances.value = cat.dances
     gestures.value = cat.gestures
+    screens.value = cat.head_screen || []
   } catch (err) {
+    if (request !== loadEpoch) return
     loadError.value = formatApiError(err)
     showToast(`加载节目单失败：${loadError.value}`, 'error')
   } finally {
-    loading.value = false
+    if (request === loadEpoch) loading.value = false
   }
 }
 
-function openCreateEditor() {
-  editingProgramId.value = null
-  draft.value = {
-    name: '南湖大堂迎宾盛典',
-    theme: 'lobby_activity',
-    description: '适用于大堂宾客接待、会议迎宾或晚间互动仪式',
-    items: [
-      { type: 'head_screen', label: '热情迎宾主题屏', asset_id: 'hotel_banner_welcome', duration_sec: 1.0 },
-      {
-        type: 'speech',
-        label: '开场迎宾欢迎辞',
-        text: '欢迎各位宾客莅临嘉兴南湖雷迪森酒店，祝您度过美好时光！',
-        lang: 'zh',
-        duration_sec: 2.0
-      },
-      { type: 'gesture', label: '挥手致意礼仪', gesture_id: 'wave_hands', duration_sec: 1.5 }
-    ]
+function openEditor(source: ProgramRecord | null, copy = false) {
+  reviewing.value = undefined
+  asCopy.value = copy || !!source?.builtin
+  editing.value = source
+  showTop()
+}
+function generated(record: ProgramRecord) {
+  composing.value = false
+  activeTab.value = 'programs'
+  openEditor(record)
+  showToast('草稿已保存。可编辑或模拟彩排，保存后进入人工预览。')
+  void loadAll()
+}
+function review(record: ProgramRecord) {
+  reviewing.value = record
+  showTop()
+}
+function closeReview(record?: ProgramRecord) {
+  reviewing.value = undefined
+  if (record) {
+    recentId.value = record.program_id
+    showToast(`《${record.name}》已确认，可手动开演或排期`)
   }
-  expandedStepIdx.value = 0
-  editorOpen.value = true
+  void loadAll()
+  showTop()
 }
-
-function openEditEditor(prog: ProgramRecord) {
-  editingProgramId.value = prog.program_id
-  draft.value = {
-    name: prog.name,
-    theme: prog.theme === 'vip_ceremony' ? 'lobby_activity' : prog.theme || 'custom',
-    description: prog.description || '',
-    items: cloneItems(prog.items)
-  }
-  expandedStepIdx.value = 0
-  editorOpen.value = true
+function showTop() {
+  void nextTick(() => {
+    if (window.scrollY > 0) window.scrollTo({ top: 0 })
+  })
 }
-
-function closeEditor() {
-  if (saving.value) return
-  editorOpen.value = false
+function saved(record: ProgramRecord, play: boolean) {
+  editing.value = undefined
+  recentId.value = record.program_id
+  activeTab.value = record.is_template ? 'templates' : 'programs'
+  showTop()
+  showToast(`已保存《${record.name}》`)
+  void loadAll()
+  if (record.review_state === 'pending') review(record)
+  else if (play) void startProgram(record)
 }
-
-function addStep(type: ProgramItemType) {
-  const presets: Record<ProgramItemType, ProgramItem> = {
-    speech: {
-      type: 'speech',
-      label: '主持欢迎辞',
-      text: '欢迎光临嘉兴南湖雷迪森酒店！',
-      lang: 'zh',
-      duration_sec: 2.0
-    },
-    head_screen: {
-      type: 'head_screen',
-      label: '切换主题头屏',
-      asset_id: 'hotel_banner_welcome',
-      duration_sec: 1.0
-    },
-    expression: {
-      type: 'expression',
-      label: '礼貌微笑表情',
-      expression_id: 'smile',
-      asset_id: 'hotel_expr_smile',
-      duration_sec: 1.0
-    },
-    gesture: {
-      type: 'gesture',
-      label: '礼仪致意动作',
-      gesture_id: 'bow_welcome',
-      duration_sec: 1.5
-    },
-    dance: {
-      type: 'dance',
-      label: '主题迎宾舞',
-      gesture_id: 'wedding_celebration_01',
-      duration_sec: 3.0
-    },
-    countdown_photo: {
-      type: 'countdown_photo',
-      label: '3-2-1 嘉宾合影',
-      countdown_sec: 3,
-      prompt_text: '请各位来宾面向镜头微笑，3-2-1 合影留念！',
-      gesture_id: 'hand_heart',
-      duration_sec: 3.0
-    }
-  }
-  draft.value.items.push(presets[type])
-  expandedStepIdx.value = draft.value.items.length - 1
+function templateSaved(record: ProgramRecord) {
+  recentId.value = record.program_id
+  showToast(`已另存为模板《${record.name}》`)
+  void loadAll()
 }
-
-function moveStep(from: number, to: number) {
-  if (from < 0 || to < 0 || from >= draft.value.items.length || to >= draft.value.items.length || from === to) return
-  const list = [...draft.value.items]
-  const [moved] = list.splice(from, 1)
-  list.splice(to, 0, moved)
-  draft.value.items = list
-  expandedStepIdx.value = to
+function rehearse(program: ProgramRecord) {
+  rehearsal.value = program
+  showTop()
 }
-
-function removeStep(idx: number) {
-  if (draft.value.items.length <= 1) return
-  draft.value.items.splice(idx, 1)
-  if (expandedStepIdx.value !== null) {
-    expandedStepIdx.value = Math.min(expandedStepIdx.value, draft.value.items.length - 1)
-  }
-}
-
-function updateExpression(step: ProgramItem, exprValue: string) {
-  step.expression_id = exprValue
-  const found = EXPRESSION_OPTIONS.find((e) => e.value === exprValue)
-  if (found) step.asset_id = found.asset_id
-}
-
-async function saveDraft(startAfter = false) {
-  const cleanName = draft.value.name.trim()
-  if (!cleanName) {
-    showToast('请输入节目名称', 'warn')
-    return
-  }
-  if (!draft.value.items.length) {
-    showToast('请至少添加一个演出环节', 'warn')
-    return
-  }
-  saving.value = true
-  try {
-    const payload = {
-      name: cleanName,
-      theme: draft.value.theme || 'custom',
-      description: draft.value.description.trim(),
-      items: cloneItems(draft.value.items)
-    }
-    const res = editingProgramId.value
-      ? await api.updateProgram(editingProgramId.value, payload)
-      : await api.createProgram(payload)
-    if (!res.ok) throw new Error('保存节目失败')
-    editorOpen.value = false
-    showToast(`节目《${res.program.name}》已保存`, 'info')
-    await loadAll()
-    if (startAfter) {
-      await startProgram(res.program)
-    }
-  } catch (err) {
-    showToast(`保存失败：${formatApiError(err)}`, 'error')
-  } finally {
-    saving.value = false
-  }
-}
+onBeforeRouteLeave(() => studio.value?.canLeave() ?? true)
 
 async function cloneProgram(prog: ProgramRecord) {
   if (editingDisabled.value) return
@@ -380,11 +218,13 @@ async function cloneProgram(prog: ProgramRecord) {
       name: `${prog.name.slice(0, 60)}（副本）`,
       theme: prog.theme === 'vip_ceremony' ? 'lobby_activity' : prog.theme || 'custom',
       description: prog.description || '',
-      items: cloneItems(prog.items)
+      items: draftOf(prog).items
     })
     if (res.ok) {
+      recentId.value = res.program.program_id
       showToast(`已复制节目《${res.program.name}》`, 'info')
       await loadAll()
+      showTop()
     }
   } catch (err) {
     showToast(`复制节目失败：${formatApiError(err)}`, 'error')
@@ -398,7 +238,7 @@ async function deleteProgram(prog: ProgramRecord) {
   if (typeof window.confirm === 'function' && !window.confirm(`确定删除节目《${prog.name}》吗？删除后无法恢复。`)) return
   saving.value = true
   try {
-    const res = await api.deleteProgram(prog.program_id)
+    const res = await api.deleteProgram(prog.program_id, prog.revision)
     if (res.ok) {
       showToast(`已移除节目《${prog.name}》`, 'info')
       await loadAll()
@@ -412,14 +252,18 @@ async function deleteProgram(prog: ProgramRecord) {
   }
 }
 
-async function startProgram(prog: ProgramRecord) {
-  if (startingId.value) return
+async function startProgram(prog: ProgramRecord, staticMode = false) {
+  if (startingId.value || startBlocked.value || prog.is_template || prog.invalid || prog.review_state === 'pending') return
+  if (staticMode && !window.confirm(`以静态模式演出《${prog.name}》？本场保留语音和画面，省略所有肢体动作。`)) return
+  const supervised = !staticMode && !health.value?.mock && prog.has_motion
+  if (supervised && !window.confirm(`《${prog.name}》含真机运动。确认已在一楼现场安排全程监护，周围 2 米净空且可随时硬件急停？`)) return
   startingId.value = prog.program_id
   try {
-    const res = await api.startProgram(prog.program_id)
+    const res = await api.startProgram(prog.program_id, prog.revision, supervised, staticMode)
     if (res.ok) {
       clearanceModal.value.open = false
-      showToast(`已开始演出《${prog.name}》（主动问候已自动静音）`, 'info')
+      void director.value?.load()
+      showToast(`已启动《${prog.name}》· 请关注现场导演`, 'info')
     } else if (res.error === 'CLEARANCE_BLOCKED') {
       clearanceModal.value = {
         open: true,
@@ -445,26 +289,13 @@ async function startProgram(prog: ProgramRecord) {
   }
 }
 
-async function stopProgram() {
-  if (stopping.value) return
-  stopping.value = true
-  try {
-    const res = await api.stopProgram()
-    showToast(res.ok ? '已请求中止当前演出，请现场确认停稳' : `停止失败：${res.detail || res.error || ''}`, res.ok ? 'warn' : 'error')
-    await refreshAll(true)
-    await loadRunsOnly()
-  } catch (err) {
-    showToast(`停止演出失败：${formatApiError(err)}`, 'error')
-  } finally {
-    stopping.value = false
-  }
-}
-
 async function triggerItem(item: CatalogItem) {
-  if (triggeringActionId.value) return
+  if (triggeringActionId.value || startBlocked.value) return
+  const supervised = health.value?.mock === false
+  if (supervised && !window.confirm(`执行「${item.label}」前，请确认在一楼、周围 2 米净空，已安排全程监护且可随时硬件急停。确认执行？`)) return
   triggeringActionId.value = item.id
   try {
-    const res = await api.performAction(item.id)
+    const res = await api.performAction(item.id, 'zh', supervised)
     if (res.ok) {
       clearanceModal.value.open = false
       showToast(`已执行：${item.label}`, 'info')
@@ -499,7 +330,7 @@ async function retryClearance() {
 }
 
 onMounted(() => void loadAll())
-onBeforeUnmount(() => window.clearTimeout(followUpTimer))
+onBeforeUnmount(() => { loadEpoch++; runsEpoch++; window.clearTimeout(followUpTimer) })
 </script>
 
 <template>
@@ -521,10 +352,21 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
       </button>
     </div>
 
-    <!-- Compact Stage Action Header with 2 In-Page Sub-Tabs -->
-    <section class="nanhu-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
+    <ProgramDirector ref="director" @finished="loadRunsOnly" />
+    <p v-if="health && !health.robot_online" role="alert" class="rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-900">
+      机器人离线，已暂停开演和快捷动作。仍可编辑节目和模拟彩排。
+    </p>
+    <div v-if="!browsing" class="pb-5">
+      <ProgramStudio v-if="editable" ref="studio" :source="editing || null" :as-copy="asCopy" :templates="templates.filter(t => !t.invalid && t.review_state !== 'pending')"
+        :gestures="gestures" :dances="dances" :screens="screens" :start-blocked="startBlocked"
+        @close="editing = undefined" @saved="saved" @template="templateSaved" />
+      <ProgramRehearsal v-else-if="rehearsal" :plan="rehearsal" @close="rehearsal = undefined" />
+      <ProgramComposer v-else-if="composing" :available="aiAvailable" @close="composing = false; loadAll()" @generated="generated" />
+      <ProgramReview v-else-if="reviewing" :source="reviewing" @close="closeReview()" @edit="openEditor" @approved="closeReview" />
+    </div>
+    <section v-show="browsing" class="nanhu-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
       <div class="flex flex-wrap items-center gap-3">
-        <div role="tablist" aria-label="节目演出视图" class="inline-flex rounded-xl bg-[#e7efec] p-1 text-xs">
+        <div role="tablist" aria-label="节目演出视图" class="inline-flex flex-wrap rounded-xl bg-[#e7efec] p-1 text-xs">
           <button
             type="button"
             role="tab"
@@ -535,7 +377,12 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
             @click="activeTab = 'programs'"
           >
             <CalendarClock class="h-3.5 w-3.5" />
-            酒店节目单 ({{ programs.length }})
+            酒店节目单 ({{ shows.length }})
+          </button>
+          <button role="tab" data-testid="programs-tab-templates" :aria-selected="activeTab === 'templates'"
+            class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold"
+            :class="activeTab === 'templates' ? 'bg-white text-nanhu-jade shadow-sm' : 'text-[#526e68]'" @click="activeTab = 'templates'">
+            <LayoutTemplate class="h-3.5 w-3.5" />节目模板 ({{ templates.length }})
           </button>
           <button
             type="button"
@@ -549,20 +396,25 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
             <Music2 class="h-3.5 w-3.5" />
             单舞与快捷动作
           </button>
+          <button role="tab" data-testid="programs-tab-schedules" :aria-selected="activeTab === 'schedules'"
+            class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold"
+            :class="activeTab === 'schedules' ? 'bg-white text-nanhu-jade shadow-sm' : 'text-[#526e68]'" @click="activeTab = 'schedules'">
+            定时演出 ({{ calendar?.count || 0 }})<span v-if="calendar?.missed" class="text-nanhu-cinnabar">{{ calendar.missed }} 场错过</span>
+          </button>
         </div>
-        <p class="hidden text-xs text-nanhu-ink-muted xl:block">
-          起舞前自动完成 2 米安全净空核验，演出期间自动静音主动对话
-        </p>
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-xl border border-nanhu-border bg-white px-3 py-1.5 text-xs font-semibold text-nanhu-jade transition hover:bg-nanhu-mist"
-          @click="runsDrawerOpen = true"
+          @click="runsDrawerOpen = true; loadRunsOnly()"
         >
           <History class="h-3.5 w-3.5 text-nanhu-gold-dark" />
           <span>演出记录 ({{ runs.length }})</span>
+        </button>
+        <button type="button" class="p2-btn !min-h-8 !py-1.5" :disabled="editingDisabled" @click="composing = true; showTop()">
+          <Sparkles class="text-nanhu-gold-dark" />AI 编排
         </button>
 
         <button
@@ -570,7 +422,7 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
           data-testid="create-program-btn"
           :disabled="editingDisabled"
           class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-jade px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-nanhu-jade-mid disabled:opacity-50"
-          @click="openCreateEditor"
+          @click="openEditor(null)"
         >
           <Plus class="h-3.5 w-3.5" />
           <span>新建节目</span>
@@ -578,73 +430,34 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
       </div>
     </section>
 
-    <!-- Live Performing Status Bar -->
-    <section
-      class="rounded-2xl border px-4 py-2.5 text-xs transition"
-      :class="
-        estopActive || motionPaused
-          ? 'border-nanhu-cinnabar/35 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
-          : isProgramRunning
-            ? 'border-emerald-200 bg-emerald-50/90 text-emerald-900 shadow-xs'
-            : 'border-nanhu-border bg-white/95 text-nanhu-ink-muted'
-      "
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2.5">
-        <div class="flex flex-wrap items-center gap-2">
-          <span
-            class="h-2 w-2 rounded-full"
-            :class="
-              estopActive || motionPaused
-                ? 'bg-nanhu-cinnabar'
-                : isProgramRunning
-                  ? 'animate-ping bg-emerald-600'
-                  : 'bg-[#8ea19f]'
-            "
-          />
-          <span class="font-semibold" :class="isProgramRunning || estopActive || motionPaused ? '' : 'text-nanhu-ink'">
-            {{
-              estopActive
-                ? '急停已激活，演出与动作均已安全锁定'
-                : motionPaused
-                  ? '移动已暂停，恢复移动后可启动大堂演出'
-                  : isProgramRunning
-                    ? runningProgramLabel
-                    : '暂无演出进行中，可随时点击下方节目卡片一键演出'
-            }}
-          </span>
+    <ProgramSchedules v-show="browsing && activeTab === 'schedules'" ref="calendar" :programs="programs" />
+    <p v-if="estopActive || motionPaused" role="alert" class="rounded-xl bg-nanhu-cinnabar-wash p-3 text-sm text-nanhu-cinnabar">
+      {{ estopActive ? '急停已激活' : '运动已暂停' }}，已锁定演出与快捷动作。
+    </p>
+
+    <section v-if="browsing && (activeTab === 'programs' || activeTab === 'templates')" class="pb-4">
+      <div v-if="demo && activeTab === 'programs'" class="mb-3.5 flex flex-wrap items-center gap-3 rounded-2xl border border-nanhu-gold/35 bg-nanhu-gold-wash px-4 py-3 sm:px-5">
+        <Heart class="h-5 w-5 shrink-0 text-nanhu-gold-dark" />
+        <div class="min-w-48 flex-1">
+          <h3 class="font-serif font-bold text-nanhu-jade">{{ demo.name }} <span class="ml-1 text-xs font-medium text-nanhu-gold-dark">比赛示范</span></h3>
+          <p class="mt-1 text-xs leading-5 text-nanhu-ink-muted">双语迎宾、比心、庆典舞与合影 · {{ demo.items.length }} 步，约 {{ Math.ceil(demo.duration_sec) }} 秒，另含两次人工确认</p>
         </div>
-
-        <button
-          type="button"
-          :disabled="stopping || !isProgramRunning"
-          class="inline-flex items-center gap-1.5 rounded-lg bg-nanhu-cinnabar px-3 py-1 text-xs font-semibold text-white transition hover:bg-red-700 disabled:opacity-45"
-          @click="stopProgram"
-        >
-          <AlertOctagon class="h-3.5 w-3.5" />
-          <span>{{ stopping ? '停止中…' : '停止演出' }}</span>
-        </button>
+        <button class="p2-btn" @click="rehearse(demo)"><MonitorPlay />示范彩排</button>
+        <button class="p2-btn primary" @click="openEditor(demo,true)">用此模板编排</button>
       </div>
-
-      <div v-if="isProgramRunning" class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-emerald-200/70">
-        <div
-          class="h-full rounded-full bg-nanhu-jade transition-all duration-300"
-          :style="{ width: `${Math.max(8, runningProgressPct)}%` }"
-        />
-      </div>
-    </section>
-
-    <!-- Tab 1: Compact 2x2 Hotel Preset Programs Wall -->
-    <section v-show="activeTab === 'programs'">
       <div v-if="loading && !programs.length" class="nanhu-card py-10 text-center text-xs text-nanhu-ink-muted">
         正在载入酒店节目库…
       </div>
 
+      <p v-else-if="!visiblePrograms.length" class="nanhu-card p-10 text-center text-sm text-nanhu-ink-muted">
+        {{ activeTab === 'templates' ? '在编排工作台选择“另存为模板”，即可在这里复用。' : '还没有节目，点击“新建节目”开始编排。' }}
+      </p>
       <div v-else class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <article
-          v-for="p in programs"
+          v-for="p in visiblePrograms"
           :key="p.program_id"
           class="nanhu-card flex flex-col justify-between p-4 transition duration-150 hover:border-nanhu-jade/35 sm:p-5"
-          :class="runningProgramId === p.program_id ? 'ring-2 ring-emerald-500/50' : ''"
+          :class="runningProgramId === p.program_id ? 'ring-2 ring-emerald-500/50' : recentId === p.program_id ? 'ring-1 ring-nanhu-gold/50' : ''"
         >
           <div>
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -652,34 +465,43 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
                 {{ formatThemeLabel(p.theme) }}
               </span>
               <span class="rounded-full bg-nanhu-mist px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-nanhu-jade">
-                {{ p.items.length }} 步 · 约 {{ totalDuration(p.items).toFixed(0) }} 秒
+                {{ p.items.length }} 步 · 约 {{ Math.ceil(p.duration_sec || 0) }} 秒{{ p.has_wait ? ' + 人工等待' : '' }}
               </span>
             </div>
 
-            <h4 class="mt-2.5 font-serif text-[17px] font-bold text-nanhu-jade">{{ p.name }}</h4>
+            <h4 class="mt-2.5 break-words font-serif text-[17px] font-bold text-nanhu-jade">{{ p.name }}
+              <span v-if="p.builtin" class="ml-1 text-xs font-medium text-nanhu-ink-muted">酒店预设</span>
+              <span v-else-if="p.review_state === 'pending'" class="ml-1 text-xs font-semibold text-nanhu-gold-dark">AI 草稿 · 待确认</span>
+              <span v-else-if="p.review_state === 'approved'" class="ml-1 text-xs font-medium">AI 编排 · 已确认</span>
+            </h4>
             <p class="mt-1 line-clamp-2 text-xs leading-relaxed text-nanhu-ink-muted">
               {{ p.description || '大堂智能迎宾与仪式互动流程' }}
             </p>
 
+            <p v-if="p.invalid" role="alert" class="mt-2 text-xs text-nanhu-cinnabar">{{ p.invalid }}</p>
             <!-- Sleek Single-Line Horizontal Flow Summary Strip -->
             <div class="mt-3 flex flex-wrap items-center gap-1 rounded-xl border border-nanhu-border bg-nanhu-paper/65 px-2.5 py-2 text-[11px]">
-              <template v-for="(step, idx) in p.items" :key="idx">
+              <template v-for="(step, idx) in p.items.slice(0, 7)" :key="idx">
                 <span
                   class="inline-flex items-center rounded-md border px-1.5 py-0.5 font-medium"
                   :class="stepMeta(step.type).badge"
                 >
                   {{ stepChipLabel(step) }}
                 </span>
-                <span v-if="idx < p.items.length - 1" class="text-nanhu-ink-subtle" aria-hidden="true">→</span>
+                <span v-if="idx < Math.min(p.items.length,7) - 1" class="text-nanhu-ink-subtle" aria-hidden="true">→</span>
               </template>
+              <span v-if="p.items.length > 7" class="px-1 text-nanhu-ink-muted">另 {{ p.items.length - 7 }} 步</span>
             </div>
           </div>
 
           <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-nanhu-border pt-3">
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <button v-if="p.review_state === 'pending'" class="p2-btn primary" :disabled="!!p.invalid || editingDisabled" @click="review(p)"><ClipboardCheck />预览确认</button>
+              <button v-else-if="p.is_template" class="p2-btn primary" :disabled="!!p.invalid || editingDisabled" @click="openEditor(p,true)"><Plus />使用模板</button>
               <button
+                v-else
                 type="button"
-                :disabled="startingId !== null || startBlocked"
+                :disabled="startingId !== null || startBlocked || !!p.invalid"
                 class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-jade px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-nanhu-jade-mid disabled:opacity-50"
                 @click="startProgram(p)"
               >
@@ -687,23 +509,28 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
                 <span>{{ startingId === p.program_id ? '启动中…' : '开始演出' }}</span>
               </button>
               <button
+                v-if="!p.builtin"
                 type="button"
                 data-testid="edit-program-btn"
-                :disabled="editingDisabled"
+                :disabled="editingDisabled || !!p.invalid"
                 class="inline-flex items-center gap-1 rounded-xl border border-nanhu-border bg-white px-3 py-1.5 text-xs font-semibold text-nanhu-jade transition hover:bg-nanhu-mist disabled:opacity-50"
-                @click="openEditEditor(p)"
+                @click="openEditor(p)"
               >
                 <Pencil class="h-3.5 w-3.5 text-nanhu-gold-dark" />
                 <span>编辑流程</span>
               </button>
+              <button class="p2-btn !min-h-8 !py-1.5" :disabled="!!p.invalid" @click="rehearse(p)"><MonitorPlay />彩排</button>
+              <button v-if="!p.is_template && p.review_state !== 'pending'" class="p2-btn !min-h-8 !py-1.5" :disabled="!!p.invalid" @click="schedule(p)"><CalendarClock />排期</button>
+              <button v-if="p.has_motion && !p.is_template && p.review_state !== 'pending'" class="p2-btn !min-h-8 !py-1.5" :disabled="startBlocked || editingDisabled || !!p.invalid" @click="startProgram(p,true)">静态演出</button>
             </div>
 
-            <div class="flex items-center gap-1">
+            <div v-if="!p.builtin" class="flex items-center gap-1">
               <button
                 type="button"
+                v-if="!p.is_template && (!p.review_state || p.review_state === 'manual')"
                 title="复制此节目"
                 aria-label="复制此节目"
-                :disabled="editingDisabled"
+                :disabled="editingDisabled || !!p.invalid"
                 class="rounded-lg p-1.5 text-nanhu-ink-subtle transition hover:bg-nanhu-mist hover:text-nanhu-jade disabled:opacity-40"
                 @click="cloneProgram(p)"
               >
@@ -726,7 +553,7 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
     </section>
 
     <!-- Tab 2: Quick 5 Dances + 11 Gestures -->
-    <div v-show="activeTab === 'actions'" class="grid grid-cols-1 gap-4 lg:grid-cols-12">
+    <div v-if="browsing && activeTab === 'actions'" class="grid grid-cols-1 gap-4 lg:grid-cols-12">
       <section class="nanhu-card p-4 sm:p-5 lg:col-span-6">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
@@ -750,7 +577,7 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
             v-for="d in dances"
             :key="d.id"
             type="button"
-            :disabled="triggeringActionId !== null"
+            :disabled="triggeringActionId !== null || startBlocked"
             class="flex items-center justify-between gap-2 rounded-xl border border-nanhu-border bg-[#fbfcfc] p-3 text-left transition hover:border-nanhu-gold hover:bg-nanhu-gold-wash/35 disabled:opacity-50"
             @click="triggerItem(d)"
           >
@@ -780,7 +607,7 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
           </span>
         </div>
         <p class="mt-2 text-xs text-nanhu-ink-muted">
-          迎宾礼仪动作执行 2.0 米净空保护；到点方向指引手势执行 0.5 米分级净空保护。
+          快捷动作和节目内的指引手势均须保持 2 米净空。仅导览到点的自动指引手势适用 0.5 米。
         </p>
 
         <div class="mt-3.5 flex flex-wrap gap-2">
@@ -788,7 +615,7 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
             v-for="g in gestures"
             :key="g.id"
             type="button"
-            :disabled="triggeringActionId !== null"
+            :disabled="triggeringActionId !== null || startBlocked"
             class="inline-flex items-center gap-1.5 rounded-xl border border-nanhu-border bg-white px-3 py-2 text-xs font-medium text-nanhu-ink transition hover:border-nanhu-jade/50 hover:bg-nanhu-mist/60 hover:text-nanhu-jade disabled:opacity-50"
             @click="triggerItem(g)"
           >
@@ -803,351 +630,6 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
         </div>
       </section>
     </div>
-
-    <!-- Slide-Over Visual Timeline Editor Drawer -->
-    <Teleport to="body">
-      <div
-        v-if="editorOpen"
-        data-testid="program-editor-drawer"
-        class="fixed inset-0 z-50 flex justify-end bg-nanhu-jade-deep/55 backdrop-blur-[2px]"
-        @click.self="closeEditor"
-      >
-        <aside class="flex h-full w-full max-w-xl flex-col border-l border-nanhu-border bg-nanhu-paper shadow-2xl">
-          <header class="flex items-center justify-between border-b border-nanhu-border bg-white px-5 py-4">
-            <div>
-              <h2 class="font-serif text-base font-bold text-nanhu-jade">
-                {{ editingProgramId ? `编辑节目：${draft.name}` : '新建大堂迎宾节目' }}
-              </h2>
-              <p class="text-xs text-nanhu-ink-muted">按顺序增删、拖拽或微调演出环节，自动完成时间衔接</p>
-            </div>
-            <button
-              type="button"
-              aria-label="关闭节目编排抽屉"
-              class="rounded-lg p-1.5 text-nanhu-ink-subtle transition hover:bg-nanhu-mist hover:text-nanhu-jade"
-              @click="closeEditor"
-            >
-              <X class="h-5 w-5" />
-            </button>
-          </header>
-
-          <fieldset :disabled="saving" class="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 text-xs">
-            <section class="space-y-3 rounded-2xl border border-nanhu-border bg-white p-4">
-              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label class="block text-[11px] font-semibold text-nanhu-jade">节目名称</label>
-                  <input
-                    v-model="draft.name"
-                    type="text"
-                    maxlength="80"
-                    class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-paper/50 px-3 py-2 text-xs focus:border-nanhu-gold focus:bg-white focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label class="block text-[11px] font-semibold text-nanhu-jade">适用场景</label>
-                  <select
-                    v-model="draft.theme"
-                    class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-paper/50 px-3 py-2 text-xs focus:border-nanhu-gold focus:bg-white focus:outline-none"
-                  >
-                    <option v-for="opt in editorThemeOptions" :key="opt.value" :value="opt.value">
-                      {{ opt.label }}
-                    </option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label class="block text-[11px] font-semibold text-nanhu-jade">节目简介</label>
-                <input
-                  v-model="draft.description"
-                  type="text"
-                  placeholder="简要说明演出场景与互动亮点"
-                  class="mt-1 w-full rounded-lg border border-nanhu-border bg-nanhu-paper/50 px-3 py-2 text-xs focus:border-nanhu-gold focus:bg-white focus:outline-none"
-                />
-              </div>
-            </section>
-
-            <section class="space-y-3">
-              <div class="flex items-center justify-between">
-                <h3 class="font-serif text-sm font-bold text-nanhu-jade">
-                  演出时间轴（共 {{ draft.items.length }} 步 · 约 {{ totalDuration(draft.items).toFixed(1) }} 秒）
-                </h3>
-              </div>
-
-              <div class="flex flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  class="rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11px] font-medium text-sky-800 hover:bg-sky-100"
-                  @click="addStep('speech')"
-                >
-                  + 播报欢迎词
-                </button>
-                <button
-                  type="button"
-                  class="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100"
-                  @click="addStep('head_screen')"
-                >
-                  + 曲面头屏
-                </button>
-                <button
-                  type="button"
-                  class="rounded-lg border border-purple-200 bg-purple-50 px-2.5 py-1.5 text-[11px] font-medium text-purple-800 hover:bg-purple-100"
-                  @click="addStep('expression')"
-                >
-                  + 面部表情
-                </button>
-                <button
-                  type="button"
-                  class="rounded-lg border border-nanhu-celadon bg-nanhu-mist px-2.5 py-1.5 text-[11px] font-medium text-nanhu-jade hover:bg-nanhu-celadon/60"
-                  @click="addStep('gesture')"
-                >
-                  + 礼仪动作
-                </button>
-                <button
-                  type="button"
-                  class="rounded-lg border border-nanhu-gold/50 bg-nanhu-gold-wash px-2.5 py-1.5 text-[11px] font-semibold text-nanhu-gold-dark hover:bg-nanhu-gold/25"
-                  @click="addStep('dance')"
-                >
-                  + 迎宾舞蹈
-                </button>
-                <button
-                  type="button"
-                  class="rounded-lg border border-nanhu-cinnabar/30 bg-nanhu-cinnabar-wash px-2.5 py-1.5 text-[11px] font-medium text-nanhu-cinnabar hover:bg-red-100/80"
-                  @click="addStep('countdown_photo')"
-                >
-                  + 3-2-1合影
-                </button>
-              </div>
-
-              <div class="space-y-2.5">
-                <div
-                  v-for="(step, idx) in draft.items"
-                  :key="idx"
-                  class="rounded-2xl border bg-white transition"
-                  :class="expandedStepIdx === idx ? 'border-nanhu-gold shadow-sm' : 'border-nanhu-border'"
-                  @dragover.prevent
-                  @drop.prevent="dragSource !== null && moveStep(dragSource, idx)"
-                >
-                  <div
-                    draggable="true"
-                    class="flex cursor-pointer items-center justify-between gap-2 px-3.5 py-3"
-                    @dragstart="dragSource = idx"
-                    @dragend="dragSource = null"
-                    @click="expandedStepIdx = expandedStepIdx === idx ? null : idx"
-                  >
-                    <div class="flex min-w-0 items-center gap-2.5">
-                      <span
-                        class="inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold"
-                        :class="stepMeta(step.type).badge"
-                      >
-                        <component :is="stepMeta(step.type).icon" class="h-3 w-3" />
-                        {{ idx + 1 }}. {{ stepMeta(step.type).name }}
-                      </span>
-                      <div class="min-w-0">
-                        <p class="truncate font-semibold text-nanhu-jade">{{ step.label || stepMeta(step.type).name }}</p>
-                        <p class="truncate text-[11px] text-nanhu-ink-muted">{{ summarizeStep(step) }}</p>
-                      </div>
-                    </div>
-
-                    <div class="flex shrink-0 items-center gap-1" @click.stop>
-                      <button
-                        type="button"
-                        class="rounded p-1 text-nanhu-ink-subtle hover:bg-nanhu-mist hover:text-nanhu-jade disabled:opacity-35"
-                        :disabled="idx === 0"
-                        title="上移"
-                        @click="moveStep(idx, idx - 1)"
-                      >
-                        <ArrowUp class="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        class="rounded p-1 text-nanhu-ink-subtle hover:bg-nanhu-mist hover:text-nanhu-jade disabled:opacity-35"
-                        :disabled="idx === draft.items.length - 1"
-                        title="下移"
-                        @click="moveStep(idx, idx + 1)"
-                      >
-                        <ArrowDown class="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        class="rounded p-1 text-nanhu-ink-subtle hover:bg-nanhu-cinnabar-wash hover:text-nanhu-cinnabar disabled:opacity-35"
-                        :disabled="draft.items.length <= 1"
-                        title="删除"
-                        @click="removeStep(idx)"
-                      >
-                        <Trash2 class="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div v-if="expandedStepIdx === idx" class="space-y-3 border-t border-nanhu-border bg-nanhu-paper/35 p-3.5">
-                    <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                      <div class="sm:col-span-2">
-                        <label class="block text-[11px] font-semibold text-nanhu-jade">环节名称</label>
-                        <input
-                          v-model="step.label"
-                          type="text"
-                          class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label class="block text-[11px] font-semibold text-nanhu-jade">时长（秒）</label>
-                        <input
-                          v-model.number="step.duration_sec"
-                          type="number"
-                          min="0.5"
-                          step="0.5"
-                          class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs tabular-nums focus:border-nanhu-gold focus:outline-none"
-                        />
-                      </div>
-                    </div>
-
-                    <template v-if="step.type === 'speech'">
-                      <div>
-                        <label class="block text-[11px] font-semibold text-nanhu-jade">主持人播报台词</label>
-                        <textarea
-                          v-model="step.text"
-                          rows="2"
-                          class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs leading-relaxed focus:border-nanhu-gold focus:outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label class="block text-[11px] font-semibold text-nanhu-jade">播报语种</label>
-                        <select
-                          v-model="step.lang"
-                          class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
-                        >
-                          <option value="zh">中文</option>
-                          <option value="en">英语</option>
-                          <option value="ja">日语</option>
-                          <option value="ko">韩语</option>
-                        </select>
-                      </div>
-                    </template>
-
-                    <div v-else-if="step.type === 'head_screen'">
-                      <label class="block text-[11px] font-semibold text-nanhu-jade">曲面头屏画面</label>
-                      <select
-                        v-model="step.asset_id"
-                        class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
-                      >
-                        <option v-for="opt in HEAD_SCREEN_OPTIONS" :key="opt.value" :value="opt.value">
-                          {{ opt.label }}
-                        </option>
-                      </select>
-                    </div>
-
-                    <div v-else-if="step.type === 'expression'">
-                      <label class="block text-[11px] font-semibold text-nanhu-jade">面部动态表情</label>
-                      <select
-                        :value="step.expression_id || 'welcome'"
-                        class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
-                        @change="updateExpression(step, ($event.target as HTMLSelectElement).value)"
-                      >
-                        <option v-for="opt in EXPRESSION_OPTIONS" :key="opt.value" :value="opt.value">
-                          {{ opt.label }}
-                        </option>
-                      </select>
-                    </div>
-
-                    <div v-else-if="step.type === 'gesture'">
-                      <label class="block text-[11px] font-semibold text-nanhu-jade">礼仪手势</label>
-                      <select
-                        v-model="step.gesture_id"
-                        class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
-                      >
-                        <option v-for="opt in GESTURE_OPTIONS" :key="opt.value" :value="opt.value">
-                          {{ opt.label }}
-                        </option>
-                      </select>
-                    </div>
-
-                    <div v-else-if="step.type === 'dance'" class="space-y-2">
-                      <div>
-                        <label class="block text-[11px] font-semibold text-nanhu-jade">舞蹈曲目</label>
-                        <select
-                          v-model="step.gesture_id"
-                          class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
-                        >
-                          <option v-for="opt in DANCE_OPTIONS" :key="opt.value" :value="opt.value">
-                            {{ opt.label }}
-                          </option>
-                        </select>
-                      </div>
-                      <p class="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900">
-                        <ShieldCheck class="h-3.5 w-3.5 text-amber-600" />
-                        起舞前自动执行 2 米安全净空核验，请安排专人现场监护
-                      </p>
-                    </div>
-
-                    <template v-else-if="step.type === 'countdown_photo'">
-                      <div class="grid grid-cols-2 gap-3">
-                        <div>
-                          <label class="block text-[11px] font-semibold text-nanhu-jade">倒计时（秒）</label>
-                          <input
-                            v-model.number="step.countdown_sec"
-                            type="number"
-                            min="1"
-                            max="10"
-                            class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs tabular-nums focus:border-nanhu-gold focus:outline-none"
-                          />
-                        </div>
-                        <div>
-                          <label class="block text-[11px] font-semibold text-nanhu-jade">合影礼仪姿势</label>
-                          <select
-                            v-model="step.gesture_id"
-                            class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
-                          >
-                            <option v-for="opt in GESTURE_OPTIONS" :key="opt.value" :value="opt.value">
-                              {{ opt.label }}
-                            </option>
-                          </select>
-                        </div>
-                      </div>
-                      <div>
-                        <label class="block text-[11px] font-semibold text-nanhu-jade">合影语音引导语</label>
-                        <input
-                          v-model="step.prompt_text"
-                          type="text"
-                          class="mt-1 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs focus:border-nanhu-gold focus:outline-none"
-                        />
-                      </div>
-                    </template>
-                  </div>
-                </div>
-              </div>
-            </section>
-          </fieldset>
-
-          <footer class="flex flex-wrap items-center justify-end gap-2 border-t border-nanhu-border bg-white px-5 py-3.5">
-            <button
-              type="button"
-              class="rounded-xl border border-nanhu-border bg-white px-4 py-2 text-xs font-semibold text-nanhu-ink-muted hover:bg-nanhu-mist"
-              @click="closeEditor"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              :disabled="saving"
-              class="inline-flex items-center gap-1.5 rounded-xl border border-nanhu-border bg-white px-4 py-2 text-xs font-semibold text-nanhu-jade hover:bg-nanhu-mist disabled:opacity-50"
-              @click="saveDraft(false)"
-            >
-              <Save class="h-3.5 w-3.5 text-nanhu-gold-dark" />
-              <span>{{ saving ? '保存中…' : '保存节目' }}</span>
-            </button>
-            <button
-              type="button"
-              :disabled="saving || startBlocked"
-              class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-jade px-4 py-2 text-xs font-semibold text-white hover:bg-nanhu-jade-mid disabled:opacity-50"
-              @click="saveDraft(true)"
-            >
-              <Play class="h-3.5 w-3.5" />
-              <span>保存并演出</span>
-            </button>
-          </footer>
-        </aside>
-      </div>
-    </Teleport>
 
     <!-- Program Runs History Drawer -->
     <Teleport to="body">
@@ -1192,6 +674,18 @@ onBeforeUnmount(() => window.clearTimeout(followUpTimer))
                   </span>
                 </div>
                 <p v-if="r.detail" class="mt-1.5 text-nanhu-ink-muted">{{ r.detail }}</p>
+                <details v-if="r.steps?.length" class="mt-2 text-nanhu-ink-muted">
+                  <summary class="cursor-pointer text-nanhu-jade">查看 {{ r.steps.length }} 条环节记录</summary>
+                  <ol class="mt-2 divide-y divide-nanhu-border">
+                    <li v-for="(step, i) in r.steps" :key="i" class="py-2">
+                      <div class="flex justify-between gap-2"><strong>{{ step.step_number }} · {{ step.label }}</strong><span class="shrink-0">{{ resultLabel(step.status) }} · {{ step.elapsed_sec }} 秒</span></div>
+                      <p v-if="step.detail" class="mt-1 text-nanhu-cinnabar">{{ step.detail }}</p>
+                      <div v-if="step.channels" class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
+                        <span v-for="(outcome,key) in step.channels" :key="key">{{ channelNames[key] || key }} · {{ channelOutcomes[outcome] || outcome }}</span>
+                      </div>
+                    </li>
+                  </ol>
+                </details>
                 <p class="mt-1 font-mono text-[10px] tabular-nums text-nanhu-ink-subtle">{{ r.ts }}</p>
               </li>
             </ul>

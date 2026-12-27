@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import threading
@@ -12,6 +13,7 @@ from typing import Any, Iterator
 
 
 CN_TZ = timezone(timedelta(hours=8))
+logger = logging.getLogger(__name__)
 
 
 def now_iso() -> str:
@@ -53,7 +55,8 @@ SEED_PROGRAMS: list[dict[str, Any]] = [
             {"type": "speech", "label": "婚宴开场主持词", "text": "尊敬的各位来宾，欢迎莅临嘉兴南湖雷迪森酒店四季国际宴会厅，共同见证今日的幸福盛典！", "duration_sec": 1.0},
             {"type": "gesture", "label": "比心祝福礼仪", "gesture_id": "hand_heart", "duration_sec": 0.8},
             {"type": "dance", "label": "婚宴庆典迎宾舞", "gesture_id": "wedding_celebration_01", "duration_sec": 1.2},
-            {"type": "head_screen", "label": "合影倒计时 3-2-1", "asset_id": "hotel_photo_countdown_321", "duration_sec": 0.5},
+            {"type": "countdown_photo", "label": "合影留念", "countdown_sec": 3,
+             "prompt_text": "请大家保持两米距离，看向摄影师，一起微笑！", "gesture_id": "photo_pose"},
         ],
     },
     {
@@ -75,7 +78,8 @@ SEED_PROGRAMS: list[dict[str, Any]] = [
         "description": "大堂节庆活动：佳节横幅 + 见面招手 + 太极韵律主题舞",
         "items": [
             {"type": "head_screen", "label": "佳节庆典主题屏", "asset_id": "hotel_banner_festival", "duration_sec": 0.5},
-            {"type": "speech", "label": "节庆问候", "text": "祝各位嘉宾佳节安康，接下来为您献上一段太极韵律主题舞！", "duration_sec": 1.0},
+            {"type": "speech", "label": "节庆问候", "text": "祝各位嘉宾佳节安康，接下来为您献上一段太极韵律主题舞！",
+             "static_text": "祝各位嘉宾佳节安康，愿您在南湖畔度过愉快时光！", "duration_sec": 1.0},
             {"type": "gesture", "label": "见面招手", "gesture_id": "greet_wave", "duration_sec": 0.8},
             {"type": "dance", "label": "太极韵律主题舞", "gesture_id": "festival_dance_01", "duration_sec": 1.2},
         ],
@@ -235,6 +239,9 @@ class Database:
                 items_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS program_migrations (
+                name TEXT PRIMARY KEY, applied_at TEXT NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS program_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -268,6 +275,36 @@ class Database:
             """
         )
         ts = now_iso()
+        # Existing V2 installations keep all edited timelines and historical runs.
+        for table, additions in {
+            "programs": {
+                "revision": "INTEGER NOT NULL DEFAULT 1",
+                "is_template": "INTEGER NOT NULL DEFAULT 0",
+                "review_state": "TEXT NOT NULL DEFAULT 'manual'",
+            },
+            "program_runs": {
+                "steps_json": "TEXT NOT NULL DEFAULT '[]'",
+                "ended_at": "TEXT",
+                "schedule_id": "TEXT",
+            },
+            "program_schedules": {
+                "next_run_at": "TEXT",
+                "last_status": "TEXT",
+                "last_detail": "TEXT",
+            },
+        }.items():
+            columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for column, ddl in additions.items():
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        interrupted = conn.execute(
+            "UPDATE program_runs SET status='interrupted', ended_at=?, detail='服务重启，未自动恢复演出' "
+            "WHERE status='running'", (ts,),
+        ).rowcount
+        claimed = conn.execute(
+            "UPDATE program_schedules SET last_status='missed', last_detail='开场时服务重启，未自动补播' "
+            "WHERE last_status='claimed'",
+        ).rowcount
         # Idempotent schema migration for pre-Wave-2 SQLite files.
         alert_cols = {row["name"] for row in conn.execute("PRAGMA table_info(alerts)").fetchall()}
         for col_name, col_ddl in (
@@ -278,6 +315,13 @@ class Database:
         ):
             if col_name not in alert_cols:
                 conn.execute(f"ALTER TABLE alerts ADD COLUMN {col_name} {col_ddl}")
+        for count, code, message in (
+            (interrupted, "PROGRAM_INTERRUPTED", "场演出因重启中断，请现场确认机器人状态"),
+            (claimed, "SCHEDULE_MISSED", "场排期在启动时中断，未自动补播，请核对演出记录"),
+        ):
+            if count:
+                conn.execute("INSERT INTO alerts (ts, level, code, message) VALUES (?, 'WARN', ?, ?)",
+                             (ts, code, f"{count} {message}"))
 
         conn.execute(
             "INSERT OR IGNORE INTO floor_whitelist (role, floors_json, updated_at) VALUES (?, ?, ?)",
@@ -299,7 +343,11 @@ class Database:
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (item, label_zh, unit, stock, safety, daily_bias),
             )
-        for prog in SEED_PROGRAMS:
+        # Preserve explicit deletions as well as edits across application restarts.
+        first_install = conn.execute(
+            "INSERT OR IGNORE INTO program_migrations (name, applied_at) VALUES ('baseline-library', ?)", (ts,),
+        ).rowcount
+        for prog in SEED_PROGRAMS if first_install else ():
             conn.execute(
                 "INSERT OR IGNORE INTO programs (program_id, name, theme, description, items_json, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -712,15 +760,27 @@ class Database:
 
     # --- Programs ---
 
+    @staticmethod
+    def _program_items(raw: str, *, context: str) -> list[dict[str, Any]]:
+        try:
+            items = json.loads(raw)
+            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+                raise ValueError("invalid stored program step array")
+            return items
+        except (ValueError, TypeError, RecursionError):
+            # Keep the original bytes intact for repair and isolate the malformed row.
+            logger.exception("program_json_invalid context=%s", context)
+            return []
+
     def list_programs(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._require().execute("SELECT * FROM programs ORDER BY updated_at, program_id").fetchall()
-        return [{**dict(row), "items": json.loads(row["items_json"])} for row in rows]
+        return [{**dict(row), "items": self._program_items(row["items_json"], context="library")} for row in rows]
 
     def get_program(self, program_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._require().execute("SELECT * FROM programs WHERE program_id = ?", (program_id,)).fetchone()
-        return {**dict(row), "items": json.loads(row["items_json"])} if row else None
+        return {**dict(row), "items": self._program_items(row["items_json"], context="program")} if row else None
 
     def upsert_program(
         self,
@@ -730,22 +790,27 @@ class Database:
         theme: str,
         description: str,
         items: list[dict[str, Any]],
+        is_template: bool = False,
+        review_state: str = "manual",
     ) -> dict[str, Any]:
         ts = now_iso()
         items_json = json.dumps(items, ensure_ascii=False)
-        with self._lock:
-            self._require().execute(
+        with self.transaction() as conn:
+            conn.execute(
                 """
-                INSERT INTO programs (program_id, name, theme, description, items_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO programs (program_id, name, theme, description, items_json, updated_at, is_template, review_state)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(program_id) DO UPDATE SET
                     name=excluded.name, theme=excluded.theme, description=excluded.description,
-                    items_json=excluded.items_json, updated_at=excluded.updated_at
+                    items_json=excluded.items_json, updated_at=excluded.updated_at,
+                    is_template=excluded.is_template, review_state=excluded.review_state,
+                    revision=programs.revision + 1
                 """,
-                (program_id, name, theme, description, items_json, ts),
+                (program_id, name, theme, description, items_json, ts, int(is_template), review_state),
             )
-            self._conn.commit()  # type: ignore[union-attr]
-        return {"program_id": program_id, "name": name, "theme": theme, "description": description, "items": items, "updated_at": ts}
+            record = self.get_program(program_id)
+            assert record is not None
+            return record
 
     def delete_program(self, program_id: str) -> bool:
         with self.transaction() as conn:
@@ -760,14 +825,24 @@ class Database:
         detail: str = "",
         *,
         ts: str | None = None,
+        schedule_id: str | None = None,
     ) -> int:
         with self._lock:
             cur = self._require().execute(
-                "INSERT INTO program_runs (ts, program_id, name, status, detail) VALUES (?, ?, ?, ?, ?)",
-                (ts or now_iso(), program_id, name, status, detail),
+                "INSERT INTO program_runs (ts, program_id, name, status, detail, schedule_id) VALUES (?, ?, ?, ?, ?, ?)",
+                (ts or now_iso(), program_id, name, status, detail, schedule_id),
             )
             self._maybe_commit()
             return int(cur.lastrowid)
+
+    def update_program_run(
+        self, run_id: int, steps: list[dict[str, Any]], status: str = "running", detail: str = "",
+    ) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE program_runs SET steps_json=?, status=?, detail=?, ended_at=? WHERE id=?",
+                (json.dumps(steps, ensure_ascii=False), status, detail, None if status == "running" else now_iso(), run_id),
+            )
 
     def list_program_runs(self, limit: int = 30) -> list[dict[str, Any]]:
         with self._lock:
@@ -775,7 +850,10 @@ class Database:
                 "SELECT * FROM program_runs ORDER BY id DESC LIMIT ?",
                 (max(1, min(limit, 100)),),
             ).fetchall()
-        return [dict(row) for row in rows]
+        result = [dict(row) for row in rows]
+        for run in result:
+            run["steps"] = self._program_items(run.pop("steps_json"), context="history")
+        return result
 
     # --- Check-in companion sessions ---
 
@@ -839,23 +917,24 @@ class Database:
         cron_expr: str | None = None,
         enabled: bool = True,
         last_fired_at: str | None = None,
+        next_run_at: str | None = None,
     ) -> dict[str, Any]:
         ts = now_iso()
         with self.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO program_schedules (
-                    schedule_id, program_id, schedule_type, run_at, cron_expr, enabled, last_fired_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    schedule_id, program_id, schedule_type, run_at, cron_expr, enabled, last_fired_at, created_at, next_run_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(schedule_id) DO UPDATE SET
                     program_id=excluded.program_id,
                     schedule_type=excluded.schedule_type,
                     run_at=excluded.run_at,
                     cron_expr=excluded.cron_expr,
                     enabled=excluded.enabled,
-                    last_fired_at=excluded.last_fired_at
+                    last_fired_at=excluded.last_fired_at, next_run_at=excluded.next_run_at
                 """,
-                (schedule_id, program_id, schedule_type, run_at, cron_expr, int(bool(enabled)), last_fired_at, ts),
+                (schedule_id, program_id, schedule_type, run_at, cron_expr, int(bool(enabled)), last_fired_at, ts, next_run_at),
             )
             row = conn.execute(
                 "SELECT * FROM program_schedules WHERE schedule_id = ?",
@@ -875,18 +954,23 @@ class Database:
             cur = conn.execute("DELETE FROM program_schedules WHERE schedule_id = ?", (schedule_id,))
         return cur.rowcount > 0
 
-    def mark_schedule_fired(self, schedule_id: str, fired_at: str, *, disable: bool = False) -> None:
+    def initialize_program_due(self, schedule_id: str, due: str) -> None:
         with self.transaction() as conn:
-            if disable:
-                conn.execute(
-                    "UPDATE program_schedules SET last_fired_at = ?, enabled = 0 WHERE schedule_id = ?",
-                    (fired_at, schedule_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE program_schedules SET last_fired_at = ? WHERE schedule_id = ?",
-                    (fired_at, schedule_id),
-                )
+            conn.execute(
+                "UPDATE program_schedules SET next_run_at=? WHERE schedule_id=? AND enabled=1 AND next_run_at IS NULL",
+                (due, schedule_id),
+            )
+
+    def mark_schedule_fired(
+        self, schedule_id: str, fired_at: str, *, disable: bool = False, next_run_at: str | None = None,
+        status: str = "started", detail: str = "",
+    ) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE program_schedules SET last_fired_at=?, enabled=?, next_run_at=?, last_status=?, "
+                "last_detail=? WHERE schedule_id=?",
+                (fired_at, int(not disable), next_run_at, status, detail, schedule_id),
+            )
 
     def reset_for_demo(self) -> None:
         """Reset transient demo tables and restore clean baseline rooms/programs (mock-only)."""

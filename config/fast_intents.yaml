@@ -29,10 +29,11 @@ guardrails:
 nav_cancel:
   cancel_return:
     patterns:
-      - "(?:取消|停止|结束|终止)(?:一下)?(?:带路|引导|导航|导览)"
-      - "不用(?:再)?(?:带了|带路|引导)"
-      - "(?:别|不要)(?:再)?(?:带路了|带了|引导了)"
-      - "\\b(?:cancel|stop)\\s+(?:guiding|guidance|navigation|leading(?:\\s+me)?|the\\s+guide|the\\s+navigation)\\b"
+      - "(?:取消|停止|结束|终止|停掉|关闭)(?:一下)?(?:本次|当前|这个)?(?:带路|引导|导航|导览)"
+      - "(?:把)?(?:带路|引导|导航|导览)(?:一下)?(?:停止|取消|结束|终止|停下|停一下|停掉|停了)"
+      - "不用(?:再)?(?:带路(?:[了啦])?|引导(?:[了啦])?|导航(?:[了啦])?|导览(?:[了啦])?|(?:带我?(?:去|走)?|导)[了啦](?=$|[，,。！!\\s]))"
+      - "(?:别|不要)(?:再)?(?:带路|带我(?:去)?|带|引导|导航|导览|导)[了啦](?=$|[，,。！!\\s])"
+      - "\\b(?:cancel|stop)\\s+(?:guiding|navigating|guidance|navigation|leading(?:\\s+me)?|the\\s+guide|the\\s+navigation)\\b"
       - "\\bno\\s+need\\s+to\\s+(?:guide|lead)\\s+me\\b"
       - "案内を?(?:中止|キャンセル|やめ|ストップ)|もう案内は(?:いい|結構)"
       - "(?:길\\s*)?안내\\s*(?:취소|중단|그만|멈춰)"
@@ -43,7 +44,9 @@ nav_cancel:
       ko: "알겠습니다. 안내를 취소하고 환영 위치로 돌아가겠습니다."
   stop_hold:
     patterns:
-      - "^\\s*(?:请)?(?:先)?(?:停一下|停下来|别动|先停下?|停住|站住|等一下|在这(?:里|儿)?停(?:一下)?)\\s*[。！!.\\s]*$"
+      - "^(?:[，,\\s]*(?:请|先|让[它他]|帮我|麻烦|机器人|小孙|小智))*[，,\\s]*(?:停一下|停下来|停下|别动|先停下?|停住|站住|等一下|在这(?:里|儿)?停(?:一下)?)(?:吧|了|啊|呀)?\\s*[。！!.\\s]*$"
+      - "^(?:[，,\\s]*(?:请|先|让[它他]|帮我|麻烦|机器人|小孙|小智))*[，,\\s]*(?:别走了|不要走了)(?:吧|了|啊|呀)?\\s*[。！!.\\s]*$"
+      - "^(?:[^。！？!?]{0,12}[，,\\s])?(?:停止(?:[，,\\s]*停止)+|停下来别走了|别跳了?[，,\\s]*停止(?:[，,\\s]*停止)*)\\s*[。！!.\\s]*$"
       - "^\\s*(?:hold\\s+on|stop\\s+(?:right\\s+)?here|stay\\s+here|pause\\s+here|wait\\s+(?:here|a\\s+moment))\\s*[!.\\s]*$"
       - "^\\s*(?:ここで止まって|ちょっと止まって|止まって|ちょっと待って|待って)\\s*[!！。\\s]*$"
       - "^\\s*(?:잠깐\\s*멈춰|잠시만\\s*멈춰|여기서\\s*멈춰|멈춰요?|기다려)\\s*[!！。\\s]*$"
@@ -67,10 +70,14 @@ nav_cancel:
 
 guide:
   action_patterns:
-    zh: "带我去|带我到|带我过去|带我走|带我回|带路|领我去|领我过去|引路|带我找|带我一趟"
+    zh: "带我去|带我到|带我过去|带我走|带我回|带路|领我去|领我过去|引路|带我找|带我一趟|送我去|请带我去|麻烦带我去"
     en: "\\b(?:guide|take|lead|escort|walk)\\s+me\\s+to\\b|\\bshow\\s+me\\s+the\\s+way\\s+to\\b"
     ja: "案内して(?:もらえ|いただけ|くれ|ください)|連れて行(?:って|き)"
     ko: "안내해\\s*(?:주실|주세요|줘|줄)|데려다\\s*(?:주실|주세요|줘|줄)"
+  wish_patterns:
+    zh: "我要去|我想去|要去|去一下"
+  short_wish_patterns:
+    zh: "^\\s*(?:请|麻烦|帮我)?(?:去|到)(?:一下)?"
   location_inquiry_patterns:
     zh: "(?:在哪(?:里|儿)?|在几楼|怎么走|往哪(?:边|走)|位置在哪|什么位置)"
     en: "\\bwhere\\s+(?:is|are)\\b|\\bhow\\s+(?:do\\s+i\\s+get|to\\s+get)\\s+to\\b"
@@ -93,10 +100,10 @@ guide:
       ja: "セルフチェックイン機は1階ロビーにございます。ご案内いたしましょうか。"
       ko: "셀프 체크인 기기는 1층 로비에 있습니다. 안내해 드릴까요?"
     elevator:
-      zh: "电梯口就在一楼大堂，乘梯可前往各楼层。需要我带您过去吗？"
-      en: "The elevator lobby is right here on the first floor. Would you like me to guide you there?"
-      ja: "エレベーターは1階ロビーにございます。ご案内いたしましょうか。"
-      ko: "엘리베이터는 1층 로비에 있습니다. 안내해 드릴까요?"
+      zh: "电梯在一楼大堂的通道里。需要我带您到通道口，再给您指路吗？"
+      en: "The elevators are down a hallway off the lobby. Shall I take you to the hallway entrance and show you the way?"
+      ja: "エレベーターは1階ロビーから通路を進んだ先にございます。通路の入口までご案内しましょうか。"
+      ko: "엘리베이터는 1층 로비에서 통로를 따라가시면 나옵니다. 통로 입구까지 안내해 드릴까요?"
     restroom:
       zh: "大堂洗手间位于一楼，需要我带您过去吗？"
       en: "The lobby restroom is on the first floor. Would you like me to guide you there?"
@@ -108,10 +115,10 @@ guide:
       ja: "お荷物のお預かりは1階フロントで承ります。ご案内いたしましょうか。"
       ko: "수하물 보관은 1층 프런트에서 도와드립니다. 안내해 드릴까요?"
     restaurant:
-      zh: "嘉咖啡西餐厅位于13楼，机器人仅限一楼导览。需要我先带您到一楼电梯口吗？"
-      en: "Jia Cafe is on the 13th floor, and I can guide you on the first floor. Would you like me to lead you to the elevator lobby?"
-      ja: "ジア・カフェは13階にございます。まず1階のエレベーター前までご案内いたしましょうか。"
-      ko: "자 카페 레스토랑은 13층에 있습니다. 먼저 1층 엘리베이터 앞까지 안내해 드릴까요?"
+      zh: "嘉咖啡西餐厅在十三楼。需要我带您到一楼的电梯通道口吗？"
+      en: "Jia Café is on the thirteenth floor. Would you like me to take you to the entrance to the elevator corridor?"
+      ja: "ジア・カフェは13階です。エレベーターへ続く通路の入口までご案内しましょうか。"
+      ko: "자 카페는 13층에 있습니다. 엘리베이터로 가는 통로 입구까지 안내해 드릴까요?"
     ballroom:
       zh: "四季国际宴会厅位于一楼，需要我带您过去吗？"
       en: "The Four Seasons Ballroom is on the first floor. Would you like me to guide you there?"
@@ -123,7 +130,7 @@ guide:
     ja: "ウェルカム原点へ戻りましょうか。よろしければ「はい」とおっしゃってください。"
     ko: "환영 위치로 돌아갈까요? 원하시면 네라고 말씀해 주세요."
   return_origin_patterns:
-    - "(?:回|返回|回到|归位到?)(?:一下)?(?:迎宾原点|迎宾位|原点)"
+    - "(?:回|返回|回到|归位到?)(?:一下)?(?:迎宾原点|迎宾点|迎宾位|原点)"
     - "^\\s*归位\\s*[!！。.\\s]*$"
     - "\\b(?:return|go\\s+back|head\\s+back)\\s+to\\s+(?:the\\s+)?welcome\\s+origin\\b"
     - "ウェルカム原点に?戻(?:って|る|り)"
@@ -143,16 +150,36 @@ guide:
       en: "Okay, returning to the welcome origin now."
       ja: "承知いたしました。ウェルカム原点へ戻ります。"
       ko: "알겠습니다. 환영 위치로 돌아가겠습니다."
+    elevator:
+      zh: "好的，我带您到电梯通道口，请随我来。"
+      en: "I’ll take you to the hallway that leads to the elevators. Please follow me."
+      ja: "エレベーターへ続く通路の入口までご案内します。どうぞこちらへ。"
+      ko: "엘리베이터로 가는 통로 입구까지 안내해 드릴게요. 저를 따라오세요."
     restaurant:
-      zh: "餐厅在楼上，我先带您到一楼电梯口，请随我来。"
-      en: "The restaurant is upstairs—let me guide you to the first-floor elevator lobby. Please follow me."
-      ja: "レストランは上の階にございます。まず1階のエレベーター前までご案内いたします。どうぞお越しください。"
-      ko: "레스토랑은 위층에 있어 먼저 1층 엘리베이터 앞까지 안내해 드리겠습니다. 따라오세요."
+      zh: "嘉咖啡西餐厅在十三楼。我先带您到电梯通道口，请随我来。"
+      en: "Jia Café is on the thirteenth floor. Please follow me to the hallway that leads to the elevators."
+      ja: "ジア・カフェは13階です。エレベーターへ続く通路の入口までご案内します。どうぞこちらへ。"
+      ko: "자 카페는 13층에 있습니다. 엘리베이터로 가는 통로 입구까지 안내해 드릴게요. 저를 따라오세요."
     luggage:
       zh: "行李寄存在一楼前台办理，我带您过去，请随我来。"
       en: "Luggage storage is handled at the front desk. Please follow me."
       ja: "お荷物のお預かりは1階フロントで承ります。ご案内いたします。"
       ko: "수하물 보관은 1층 프런트에서 도와드립니다. 따라오세요."
+
+guide_tour:
+  default_stops: ["front_desk", "self_checkin", "ballroom", "elevator", "restroom"]
+  patterns:
+    - "(?:大堂|大厅)(?:多点位|全点位)?(?:引导)?(?:导览|带路|参观|巡游|逛一逛)"
+    - "(?:带我|领我|陪我)(?:参观|逛一逛|逛逛|游览|转一转|看一看|走一圈)(?:一楼)?(?:大堂|大厅)"
+    - "逛一逛(?:一楼)?(?:大堂|大厅)"
+    - "\\b(?:lobby\\s+tour|tour\\s+(?:the\\s+)?lobby|guided\\s+lobby\\s+tour)\\b"
+    - "ロビー(?:案内|ツアー|見学)"
+    - "로비\\s*(?:투어|안내|구경)"
+  replies:
+    zh: "好的，我带您逛逛一楼大堂。我们依次去前台、自助入住机、四季国际宴会厅、电梯通道口和洗手间，请随我来。"
+    en: "On this lobby tour, we’ll visit the front desk, self check-in kiosk, ballroom, entrance to the elevator corridor, and restroom. Please follow me."
+    ja: "1階ロビーのフロント、セルフチェックイン機、宴会場、エレベーターへ続く通路の入口、お手洗いの順にご案内します。どうぞこちらへ。"
+    ko: "1층 로비의 프런트, 셀프 체크인 기기, 연회장, 엘리베이터 통로 입구, 화장실 순서로 안내해 드리겠습니다. 저를 따라오세요."
 
 gestures:
   - id: hand_heart
@@ -199,7 +226,8 @@ gestures:
 faq_exclude_patterns:
   - "另外|还有|顺便|顺带|而且|同时|或者|以及"
   - "打包|外带|收费|多少钱|免费吗|要钱吗|菜单|过敏|素食|忌口|干洗|怎么用|怎么操作|延迟退房|加床|提前入住|雪茄|电子烟|为什么"
-  - "\\b(?:also|and\\s+what|and\\s+where|price|cost|charge|fee|free|menu|allergy|vegan|vegetarian|takeaway|pack|late\\s+check|dry\\s+clean|cigar|vape|why)\\b"
+  - "带孩子|带娃|小朋友|亲子|老人|晚上|夜游|半天|一天|高铁|来得及|免费|下雨|室内|历史|古镇|怎么去|打车|地铁"
+  - "\\b(?:also|and\\s+what|and\\s+where|price|cost|charge|fee|free|menu|allergy|vegan|vegetarian|takeaway|pack|late\\s+check|dry\\s+clean|cigar|vape|why|kids|child|family|elderly|night|evening|half\\s+day|full\\s+day|train|rain|indoor|history|ancient\\s+town|taxi|subway)\\b"
 
 faqs:
   - id: checkin_checkout_time
@@ -251,3 +279,31 @@ faqs:
       en: "The entire hotel is smoke-free, including all rooms, the lobby, and the lobby bar. Please check with the first-floor front desk for any designated outdoor guidance."
       ja: "ホテルは全館禁煙で、客室・ロビー・ロビーバーなど室内共用部はすべて禁煙です。屋外の喫煙場所については1階フロントへご確認ください。"
       ko: "호텔은 전 구역 금연으로 객실, 로비, 로비 바 등 모든 실내 공용 공간에서 흡연할 수 없습니다. 실외 흡연 안내가 필요하시면 1층 프런트에 문의해 주세요."
+  - id: robot_capabilities
+    triggers: ["你能做什么", "你会做什么", "你可以做什么", "你有什么功能", "what can you do"]
+    replies:
+      zh: "我是嘉兴南湖雷迪森酒店一楼大堂迎宾助手Luka。我可以为您解答酒店设施、餐饮营业时间与嘉兴周边景点推荐，也能带您前往一楼大堂各点位或进行多点位大堂导览。"
+      en: "I am Luka, the lobby welcome assistant at Landison Hotel Jiaxing Nanhu. I can answer hotel and dining questions, recommend nearby attractions, and guide you to first-floor lobby locations or give a lobby tour."
+      ja: "ジャシン・ナンフ・レディソンホテルの1階ロビー案内アシスタント、ルカです。館内施設や朝食時間、周辺観光のご案内、1階各スポットへの道案内やロビーツアーができます。"
+      ko: "저는 자싱 난후 랜디슨 호텔 1층 로비 안내 도우미 루카입니다. 호텔 시설, 조식 시간, 주변 관광지 추천은 물론 1층 주요 지점 안내와 로비 투어를 도와드릴 수 있습니다."
+  - id: hotel_address
+    triggers: ["酒店在哪里", "酒店地址", "酒店位置", "hotel address", "where is the hotel"]
+    replies:
+      zh: "嘉兴南湖雷迪森酒店位于嘉兴市南湖区亚太路906号，嘉兴科技城核心板块，距嘉兴南站车程约20分钟。"
+      en: "Landison Hotel Jiaxing Nanhu is located at 906 Yatai Road, Nanhu District, Jiaxing, about 20 minutes by car from Jiaxing South Station."
+      ja: "ジャシン・ナンフ・レディソンホテルはジャシン市ナンフ区ヤタイル906号にあり、ジャシン南駅から車で約20分です。"
+      ko: "자싱 난후 랜디슨 호텔은 자싱시 난후구 야타이루 906호에 있으며, 자싱남역에서 차로 약 20분 거리입니다."
+  - id: nearby_attractions
+    triggers: ["推荐几个附近的旅游景点", "推荐附近的旅游景点", "附近有什么景点", "附近有什么好玩的", "周边景点推荐", "周边有什么景点", "nearby attractions"]
+    replies:
+      zh: "附近推荐去槜李湖中央公园散步，车程约8分钟免费开放；也推荐南湖景区、月河历史街区和子城遗址公园，车程均约20分钟。如需亲子、夜游或赶车路线，欢迎告诉我。"
+      en: "Nearby highlights include Zuili Lake Central Park just 8 minutes away by car, plus Nanhu Scenic Area, Yuehe Historic Street, and Zicheng Ruins Park within 20 minutes. Ask me if you want family or evening routes."
+      ja: "近くでは車で約8分のズイリ湖中央公園や、約20分のナンフ景勝地、ゲツガ歴史街区がおすすめです。お子様連れや夜景コースもお気軽にお尋ねください。"
+      ko: "가까운 곳으로는 차로 약 8분 거리의 쭈이리후 중앙공원과 약 20분 거리의 난후 호수, 웨허 역사거리를 추천합니다. 가족이나 야간 코스도 말씀해 주세요."
+  - id: local_food
+    triggers: ["附近有什么好吃的", "嘉兴特产", "本地小吃", "local food", "jiaxing specialties"]
+    replies:
+      zh: "想品尝地道小吃推荐去月河历史街区，有嘉兴粽子、文虎酱鸭和海棠糕；酒店12楼云禾中餐厅也提供嘉兴本地菜与新派杭帮菜，11点至14点、17点至21点营业。"
+      en: "For local snacks such as Jiaxing zongzi, Wenhu braised duck, and crabapple cake, visit Yuehe Historic Street. You can also try local dishes at Yunhe Chinese Restaurant on the 12th floor."
+      ja: "名物のジャシンちまきやウェンフ醤油ダック、ハイタンケーキはゲツガ歴史街区で味わえます。12階のユンハー中華レストランでも地元料理をご提供しています。"
+      ko: "자싱 쭝쯔, 원후 장야, 해당과 등 현지 먹거리는 웨허 역사거리에서 즐기실 수 있으며, 호텔 12층 윤허 중식당에서도 현지 요리를 제공합니다."

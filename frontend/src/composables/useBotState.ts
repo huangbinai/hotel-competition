@@ -21,6 +21,9 @@ const refreshing = ref(false)
 const lastUpdatedAt = ref('')
 const toastMessage = ref('')
 const toastTone = ref<'info' | 'warn' | 'error'>('info')
+const programEvent = ref<{ id: number; name: string; payload: Record<string, unknown> } | null>(null)
+let taskEpoch = 0
+let refreshEpoch = 0
 
 let ws: WebSocket | null = null
 let reconnectTimer: number | undefined
@@ -59,6 +62,8 @@ export async function refreshAlerts(silent = true) {
 }
 
 export async function refreshAll(silent = false) {
+  const ticket = ++refreshEpoch
+  const before = taskEpoch
   refreshing.value = true
   try {
     const [h, s, sumRes, alRes] = await Promise.allSettled([
@@ -67,11 +72,14 @@ export async function refreshAll(silent = false) {
       api.getDashboardSummary(),
       api.getAlerts(false, 50)
     ])
+    if (ticket !== refreshEpoch) return
     if (h.status === 'fulfilled') {
       health.value = h.value
     }
     if (s.status === 'fulfilled' && s.value && typeof s.value === 'object') {
-      Object.assign(snapshot, s.value)
+      const { active_task, ...rest } = s.value
+      Object.assign(snapshot, rest)
+      if (before === taskEpoch) snapshot.active_task = active_task ?? null
     }
     if (sumRes.status === 'fulfilled' && sumRes.value && typeof sumRes.value === 'object') {
       summary.value = sumRes.value
@@ -89,7 +97,7 @@ export async function refreshAll(silent = false) {
       showToast(`刷新状态失败: ${formatApiError(err)}`, 'error')
     }
   } finally {
-    refreshing.value = false
+    if (ticket === refreshEpoch) refreshing.value = false
   }
 }
 
@@ -143,9 +151,29 @@ function connectWs() {
       try {
         const msg = JSON.parse(ev.data) as { type: string; data: Record<string, unknown> }
         if (msg.type === 'snapshot' && msg.data && typeof msg.data === 'object') {
+          taskEpoch++
           Object.assign(snapshot, msg.data)
           lastUpdatedAt.value = nowStamp()
         } else if (msg.type === 'event') {
+          const event = msg.data
+          const payload = (event.payload || {}) as Record<string, unknown>
+          if (event.name === 'active_task_changed') {
+            taskEpoch++
+            snapshot.active_task = payload.active_task ?? null
+          }
+          if (event.category === 'program') {
+            programEvent.value = { id: Number(event.id), name: String(event.name), payload }
+            if (event.name === 'schedule_triggered' && !payload.ok)
+              showToast(`排期未开演 · ${payload.detail || '请查看演出记录'}`, 'warn')
+            if (event.name === 'step_finished' && ['blocked', 'failed'].includes(String(payload.status)))
+              showToast(`第 ${payload.step_number} 步 · ${payload.detail || '请前往节目演出处理'}`, 'error')
+            if (event.name === 'run_finished') {
+              const outcome = String(payload.status)
+              const done = outcome === 'completed' || outcome === 'degraded'
+              showToast(`《${payload.name || '节目'}》${payload.detail || (done ? '演出完成' : '演出已结束，请核对记录')}`,
+                outcome === 'failed' ? 'error' : done ? 'info' : 'warn')
+            }
+          }
           scheduleRefresh()
         }
       } catch {
@@ -202,7 +230,7 @@ export function parseBatteryPct(raw: unknown): number | null {
 const batteryPct = computed<number | null>(() => parseBatteryPct(robotTelemetry.value.battery_pct))
 
 const activeTask = computed<ActiveTask | null>(() => {
-  const raw = snapshot.active_task ?? summary.value?.robot.active_task
+  const raw = 'active_task' in snapshot ? snapshot.active_task : summary.value?.robot.active_task
   return raw && typeof raw === 'object' ? (raw as ActiveTask) : null
 })
 
@@ -253,6 +281,7 @@ export function useBotState() {
     robotTelemetry,
     batteryPct,
     activeTask,
+    programEvent,
     motionPaused,
     motionPauseReason,
     voiceMuted,
@@ -273,6 +302,8 @@ export function useBotState() {
 }
 
 export function __resetBotStateForTests() {
+  refreshEpoch++
+  programEvent.value = null
   window.clearTimeout(reconnectTimer)
   window.clearTimeout(debounceRefreshTimer)
   window.clearTimeout(toastTimer)

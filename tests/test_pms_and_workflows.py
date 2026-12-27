@@ -130,7 +130,8 @@ def test_program_schedules_oneshot_and_cron() -> None:
         assert wf.tick_schedules(run_dt + timedelta(seconds=10)) == []
 
         # Cron schedule: daily 10:30
-        cron = wf.schedule_program(program_id="prog_annual_gala_open", cron_expr="30 10 * * *")
+        # Create and tick the recurring schedule on the same simulated clock.
+        cron = wf.schedule_program(program_id="prog_annual_gala_open", cron_expr="30 10 * * *", now=run_dt)
         assert cron["ok"] is True
         assert wf.tick_schedules(datetime(2026, 12, 27, 10, 29, 0, tzinfo=cn)) == []
         fired_c1 = wf.tick_schedules(datetime(2026, 12, 27, 10, 30, 5, tzinfo=cn))

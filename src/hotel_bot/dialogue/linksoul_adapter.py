@@ -7,9 +7,11 @@ are absent.
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import json
 import logging
 import math
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -20,6 +22,16 @@ from .engine import DialogueEngine
 
 
 logger = logging.getLogger(__name__)
+_ECHO_PUNCT_RE = re.compile(r"[\s.,!?;:'\"`~\-\(\)\[\]{}。，！？；：、…—·《》「」『』]+")
+_DEPARTURE_CUE_PHRASING_RE = re.compile(
+    r"(?:带您(?:前往|到|依次前往|开展)|先返回迎宾原点|请随我来|"
+    r"\b(?:i\s+will\s+guide\s+you\s+to|let\s+me\s+guide\s+you\s+to|"
+    r"returning\s+to\s+the\s+welcome\s+origin|please\s+follow\s+me|"
+    r"guide\s+you\s+on\s+a\s+lobby\s+tour|guide\s+you\s+sequentially)\b|"
+    r"(?:まで|前まで|順に)ご案内いたします|承ります。ご案内いたします|ウェルカム原点へ戻ります|"
+    r"안내해\s*드리겠습니다|환영\s*위치로\s*돌아가겠습니다)",
+    re.IGNORECASE,
+)
 
 
 def _dialogue_screen_layer() -> int:
@@ -28,6 +40,30 @@ def _dialogue_screen_layer() -> int:
         return int(HeadScreenPriority.DIALOGUE)
     except ImportError:
         return 4
+
+
+def _emit_llm_delta(response: Any, event_id: str, item_id: str, chunk: str) -> None:
+    fn = getattr(response, "on_llm_item_delta", None) or getattr(response, "on_vlm_item_delta", None)
+    if callable(fn):
+        fn(event_id, item_id, chunk)
+        return
+    raise AttributeError("response object missing on_llm_item_delta / on_vlm_item_delta")
+
+
+def _emit_llm_item_done(response: Any, event_id: str, item_id: str) -> None:
+    fn = getattr(response, "on_llm_item_done", None) or getattr(response, "on_vlm_item_done", None)
+    if callable(fn):
+        fn(event_id, item_id)
+        return
+    raise AttributeError("response object missing on_llm_item_done / on_vlm_item_done")
+
+
+def _emit_llm_done(response: Any, event_id: str) -> None:
+    fn = getattr(response, "on_llm_done", None) or getattr(response, "on_vlm_done", None)
+    if callable(fn):
+        fn(event_id)
+        return
+    raise AttributeError("response object missing on_llm_done / on_vlm_done")
 
 
 class LinkSoulAdapter:
@@ -40,6 +76,8 @@ class LinkSoulAdapter:
         *,
         mode: str | None = None,
         clock: Callable[[], float] = time.monotonic,
+        greet_cooldown_sec: float = 25.0,
+        greet_tts_enabled: bool = False,
     ) -> None:
         self.settings = settings
         self.engine = engine
@@ -54,10 +92,15 @@ class LinkSoulAdapter:
         self._turn_lock = threading.Lock()
         self.tts_state: str | None = None
         self.tts_state_updated_at: float | None = None
+        self._tts_ended_at: float | None = None
         self._last_reply_chars: int = 0
+        self._last_reply_text: str = ""
         self._tts_echo_guard_until: float = 0.0
+        self._external_tts_guard_until: float = 0.0
+        self._bot_reply_tts_until: float = 0.0
         self._turn_in_progress: bool = False
         self._linksoul_busy_until: float = 0.0
+        self._last_reply_was_nav_cue: bool = False
         self._last_pose: tuple[float, float, float] | None = None
         self._moving_until: float = 0.0
         self._moving_checker: Callable[[], bool] | None = None
@@ -65,6 +108,14 @@ class LinkSoulAdapter:
         self._return_pause_handler: Callable[[str], dict[str, Any]] | None = None
         self._chat_activity_observer: Callable[[bool], None] | None = None
         self._active_asr_sessions: dict[str, list[Any]] = {}
+        self._greet_cooldown_sec: float = max(0.0, float(greet_cooldown_sec))
+        self._greet_tts_enabled: bool = bool(greet_tts_enabled)
+        self._last_greet_at: float | None = None
+
+        robot_svc = getattr(engine, "robot_service", None)
+        set_nav_cue = getattr(robot_svc, "set_nav_cue_checker", None)
+        if callable(set_nav_cue):
+            set_nav_cue(self.is_nav_departure_cue_only)
 
     @property
     def ignore_while_speaking(self) -> bool:
@@ -84,12 +135,21 @@ class LinkSoulAdapter:
     def notify_external_tts(self, text: str, lang: str = "zh") -> None:
         """Called by RobotService whenever AimDK plays local TTS so voice input suppresses echo.
 
-        CRITICAL: Updates ONLY `_tts_echo_guard_until`, NEVER `_linksoul_busy_until`, so
-        RobotService arrival dwell never mistakes its own AimDK echo guard for LinkSoul speech.
+        CRITICAL: Updates ONLY `_tts_echo_guard_until` and `_external_tts_guard_until`, NEVER
+        `_linksoul_busy_until`, so RobotService arrival dwell never mistakes its own AimDK
+        echo guard for LinkSoul speech.
         """
         guard_sec = self._dynamic_echo_guard_sec(text)
+        now = self._clock()
         with self._state_lock:
-            self._last_reply_chars = len((text or "").strip())
+            clean = (text or "").strip()
+            self._last_reply_chars = len(clean)
+            self._last_reply_text = clean
+            self._last_reply_was_nav_cue = False
+            self._external_tts_guard_until = max(
+                self._external_tts_guard_until,
+                now + max(0.0, float(guard_sec)),
+            )
         self.arm_tts_echo_guard(guard_sec)
         logger.debug("voice_external_tts_echo_guard lang=%s chars=%d sec=%.2f", lang, len(text or ""), guard_sec)
 
@@ -99,6 +159,25 @@ class LinkSoulAdapter:
             tail = self._clock() + 1.2
             if self._tts_echo_guard_until > tail:
                 self._tts_echo_guard_until = tail
+            if self._external_tts_guard_until > tail:
+                self._external_tts_guard_until = tail
+
+    def _is_bot_or_external_tts_active(self) -> bool:
+        """Return True when our own bot reply TTS or AimDK external TTS guard is active."""
+        now = self._clock()
+        with self._state_lock:
+            return (now < self._bot_reply_tts_until) or (now < self._external_tts_guard_until)
+
+    def _has_active_nav(self, nav_mode: str | None = None) -> bool:
+        """Return True when robot is in outbound/returning/return_paused/dwelling/SPEAKING_ARRIVAL."""
+        mode = nav_mode if nav_mode is not None else self._get_nav_mode()
+        if mode != "idle":
+            return True
+        active = self.engine.state.get_active_task()
+        return bool(
+            isinstance(active, dict)
+            and str(active.get("kind") or "") in ("nav", "vip_welcome")
+        )
 
     def is_voice_busy(self) -> bool:
         """Return True ONLY when LinkSoul itself is processing a turn or actively speaking."""
@@ -106,6 +185,13 @@ class LinkSoulAdapter:
             return True
         with self._state_lock:
             return self._turn_in_progress or (self._clock() < self._linksoul_busy_until)
+
+    def is_nav_departure_cue_only(self) -> bool:
+        """Return True when the active/recent LinkSoul utterance is only a successful nav departure cue."""
+        with self._state_lock:
+            if self._turn_in_progress:
+                return False
+            return bool(self._last_reply_was_nav_cue)
 
     def set_moving_checker(self, cb: Callable[[], bool] | None) -> None:
         """Attach external motion-status predicate (e.g. `robot.is_navigating`)."""
@@ -181,9 +267,13 @@ class LinkSoulAdapter:
             updated_at = self.tts_state_updated_at
             if updated_at is None:
                 return True
-            max_sec = max(1.0, float(getattr(self.settings, "tts_playing_max_sec", 8.0)))
+            base_max = max(1.0, float(getattr(self.settings, "tts_playing_max_sec", 8.0)))
             last_chars = self._last_reply_chars
-            guard_sec = min(max_sec, max(2.0, last_chars * 0.16 + 1.5)) if last_chars > 0 else max_sec
+            if last_chars > 0:
+                dynamic_cap = max(base_max, min(30.0, last_chars * 0.22 + 3.0))
+                guard_sec = min(dynamic_cap, max(2.0, last_chars * 0.22 + 2.5))
+            else:
+                guard_sec = base_max
             elapsed = self._clock() - updated_at
             if elapsed > guard_sec:
                 logger.info("voice_tts_state_stale_cleared elapsed_s=%.2f guard_s=%.2f", elapsed, guard_sec)
@@ -222,11 +312,28 @@ class LinkSoulAdapter:
                     with self._state_lock:
                         self._linksoul_busy_until = max(self._linksoul_busy_until, now + 1.5)
                     self.arm_tts_echo_guard(1.5)
-                elif previous == "playing" and tts_state in ("finished", "idle", "interrupted"):
+                elif tts_state in ("finished", "idle", "interrupted", "failed"):
                     with self._state_lock:
-                        self._linksoul_busy_until = now
-                        # Tighten echo guard to the post-speech 1.2s tail instead of keeping a stale longer window.
-                        self._tts_echo_guard_until = now + 1.2
+                        self._last_reply_was_nav_cue = False
+                        if previous == "playing" or tts_state == "failed":
+                            self._linksoul_busy_until = now
+                            self._tts_ended_at = now
+                            is_bot_reply = now < self._bot_reply_tts_until
+                            self._bot_reply_tts_until = 0.0
+                            # Bot-emitted replies keep a 1.0s echo tail; unsolicited short wake-up acks
+                            # ("我在呢") and failed TTS only need a 0.15s tail so immediate requests aren't dropped.
+                            tail_sec = 0.15 if tts_state == "failed" else (1.0 if is_bot_reply else 0.15)
+                            self._tts_echo_guard_until = now + tail_sec
+                    notify_fn = getattr(
+                        getattr(self.engine, "robot_service", None),
+                        "notify_external_tts_activity",
+                        None,
+                    )
+                    if callable(notify_fn):
+                        try:
+                            notify_fn()
+                        except Exception:
+                            logger.debug("voice_notify_external_tts_activity_failed")
                 logger.info("voice_tts_state_changed previous=%s current=%s", previous, tts_state)
         elif state_name == "robot_pose":
             px, py = payload.get("x"), payload.get("y")
@@ -279,8 +386,16 @@ class LinkSoulAdapter:
                 logger.debug("voice_noise_ignored event_id=%s", event_id)
                 return "ignored_noise"
 
+            nav_mode = self._get_nav_mode()
+            is_navigating = nav_mode in ("outbound", "returning")
+            has_active_nav = self._has_active_nav(nav_mode)
+
             is_interrupt = self.engine.fast_channel.is_interrupt_command(cleaned)
-            is_stop_speech = self.engine.fast_channel.is_stop_speech_command(cleaned)
+            is_stop_speech = self.engine.fast_channel.is_stop_speech_command(
+                cleaned,
+                is_navigating=is_navigating,
+                has_active_nav=has_active_nav,
+            )
 
             # 2. Safety rule: stop/cancel commands ALWAYS bypass mute, echo guard, and moving guard.
             if not is_interrupt:
@@ -288,19 +403,29 @@ class LinkSoulAdapter:
                     logger.info("voice_request_muted event_id=%s", event_id)
                     return "ignored_muted"
                 if self.is_speaking_or_echo_guard() or (captured_during_tts and self.ignore_while_speaking):
-                    logger.info(
-                        "voice_request_ignored_while_speaking event_id=%s captured=%s",
-                        event_id,
-                        captured_during_tts,
-                    )
-                    return "ignored_echo"
+                    exempt_echo = False
+                    if self.engine.fast_channel.is_explicit_guide_command(cleaned):
+                        exempt_echo = not self._is_same_target_echo(cleaned)
+                    elif (
+                        nav_mode == "returning"
+                        and not self._is_bot_or_external_tts_active()
+                        and self.engine.fast_channel.is_valid_return_interception(cleaned)
+                        and not self._looks_like_echo(cleaned)
+                    ):
+                        exempt_echo = True
+                    if not exempt_echo:
+                        logger.info(
+                            "voice_request_ignored_while_speaking event_id=%s captured=%s",
+                            event_id,
+                            captured_during_tts,
+                        )
+                        return "ignored_echo"
 
                 # Mode-aware moving guard:
                 # - outbound: ignore chatter so guided escort is never hijacked mid-route.
                 # - returning: filter ambient chatter strictly; brake on genuine guest engagement.
                 # - dwelling / return_paused: allow speech even if residual pose displacement is warm.
                 # - idle: fall back to pose-based moving guard.
-                nav_mode = self._get_nav_mode()
                 if nav_mode == "outbound":
                     logger.info("voice_request_ignored_while_moving mode=outbound event_id=%s", event_id)
                     return "ignored_moving"
@@ -308,7 +433,8 @@ class LinkSoulAdapter:
                     if not self.engine.fast_channel.is_valid_return_interception(cleaned):
                         logger.info("voice_return_chatter_ignored event_id=%s", event_id)
                         return "ignored_moving"
-                    self._invoke_return_pause("guest_voice_intercept")
+                    if not self.engine.fast_channel.is_return_origin_command(cleaned):
+                        self._invoke_return_pause("guest_voice_intercept")
                 elif nav_mode == "idle":
                     with self._state_lock:
                         pose_moving = self._clock() < self._moving_until
@@ -319,6 +445,7 @@ class LinkSoulAdapter:
             item_id = item_id_factory() if callable(item_id_factory) else uuid4().hex
             with self._state_lock:
                 self._turn_in_progress = True
+                self._last_reply_was_nav_cue = False
             try:
                 response.on_interrupt(event_id, "chat", None)
                 if is_stop_speech:
@@ -328,6 +455,7 @@ class LinkSoulAdapter:
                         self.tts_state = "interrupted"
                         self.tts_state_updated_at = now
                         self._linksoul_busy_until = now
+                        self._bot_reply_tts_until = 0.0
                     return "interrupted"
 
                 emitted_chunks: list[str] = []
@@ -335,7 +463,7 @@ class LinkSoulAdapter:
                 def _emit(chunk: str) -> None:
                     if chunk:
                         emitted_chunks.append(chunk)
-                        response.on_vlm_item_delta(event_id, item_id, chunk)
+                        _emit_llm_delta(response, event_id, item_id, chunk)
 
                 result = self.engine.handle_text(agent_id, cleaned, on_delta=_emit)
                 if result.channel == "noise" or not result.reply.strip():
@@ -343,19 +471,31 @@ class LinkSoulAdapter:
 
                 if not emitted_chunks and result.reply.strip():
                     _emit(result.reply.strip())
-                response.on_vlm_item_done(event_id, item_id)
-                response.on_vlm_done(event_id)
+                _emit_llm_item_done(response, event_id, item_id)
+                _emit_llm_done(response, event_id)
 
                 guard_sec = self._dynamic_echo_guard_sec(result.reply)
+                is_nav_cue = (
+                    result.intent in ("guide", "guide_to", "guide_tour")
+                    and any(
+                        isinstance(r, dict)
+                        and r.get("ok") is True
+                        and r.get("already_here") is not True
+                        for r in (result.tool_results or [])
+                    )
+                )
                 now = self._clock()
                 with self._state_lock:
                     self._last_reply_chars = len(result.reply)
+                    self._last_reply_text = result.reply.strip()
+                    self._last_reply_was_nav_cue = is_nav_cue
                     self._linksoul_busy_until = max(self._linksoul_busy_until, now + guard_sec)
+                    self._bot_reply_tts_until = max(self._bot_reply_tts_until, now + guard_sec + 2.0)
                 self.arm_tts_echo_guard(guard_sec)
 
                 is_farewell = (
                     self.engine.fast_channel.is_farewell_only(cleaned)
-                    and result.intent not in ("guide", "guide_offer")
+                    and result.intent not in ("guide", "guide_offer", "guide_tour")
                 )
                 self._notify_chat_activity(is_farewell)
                 return "replied"
@@ -365,6 +505,185 @@ class LinkSoulAdapter:
             finally:
                 with self._state_lock:
                     self._turn_in_progress = False
+
+    def _is_same_target_echo(self, cleaned: str) -> bool:
+        """Suppress guide command as echo ONLY during an active departure cue targeting the same POI."""
+        if not self._is_bot_or_external_tts_active():
+            return False
+        with self._state_lock:
+            last_reply_raw = self._last_reply_text
+            was_nav_cue = self._last_reply_was_nav_cue
+        is_departure = bool(was_nav_cue or _DEPARTURE_CUE_PHRASING_RE.search(last_reply_raw))
+        if not is_departure:
+            return False
+
+        probe_sid = f"__same_target_probe_{uuid4().hex[:8]}"
+        try:
+            fast = self.engine.fast_channel.match(
+                cleaned,
+                session_id=probe_sid,
+                now=self._clock(),
+                is_navigating=True,
+            )
+        finally:
+            self.engine.fast_channel.pop_pending_guide(probe_sid)
+        if fast is None:
+            return False
+
+        if fast.intent == "guide_tour":
+            active = self.engine.state.get_active_task()
+            if isinstance(active, dict) and active.get("mode") == "tour":
+                return True
+            return bool(
+                "多点位导览" in last_reply_raw
+                or "lobby tour" in last_reply_raw.lower()
+                or "順にご案内" in last_reply_raw
+                or "차례로 안내" in last_reply_raw
+            )
+
+        if fast.intent == "guide" and fast.poi_id:
+            reply_pois: set[str] = set()
+            matched_fn = getattr(self.engine.fast_channel, "_matched_guide_pois", None)
+            if callable(matched_fn):
+                try:
+                    reply_pois = set(matched_fn(last_reply_raw.lower(), last_reply_raw))
+                except Exception:
+                    reply_pois = set()
+            if fast.poi_id in reply_pois:
+                return True
+            if fast.poi_id == "welcome_origin" and any(
+                kw in last_reply_raw.lower()
+                for kw in ("迎宾原点", "welcome origin", "ウェルカム原点", "환영 위치")
+            ):
+                return True
+            if was_nav_cue and not reply_pois:
+                active = self.engine.state.get_active_task()
+                if isinstance(active, dict) and active.get("kind") in ("nav", "vip_welcome"):
+                    if fast.poi_id in (active.get("poi_id"), active.get("target_poi")):
+                        return True
+        return False
+
+    def _looks_like_echo(self, cleaned: str) -> bool:
+        stripped = _ECHO_PUNCT_RE.sub("", (cleaned or "").strip())
+        if len(stripped) < 5:
+            return False
+        with self._state_lock:
+            last_reply_raw = self._last_reply_text
+        last_stripped = _ECHO_PUNCT_RE.sub("", last_reply_raw.strip())
+        if not last_stripped:
+            return False
+
+        # Exempt explicit interrupt or fast guest command intents so e.g. "带我去前台"
+        # is NEVER dropped simply because a prior reply mentioned "前台".
+        if self.engine.fast_channel.is_interrupt_command(cleaned):
+            return False
+        probe_sid = f"__echo_probe_{uuid4().hex[:8]}"
+        try:
+            fast = self.engine.fast_channel.match(cleaned, session_id=probe_sid, now=self._clock())
+        finally:
+            self.engine.fast_channel.pop_pending_guide(probe_sid)
+        if fast is not None and fast.intent in (
+            "guide",
+            "guide_offer",
+            "guide_tour",
+            "gesture",
+            "cancel_return",
+            "stop_hold",
+            "stop_speech",
+        ):
+            return False
+
+        s_low = stripped.lower()
+        l_low = last_stripped.lower()
+        if s_low in l_low:
+            return True
+        sm = SequenceMatcher(None, s_low, l_low)
+        if sm.ratio() >= 0.65:
+            return True
+        contiguous = sum(block.size for block in sm.get_matching_blocks() if block.size >= 2)
+        return (contiguous / len(s_low)) >= 0.65
+
+    def _resolve_commit_captured(self, started_captured: bool, text_for_echo_check: str) -> bool:
+        if not started_captured:
+            return False
+        if self._is_tts_actively_playing():
+            return True
+        now = self._clock()
+        with self._state_lock:
+            ended_at = self._tts_ended_at
+        if ended_at is not None and (now - ended_at) < 0.35:
+            return True
+        norm = self.engine.asr_corrector.normalize(text_for_echo_check)
+        if self._looks_like_echo(norm):
+            return True
+        return False
+
+    def handle_greet_signal(
+        self,
+        agent_id: str,
+        event_id: str,
+        response: Any = None,
+        *,
+        param: Any = None,
+    ) -> str:
+        """Handle visual proactive greet signal safely (head screen only, never motion/blackout)."""
+        if self.engine.state.proactive_muted:
+            logger.debug("voice_greet_ignored reason=proactive_muted event_id=%s", event_id)
+            return "ignored_muted"
+        if self.is_speaking_or_echo_guard():
+            logger.debug("voice_greet_ignored reason=speaking_or_echo_guard event_id=%s", event_id)
+            return "ignored_speaking"
+        if self.is_voice_busy():
+            logger.debug("voice_greet_ignored reason=voice_busy event_id=%s", event_id)
+            return "ignored_busy"
+        if self.is_robot_moving():
+            logger.debug("voice_greet_ignored reason=robot_moving event_id=%s", event_id)
+            return "ignored_moving"
+        active_task = self.engine.state.get_active_task()
+        if active_task and str(active_task.get("kind") or "") in (
+            "program",
+            "checkin",
+            "nav",
+            "vip_welcome",
+            "action",
+            "dance",
+        ):
+            logger.debug(
+                "voice_greet_ignored reason=active_task kind=%s event_id=%s",
+                active_task.get("kind"),
+                event_id,
+            )
+            return "ignored_active_task"
+
+        now = self._clock()
+        with self._state_lock:
+            if self._last_greet_at is not None and (now - self._last_greet_at) < self._greet_cooldown_sec:
+                logger.debug("voice_greet_ignored reason=cooldown event_id=%s", event_id)
+                return "ignored_cooldown"
+            self._last_greet_at = now
+
+        try:
+            self.engine.robot_service.play_head_screen(
+                "hotel_expr_welcome",
+                layer=_dialogue_screen_layer(),
+                source="dialogue",
+                ttl_sec=6.0,
+            )
+        except Exception:
+            logger.debug("voice_greet_head_screen_failed event_id=%s", event_id)
+
+        if self._greet_tts_enabled and response is not None:
+            tts_delta = getattr(response, "on_greet_tts_delta", None)
+            tts_done = getattr(response, "on_greet_tts_done", None)
+            if callable(tts_delta) and callable(tts_done):
+                try:
+                    tts_delta(event_id, "您好，欢迎光临嘉兴南湖雷迪森酒店！")
+                    tts_done(event_id)
+                except Exception:
+                    logger.debug("voice_greet_response_tts_failed event_id=%s", event_id)
+
+        logger.info("voice_greet_signal_handled event_id=%s", event_id)
+        return "greeted"
 
     def handle_audio_commit(
         self,
@@ -409,6 +728,213 @@ class LinkSoulAdapter:
             creds.append(("VOLC_ASR_API_KEY", self.settings.volc_asr_api_key))
         return creds
 
+    def _build_audio_callback(
+        self,
+        sdk_inst: Any,
+        asr: Any,
+        *,
+        base_cls: type = object,
+        item_id_factory: Callable[[], str] | None = None,
+    ) -> Any:
+        from .volc_asr import extract_sample_rate
+
+        adapter = self
+        id_factory = item_id_factory or (lambda: uuid4().hex)
+
+        class _AudioCallback(base_cls):  # type: ignore[misc, valid-type]
+            def __init__(self, sdk_ref: Any) -> None:
+                if base_cls is not object:
+                    super().__init__(sdk_ref)
+                self._lock = threading.Lock()
+
+            def _gc_locked(self) -> list[Any]:
+                now = adapter._clock()
+                stale: list[Any] = []
+                for k in list(adapter._active_asr_sessions):
+                    entry = adapter._active_asr_sessions[k]
+                    if now - entry[0] > 60.0:
+                        adapter._active_asr_sessions.pop(k, None)
+                        stale.append(entry[1])
+                return stale
+
+            def on_request(self, agent_id, event_id, flag, buf, param, response):
+                try:
+                    sr = extract_sample_rate(param, default=16000)
+                    if flag == 0:
+                        init_bytes = len(buf) if buf else 0
+                        captured = adapter._is_tts_actively_playing()
+                        prev = None
+                        reused = False
+                        with self._lock:
+                            stale = self._gc_locked()
+                            existing = adapter._active_asr_sessions.get(event_id)
+                            if existing is not None and init_bytes == 0 and existing[1].total_bytes > 0:
+                                existing[0] = adapter._clock()
+                                existing[2] = captured
+                                sess = existing[1]
+                                reused = True
+                            else:
+                                prev = adapter._active_asr_sessions.pop(event_id, None)
+                                sess = asr.create_session(sample_rate=sr)
+                                adapter._active_asr_sessions[event_id] = [adapter._clock(), sess, captured]
+                        for old in stale:
+                            old.abort()
+                        if not reused:
+                            if prev is not None:
+                                prev[1].abort()
+                            sess.start()
+                            if buf:
+                                sess.append(buf)
+                        logger.info(
+                            "voice_audio_start sr=%d init_bytes=%d captured=%s reused=%s",
+                            sr,
+                            init_bytes,
+                            captured,
+                            reused,
+                        )
+                        if (
+                            not adapter.engine.state.proactive_muted
+                            and not captured
+                            and not adapter.is_robot_moving()
+                        ):
+                            try:
+                                adapter.engine.robot_service.play_head_screen(
+                                    "hotel_expr_listening",
+                                    layer=_dialogue_screen_layer(),
+                                    source="dialogue",
+                                    ttl_sec=8.0,
+                                )
+                            except Exception:
+                                logger.debug("voice_listening_head_screen_failed")
+                        return
+
+                    if flag == 1:
+                        if not buf:
+                            return
+                        with self._lock:
+                            entry = adapter._active_asr_sessions.get(event_id)
+                            if entry is None:
+                                sess = asr.create_session(sample_rate=sr)
+                                sess.start()
+                                captured = adapter._is_tts_actively_playing()
+                                adapter._active_asr_sessions[event_id] = [adapter._clock(), sess, captured]
+                            else:
+                                if adapter._is_tts_actively_playing():
+                                    entry[2] = True
+                                sess = entry[1]
+                        sess.append(buf)
+                        return
+
+                    if flag == 2:
+                        with self._lock:
+                            entry = adapter._active_asr_sessions.pop(event_id, None)
+                        if entry is not None:
+                            sess = entry[1]
+                            started_captured = bool(entry[2])
+                        else:
+                            sess = asr.create_session(sample_rate=sr)
+                            started_captured = adapter._is_tts_actively_playing()
+                        try:
+                            raw_text, asr_ms, _ = sess.finish(final_chunk=buf)
+                        except Exception:
+                            sess.abort()
+                            raise
+                        captured = adapter._resolve_commit_captured(started_captured, raw_text)
+                        adapter.handle_audio_commit(
+                            agent_id,
+                            event_id,
+                            raw_text,
+                            asr_ms,
+                            response,
+                            captured_during_tts=captured,
+                            item_id_factory=id_factory,
+                        )
+                except Exception:
+                    logger.exception("voice_audio_callback_failed event_id=%s flag=%s", event_id, flag)
+                    with self._lock:
+                        broken = adapter._active_asr_sessions.pop(event_id, None)
+                    if broken is not None:
+                        try:
+                            broken[1].abort()
+                        except Exception:
+                            pass
+
+            def on_face_info(self, agent_id, event_id, param):
+                return None
+
+            def on_video_frame(self, *args, **kwargs):
+                return None
+
+            def on_greet_signal(self, agent_id, event_id, param, response):
+                try:
+                    adapter.handle_greet_signal(agent_id, event_id, response, param=param)
+                except Exception:
+                    logger.exception("voice_greet_signal_failed event_id=%s", event_id)
+
+            def on_state(self, agent_id, event_id, state_name, state_value):
+                adapter.handle_state(agent_id, event_id, state_name, state_value)
+
+            def on_robot_online(self, agent_id, *args):
+                logger.info("voice_robot_online")
+
+            def on_robot_offline(self, agent_id, *args):
+                logger.warning("voice_robot_offline")
+
+        return _AudioCallback(sdk_inst)
+
+    def _build_asr_callback(
+        self,
+        sdk_inst: Any,
+        *,
+        base_cls: type = object,
+        item_id_factory: Callable[[], str] | None = None,
+    ) -> Any:
+        adapter = self
+        id_factory = item_id_factory or (lambda: uuid4().hex)
+
+        class _AsrCallback(base_cls):  # type: ignore[misc, valid-type]
+            def __init__(self, sdk_ref: Any) -> None:
+                if base_cls is not object:
+                    super().__init__(sdk_ref)
+
+            def on_request(self, agent_id, event_id, text, param, response):
+                try:
+                    if not text or not str(text).strip():
+                        return
+                    adapter.process_text_event(
+                        agent_id,
+                        event_id,
+                        str(text),
+                        response,
+                        captured_during_tts=adapter.is_speaking_or_echo_guard(),
+                        item_id_factory=id_factory,
+                    )
+                except Exception:
+                    logger.exception("voice_asr_callback_failed event_id=%s", event_id)
+
+            def on_face_info(self, agent_id, event_id, param):
+                return None
+
+            def on_video_frame(self, *args, **kwargs):
+                return None
+
+            def on_greet_signal(self, agent_id, event_id, param, response):
+                try:
+                    adapter.handle_greet_signal(agent_id, event_id, response, param=param)
+                except Exception:
+                    logger.exception("voice_greet_signal_failed event_id=%s", event_id)
+
+            def on_state(self, agent_id, event_id, state_name, state_value):
+                adapter.handle_state(agent_id, event_id, state_name, state_value)
+
+            def on_robot_online(self, agent_id, *args):
+                logger.info("voice_robot_online")
+
+            def on_robot_offline(self, agent_id, *args):
+                logger.warning("voice_robot_offline")
+
+        return _AsrCallback(sdk_inst)
+
     def start(self) -> bool:
         if not self.settings.voice_enabled:
             logger.info("voice_adapter_disabled reason=config_or_flag")
@@ -418,15 +944,14 @@ class LinkSoulAdapter:
             logger.warning("voice_adapter_skipped mode=%s missing_credentials=%s", self.mode, ",".join(missing))
             return False
         try:
-            from linksoul_agentsdk import AgentSdk, Asr2LlmCallback, Audio2LlmCallback, IdGenerator
+            from linksoul_agentsdk import AgentAuthCallback, AgentSdk, IdGenerator
+            from linksoul_agentsdk.passive import Asr2LlmCallback, Audio2LlmCallback
         except ImportError:
             logger.warning(
                 "voice_adapter_skipped reason=linksoul_agentsdk_not_installed "
                 "(use unified .venv containing linksoul-agentsdk to enable live voice)"
             )
             return False
-
-        adapter = self
 
         try:
             sdk = AgentSdk.create(
@@ -436,8 +961,17 @@ class LinkSoulAdapter:
                 app_secret=self.settings.agibot_app_secret,
             )
 
+            class _AuthCallback(AgentAuthCallback):  # type: ignore[misc]
+                def on_auth_state(self, app_id: str, code: int, msg: str) -> None:
+                    if code == 0:
+                        logger.info("voice_auth_succeeded")
+                    else:
+                        logger.error("voice_auth_failed code=%s msg=%s", code, msg)
+
+            sdk.register_auth(_AuthCallback())
+
             if self.mode == "audio2llm":
-                from .volc_asr import VolcRealtimeAsr, VolcRealtimeAsrConfig, extract_sample_rate, load_default_keywords
+                from .volc_asr import VolcRealtimeAsr, VolcRealtimeAsrConfig, load_default_keywords
 
                 asr_cfg = VolcRealtimeAsrConfig(
                     api_key=self.settings.volc_asr_api_key,
@@ -445,142 +979,22 @@ class LinkSoulAdapter:
                     keywords=load_default_keywords(self.settings.asr_corrections_path),
                 )
                 asr = VolcRealtimeAsr(asr_cfg)
-
-                class _AudioCallback(Audio2LlmCallback):  # type: ignore[misc]
-                    def __init__(self, sdk_inst: Any) -> None:
-                        super().__init__(sdk_inst)
-                        self._lock = threading.Lock()
-
-                    def _gc_locked(self) -> list[Any]:
-                        now = adapter._clock()
-                        stale: list[Any] = []
-                        for k in list(adapter._active_asr_sessions):
-                            entry = adapter._active_asr_sessions[k]
-                            if now - entry[0] > 60.0:
-                                adapter._active_asr_sessions.pop(k, None)
-                                stale.append(entry[1])
-                        return stale
-
-                    def on_request(self, agent_id, event_id, flag, buf, param, response):
-                        try:
-                            sr = extract_sample_rate(param, default=16000)
-                            if flag == 0:
-                                captured = adapter.is_speaking_or_echo_guard()
-                                with self._lock:
-                                    stale = self._gc_locked()
-                                    prev = adapter._active_asr_sessions.pop(event_id, None)
-                                    sess = asr.create_session(sample_rate=sr)
-                                    adapter._active_asr_sessions[event_id] = [adapter._clock(), sess, captured]
-                                for old in stale:
-                                    old.abort()
-                                if prev is not None:
-                                    prev[1].abort()
-                                sess.start()
-                                if buf:
-                                    sess.append(buf)
-                                if (
-                                    not adapter.engine.state.proactive_muted
-                                    and not captured
-                                    and not adapter.is_robot_moving()
-                                ):
-                                    try:
-                                        adapter.engine.robot_service.play_head_screen(
-                                            "hotel_expr_listening",
-                                            layer=_dialogue_screen_layer(),
-                                            source="dialogue",
-                                            ttl_sec=8.0,
-                                        )
-                                    except Exception:
-                                        logger.debug("voice_listening_head_screen_failed")
-                                return
-
-                            if flag == 1:
-                                if not buf:
-                                    return
-                                with self._lock:
-                                    entry = adapter._active_asr_sessions.get(event_id)
-                                    if entry is None:
-                                        sess = asr.create_session(sample_rate=sr)
-                                        sess.start()
-                                        captured = adapter.is_speaking_or_echo_guard()
-                                        adapter._active_asr_sessions[event_id] = [adapter._clock(), sess, captured]
-                                    else:
-                                        if adapter.tts_state == "playing" and adapter.ignore_while_speaking:
-                                            entry[2] = True
-                                        sess = entry[1]
-                                sess.append(buf)
-                                return
-
-                            if flag == 2:
-                                with self._lock:
-                                    entry = adapter._active_asr_sessions.pop(event_id, None)
-                                if entry is not None:
-                                    sess = entry[1]
-                                    captured = bool(entry[2])
-                                else:
-                                    sess = asr.create_session(sample_rate=sr)
-                                    captured = adapter.is_speaking_or_echo_guard()
-                                try:
-                                    raw_text, asr_ms, _ = sess.finish(final_chunk=buf)
-                                except Exception:
-                                    sess.abort()
-                                    raise
-                                adapter.handle_audio_commit(
-                                    agent_id,
-                                    event_id,
-                                    raw_text,
-                                    asr_ms,
-                                    response,
-                                    captured_during_tts=captured,
-                                    item_id_factory=IdGenerator.generate_item_id,
-                                )
-                        except Exception:
-                            logger.exception("voice_audio_callback_failed event_id=%s flag=%s", event_id, flag)
-                            with self._lock:
-                                broken = adapter._active_asr_sessions.pop(event_id, None)
-                            if broken is not None:
-                                try:
-                                    broken[1].abort()
-                                except Exception:
-                                    pass
-
-                    def on_face_info(self, agent_id, event_id, param):
-                        return None
-
-                    def on_video_frame(self, *args, **kwargs):
-                        return None
-
-                    def on_state(self, agent_id, event_id, state_name, state_value):
-                        adapter.handle_state(agent_id, event_id, state_name, state_value)
-
-                sdk.register_audio2_llm(_AudioCallback(sdk))
+                sdk.register_audio2_llm(
+                    self._build_audio_callback(
+                        sdk,
+                        asr,
+                        base_cls=Audio2LlmCallback,
+                        item_id_factory=IdGenerator.generate_item_id,
+                    )
+                )
             else:
-                class _AsrCallback(Asr2LlmCallback):  # type: ignore[misc]
-                    def on_request(self, agent_id, event_id, text, param, response):
-                        try:
-                            if not text or not str(text).strip():
-                                return
-                            adapter.process_text_event(
-                                agent_id,
-                                event_id,
-                                str(text),
-                                response,
-                                captured_during_tts=adapter.is_speaking_or_echo_guard(),
-                                item_id_factory=IdGenerator.generate_item_id,
-                            )
-                        except Exception:
-                            logger.exception("voice_asr_callback_failed event_id=%s", event_id)
-
-                    def on_face_info(self, agent_id, event_id, param):
-                        return None
-
-                    def on_video_frame(self, *args, **kwargs):
-                        return None
-
-                    def on_state(self, agent_id, event_id, state_name, state_value):
-                        adapter.handle_state(agent_id, event_id, state_name, state_value)
-
-                sdk.register_asr2_llm(_AsrCallback(sdk))
+                sdk.register_asr2_llm(
+                    self._build_asr_callback(
+                        sdk,
+                        base_cls=Asr2LlmCallback,
+                        item_id_factory=IdGenerator.generate_item_id,
+                    )
+                )
 
             sdk.initialize()
             self._sdk = sdk

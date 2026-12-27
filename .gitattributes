@@ -22,6 +22,8 @@
 *.xlsx binary
 *.whl binary
 *.png binary
+*.mp4 binary
+*.glb binary
 *.jpg binary
 *.jpeg binary
 *.webp binary

@@ -283,3 +283,37 @@ def test_create_app_wires_all_wave5_hooks_ota_qr_and_swapped_point_actions(tmp_p
         right_cmd = next(c for c in act_cmds if c["action_id"] == "point_right")
         assert left_cmd["resource_id"].endswith("youqing_Skeleton0.mcap")
         assert right_cmd["resource_id"].endswith("zuoqing_Skeleton0.mcap")
+
+
+def test_unsolicited_wakeup_tts_short_echo_tail_allows_immediate_guide_and_asr_homophone() -> None:
+    now_t = [200.0]
+    settings, engine, robot, backend, _, db, wf = _build_env(clock=lambda: now_t[0])
+    try:
+        adapter = LinkSoulAdapter(settings, engine, clock=lambda: now_t[0])
+
+        # 1. Unsolicited short wake-up TTS ("我在呢") without a prior bot reply uses short 0.15s tail
+        adapter.handle_state("a1", "w1", "tts_status", '{"state": "playing"}')
+        assert adapter.is_speaking_or_echo_guard() is True
+        adapter.handle_state("a1", "w2", "tts_status", '{"state": "finished"}')
+        assert adapter.is_speaking_or_echo_guard() is True
+        now_t[0] += 0.25
+        assert adapter.is_speaking_or_echo_guard() is False
+
+        # Immediate post-wake command with ASR homophone "迎宾殿" normalizes to "迎宾点" and navigates
+        resp = _FakeVoiceResponse()
+        status = adapter.process_text_event("a1", "g1", "带我去迎宾殿。", resp)
+        assert status == "replied"
+        nav_cmds = [c for c in backend.commands if c["cmd"] == "navigate"]
+        assert nav_cmds and nav_cmds[-1]["poi_id"] == "welcome_origin"
+
+        # 2. Bot-emitted reply followed by tts_status playing -> finished keeps 1.0s echo tail
+        adapter.handle_state("a1", "r1", "tts_status", '{"state": "playing"}')
+        adapter.handle_state("a1", "r2", "tts_status", '{"state": "finished"}')
+        now_t[0] += 0.5
+        assert adapter.is_speaking_or_echo_guard() is True
+        now_t[0] += 0.6
+        assert adapter.is_speaking_or_echo_guard() is False
+    finally:
+        wf.shutdown()
+        robot.shutdown()
+        db.close()

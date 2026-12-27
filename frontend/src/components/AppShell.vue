@@ -72,7 +72,7 @@ const pageTitle = computed(() => {
 })
 
 const charging = computed(() => Boolean(robotTelemetry.value.charging))
-const floor = computed(() => String(robotTelemetry.value.pose?.floor || '1F'))
+const floor = computed(() => String(robotTelemetry.value.pose?.floor || '').trim() || '楼层未知')
 
 const statusOpen = ref(false)
 const statusEl = ref<HTMLElement | null>(null)

@@ -263,7 +263,8 @@ export interface PmsOverview {
   stats: PmsStats
 }
 
-export type ProgramItemType = 'speech' | 'head_screen' | 'expression' | 'gesture' | 'dance' | 'countdown_photo'
+export type ProgramItemType = 'speech' | 'head_screen' | 'expression' | 'gesture' | 'dance' | 'countdown_photo' | 'wait' | 'scene'
+export type TrackTrigger = 'time' | 'speech_start' | 'speech_end' | 'motion_end'
 
 export interface ProgramItem {
   type: ProgramItemType | string
@@ -272,19 +273,88 @@ export interface ProgramItem {
   text?: string
   lang?: string
   asset_id?: string
+  static_text?: string
   expression_id?: string
   gesture_id?: string
   countdown_sec?: number
   prompt_text?: string
+  prompt_sec?: number
+  speech_sec?: number
+  motion_sec?: number
+  screen_delay_sec?: number
+  speech_delay_sec?: number
+  motion_delay_sec?: number
+  screen_trigger?: TrackTrigger
+  speech_trigger?: TrackTrigger
+  motion_trigger?: TrackTrigger
+  screen_end?: 'cue' | 'timed'
+  estimated_sec?: number
+  expression_delay_sec?: number
   [key: string]: unknown
 }
 
-export interface ProgramRecord {
-  program_id: string
+export interface ProgramDraft {
   name: string
   theme: string
   description: string
   items: ProgramItem[]
+  is_template?: boolean
+  revision?: number
+}
+
+export interface ProgramPlan extends ProgramDraft {
+  duration_sec: number
+  has_motion: boolean
+  has_wait: boolean
+}
+
+export interface ProgramRecord extends ProgramPlan {
+  program_id: string
+  review_state: 'manual' | 'pending' | 'approved'
+  invalid?: string
+  builtin?: boolean
+}
+
+export interface ProgramLive extends ActiveTask {
+  owner_id: string
+  run_id?: number
+  version: number
+  controls: string[]
+  status: string
+  next_label: string
+  remaining_sec: number
+  countdown_left?: number
+  min_obstacle_m?: number | null
+  static_mode: boolean
+  transitioning?: boolean
+  awaiting_completion?: boolean
+  last_result?: ProgramStepResult
+}
+
+export interface ProgramSchedule {
+  schedule_id: string
+  program_id: string
+  program_name: string
+  run_at?: string
+  cron_expr?: string
+  next_run_at: string | null
+  enabled: boolean
+  last_status?: string
+  last_detail?: string
+  last_fired_at?: string
+  revision: number
+  has_wait: boolean
+  needs_supervision: boolean
+  supervised: boolean
+}
+
+export interface ProgramStepResult {
+  step_number: number
+  label: string
+  status: string
+  elapsed_sec: number
+  detail: string
+  channels?: Record<string, string>
 }
 
 export interface ProgramRun {
@@ -294,6 +364,7 @@ export interface ProgramRun {
   name: string
   status: string
   detail: string
+  steps?: ProgramStepResult[]
 }
 
 export interface CheckinSession {
@@ -350,6 +421,21 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 export function formatApiError(err: unknown): string {
   if (err instanceof Error && err.message) return err.message
   return String(err || '未知错误')
+}
+
+// A half-open connection must not leave the operator waiting indefinitely.
+// A timed-out command may already have arrived, so never retry a write here.
+async function directorRequest<T>(url: string, init?: RequestInit): Promise<T> {
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), init?.method === 'POST' ? 5000 : 3000)
+  try {
+    return await req<T>(url, { ...init, signal: controller.signal })
+  } catch (err) {
+    if (controller.signal.aborted) throw new Error('与导演台连接超时，请核实机器人状态')
+    throw err
+  } finally {
+    window.clearTimeout(timeout)
+  }
 }
 
 export const api = {
@@ -410,15 +496,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ poi_id, lang })
     }),
+  startTour: (poi_ids: string[], lang = 'zh') =>
+    req<ActionResponse>('/api/robot/tour', {
+      method: 'POST',
+      body: JSON.stringify({ poi_ids, lang })
+    }),
   cancelNav: (return_origin = true, lang = 'zh') =>
     req<{ ok: boolean; returning_origin: boolean; error?: string; detail?: string }>('/api/robot/cancel', {
       method: 'POST',
       body: JSON.stringify({ return_origin, lang })
     }),
-  performAction: (gesture_id: string, lang = 'zh') =>
+  performAction: (gesture_id: string, lang = 'zh', supervised = false) =>
     req<ActionResponse>('/api/robot/action', {
       method: 'POST',
-      body: JSON.stringify({ gesture_id, lang })
+      body: JSON.stringify({ gesture_id, lang, supervised })
     }),
   playHeadScreen: (asset_id: string, repeat?: number) =>
     req<{ ok: boolean; asset_id?: string; error?: string; detail?: string }>('/api/head-screen/play', {
@@ -447,32 +538,66 @@ export const api = {
     }),
   getDialogueTurns: (limit = 40) =>
     req<{ count: number; turns: Array<Record<string, unknown>> }>(`/api/dialogue/turns?limit=${limit}`),
-  getPrograms: () => req<{ programs: ProgramRecord[] }>('/api/programs'),
-  createProgram: (body: { name: string; theme: string; description: string; items: ProgramItem[] }) =>
+  getPrograms: () => req<{ programs: ProgramRecord[]; templates?: ProgramRecord[]; ai_available?: boolean }>('/api/programs'),
+  getRehearsalTemplates: (signal: AbortSignal) =>
+    req<{ templates: ProgramRecord[] }>('/api/programs/templates', { signal }),
+  generateProgram: (brief: string) =>
+    req<{ ok: boolean; program: ProgramRecord }>('/api/programs/generate', {
+      method: 'POST', body: JSON.stringify({ brief })
+    }),
+  reviewProgram: (program: ProgramRecord) =>
+    req<{ ok: boolean; program?: ProgramRecord; preview_id?: string; static_items?: ProgramItem[]; detail?: string }>(
+      `/api/programs/${encodeURIComponent(program.program_id)}/review`, {
+        method: 'POST', body: JSON.stringify({ revision: program.revision })
+      }),
+  approveProgram: (program: ProgramRecord, preview_id: string) =>
+    req<{ ok: boolean; program?: ProgramRecord; detail?: string }>(
+      `/api/programs/${encodeURIComponent(program.program_id)}/approve`, {
+        method: 'POST', body: JSON.stringify({ revision: program.revision, preview_id, confirmed: true })
+      }),
+  previewProgram: (body: ProgramDraft) =>
+    req<{ ok: boolean; program: ProgramPlan }>('/api/programs/preview', { method: 'POST', body: JSON.stringify(body) }),
+  createProgram: (body: ProgramDraft) =>
     req<{ ok: boolean; program: ProgramRecord }>('/api/programs', {
       method: 'POST',
       body: JSON.stringify(body)
     }),
   updateProgram: (
     program_id: string,
-    body: { name: string; theme: string; description: string; items: ProgramItem[] }
+    body: ProgramDraft
   ) =>
     req<{ ok: boolean; program: ProgramRecord }>(`/api/programs/${encodeURIComponent(program_id)}`, {
       method: 'PUT',
       body: JSON.stringify(body)
     }),
-  deleteProgram: (program_id: string) =>
+  deleteProgram: (program_id: string, revision?: number) =>
     req<{ ok: boolean; program_id?: string; error?: string; detail?: string }>(
-      `/api/programs/${encodeURIComponent(program_id)}`,
+      `/api/programs/${encodeURIComponent(program_id)}${revision ? `?revision=${revision}` : ''}`,
       { method: 'DELETE' }
     ),
-  startProgram: (program_id: string) =>
+  startProgram: (program_id: string, revision?: number, supervised = false, static_mode = false) =>
     req<ActionResponse>(`/api/programs/${encodeURIComponent(program_id)}/start`, {
-      method: 'POST'
+      method: 'POST', body: JSON.stringify({ revision, supervised, static_mode })
     }),
-  stopProgram: () =>
-    req<{ ok: boolean; stopped?: boolean; error?: string; detail?: string }>('/api/programs/stop', {
-      method: 'POST'
+  stopProgram: (owner_id?: string) =>
+    directorRequest<{ ok: boolean; stopped?: boolean; error?: string; detail?: string }>('/api/programs/stop', {
+      method: 'POST', body: JSON.stringify({ owner_id })
+    }),
+  getProgramLive: () => directorRequest<{ active: ProgramLive | null }>('/api/programs/live'),
+  controlProgram: (action: string, live: ProgramLive) =>
+    directorRequest<ActionResponse>('/api/programs/control', {
+      method: 'POST', body: JSON.stringify({ action, owner_id: live.owner_id, version: live.version })
+    }),
+  getSchedules: () => req<{ schedules: ProgramSchedule[] }>('/api/programs/schedules'),
+  scheduleProgram: (body: { program_id: string; revision?: number; run_at?: string; cron_expr?: string }) =>
+    req<{ ok: boolean; schedule: ProgramSchedule }>('/api/programs/schedules', {
+      method: 'POST', body: JSON.stringify(body)
+    }),
+  deleteSchedule: (id: string) =>
+    req<ActionResponse>(`/api/programs/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  superviseSchedule: (row: ProgramSchedule) =>
+    req<ActionResponse>(`/api/programs/schedules/${encodeURIComponent(row.schedule_id)}/supervise`, {
+      method: 'POST', body: JSON.stringify({ next_run_at: row.next_run_at, revision: row.revision })
     }),
   getProgramRuns: () => req<{ runs: ProgramRun[] }>('/api/programs/runs'),
   getCheckinSessions: () => req<{ sessions: CheckinSession[] }>('/api/checkin/sessions'),

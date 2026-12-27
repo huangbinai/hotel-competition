@@ -116,6 +116,12 @@ class AppState:
         with self._lock:
             self._listeners.discard(q)
 
+    def latch_emergency_pause(self, reason: str) -> None:
+        """Close the local motion gate without waiting for storage, callbacks or I/O."""
+        with self._lock:
+            self.motion_paused = True
+            self.motion_pause_reason = reason
+
     def set_motion_paused(self, paused: bool, reason: str = "") -> dict[str, Any]:
         paused_bool = bool(paused)
         clean_reason = reason.strip() if paused_bool else ""
@@ -144,6 +150,7 @@ class AppState:
         on_preempt: Callable[[str], None] | None = None,
         reason: str = "",
         allow_same_priority_if: Callable[[dict[str, Any]], bool] | None = None,
+        only_if_idle: bool = False,
     ) -> tuple[bool, dict[str, Any] | None]:
         """Atomically acquire active_task with strict priority preemption.
 
@@ -159,6 +166,8 @@ class AppState:
         with self._transition_lock:
             with self._lock:
                 cur = self.active_task
+                if only_if_idle and cur is not None:
+                    return False, deepcopy(cur)
                 cur_owner = self._active_owner_id
                 cur_prio = self._active_priority if self._active_priority is not None else (
                     _infer_priority(cur) if cur is not None else None

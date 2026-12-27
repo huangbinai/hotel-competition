@@ -33,10 +33,11 @@ def detect_language(text: str) -> str:
 class FastMatchResult:
     """Result from the deterministic Fast Channel."""
 
-    intent: str  # noise | cancel_return | stop_hold | stop_speech | guide | gesture | faq
+    intent: str  # noise | cancel_return | stop_hold | stop_speech | guide | guide_offer | guide_tour | gesture | faq
     reply: str
     lang: str
     poi_id: str | None = None
+    poi_ids: tuple[str, ...] = ()
     gesture_id: str | None = None
     faq_id: str | None = None
 

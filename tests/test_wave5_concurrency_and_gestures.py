@@ -108,8 +108,8 @@ def test_global_left_right_mcap_swap_parity_across_all_four_sources() -> None:
         "front_desk": "point_left",
         "luggage": "point_left",
         "self_checkin": "point_left",
-        "elevator": "point_left",
-        "restaurant": "point_left",
+        "elevator": "point_front",
+        "restaurant": "point_front",
         "ballroom": "point_right",
     }
     for poi_id, action_id in ARRIVAL_GESTURE_ACTION_BY_POI.items():

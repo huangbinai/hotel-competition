@@ -183,8 +183,14 @@ class HduHttpBackend:
         if not isinstance(data, dict):
             raise RobotBackendError("BRIDGE_INVALID_BODY", f"{endpoint} returned non-object JSON", status)
         if not (200 <= status < 300) or data.get("ok") is False:
-            code = str(data.get("error") or f"HTTP_{status}")
-            detail = redact_text(str(data.get("detail") or data.get("message") or f"{endpoint} status={status}"), self._secrets)
+            code = str(data.get("error") or data.get("code") or f"HTTP_{status}")
+            raw_detail = data.get("detail") or data.get("message")
+            parts = [str(raw_detail)] if raw_detail else [f"{endpoint} status={status}"]
+            if not raw_detail and data.get("code") and str(data["code"]) != code:
+                parts.append(f"code={data['code']}")
+            if isinstance(data.get("reply"), dict) and data["reply"] and "reply=" not in parts[0]:
+                parts.append(f"reply={json.dumps(data['reply'], ensure_ascii=False)}")
+            detail = redact_text(" ".join(parts), self._secrets)
             raise RobotBackendError(code, detail, status)
         return data
 
@@ -337,7 +343,7 @@ class HduHttpBackend:
         payload = {"task_id": int(task_id), "action": action}
         if action != "cancel":
             return self._leased_request("pnc/control", payload)
-        return self._request("pnc/control", payload)
+        return self._request("pnc/control", payload, timeout=max(self.timeout, 2.5))
 
     def cancel_nav(self, task_id: Any) -> dict[str, Any]:
         return self.pnc_control(int(task_id), "cancel")

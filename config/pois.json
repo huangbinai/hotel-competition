@@ -18,8 +18,8 @@
       "category": "origin",
       "is_origin": true,
       "next_workflow": null,
-      "voice_triggers": ["迎宾原点", "迎宾位", "回原点", "归位", "原点", "welcome origin", "home", "ウェルカム原点", "웰컴 원점"],
-      "guide_targets": []
+      "voice_triggers": ["迎宾原点", "迎宾点", "迎宾位", "大堂迎宾点", "大堂迎宾原点", "大厅迎宾点", "大厅", "回原点", "归位", "原点", "welcome origin", "home", "ウェルカム原点", "웰컴 원점"],
+      "guide_targets": ["迎宾点", "迎宾原点", "迎宾位", "大堂迎宾点", "大堂迎宾原点", "大厅迎宾点", "大厅"]
     },
     {
       "poi_id": "front_desk",
@@ -45,8 +45,12 @@
     },
     {
       "poi_id": "elevator",
-      "name_zh": "电梯口",
+      "name_zh": "电梯通道口",
       "name_en": "Elevator Lobby",
+      "guide_name_en": "entrance to the elevator corridor",
+      "guide_name_ja": "エレベーターへ続く通路の入口",
+      "guide_name_ko": "엘리베이터로 가는 통로 입구",
+      "required_pose_source": "elevator_entrance",
       "floor": "1F",
       "category": "transit",
       "is_origin": false,
@@ -82,8 +86,10 @@
     {
       "poi_id": "restaurant",
       "name_zh": "全日餐厅",
-      "guide_name_zh": "一楼电梯口（餐厅在楼上，需自行乘电梯前往）",
-      "guide_name_en": "first-floor elevator lobby (dining is upstairs; please take the elevator)",
+      "guide_name_zh": "通往嘉咖啡的电梯通道口",
+      "guide_name_en": "entrance to the elevator corridor for Jia Café",
+      "guide_name_ja": "ジア・カフェ行きのエレベーターへ続く通路の入口",
+      "guide_name_ko": "자 카페로 가는 엘리베이터 통로 입구",
       "name_en": "Jia Cafe All-Day Dining (13F)",
       "floor": "1F → 13F",
       "category": "dining",

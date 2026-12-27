@@ -52,6 +52,9 @@ ADDRESS = ("127.0.0.1", 18739)
 VERSION = "1.0"
 MAX_BODY = 65536
 POLL_MS = 5000
+# One active utterance can be shorter than a second (photo countdown).
+# Keep the slow navigation/diagnostic budget independent of its receipts.
+ACTIVE_TTS_POLL_MS = 200
 TELEMETRY_RPC_POLL_MS = 5000
 MAX_AGE_MS = 500
 RPC_CLOCK_SKEW_MS = 250  # MDU clock can lead HDU slightly (~17ms observed on V3.3.23)
@@ -539,6 +542,26 @@ def safety_fields(topic, wrapper):
     raise ValueError
 
 
+def verified_lobby_map(bindings):
+    """Only an explicitly single-floor hotel binding can identify the ROS map frame."""
+    if not isinstance(bindings, dict):
+        return None
+    map_id = bindings.get("map_id")
+    if type(map_id) not in (int, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", str(map_id)):
+        return None
+    entries = bindings.get("pois", bindings.get("goals"))
+    if not isinstance(entries, dict) or not entries or bindings.get("floor", "1F") != "1F":
+        return None
+    for point in entries.values():
+        if (not isinstance(point, dict) or point.get("floor", bindings.get("floor")) != "1F"
+                or str(point.get("map_id", map_id)) != str(map_id)):
+            return None
+        payload = point.get("payload", {})
+        if not isinstance(payload, dict) or str(payload.get("map_id", map_id)) != str(map_id):
+            return None
+    return str(map_id)
+
+
 def odometry_fields(message):
     stamp = message.header.stamp
     ns = _timestamp_ns(stamp.sec, stamp.nanosec, 0)
@@ -547,7 +570,8 @@ def odometry_fields(message):
             or not .999 <= math.hypot(q.x, q.y, q.z, q.w) <= 1.001):
         raise ValueError
     yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
-    fields = dict(pose=dict(x=p.x, y=p.y, yaw=yaw, floor="1F"), localization_ok=True)
+    # Odometry alone only locates the robot in the active map, not on a floor.
+    fields = dict(pose=dict(x=p.x, y=p.y, yaw=yaw, floor=None), localization_ok=True)
     try:
         twist = message.twist.twist
         linear, angular = (math.hypot(v.x, v.y, v.z) for v in (twist.linear, twist.angular))
@@ -753,7 +777,7 @@ class RpcTransport(Protocol):
     def call(self, method: str, payload: dict) -> dict: ...
 
 
-def upstream_ok(reply):
+def upstream_ok(reply, *, allow_unknown_state=False):
     if not isinstance(reply, dict) or not reply:
         return False
     if "header" in reply:
@@ -762,16 +786,21 @@ def upstream_ok(reply):
                 or header["code"] not in (0, "0")):
             return False
     state = reply.get("state")
-    if isinstance(state, str) and state.startswith("CommonState_") and state != "CommonState_SUCCESS":
+    allowed_states = ("CommonState_SUCCESS", "CommonState_UNKNOWN") if allow_unknown_state else ("CommonState_SUCCESS",)
+    if isinstance(state, str) and state.startswith("CommonState_") and state not in allowed_states:
         return False
     return (reply.get("ok", True) is True and reply.get("accepted", True) is True
             and reply.get("success", True) is True and not reply.get("error")
             and type(reply.get("code", 0)) in (int, str) and reply.get("code", 0) in (0, "0", "OK"))
 
 
-def acknowledged(reply, *, stop=False):
+def acknowledged(reply, *, stop=False, allow_unknown_state=False):
     """Treat an unknown or contradictory write receipt as unconfirmed."""
-    if not upstream_ok(reply) or reply.get("state", "CommonState_SUCCESS") != "CommonState_SUCCESS":
+    allowed_states = ("CommonState_SUCCESS", "CommonState_UNKNOWN") if allow_unknown_state else ("CommonState_SUCCESS",)
+    if (not upstream_ok(reply, allow_unknown_state=allow_unknown_state)
+            or reply.get("state", "CommonState_SUCCESS") not in allowed_states):
+        return False
+    if allow_unknown_state and reply.get("state") == "CommonState_UNKNOWN" and "header" not in reply:
         return False
     flags = ("ok", "success", "accepted")
     states = ("OK", "STARTED", "COMPLETED", "ACCEPTED")
@@ -807,7 +836,7 @@ def motion_receipt(reply):
     return data
 
 
-def tts_acknowledged(reply, *, stop=False):
+def tts_acknowledged(reply, *, stop=False, allow_unknown_state=False):
     """Keep vendor-specific success flags scoped to the audio service."""
     if reply.get("error_message", "") != "":
         return False
@@ -817,7 +846,7 @@ def tts_acknowledged(reply, *, stop=False):
             return False
         # Retain any contradictory legacy status, code or success field.
         reply = {"success": True, **reply}
-    return acknowledged(reply, stop=stop)
+    return acknowledged(reply, stop=stop, allow_unknown_state=allow_unknown_state)
 
 
 def tts_echo_matches(reply, payload):
@@ -905,7 +934,13 @@ class HttpRpc:
         if method not in self.routes:
             raise BridgeError(409, "RESOURCE_UNMAPPED")
         host, port, path = self.routes[method]
-        conn = self.connect(host, port, timeout=.25 if method in TELEMETRY_RPCS else .4)
+        if method in TELEMETRY_RPCS:
+            rpc_timeout = .25
+        elif method in ("ActionCancel", "ActionPause", "ActionResume"):
+            rpc_timeout = 1.2
+        else:
+            rpc_timeout = .4
+        conn = self.connect(host, port, timeout=rpc_timeout)
         try:
             conn.request("POST", path, encode(payload), {"Content-Type": "application/json"})
             response = conn.getresponse()
@@ -981,9 +1016,10 @@ class Bridge:
 
     def __init__(self, rpc: RpcTransport | None = None, *, allow_motion=False,
                  sensor=None, resources=None, clock=monotonic_ms, ros_client=None,
-                 observe_motion_status=True, head_screen=None):
+                 observe_motion_status=True, head_screen=None, floor_bindings=None):
         self.rpc = rpc if rpc is not None else HttpRpc()
         self.allow_motion = allow_motion is True
+        self._lobby_map = verified_lobby_map(floor_bindings)
         self.clock = clock
         self.sensor = sensor or ClearanceSensor(clock=clock)
         self.ros = RosTelemetry(clock, on_motion=self._motion_frame)
@@ -1204,6 +1240,11 @@ class Bridge:
                 return job.identifier if job else None
 
             return dict(ok=True, version=VERSION, allow_motion=self.allow_motion,
+                        program_resources={
+                            kind: sorted(name for name, value in self.resources.get(kind, {}).items()
+                                         if value and isinstance(name, str))
+                            for kind in ("action", "dance")
+                        },
                         estop_latched=self._estop, lease_expired=self._expired_session is not None,
                         active_session_id=self._session, ros_available=self.sensor.ros_available,
                         sensor_source=self.sensor.source, active_pnc_task_id=active("pnc"),
@@ -1261,7 +1302,11 @@ class Bridge:
 
     def _live_fields(self, *, force_fresh: bool = False):
         fields = self._telemetry_rpcs(force_fresh=force_fresh)
-        return self._merge_ros(fields, self.ros.snapshot())
+        merged = self._merge_ros(fields, self.ros.snapshot())
+        if isinstance(merged.get("pose"), dict):
+            verified = self._lobby_map and str(fields.get("map_id")) == self._lobby_map
+            merged["pose"] = dict(merged["pose"], floor="1F" if verified else None)
+        return merged
 
     def _normalized_fields(self, *, force_fresh: bool = False):
         # An injected adapter can supply its own live snapshots. Only actual
@@ -1280,7 +1325,9 @@ class Bridge:
                 fields = {}
             if http:
                 self._normalized_cache = deepcopy(fields)
-                self._next_normalized_poll = self.clock() + TELEMETRY_RPC_POLL_MS
+                # Normalized frames carry their own freshness deadline. Do not
+                # serve a 500 ms pose from the 5 s diagnostic RPC cache.
+                self._next_normalized_poll = self.clock() + min(TELEMETRY_RPC_POLL_MS, MAX_AGE_MS // 2)
             return fields
 
     def telemetry(self, *, _include_soft_estop: bool = True, force_fresh: bool = False):
@@ -1314,6 +1361,8 @@ class Bridge:
                 or not all(type(pose.get(k)) in (float, int) and -1e308 <= pose[k] <= 1e308
                            for k in ("x", "y", "yaw"))):
             pose = None
+        if self._lobby_map and str(fields.get("map_id")) != self._lobby_map and pose:
+            pose = dict(pose, floor=None)
         alerts = fields.get("alerts")
         with self._lock:
             estop = True if (_include_soft_estop and self._estop) else boolean("estop")
@@ -1331,7 +1380,7 @@ class Bridge:
             if isinstance(job, MotionJob) and (
                     result["motion_action"] != "MotionControlAction_MOTION" or result["motion_free"] is None
                     or result["charging"] is not False or result["estop"] is not False
-                    or result["alerts"] != [] or blockers):
+                    or result["alerts"] != [] or blockers or not self._located_on_lobby(result)):
                 job.invalid = True
                 self._lock.notify_all()
         if isinstance(job, MotionJob) and job.invalid:
@@ -1459,6 +1508,8 @@ class Bridge:
                 self._finish(channel, job, "FAILED")
                 return False, None, "ACTION_STOP_UNAVAILABLE"
             payload["reason"] = reason
+        reply = None
+        call_error = None
         try:
             if is_mc:
                 reply = self._stop_motion_cmd(job.motion_cmd_id)
@@ -1470,13 +1521,89 @@ class Bridge:
                     job.stops_pending -= 1
                     self._estop = True
                 return False, None, "STOP_FAILED"
-            return False, None, exc.error
-        if channel == "tts":
+            call_error = exc.error
+        if reply is None:
+            stopped = False
+        elif channel == "tts":
             matches = matches_id(reply, key, identifier) or (
                 job is not None and job.returned_trace is not None and reply.get(key) == job.returned_trace)
-            stopped = matches and tts_acknowledged(reply, stop=True)
+            stopped = matches and tts_acknowledged(reply, stop=True, allow_unknown_state=True)
+        elif channel == "pnc":
+            stopped = (
+                acknowledged(reply, stop=True, allow_unknown_state=True)
+                and matches_id(reply, key, identifier)
+                and reply.get("error_message", "") == ""
+            )
         else:
-            stopped = acknowledged(reply, stop=True) and matches_id(reply, key, identifier)
+            stopped = acknowledged(reply, stop=True, allow_unknown_state=is_http_mcap) and matches_id(
+                reply, key, identifier
+            )
+        if not stopped and channel == "tts" and job is not None:
+            status_reply = None
+            try:
+                status_reply = self._call("GetAudioStatus", {"trace_id": job.lookup_trace()})
+            except BridgeError:
+                status_reply = None
+            ended_by_status = False
+            if isinstance(status_reply, dict):
+                nested = status_reply.get("tts_status")
+                detail = nested if isinstance(nested, dict) else status_reply
+                raw = detail.get("tts_status", detail.get("status"))
+                rows = (status_reply, detail) if detail is not status_reply else (status_reply,)
+                ids = [row["trace_id"] for row in rows if "trace_id" in row]
+                valid_ids = ("", identifier, job.returned_trace or identifier)
+                status_ok = upstream_ok(status_reply) and all(isinstance(i, str) and i in valid_ids for i in ids)
+                absent = raw == "TTSStatusType_NOTInQue"
+                state = raw
+                if isinstance(raw, str) and raw.startswith("TTSStatusType_"):
+                    state = TTS_STATES.get(raw.removeprefix("TTSStatusType_"))
+                ended_by_status = status_ok and (
+                    absent or state in ("FINISHED", "COMPLETED", "STOPPED", "ABORTED", "FAILED")
+                )
+            if ended_by_status or self.clock() >= job.estimated_end_ms:
+                self._finish("tts", job, "ABORTED")
+                return True, (status_reply if status_reply is not None else reply), None
+            return False, reply, call_error or "STOP_FAILED"
+        if not stopped and channel == "pnc":
+            state_reply = None
+            try:
+                state_reply = self._call("ActionGetState", {"task_id": identifier})
+            except BridgeError:
+                state_reply = None
+            if isinstance(state_reply, dict):
+                raw_state = state_reply.get("state")
+                if isinstance(raw_state, str) and raw_state.startswith("PncServiceState_"):
+                    norm_state = PNC_STATES.get(raw_state) or raw_state.removeprefix("PncServiceState_")
+                else:
+                    norm_state = raw_state
+                terminal_states = (
+                    "IDLE", "SUCCEEDED", "COMPLETED", "CANCELLED", "CANCELED",
+                    "FAILED", "ABORTED", "UNDEFINED",
+                )
+                if (upstream_ok(state_reply) and matches_id(state_reply, "task_id", identifier)
+                        and norm_state in terminal_states):
+                    if job:
+                        self._finish("pnc", job, norm_state)
+                    with self._poll_lock:
+                        with self._lock:
+                            active_pnc = self._active.get("pnc")
+                            generation = self._pnc_generation
+                        if active_pnc is None or active_pnc.identifier == identifier:
+                            self._next_poll = self.clock() + POLL_MS
+                            self._cached_generation = generation
+                            self._cached = dict(
+                                ok=True,
+                                task_id=identifier,
+                                state=norm_state,
+                                cached=False,
+                                next_poll_in_ms=POLL_MS,
+                                reply=state_reply,
+                                error=None,
+                            )
+                    return True, state_reply, None
+            return False, reply, call_error or "STOP_FAILED"
+        if reply is None:
+            return False, None, call_error or "STOP_FAILED"
         if native:
             if is_http_mcap:
                 stopped = stopped and "header" in reply and reply.get("error_message", "") == ""
@@ -1503,6 +1630,11 @@ class Bridge:
                     self._finish(channel, job, "ABORTED")
         elif stopped and job:
             self._finish(channel, job, "ABORTED")
+            if channel == "pnc":
+                with self._poll_lock:
+                    if self._cached and self._cached.get("task_id") == identifier:
+                        self._cached = None
+                        self._next_poll = 0
         return stopped, reply, None if stopped else "STOP_FAILED"
 
     def _abort(self, reason, *, include_pnc=True, include_tts=True):
@@ -1561,6 +1693,7 @@ class Bridge:
         # after its reply to cover delivery in either order.
         player = method in ros_rpc.WRITE_SERVICES
         native = channel == "action" and method in MOTION_STOPS
+        stale_pnc = None
         with self._lock:
             self._gate()
             if isinstance(self.rpc, HttpRpc):
@@ -1576,6 +1709,13 @@ class Bridge:
                     required.append("GetAudioStatus")
                 if any(name not in self.rpc.routes and name not in ros_rpc.WRITE_SERVICES for name in required):
                     raise BridgeError(409, "RESOURCE_UNMAPPED")
+            job = self._active.get(channel)
+            if channel == "pnc" and not control and job is not None and job.interrupted and not job.pending:
+                stale_pnc = job
+        if stale_pnc is not None:
+            self._stop("pnc", stale_pnc.identifier, "STALE_RECONCILE", expected=stale_pnc)
+        with self._lock:
+            self._gate()
             job = self._active.get(channel)
             if control:
                 if not job or job.identifier != identifier or job.pending or job.interrupted:
@@ -1664,12 +1804,14 @@ class Bridge:
                         self._next_audio_poll = max(self._next_audio_poll,
                                                     self.clock() + TTS_FIRST_STATUS_DELAY_MS)
             else:
+                allow_unknown = method == SKILLPILOT_MOTION_METHOD
                 matches = matches_id(reply, id_key, identifier)
-                accepted = matches and acknowledged(reply) and reply.get("status") != "ABORTED"
+                accepted = matches and acknowledged(reply, allow_unknown_state=allow_unknown) and reply.get("status") != "ABORTED"
                 if native:
                     accepted = accepted and reply.get("error_message", "") == ""
-            rejected = (reply.get("status") in ("FAILED", "ABORTED", "REJECTED")
-                        or bool(reply) and not upstream_ok(reply))
+            rejected = (reply.get("status") in ("FAILED", "ABORTED", "REJECTED", "ERROR", "TIMEOUT")
+                        or (native and reply.get("error_message", "") != "")
+                        or bool(reply) and not upstream_ok(reply, allow_unknown_state=(method == SKILLPILOT_MOTION_METHOD)))
             ambiguous = not matches or not (accepted or rejected)
             if not cancelled and not control and not accepted and not ambiguous:
                 self._finish(channel, job, "FAILED")
@@ -1731,6 +1873,9 @@ class Bridge:
             require(task_id(payload) == number)
         if "map_id" in payload:
             require(type(payload["map_id"]) in (int, str) and payload["map_id"] == data["map_id"])
+        sample = self._motion_snapshot()
+        if str(sample["map_id"]) != str(data["map_id"]):
+            raise BridgeError(409, "FLOOR_UNCONFIRMED")
         result = self._submit("pnc", number, method, dict(payload, task_id=number))
         return dict(result, task_id=number)
 
@@ -1741,6 +1886,8 @@ class Bridge:
             ok, reply, error = self._stop("pnc", number, "CANCEL")
             result = dict(ok=ok, accepted=ok, reply=reply, error=error)
         else:
+            if action == "resume":
+                self._motion_snapshot()
             result = self._submit("pnc", number, CONTROLS[action], {"task_id": number}, control=True)
         return dict(result, task_id=number, action=action)
 
@@ -1765,15 +1912,20 @@ class Bridge:
         with self._lock:
             prev = self._active.get("tts")
             prev_action = None
+            reconcile_interrupted = False
             if isinstance(prev, TtsJob) and not prev.pending:
                 if payload.get("is_interrupted") is True:
                     prev_action = ("TTS_PREEMPTED", "ABORTED")
                 elif self.clock() >= prev.estimated_end_ms:
                     prev_action = ("TTS_STALE_REAP", "FINISHED")
+                elif prev.interrupted:
+                    reconcile_interrupted = True
         if prev_action is not None:
             stop_reason, final_status = prev_action
             self._stop("tts", prev.identifier, stop_reason, expected=prev)
             self._finish("tts", prev, final_status)
+        elif reconcile_interrupted:
+            self._stop("tts", prev.identifier, "TTS_STALE_RECONCILE", expected=prev)
         result = self._submit("tts", trace, "PlayMediaFile" if media else "PlayTTS", payload)
         return dict(result, trace_id=trace)
 
@@ -1792,6 +1944,8 @@ class Bridge:
             if isinstance(self.rpc, HttpRpc) and self.clock() < self._next_audio_poll:
                 if not job:
                     raise BridgeError(429, "POLL_RATE_LIMITED")
+                if job.interrupted:
+                    raise BridgeError(409, "INTERRUPTED")
                 return dict(ok=True, trace_id=trace, tts_status=job.last_status,
                             cached=True, reply=None, error=None)
             lookup = job.lookup_trace() if job else trace
@@ -1800,7 +1954,7 @@ class Bridge:
         try:
             reply = self._call("GetAudioStatus", {"trace_id": lookup})
         finally:
-            self._next_audio_poll = self.clock() + POLL_MS
+            self._next_audio_poll = self.clock() + (ACTIVE_TTS_POLL_MS if job else POLL_MS)
         nested = reply.get("tts_status")
         detail = nested if isinstance(nested, dict) else reply
         raw = detail.get("tts_status", detail.get("status"))
@@ -1820,7 +1974,7 @@ class Bridge:
         if has_error:
             state, absent = "FAILED", False
         with self._lock:
-            if job and (self._active.get("tts") is not job or job.interrupted):
+            if job and self._active.get("tts") is not job:
                 raise BridgeError(409, "INTERRUPTED")
             if absent:
                 if not job:
@@ -1829,9 +1983,15 @@ class Bridge:
                 # to End. Absence alone cannot distinguish that from delayed
                 # enqueueing. Keep the channel reserved and never replay.
                 job.missing_polls += 1
-                if not job.playing and job.missing_polls >= TTS_MISSING_LIMIT:
+                if job.playing or self.clock() >= job.estimated_end_ms:
+                    state = "FINISHED"
+                elif job.missing_polls >= TTS_MISSING_LIMIT:
+                    self._finish("tts", job, "FAILED")
+                    if job.interrupted:
+                        raise BridgeError(409, "INTERRUPTED")
                     raise BridgeError(502, "TTS_END_UNCONFIRMED")
-                state = "FINISHED" if job.playing else "STARTED"
+                else:
+                    state = "STARTED"
             if job:
                 if not absent:
                     job.missing_polls = 0
@@ -1840,12 +2000,30 @@ class Bridge:
                 job.playing |= state == "PLAYING"
                 job.last_status = state
                 if state in ("COMPLETED", "STOPPED", "FINISHED", "FAILED", "ABORTED"):
-                    self._finish("tts", job)
+                    self._finish("tts", job, state)
+                if job.interrupted:
+                    raise BridgeError(409, "INTERRUPTED")
         # Never return free-form speech, diagnostics or unrelated trace IDs.
         if not known:
             raw = None
         safe_reply = {"tts_status": {"tts_status": raw}} if detail is not reply else {"tts_status": raw}
         return dict(ok=True, trace_id=trace, tts_status=state, reply=safe_reply, error=None)
+
+    @staticmethod
+    def _located_on_lobby(sample):
+        return (sample.get("localization_ok") is True and isinstance(sample.get("pose"), dict)
+                and sample["pose"].get("floor") == "1F")
+
+    def _motion_snapshot(self):
+        # Only a fresh reading may authorize a write, including a legacy RPC.
+        # Cancels, pauses and emergency stops must remain usable without it.
+        sample = self.telemetry(force_fresh=True)
+        if not self._located_on_lobby(sample):
+            raise BridgeError(409, "FLOOR_UNCONFIRMED")
+        if (sample.get("ok") is not True or sample.get("estop") is not False
+                or sample.get("charging") is not False or sample.get("alerts") != [] or sample.get("blockers")):
+            raise BridgeError(409, "MOTION_UNSAFE")
+        return sample
 
     def _action(self, data, expression):
         cmd = text(data.get("cmd_id"))
@@ -1908,23 +2086,20 @@ class Bridge:
         check = data.get("require_clearance_2m", False)
         require(type(check) is bool)
         clearance = None
-        if not expression and (check or kind == "dance" or native):
+        if not expression:
             clearance = self.sensor.report(clearance_radius)
             if not clearance["clearance_ok"]:
                 return dict(ok=False, cmd_id=cmd, accepted=False, status="FAILED",
                             clearance=clearance, error=clearance["reason"])
+            sample = self._motion_snapshot()
+            if (sample["motion_free"] is not True or sample["stationary"] is not True
+                    or sample["motion_action"] != "MotionControlAction_MOTION"):
+                raise BridgeError(409, "MOTION_UNSAFE")
         if native:
             if (http and method not in (ros_rpc.SEND_MOTION_COMMAND, SKILLPILOT_MOTION_METHOD)
                     and (MOTION_STOPS[method] not in self.rpc.routes
                          or not ({"GetAction", "ActionStatus"} & self.rpc.routes.keys()))):
                 raise BridgeError(409, "RESOURCE_UNMAPPED")
-            sample = self.telemetry()
-            if sample["motion_free"] is not True or sample["motion_action"] != "MotionControlAction_MOTION":
-                sample = self.telemetry(force_fresh=True)
-            if (not sample["ok"] or sample["estop"] is not False or sample["charging"] is not False
-                    or sample["motion_free"] is not True or sample["motion_action"] != "MotionControlAction_MOTION"
-                    or sample["stationary"] is not True or sample["alerts"] != [] or sample["blockers"]):
-                raise BridgeError(409, "MOTION_UNSAFE")
             if method == ros_rpc.PLAYER_MOTION:
                 payload = dict(resource_id=resource)
             elif method == ros_rpc.SEND_MOTION_COMMAND:
@@ -2196,6 +2371,7 @@ def main(argv=None):
     parser.add_argument("--token-file", type=Path,
                         help="file containing bridge auth token (overrides HOTEL_HDU_BRIDGE_TOKEN)")
     parser.add_argument("--rpc-routes", type=Path, help="JSON file with routes and resources")
+    parser.add_argument("--floor-bindings", type=Path, help="hotel POI bindings for the verified 1F working map")
     parser.add_argument("--scan-topic", help="LaserScan topic in the robot frame")
     parser.add_argument("--pointcloud-topic", help="PointCloud2 topic in the robot frame")
     parser.add_argument("--sensor-source", choices=("scan", "pointcloud", "none"))
@@ -2218,6 +2394,7 @@ def main(argv=None):
     try:
         token = read_token_file(args.token_file) if args.token_file is not None else None
         config = decode_object(args.rpc_routes.read_bytes()) if args.rpc_routes else {}
+        bindings = decode_object(args.floor_bindings.read_bytes()) if args.floor_bindings else None
         if set(config) - {"routes", "resources", "observe_motion_status"}:
             raise ValueError("unknown RPC configuration key")
         if args.rpc_routes and "resources" in config:
@@ -2242,7 +2419,7 @@ def main(argv=None):
             head_screen.start()
         bridge = Bridge(HttpRpc(config.get("routes")), allow_motion=args.allow_motion,
                         sensor=sensor, resources=resources, observe_motion_status=observe,
-                        head_screen=head_screen)
+                        head_screen=head_screen, floor_bindings=bindings)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
 

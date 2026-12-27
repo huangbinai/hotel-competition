@@ -99,7 +99,12 @@ def classify_demand_category(
 ) -> str:
     """Classify a dialogue turn into one of the 8 official Chinese hotel demand categories."""
     tool_names = {str(tc.get("name") or "") for tc in (tool_calls or []) if isinstance(tc, dict)}
-    if intent in ("guide", "guide_to", "cancel_return", "stop_hold") or "guide_to" in tool_names:
+    if (
+        intent in ("guide", "guide_to", "guide_tour", "start_lobby_tour", "cancel_return", "stop_hold")
+        or "guide_to" in tool_names
+        or "guide_tour" in tool_names
+        or "start_lobby_tour" in tool_names
+    ):
         return "大堂带路"
     if intent in ("gesture", "perform_gesture", "trigger_ota") or (
         "perform_gesture" in tool_names or "trigger_ota" in tool_names
@@ -409,7 +414,7 @@ _DEMO_DIALOGUE_TURNS: tuple[tuple[str, str, str, str, list[dict[str, Any]], str,
     ("zh", "fast", "带我去前台", "guide", [{"name": "guide_to", "arguments": {"poi_id": "front_desk"}}], "好的，我带您前往前台，请随我来。", 28.4, 7),
     ("zh", "fast", "早餐几点开始", "faq", [], "自助早餐在13楼嘉咖啡西餐厅，平日7点至10点，周末及节假日7点至10点30分。", 19.2, 7),
     ("en", "fast", "What are the breakfast hours?", "faq", [], "Buffet breakfast is served at Jia Cafe on the 13th floor from 7:00 to 10:00 on weekdays.", 24.5, 7),
-    ("zh", "fast", "带我去全日餐厅", "guide", [{"name": "guide_to", "arguments": {"poi_id": "restaurant"}}], "餐厅在楼上，我先带您到一楼电梯口，请随我来。", 31.0, 8),
+    ("zh", "fast", "带我去全日餐厅", "guide", [{"name": "guide_to", "arguments": {"poi_id": "restaurant"}}], "嘉咖啡西餐厅在十三楼。我先带您到电梯通道口，请随我来。", 31.0, 8),
     ("ja", "fast", "朝食は何時からですか", "faq", [], "朝食ビュッフェは13階ジア・カフェで平日は7時から10時まで営業しています。", 26.8, 8),
     ("zh", "slow", "嘉咖啡自助早餐儿童怎么收费？", "llm", [], "1.2米以下儿童免费，1.2至1.5米半价，1.5米以上按成人价收费。", 840.5, 8),
     ("zh", "fast", "带我去洗手间", "guide", [{"name": "guide_to", "arguments": {"poi_id": "restroom"}}], "好的，我带您前往洗手间，请随我来。", 22.1, 8),
@@ -419,7 +424,7 @@ _DEMO_DIALOGUE_TURNS: tuple[tuple[str, str, str, str, list[dict[str, Any]], str,
     ("zh", "fast", "几点退房", "faq", [], "正常退房时间为次日中午12点，前台24小时在岗。", 18.6, 9),
     ("zh", "fast", "带我去自助入住机", "guide", [{"name": "guide_to", "arguments": {"poi_id": "self_checkin"}}], "好的，我带您前往自助入住机，请随我来。", 25.3, 10),
     ("zh", "slow", "地下停车场免费吗？有新能源充电桩吗？", "llm", [], "住店期间在前台领券可免费不限次进出地下停车场；地下配有新能源充电位，具体电费请向前台确认。", 965.0, 10),
-    ("en", "fast", "Please guide me to the elevator", "guide", [{"name": "guide_to", "arguments": {"poi_id": "elevator"}}], "Okay, I will guide you to the Elevator Lobby. Please follow me.", 30.2, 10),
+    ("en", "fast", "Please guide me to the elevator", "guide", [{"name": "guide_to", "arguments": {"poi_id": "elevator"}}], "I’ll take you to the hallway that leads to the elevators. Please follow me.", 30.2, 10),
     ("zh", "fast", "健身房几点开", "faq", [], "健身房位于13楼，每天6点至22点对住店客人免费开放，无需预约。", 20.8, 10),
     ("ja", "slow", "近くに散歩できる公園はありますか？", "llm", [], "ズイリ湖中央公園がホテルから約1.9キロ、車で約8分で無料で散策いただけます。", 1190.6, 11),
     ("zh", "fast", "带我去行李寄存处", "guide", [{"name": "guide_to", "arguments": {"poi_id": "luggage"}}], "行李寄存在一楼前台办理，我带您过去，请随我来。", 27.4, 11),

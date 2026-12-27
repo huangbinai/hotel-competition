@@ -298,3 +298,116 @@ def test_create_app_wires_wave6_return_intercept_hooks(tmp_path: Path) -> None:
         assert voice._return_pause_handler is not None
         assert voice._chat_activity_observer is not None
         assert voice._get_nav_mode() == "idle"
+
+
+def test_real_linksoul_sdk_imports_and_on_llm_response_dispatch() -> None:
+    from linksoul_agentsdk import AgentAuthCallback, AgentSdk, IdGenerator
+    from linksoul_agentsdk.passive import Asr2LlmCallback, Asr2LlmResponse, Audio2LlmCallback, Audio2LlmResponse
+
+    assert callable(getattr(AgentSdk, "create", None))
+    assert callable(getattr(AgentAuthCallback, "on_auth_state", None))
+    assert callable(getattr(IdGenerator, "generate_item_id", None))
+    assert issubclass(Audio2LlmCallback, object) and issubclass(Asr2LlmCallback, object)
+    for cls in (Audio2LlmResponse, Asr2LlmResponse):
+        for method in ("on_interrupt", "on_llm_item_delta", "on_llm_item_done", "on_llm_done"):
+            assert callable(getattr(cls, method, None)), f"{cls.__name__} missing {method}"
+    assert callable(getattr(Audio2LlmResponse, "on_asr_final", None))
+
+    class _StrictLlmResponse:
+        def __init__(self) -> None:
+            self.interrupted = 0
+            self.chunks: list[str] = []
+            self.item_done = 0
+            self.done = 0
+
+        def on_interrupt(self, event_id: str, kind: str, data: object) -> None:
+            self.interrupted += 1
+
+        def on_llm_item_delta(self, event_id: str, item_id: str, chunk: str) -> None:
+            self.chunks.append(chunk)
+
+        def on_llm_item_done(self, event_id: str, item_id: str) -> None:
+            self.item_done += 1
+
+        def on_llm_done(self, event_id: str) -> None:
+            self.done += 1
+
+    _, engine, robot, _, _, db, adapter = _build_env()
+    try:
+        resp = _StrictLlmResponse()
+        assert adapter.process_text_event("a1", "e_llm", "早餐几点", resp) == "replied"
+        assert resp.interrupted == 1
+        assert resp.item_done == 1
+        assert resp.done == 1
+        assert "".join(resp.chunks).strip() != ""
+    finally:
+        robot.shutdown()
+        db.close()
+
+
+def test_yingbindian_guide_alias_and_single_threaded_volc_asr() -> None:
+    import gzip
+    import json
+    import struct
+    from hotel_bot.dialogue.volc_asr import VolcRealtimeAsr, VolcRealtimeAsrConfig
+
+    # 1. "带我去迎宾点" departs immediately; idle "回迎宾点" asks confirmation.
+    fast = FastChannel.from_files(ROOT / "config" / "fast_intents.yaml", ROOT / "config" / "pois.json")
+    go = fast.match("带我去迎宾点", session_id="ybd1", is_navigating=False)
+    assert go is not None and go.intent == "guide" and go.poi_id == "welcome_origin"
+    offer = fast.match("回迎宾点", session_id="ybd2", is_navigating=False)
+    assert offer is not None and offer.intent == "guide_offer" and offer.poi_id == "welcome_origin"
+
+    # 2. Single-threaded SSL-safe VolcRealtimeAsrSession coalesces small PCM chunks and reads final transcript.
+    def _encode_server_resp(seq: int, text: str, *, is_last: bool) -> bytes:
+        body = gzip.compress(json.dumps({"result": {"text": text}}, ensure_ascii=False).encode("utf-8"))
+        flags = 0b0011 if is_last else 0b0001
+        header = bytes(((0b0001 << 4) | 1, (0b1001 << 4) | flags, (0b0001 << 4) | 0b0001, 0))
+        return header + struct.pack(">i", -seq if is_last else seq) + struct.pack(">I", len(body)) + body
+
+    class _FakeWs:
+        def __init__(self) -> None:
+            self.sent: list[bytes] = []
+            self._recv_q: list[bytes] = []
+            self.closed = False
+
+        def settimeout(self, _t: float) -> None:
+            return None
+
+        def send_binary(self, data: bytes) -> None:
+            self.sent.append(data)
+            seq = struct.unpack(">i", data[4:8])[0]
+            if seq == 1:
+                self._recv_q.append(_encode_server_resp(1, "", is_last=False))
+            elif seq < 0:
+                self._recv_q.append(_encode_server_resp(abs(seq), "带我去迎宾点", is_last=True))
+            else:
+                self._recv_q.append(_encode_server_resp(seq, "带我去", is_last=False))
+
+        def has_pending_recv(self) -> bool:
+            return bool(self._recv_q)
+
+        def recv(self) -> bytes:
+            return self._recv_q.pop(0)
+
+        def close(self, timeout: float = 0) -> None:
+            self.closed = True
+
+    fake_ws = _FakeWs()
+    asr = VolcRealtimeAsr(
+        VolcRealtimeAsrConfig(api_key="test-key-123456", timeout_seconds=2.0),
+        ws_factory=lambda _url, *, header, timeout: fake_ws,
+    )
+    sess = asr.create_session(sample_rate=16000)
+    sess.start()
+    # 10 tiny 640B chunks (total 6400B = 200ms) should coalesce into fewer frames than 10!
+    pcm_chunk = struct.pack("<h", 2000) * 320
+    for _ in range(10):
+        sess.append(pcm_chunk)
+    text, ms, nbytes = sess.finish()
+    assert text == "带我去迎宾点"
+    assert nbytes == 6400
+    assert ms >= 0.0
+    assert len(fake_ws.sent) <= 4  # ACK request + coalesced audio + negative-seq final
+    assert struct.unpack(">i", fake_ws.sent[-1][4:8])[0] < 0
+    assert fake_ws.closed is True

@@ -1,0 +1,166 @@
+@layer components {
+  .p2-btn, .p2-icon {
+    @apply inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-nanhu-border bg-white text-xs font-semibold text-nanhu-jade transition hover:border-nanhu-jade/40 hover:bg-nanhu-mist disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .p2-btn { @apply min-h-9 px-3 py-2; }
+  .p2-icon { @apply h-8 w-8 border-transparent bg-transparent text-nanhu-ink-muted; }
+  .p2-btn svg, .p2-icon svg { @apply h-4 w-4 shrink-0; }
+  .p2-btn.primary { @apply border-nanhu-jade bg-nanhu-jade text-white hover:bg-nanhu-jade-mid; }
+  .p2-btn.danger, .p2-icon.danger { @apply text-nanhu-cinnabar hover:border-nanhu-cinnabar/40 hover:bg-nanhu-cinnabar-wash; }
+  .p2-field { @apply flex min-w-0 flex-col gap-1.5 text-xs font-semibold text-nanhu-jade; }
+  .p2-field input:not([type="checkbox"]), .p2-field select, .p2-field textarea {
+    @apply min-h-10 w-full rounded-lg border border-nanhu-border bg-white px-2.5 py-2 text-sm font-normal text-nanhu-ink focus:border-nanhu-jade;
+  }
+  .p2-columns {
+    display: grid;
+    grid-template-columns: clamp(208px, 20%, 250px) minmax(0, 1fr) clamp(270px, 26%, 340px);
+    grid-template-rows: clamp(302px, calc(100dvh - 512px), 540px) auto;
+  }
+  .p2-library, .p2-inspector { @apply overflow-y-auto; scrollbar-gutter: stable; }
+  .p2-palette { @apply grid grid-cols-2 gap-1.5; }
+  .p2-inspector .p2-field input, .p2-inspector .p2-field select { @apply min-h-9 py-1.5; }
+  .p2-inspector .p2-field { @apply gap-1; }
+  .p2-inspector .p2-field select:disabled { @apply bg-nanhu-paper text-nanhu-ink-muted; }
+  .track-timing { @apply grid items-end gap-2; grid-template-columns: minmax(0, 1fr) minmax(84px, 36%); }
+  .track-timing .p2-field select { @apply px-1.5 text-xs; }
+  .track-note { @apply space-y-1 rounded-lg bg-nanhu-mist/70 px-2 py-1.5 text-xs leading-5 text-nanhu-jade; }
+  .track-note p { @apply flex items-start gap-1.5; }
+  .track-note svg { @apply mt-1 h-3 w-3 shrink-0; }
+  .studio-preview { @apply flex min-h-0 min-w-0 flex-col bg-[#162229] px-4 pt-4 text-white; }
+  .preview-transport { @apply grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-1 py-2.5 text-xs text-[#e2eeef]; }
+  .time-readout { @apply font-mono text-xs font-medium tabular-nums text-[#6ce2c3]; }
+  .time-readout span { @apply text-[#a2b3bb]; }
+  .preview-transport button, .timeline-tools button {
+    @apply inline-flex h-8 w-8 items-center justify-center rounded-md hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-30;
+  }
+  .preview-transport button svg, .timeline-tools button svg { @apply h-4 w-4; }
+  .preview-transport .preview-play { @apply rounded-full bg-[#70e3c2] text-[#12272c] hover:bg-[#a7f4dd]; }
+  .preview-transport select { @apply cursor-pointer rounded bg-[#263841] px-1.5 py-1 text-xs; }
+  .timeline {
+    --lane: 54px;
+    --ruler: 26px;
+    --cue: 26px;
+    @apply col-span-full min-w-0 border-t border-[#425057] bg-[#19252c] pb-2.5 text-[#e5eeee];
+  }
+  .timeline-tools { @apply flex flex-wrap items-center justify-between gap-x-2 border-b border-[#36474f] px-3 py-1; }
+  .timeline-hint { @apply text-[11px] text-[#b2c5cb]; }
+  .track-grid { @apply grid grid-cols-[90px_minmax(0,1fr)] overflow-hidden; }
+  .track-names { @apply border-r border-[#41525b] bg-[#202f38]; }
+  .track-corner { height: calc(var(--ruler) + var(--cue)); @apply flex items-end px-3 pb-1 text-[11px] text-[#abbdc5]; }
+  [data-track="screen"] { --color: #c6b4ff; --bg: #483e6f; --edge: #7763ac; }
+  [data-track="speech"] { --color: #93dcff; --bg: #1c4963; --edge: #367da4; }
+  [data-track="motion"] { --color: #7ce6c9; --bg: #155249; --edge: #2f947e; }
+  .track-names button {
+    height: var(--lane);
+    @apply flex w-full items-center gap-2 border-t border-[#36474f] px-3 text-xs font-semibold hover:bg-white/5;
+  }
+  .track-names svg { @apply h-4 w-4; color: var(--color); }
+  .track-names button.active { background: var(--bg); box-shadow: inset 3px 0 var(--color); }
+  .track-scroll { @apply min-w-0 overflow-x-auto overflow-y-hidden; overscroll-behavior-x: contain; }
+  .track-scroll::-webkit-scrollbar { height: 8px; }
+  .track-scroll::-webkit-scrollbar-thumb { background: #617680; }
+  .track-scroll::-webkit-scrollbar-track { background: #25333b; }
+  .track-strip { @apply relative min-w-full select-none; }
+  .time-ruler {
+    @apply relative cursor-crosshair touch-none overflow-hidden font-mono text-[10px] tabular-nums text-[#a9bdc6];
+    height: var(--ruler);
+    background: repeating-linear-gradient(to right,#52616a 0 1px, transparent 1px var(--tick)) left bottom / 100% 5px no-repeat;
+  }
+  .time-ruler span { @apply pointer-events-none absolute bottom-0 h-5 whitespace-nowrap border-l border-[#788991] pl-1; }
+  .track-strip li { @apply relative min-w-0 shrink-0; }
+  .track-strip li.current { @apply bg-white/[0.045]; }
+  .track-strip li.drop-target { box-shadow: inset 3px 0 #f6cc73; }
+  .track-strip li.lifting { z-index: 4; }
+  .cue-name {
+    height: var(--cue);
+    @apply flex w-full cursor-grab touch-none items-center gap-1 overflow-hidden whitespace-nowrap border-r border-[#41525b] bg-[#263640] px-1.5 text-left text-[11px] text-[#c5d5db] hover:bg-[#394e57] active:cursor-grabbing;
+  }
+  .cue-name b { @apply text-[10px] font-semibold tabular-nums text-[#9fb5bd]; }
+  .cue-name span { @apply truncate; }
+  .cue-name svg { @apply h-3 w-3 shrink-0; }
+  .current .cue-name { @apply bg-[#40545c] text-white; }
+  .current .cue-name b { @apply text-[#88edce]; }
+  .track-lane { height: var(--lane); @apply relative border-t border-[#34464f] bg-[#101b22]/20; box-shadow: inset -1px 0 #34464f; }
+  .track-clip {
+    @apply absolute top-[3px] flex touch-none flex-col items-start justify-center overflow-hidden whitespace-nowrap rounded-md border text-left text-xs text-white hover:brightness-125;
+    height: calc(var(--lane) - 7px); background: var(--bg); border-color: var(--edge); box-shadow: inset 3px 0 var(--color); cursor: grab;
+  }
+  .track-clip > span, .track-clip > small { @apply block w-full truncate pl-2.5 pr-1; }
+  .track-clip > small { @apply mt-0.5 text-[10px] font-medium tabular-nums; color: var(--color); }
+  .track-clip svg { @apply mr-1 inline-block h-3 w-3 align-[-2px]; }
+  .track-clip small svg { @apply h-2.5 w-2.5 align-[-1px]; }
+  [data-track="screen"] .track-clip > span, [data-track="screen"] .track-clip > small { @apply px-3.5; }
+  .clip-trim {
+    @apply absolute top-[3px] z-[2] flex w-3 cursor-ew-resize touch-none items-center justify-center rounded-sm hover:bg-white/25 focus-visible:bg-white/25;
+    height: calc(var(--lane) - 7px);
+  }
+  .clip-trim.right { transform: translateX(calc(-100% - 2px)); }
+  .clip-trim::after { content: ''; @apply h-4 w-[3px] rounded-full bg-white/50; }
+  .track-lane:hover .clip-trim::after, .track-lane:has(.chosen) .clip-trim::after { @apply bg-white/90; }
+  .track-strip li.lifting .clip-trim { z-index: 11; }
+  .track-clip.chosen { border-color: var(--color); outline: 1px solid var(--color); outline-offset: -2px; filter: brightness(1.13); }
+  .track-clip, .cue-name { touch-action: pan-y; }
+  .track-clip.linked { @apply cursor-pointer; touch-action: auto; }
+  .track-clip:focus-visible, .cue-name:focus-visible, .time-ruler:focus-visible { outline: 2px solid #ffe09d; outline-offset: -2px; }
+  .track-clip:active { @apply brightness-125; }
+  .track-clip.dragging { @apply z-10 cursor-grabbing shadow-lg brightness-125; outline: 2px solid white; }
+  .empty-slot { @apply flex h-full w-full items-center justify-center overflow-hidden text-[#6e828c] hover:bg-white/5 hover:text-white; }
+  .empty-slot svg { @apply h-3.5 w-3.5; }
+  .wait-marker { height: calc(3 * var(--lane)); @apply flex w-full flex-col items-center justify-center gap-1 border-x border-amber-300/30 bg-[#493e2b] text-[10px] text-[#ffdb8d]; }
+  .wait-marker svg { @apply h-4 w-4; }
+  .playhead { @apply pointer-events-none absolute inset-y-0 left-0 z-[5] w-[2px] bg-[#ffb15e]; }
+  .playhead::before { content: ''; position: absolute; left: -5px; width: 12px; height: 13px; background: inherit; clip-path: polygon(0 0,100% 0,100% 62%,50% 100%,0 62%); }
+  @media (max-height: 865px) and (min-width: 961px) {
+    .p2-palette > button { @apply flex-row justify-start gap-1 py-1; }
+    .p2-palette > button > svg { @apply hidden; }
+    .p2-palette > button > span { @apply h-6 w-6; }
+  }
+  @media (max-height: 800px) and (min-width: 961px) {
+    .p2-columns { grid-template-rows: 278px auto; }
+    .timeline { --lane: 46px; --ruler: 23px; --cue: 23px; }
+    .preview-transport { @apply py-1.5; }
+    .studio-preview { @apply px-3 pt-3; }
+    .p2-studio .p2-inspector { @apply py-2; }
+    .p2-inspector .p2-field select, .p2-inspector .p2-field input { @apply min-h-8 py-1; }
+    .p2-inspector .p2-field textarea { @apply py-1; }
+  }
+  @media (max-width: 1023px) {
+    .time-readout span { @apply block; }
+    .studio-preview { @apply px-2.5 pt-2.5; }
+    .preview-transport { @apply gap-0; }
+    .preview-transport button:not(.preview-play) { @apply w-6; }
+  }
+  @media (max-width: 960px) {
+    .p2-columns { grid-template-columns: minmax(0, 1fr) minmax(240px, 36%); grid-template-rows: auto 304px auto; }
+    .p2-library { grid-column: 1 / -1; @apply flex max-h-48 flex-wrap items-center gap-2 border-b border-nanhu-border; }
+    .p2-studio .p2-library > * { margin-top: 0; }
+    .p2-library > select { width: auto; }
+    .p2-library > div:first-child { @apply min-w-32; }
+    .p2-studio > header > div:first-child { flex-basis: 100%; }
+    .p2-library > button { width: auto; }
+    .p2-palette { @apply flex w-full gap-1.5 overflow-x-auto; }
+    .p2-palette > button { @apply shrink-0 flex-row gap-1 pr-2; }
+    .p2-palette > button > svg { @apply hidden; }
+    .timeline-hint { @apply hidden; }
+    .p2-studio .p2-library { @apply p-2; }
+    .p2-palette > button > span { @apply h-5 w-5; }
+    .p2-palette > button > span svg { @apply h-3.5 w-3.5; }
+  }
+  @media (max-width: 640px) {
+    .p2-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 260px auto auto; }
+    .p2-studio > header { @apply gap-1 p-2; }
+    .p2-studio > header .p2-btn { @apply px-2; }
+    .p2-studio > header .p2-btn:not(.primary) svg { display: none; }
+    .p2-studio > header .p2-icon { @apply h-7 w-7; }
+    .p2-library > div:first-child { @apply min-w-28; }
+    .p2-library > select { @apply min-w-0 flex-1; }
+    .p2-inspector { grid-row: 4; max-height: none; }
+    .timeline { grid-row: 3; --lane: 46px; }
+    .track-grid { grid-template-columns: 66px minmax(0,1fr); }
+    .track-names button { @apply gap-1 px-2; }
+    .timeline-tools { @apply px-2; }
+    .timeline-tools input { @apply w-12; }
+    .timeline-tools button { @apply w-7; }
+    .timeline-tools strong { @apply hidden; }
+  }
+}

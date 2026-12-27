@@ -1,0 +1,9 @@
+A3 Ultra T3D0 preview
+
+Source: AgibotTech/A3-A3U-robot-model, a3_ultra_t3d0
+https://github.com/AgibotTech/A3-A3U-robot-model/tree/4a7d69bd5d09a1d4f92e3954dcd60bfbb98d2a77
+License: Mulan PSL v2 (MulanPSL-2.0.txt)
+
+The GLB is a simplified derivative of the visual meshes and URDF joint
+hierarchy. It omits internal sensors and physics and uses preview materials.
+The local player uses three.js (three-LICENSE.txt). For visualization only.

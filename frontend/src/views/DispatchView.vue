@@ -50,12 +50,16 @@ const floorCheckResult = ref<{ ok: boolean; text: string } | null>(null)
 const loading = ref(true)
 const loadError = ref('')
 const dispatchingPoiId = ref<string | null>(null)
+const dispatchingTour = ref(false)
 const cancelling = ref(false)
 const togglingPause = ref(false)
 const playingAssetId = ref<string | null>(null)
 const checkinBusy = ref(false)
 const savingWhitelist = ref(false)
 const checkingFloor = ref(false)
+
+const STANDARD_LOBBY_TOUR_POIS = ['front_desk', 'self_checkin', 'ballroom', 'elevator', 'restroom'] as const
+const selectedTourPois = ref<string[]>([...STANDARD_LOBBY_TOUR_POIS])
 
 const CHECKIN_STEP_META: Array<{ key: string; label: string }> = [
   { key: 'welcome_kiosk', label: '1. 抵达自助机' },
@@ -67,6 +71,18 @@ const CHECKIN_STEP_META: Array<{ key: string; label: string }> = [
 
 const floor = computed(() => String(robotTelemetry.value.pose?.floor || '1F'))
 const activePoiId = computed(() => (activeTask.value?.kind === 'nav' ? String(activeTask.value.poi_id || '') : ''))
+const activeTourProgress = computed(() => {
+  if (activeTask.value?.kind !== 'nav' || activeTask.value?.mode !== 'tour') return ''
+  const phase = String(activeTask.value.phase || '').toUpperCase()
+  if (phase === 'RETURNING_ORIGIN') return '导览结束 · 正在返回迎宾点'
+  if (phase === 'RETURN_PAUSED') return '返航停候 · 优先响应对话'
+  const idx = typeof activeTask.value.tour_index === 'number' ? activeTask.value.tour_index + 1 : 1
+  const total = typeof activeTask.value.total_stops === 'number' ? activeTask.value.total_stops : 1
+  return `导览中 · 第 ${idx}/${total} 站`
+})
+const tourCandidatePois = computed(() =>
+  pois.value.filter((p) => p.poi_id !== 'charging_station' && p.poi_id !== 'welcome_origin')
+)
 
 const groupedPois = computed(() => {
   const zones: Array<{ zone: string; categories: string[] }> = [
@@ -187,6 +203,41 @@ async function gotoPoi(poi: PoiItem) {
     showToast(`派发失败：${formatApiError(err)}`, 'error')
   } finally {
     dispatchingPoiId.value = null
+  }
+}
+
+function toggleTourPoi(poiId: string) {
+  const idx = selectedTourPois.value.indexOf(poiId)
+  if (idx >= 0) {
+    selectedTourPois.value = selectedTourPois.value.filter((id) => id !== poiId)
+    return
+  }
+  if (selectedTourPois.value.length >= 6) {
+    showToast('单次联动导览最多选择 6 个点位', 'warn')
+    return
+  }
+  selectedTourPois.value = [...selectedTourPois.value, poiId]
+}
+
+async function launchTour(stops: string[]) {
+  if (dispatchingTour.value || !stops.length) {
+    if (!stops.length) showToast('请至少选择 1 个大堂导览点位', 'warn')
+    return
+  }
+  dispatchingTour.value = true
+  try {
+    const res = await api.startTour(stops, 'zh')
+    if (res.ok) {
+      const names = stops.map((id) => formatPoiName(id)).join(' → ')
+      showToast(`已启动大堂多点位联动导览：${names}`, 'info')
+    } else {
+      showToast(`导览拦截：${res.detail || '当前暂不可启动'}`, 'warn')
+    }
+    await refreshAll(true)
+  } catch (err) {
+    showToast(`启动多点位导览失败：${formatApiError(err)}`, 'error')
+  } finally {
+    dispatchingTour.value = false
   }
 }
 
@@ -470,6 +521,67 @@ onMounted(() => void loadAll())
         </div>
 
         <div v-else class="mt-3.5 space-y-3.5">
+          <!-- Compact Multi-Point Lobby Tour Launcher -->
+          <div class="rounded-xl border border-nanhu-gold/35 bg-nanhu-gold-wash/25 p-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <p class="text-xs font-semibold text-nanhu-jade">大堂多点位联动导览</p>
+                <span
+                  v-if="activeTourProgress"
+                  class="rounded-full bg-nanhu-jade px-2 py-0.5 text-[10px] font-semibold text-white"
+                >
+                  {{ activeTourProgress }}
+                </span>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="tour-preset-btn"
+                  :disabled="dispatchingTour"
+                  class="inline-flex items-center gap-1 rounded-lg border border-nanhu-gold/50 bg-white px-2.5 py-1 text-[11px] font-semibold text-nanhu-gold-dark transition hover:bg-nanhu-gold-wash disabled:opacity-50"
+                  @click="launchTour([...STANDARD_LOBBY_TOUR_POIS])"
+                >
+                  <Compass class="h-3 w-3" />
+                  一键标准导览（5点位）
+                </button>
+                <button
+                  type="button"
+                  data-testid="tour-start-btn"
+                  :disabled="dispatchingTour || selectedTourPois.length === 0"
+                  class="inline-flex items-center gap-1 rounded-lg bg-nanhu-jade px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-nanhu-jade-mid disabled:opacity-45"
+                  @click="launchTour(selectedTourPois)"
+                >
+                  <Navigation class="h-3 w-3" />
+                  {{ dispatchingTour ? '启动中…' : `启动所选路线 (${selectedTourPois.length})` }}
+                </button>
+              </div>
+            </div>
+
+            <div class="mt-2 flex flex-wrap gap-1.5">
+              <button
+                v-for="poi in tourCandidatePois"
+                :key="`tour-${poi.poi_id}`"
+                type="button"
+                :data-testid="`tour-stop-${poi.poi_id}`"
+                class="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition"
+                :class="
+                  selectedTourPois.includes(poi.poi_id)
+                    ? 'border-nanhu-jade bg-nanhu-jade text-white'
+                    : 'border-nanhu-border bg-white text-nanhu-ink-muted hover:border-nanhu-jade/40 hover:text-nanhu-jade'
+                "
+                @click="toggleTourPoi(poi.poi_id)"
+              >
+                <span
+                  v-if="selectedTourPois.includes(poi.poi_id)"
+                  class="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full bg-white/20 text-[10px] font-bold tabular-nums"
+                >
+                  {{ selectedTourPois.indexOf(poi.poi_id) + 1 }}
+                </span>
+                <span>{{ poi.name_zh }}</span>
+              </button>
+            </div>
+          </div>
+
           <div v-for="group in groupedPois" :key="group.zone">
             <div class="mb-2 flex items-center gap-2">
               <p class="text-xs font-semibold tracking-wider text-nanhu-gold-dark">{{ group.zone }}</p>

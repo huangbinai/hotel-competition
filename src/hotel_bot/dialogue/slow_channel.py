@@ -96,20 +96,39 @@ class SentenceSmoother:
 
 
 def build_tools(guidable_pois: list[str]) -> list[dict[str, Any]]:
-    """Build the 5 native OpenAI tool definitions dispatched directly in-process."""
+    """Build the 6 native OpenAI tool definitions dispatched directly in-process."""
     gesture_ids = sorted(GESTURE_RESOURCES.keys())
     return [
         {
             "type": "function",
             "function": {
                 "name": "guide_to",
-                "description": "当客人明确要求带路前往1楼可导览点位时调用（restaurant 会带至1楼电梯口，luggage 会带至前台）。调用时只返回工具调用，不先输出承诺文本。",
+                "description": "当客人明确要求带路前往1楼可导览点位时调用。elevator 和 restaurant 都停在电梯通道入口指路，restaurant 专用于十三楼嘉咖啡，luggage 带至前台。调用时只返回工具调用，不先输出承诺文本。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "poi_id": {"type": "string", "enum": guidable_pois},
                     },
                     "required": ["poi_id"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "guide_tour",
+                "description": "当客人要求多点位连续带路（如“先去前台再去洗手间”）或全大堂导览时调用，按顺序传入2至6个1楼可导览点位。调用时只返回工具调用，不先输出承诺文本。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "poi_ids": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": guidable_pois},
+                            "minItems": 2,
+                            "maxItems": 6,
+                        },
+                    },
+                    "required": ["poi_ids"],
                 },
             },
         },
@@ -296,6 +315,34 @@ class SlowChannel:
                     timeout=self._settings.llm_timeout_sec,
                 )
         return self._client
+
+    @property
+    def program_generation_available(self) -> bool:
+        key = self._settings.llm_api_key.strip() if self._settings else ""
+        return self._llm_caller is not None or bool(key and not key.startswith(("offline-", "fixture-")))
+
+    def draft_program_json(self, messages: list[dict[str, Any]]) -> str:
+        """Use the configured chat client without hotel dialogue tools or their dispatcher."""
+        if not self.program_generation_available:
+            raise ValueError("尚未配置酒店大模型，请使用模板或手动编排")
+        if self._llm_caller is not None:
+            text, tools, _ = self._llm_caller(messages, [])
+        else:
+            client = self._get_client()
+            assert client is not None and self._settings is not None
+            reply = client.with_options(timeout=45.0, max_retries=0).chat.completions.create(
+                model=self._settings.llm_model, messages=messages, temperature=0.35,
+                max_tokens=3200, stream=False, response_format={"type": "json_object"},
+                extra_body={"thinking": {"type": "disabled"}},
+            )
+            choice = reply.choices[0]
+            if choice.finish_reason == "length":
+                raise ValueError("模型输出超长，请缩短节目后重新生成")
+            text = choice.message.content
+            tools = getattr(choice.message, "tool_calls", None)
+        if tools or not isinstance(text, str) or not text.strip():
+            raise ValueError("未取得有效节目草稿，请调整描述后重试")
+        return text
 
     def warmup(self) -> dict[str, Any]:
         """Pre-warm TLS pool and Ark Prefix Cache with exact byte-identical system prompt + tools."""

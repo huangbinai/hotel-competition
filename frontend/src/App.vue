@@ -1,7 +1,12 @@
 <script setup lang="ts">
+import { RouterView, useRoute } from 'vue-router'
 import AppShell from '@/components/AppShell.vue'
+
+const route = useRoute()
 </script>
 
 <template>
-  <AppShell />
+  <!-- Wait for the initial route before mounting the live dashboard and its connection. -->
+  <RouterView v-if="route.meta.standaloneRehearsal" />
+  <AppShell v-else-if="route.matched.length" />
 </template>

@@ -40,7 +40,7 @@ export const POI_META_MAP: Record<string, PoiMeta> = {
     name_zh: '全日餐厅（乘梯指引）',
     floor: '1F → 13F',
     zone: '餐饮会宴与设施',
-    note: '嘉·咖啡全日西餐厅位于 13F，引领至一楼客梯口乘梯'
+    note: '引领至一楼电梯通道口，指引宾客自行乘梯至 13F 嘉·咖啡西餐厅'
   },
   ballroom: {
     poi_id: 'ballroom',
@@ -58,10 +58,10 @@ export const POI_META_MAP: Record<string, PoiMeta> = {
   },
   elevator: {
     poi_id: 'elevator',
-    name_zh: '客梯口',
+    name_zh: '电梯通道口',
     floor: '1F',
     zone: '交通与运维',
-    note: '通往 2F 会议区、12F/13F 餐饮及高层全景客房'
+    note: '在大堂一侧停靠，向前指引宾客沿通道直走，在告示牌处右转'
   },
   charging_station: {
     poi_id: 'charging_station',
@@ -312,6 +312,7 @@ const CHECKIN_STEP_ZH: Record<string, string> = {
 
 const CATEGORY_ZH: Record<string, string> = {
   robot: '礼宾带路',
+  nav: '礼宾带路',
   dialogue: '四语咨询',
   pms: '房态前台',
   program: '节目演出',
@@ -392,6 +393,55 @@ export function formatHumanEvent(ev: {
       setStatus('started')
     } else {
       title = '礼宾机器人联动'
+      summary = p.poi_id ? formatPoiName(p.poi_id) : '状态已同步'
+    }
+  } else if (cat === 'nav') {
+    if (name === 'arrived') {
+      title = '大堂带路到达'
+      summary = formatPoiName(p.poi_id || p.target_poi)
+      setStatus('arrived')
+    } else if (name === 'tour_stop_arrived') {
+      const idx = typeof p.tour_index === 'number' ? p.tour_index + 1 : 1
+      const total = typeof p.total_stops === 'number' ? p.total_stops : idx
+      title = '多点导览到站'
+      summary = `${formatPoiName(p.poi_id)}（第 ${idx}/${total} 站）`
+      setStatus('arrived')
+    } else if (name === 'tour_completed') {
+      const stops = Array.isArray(p.poi_ids) ? p.poi_ids.map((id) => formatPoiName(id)).join(' → ') : ''
+      title = '多点位导览完成'
+      summary = stops || '大堂多点位联动导览已完成'
+      setStatus('completed')
+    } else if (name === 'returning_origin') {
+      title = '自动返回迎宾位'
+      summary = '服务完成，返航迎宾原点'
+      setStatus('started')
+    } else if (name === 'return_resumed') {
+      title = '恢复返航迎宾位'
+      summary = '对话结束，继续返回迎宾原点'
+      setStatus('started')
+    } else if (name === 'returned_origin') {
+      title = '已返回迎宾原点'
+      summary = '归位就绪，等待宾客'
+      setStatus('completed')
+    } else if (name === 'return_paused') {
+      title = '返航途中停候对话'
+      summary = '已平稳停候，优先响应宾客咨询'
+      setStatus('stopped')
+    } else if (name === 'stall_warn') {
+      title = '通道受阻提示'
+      summary = `${formatPoiName(p.poi_id)}前方通道请借过一下`
+      setStatus('running')
+    } else if (name === 'stalled') {
+      title = '带路通道受阻停止'
+      summary = `${formatPoiName(p.poi_id)}通道持续受阻，已安全停止`
+      setStatus('failed')
+    } else if (name === 'ended') {
+      const st = String(p.status || '').toLowerCase()
+      title = '大堂带路结束'
+      summary = formatPoiName(p.poi_id || p.target_poi)
+      setStatus(st || 'cancelled')
+    } else {
+      title = '礼宾带路动态'
       summary = p.poi_id ? formatPoiName(p.poi_id) : '状态已同步'
     }
   } else if (cat === 'dialogue') {

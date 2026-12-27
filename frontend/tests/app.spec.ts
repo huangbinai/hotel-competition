@@ -438,4 +438,99 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
 
     wrapper.unmount()
   })
+
+  it('formats nav tour events and launches multi-point lobby tour from DispatchView', async () => {
+    const tourSpy = vi.fn((_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}'))
+      return { ok: true, mode: 'tour', poi_ids: body.poi_ids }
+    })
+    vi.stubGlobal(
+      'fetch',
+      makeFetchMock({
+        '/api/robot/tour': tourSpy,
+        '/api/catalog': () => ({
+          pois: [
+            { poi_id: 'welcome_origin', name_zh: '迎宾原点', name_en: 'Welcome Origin', floor: '1F', category: 'origin' },
+            { poi_id: 'front_desk', name_zh: '前台', name_en: 'Front Desk', floor: '1F', category: 'service' },
+            { poi_id: 'self_checkin', name_zh: '自助入住机', name_en: 'Self Check-in', floor: '1F', category: 'service' },
+            { poi_id: 'ballroom', name_zh: '四季国际宴会厅', name_en: 'Ballroom', floor: '1F', category: 'event' },
+            { poi_id: 'elevator', name_zh: '电梯口', name_en: 'Elevator', floor: '1F', category: 'transit' },
+            { poi_id: 'restroom', name_zh: '洗手间', name_en: 'Restroom', floor: '1F', category: 'facility' }
+          ],
+          gestures: [],
+          dances: [],
+          head_screen: [{ asset_id: 'hotel_expr_welcome', group: '酒店表情', label_zh: '热情迎宾', default_repeat: -1 }]
+        })
+      })
+    )
+
+    expect(formatHumanEvent({ id: 1, ts: '2026-12-27T10:00:00+08:00', category: 'nav', name: 'arrived', payload: { poi_id: 'front_desk' } })?.title).toBe('大堂带路到达')
+    expect(formatHumanEvent({ id: 2, ts: '2026-12-27T10:01:00+08:00', category: 'nav', name: 'tour_stop_arrived', payload: { poi_id: 'self_checkin', tour_index: 1, total_stops: 5 } })?.summary).toContain('第 2/5 站')
+    expect(formatHumanEvent({ id: 3, ts: '2026-12-27T10:02:00+08:00', category: 'nav', name: 'tour_completed', payload: { poi_ids: ['front_desk', 'restroom'] } })?.summary).toBe('大堂前台 → 大堂洗手间')
+    expect(formatHumanEvent({ id: 4, ts: '2026-12-27T10:03:00+08:00', category: 'nav', name: 'returning_origin', payload: {} })?.title).toBe('自动返回迎宾位')
+    expect(formatHumanEvent({ id: 5, ts: '2026-12-27T10:04:00+08:00', category: 'nav', name: 'return_paused', payload: {} })?.title).toBe('返航途中停候对话')
+    expect(formatHumanEvent({ id: 6, ts: '2026-12-27T10:05:00+08:00', category: 'nav', name: 'stalled', payload: { poi_id: 'ballroom' } })?.statusLabel).toBe('需关注')
+    expect(formatHumanEvent({ id: 7, ts: '2026-12-27T10:06:00+08:00', category: 'nav', name: 'ended', payload: { poi_id: 'elevator', status: 'CANCELLED' } })?.statusLabel).toBe('已取消')
+
+    const router = makeRouter()
+    router.push('/dispatch')
+    await router.isReady()
+
+    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('大堂多点位联动导览')
+    expect(wrapper.text().toLowerCase()).not.toContain('vip')
+    expect(wrapper.text()).not.toContain('poi_id')
+
+    await wrapper.find('[data-testid="tour-preset-btn"]').trigger('click')
+    await flushPromises()
+    expect(tourSpy).toHaveBeenCalledTimes(1)
+    const sentBody = JSON.parse(String(tourSpy.mock.calls[0][1]?.body || '{}'))
+    expect(sentBody.poi_ids).toEqual(['front_desk', 'self_checkin', 'ballroom', 'elevator', 'restroom'])
+
+    // Toggle off front_desk and start custom 4-stop route
+    await wrapper.find('[data-testid="tour-stop-front_desk"]').trigger('click')
+    await wrapper.find('[data-testid="tour-start-btn"]').trigger('click')
+    await flushPromises()
+    expect(tourSpy).toHaveBeenCalledTimes(2)
+    const customBody = JSON.parse(String(tourSpy.mock.calls[1][1]?.body || '{}'))
+    expect(customBody.poi_ids).toEqual(['self_checkin', 'ballroom', 'elevator', 'restroom'])
+
+    wrapper.unmount()
+
+    // Returning phase during tour shows returning indicator instead of stop counter
+    __resetBotStateForTests()
+    vi.stubGlobal(
+      'fetch',
+      makeFetchMock({
+        '/api/state': () => ({
+          mock: true,
+          motion_paused: false,
+          proactive_muted: false,
+          active_task: {
+            kind: 'nav',
+            mode: 'tour',
+            poi_id: 'welcome_origin',
+            tour_index: 4,
+            total_stops: 5,
+            phase: 'RETURNING_ORIGIN'
+          },
+          robot_telemetry: {},
+          robot_status: { online: true, telemetry: defaultSummary.robot },
+          open_alerts: [],
+          recent_events: []
+        })
+      })
+    )
+    const router2 = makeRouter()
+    router2.push('/dispatch')
+    await router2.isReady()
+    const wrapper2 = mount(AppShell, { global: { plugins: [router2] } })
+    await flushPromises()
+    expect(wrapper2.text()).toContain('导览结束 · 正在返回迎宾点')
+    expect(wrapper2.text()).not.toContain('导览中 · 第 5/5 站')
+
+    wrapper2.unmount()
+  })
 })

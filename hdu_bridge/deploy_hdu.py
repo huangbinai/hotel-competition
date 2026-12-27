@@ -85,7 +85,9 @@ def render_bridge_unit(
         "set --; "
         f"if [ -s \"{base}/.bridge-token\" ]; then set -- \"$$@\" --token-file \"{base}/.bridge-token\"; fi; "
         f"if [ -f \"{base}/rpc_routes.json\" ]; then set -- \"$$@\" --rpc-routes \"{base}/rpc_routes.json\"; fi; "
+        f"if [ -f \"{base}/runtime/bindings-hotel.json\" ]; then set -- \"$$@\" --floor-bindings \"{base}/runtime/bindings-hotel.json\"; fi; "
         f"exec python3 -B {base}/hdu-live-bridge.pyz --allow-motion --port {port} "
+        f"--head-screen-dir \"{base}/frontend/dist/program-media\" "
         f"--pointcloud-topic {pointcloud_topic} --robot-frame {robot_frame} \"$$@\"'"
     )
     return "\n".join(
@@ -302,11 +304,13 @@ def build_health_check_command(*, port: int = 8080, bridge_port: int = BRIDGE_PO
 
 
 def build_venv_setup_command() -> str:
-    """Build isolated ARM64 .venv setup command (uses --no-cache-dir, copies SDK + .dist-info)."""
+    """Build isolated ARM64 .venv setup command (uses --no-cache-dir, TUNA default mirror, copies SDK + .dist-info)."""
     return (
         f"set -eu; cd ~/{REMOTE_DIR}; "
+        'export PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"; '
+        'export PIP_DEFAULT_TIMEOUT="30"; '
         "if [ ! -x .venv/bin/python ]; then python3 -m venv .venv; fi; "
-        ".venv/bin/pip install --no-cache-dir --disable-pip-version-check --quiet -e .; "
+        ".venv/bin/pip install --no-cache-dir --disable-pip-version-check --timeout 30 --quiet -e .; "
         "if [ -d vendor/linksoul_agentsdk ]; then "
         "SP=\"$(.venv/bin/python -c 'import site; print(site.getsitepackages()[0])')\"; "
         'rm -rf "$SP/linksoul_agentsdk" "$SP"/linksoul_agentsdk-*.dist-info; '

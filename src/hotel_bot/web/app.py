@@ -23,6 +23,9 @@ from ..dialogue.linksoul_adapter import LinkSoulAdapter
 from ..dialogue.slow_channel import LlmCaller, SlowChannel
 from ..logging_setup import get_ring_buffer, setup_logging
 from ..pms.adapter import EmbeddedPmsAdapter, PmsValidationError
+from ..programs.composer import ProgramComposer
+from ..programs.plan import compile_plan
+from ..programs.templates import builtins as program_templates
 from ..robot.backend import HduHttpBackend, MockRobotBackend, RobotBackend
 from ..robot.service import DANCE_CATALOG, GESTURE_CATALOG, HEAD_SCREEN_CATALOG, RobotService
 from ..robot.ssh_tunnel import SshTunnelManager
@@ -51,6 +54,11 @@ class GotoBody(BaseModel):
     lang: str = "zh"
 
 
+class TourBody(BaseModel):
+    poi_ids: list[str] = Field(..., min_length=1, max_length=6)
+    lang: str = "zh"
+
+
 class CancelBody(BaseModel):
     return_origin: bool = True
     lang: str = "zh"
@@ -59,6 +67,7 @@ class CancelBody(BaseModel):
 class ActionBody(BaseModel):
     gesture_id: str
     lang: str = "zh"
+    supervised: bool = Field(False, strict=True)
 
 
 class HeadScreenPlayBody(BaseModel):
@@ -98,14 +107,51 @@ class RoomStatusBody(BaseModel):
 
 
 class ProgramCreateBody(BaseModel):
-    name: str = Field(..., min_length=1)
+    name: str = Field(..., min_length=1, max_length=80)
     theme: str = "custom"
     description: str = ""
-    items: list[dict[str, Any]] = Field(default_factory=list)
+    items: list[dict[str, Any]] = Field(default_factory=list, max_length=60)
+    is_template: bool = Field(False, strict=True)
+    revision: int | None = Field(None, gt=0, strict=True)
+
+
+class ProgramStartBody(BaseModel):
+    supervised: bool = Field(False, strict=True)
+    static_mode: bool = Field(False, strict=True)
+    revision: int | None = Field(None, gt=0, strict=True)
+
+
+class ProgramGenerateBody(BaseModel):
+    brief: str = Field(..., min_length=1, max_length=600)
+
+
+class ProgramReviewBody(BaseModel):
+    revision: int = Field(..., gt=0, strict=True)
+
+
+class ProgramApprovalBody(ProgramReviewBody):
+    preview_id: str = Field(..., min_length=1, max_length=64)
+    confirmed: bool = Field(..., strict=True)
+
+
+class ProgramControlBody(BaseModel):
+    action: str = Field(..., min_length=1, max_length=32)
+    owner_id: str = Field(..., min_length=1, max_length=180)
+    version: int = Field(..., ge=0, strict=True)
+
+
+class ProgramStopBody(BaseModel):
+    owner_id: str | None = Field(None, min_length=1, max_length=180)
+
+
+class ScheduleSupervisionBody(BaseModel):
+    next_run_at: str
+    revision: int = Field(..., gt=0, strict=True)
 
 
 class ProgramScheduleBody(BaseModel):
     program_id: str = Field(..., min_length=1)
+    revision: int | None = Field(None, gt=0, strict=True)
     run_at: str | None = None
     delay_sec: float | None = None
     cron_expr: str | None = None
@@ -216,6 +262,7 @@ def create_app(
         app.state.dialogue = dialogue
         app.state.pms = pms
         app.state.workflows = workflows
+        app.state.composer = ProgramComposer(slow, robot)
         app.state.voice = voice
         app.state.voice_active = voice_active
         app.state.mock = use_mock
@@ -359,7 +406,8 @@ def create_app(
 
     @app.post("/api/robot/estop")
     def robot_estop(body: EstopBody) -> dict[str, Any]:
-        app.state.workflows.stop_program()
+        # RobotService closes the motion gate and requests the bridge stop
+        # before waiting on any workflow cleanup or event persistence.
         return app.state.robot.trigger_estop(body.reason)
 
     @app.post("/api/robot/unlock")
@@ -370,12 +418,18 @@ def create_app(
     def robot_goto(body: GotoBody) -> dict[str, Any]:
         return app.state.robot.goto_poi(body.poi_id, lang=body.lang)
 
+    @app.post("/api/robot/tour")
+    def robot_tour(body: TourBody) -> dict[str, Any]:
+        return app.state.robot.start_lobby_tour(body.poi_ids, lang=body.lang)
+
     @app.post("/api/robot/cancel")
     def robot_cancel(body: CancelBody) -> dict[str, Any]:
         return app.state.robot.cancel_nav(return_origin=body.return_origin, lang=body.lang)
 
     @app.post("/api/robot/action")
     def robot_action(body: ActionBody) -> dict[str, Any]:
+        if not app.state.mock and not body.supervised:
+            return {"ok": False, "error": "SUPERVISION_REQUIRED", "detail": "请先确认现场监护、2 米净空和硬件急停"}
         return app.state.robot.perform_gesture(body.gesture_id, lang=body.lang)
 
     @app.get("/api/head-screen/assets")
@@ -411,7 +465,49 @@ def create_app(
 
     @app.get("/api/programs")
     def list_programs() -> dict[str, Any]:
-        return {"programs": app.state.workflows.list_programs()}
+        return {"programs": app.state.workflows.list_programs(), "templates": program_templates(),
+                "ai_available": app.state.composer.slow.program_generation_available}
+
+    @app.get("/api/programs/templates")
+    def rehearsal_templates() -> dict[str, Any]:
+        """The standalone rehearsal needs no operator data or device connection."""
+        return {"templates": program_templates()}
+
+    @app.post("/api/programs/generate")
+    def generate_program(body: ProgramGenerateBody) -> dict[str, Any]:
+        try:
+            plan = app.state.composer.generate(body.brief)
+            record = app.state.workflows.store_generated(plan)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "program": record}
+
+    @app.post("/api/programs/{program_id}/review")
+    def review_program(program_id: str, body: ProgramReviewBody) -> dict[str, Any]:
+        try:
+            return app.state.workflows.preview_review(program_id, body.revision)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/programs/{program_id}/approve")
+    def approve_program(program_id: str, body: ProgramApprovalBody) -> dict[str, Any]:
+        return app.state.workflows.confirm_review(program_id, **body.model_dump())
+
+    @app.post("/api/programs/preview")
+    def preview_program(body: ProgramCreateBody) -> dict[str, Any]:
+        try:
+            plan = compile_plan(body.name, body.items, body.theme, body.description)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "program": plan}
+
+    @app.get("/api/programs/live")
+    def program_live() -> dict[str, Any]:
+        return {"active": app.state.workflows.program_status()}
+
+    @app.post("/api/programs/control")
+    def program_control(body: ProgramControlBody) -> dict[str, Any]:
+        return app.state.workflows.control_program(**body.model_dump())
 
     @app.post("/api/programs")
     def create_program(body: ProgramCreateBody) -> dict[str, Any]:
@@ -432,21 +528,21 @@ def create_app(
         return {"ok": True, "program": updated}
 
     @app.delete("/api/programs/{program_id}")
-    def delete_program(program_id: str) -> dict[str, Any]:
-        res = app.state.workflows.delete_program(program_id)
+    def delete_program(program_id: str, revision: int | None = Query(None, gt=0)) -> dict[str, Any]:
+        res = app.state.workflows.delete_program(program_id, revision=revision)
         if not res.get("ok"):
-            if res.get("error") == "PROGRAM_RUNNING":
+            if res.get("error") in ("PROGRAM_RUNNING", "PROGRAM_SCHEDULED", "STALE_PROGRAM"):
                 raise HTTPException(status_code=409, detail=str(res.get("detail") or res.get("error")))
             raise HTTPException(status_code=404, detail="program_not_found")
         return res
 
     @app.post("/api/programs/{program_id}/start")
-    def start_program(program_id: str) -> dict[str, Any]:
-        return app.state.workflows.start_program(program_id)
+    def start_program(program_id: str, body: ProgramStartBody | None = None) -> dict[str, Any]:
+        return app.state.workflows.start_program(program_id, **(body or ProgramStartBody()).model_dump())
 
     @app.post("/api/programs/stop")
-    def stop_program() -> dict[str, Any]:
-        return app.state.workflows.stop_program()
+    def stop_program(body: ProgramStopBody | None = None) -> dict[str, Any]:
+        return app.state.workflows.stop_program(body.owner_id if body else None)
 
     @app.get("/api/programs/runs")
     def list_program_runs(limit: int = Query(30, ge=1, le=100)) -> dict[str, Any]:
@@ -458,10 +554,14 @@ def create_app(
 
     @app.post("/api/programs/schedules")
     def create_program_schedule(body: ProgramScheduleBody) -> dict[str, Any]:
-        res = app.state.workflows.schedule_program(**body.model_dump())
+        res = app.state.workflows.schedule_program(**body.model_dump(), require_future=True)
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=str(res.get("detail") or res.get("error")))
         return res
+
+    @app.post("/api/programs/schedules/{schedule_id}/supervise")
+    def supervise_program_schedule(schedule_id: str, body: ScheduleSupervisionBody) -> dict[str, Any]:
+        return app.state.workflows.supervise_schedule(schedule_id, **body.model_dump())
 
     @app.delete("/api/programs/schedules/{schedule_id}")
     def delete_program_schedule(schedule_id: str) -> dict[str, Any]:

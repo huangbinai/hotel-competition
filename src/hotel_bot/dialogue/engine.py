@@ -88,6 +88,30 @@ _SAFETY_REASONS: dict[str, dict[str, str]] = {
         "ja": "ロボットの状態を取得できません",
         "ko": "로봇 상태 정보를 확인할 수 없습니다",
     },
+    "CHANNEL_BUSY": {
+        "zh": "机器人当前动作通道正忙，请稍候再试",
+        "en": "the robot action channel is currently busy, please try again shortly",
+        "ja": "ただいま動作チャネルが混み合っております。少ししてからもう一度お試しください",
+        "ko": "현재 로봇 동작 채널이 사용 중입니다. 잠시 후 다시 시도해 주세요",
+    },
+    "STOP_FAILED": {
+        "zh": "上一项动作尚未完全停止，请稍候再试",
+        "en": "the previous motion has not fully stopped yet, please try again shortly",
+        "ja": "前の動作がまだ完全に停止していません。少ししてからもう一度お試しください",
+        "ko": "이전 동작이 아직 완전히 멈추지 않았습니다. 잠시 후 다시 시도해 주세요",
+    },
+    "BRIDGE_TIMEOUT": {
+        "zh": "机器人控制响应超时，请稍后再试",
+        "en": "the robot control connection timed out, please try again shortly",
+        "ja": "ロボット制御の応答がタイムアウトしました。少ししてからもう一度お試しください",
+        "ko": "로봇 제어 응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요",
+    },
+    "BRIDGE_UNAVAILABLE": {
+        "zh": "机器人控制通道暂未就绪，请稍后再试",
+        "en": "the robot control service is temporarily unavailable",
+        "ja": "ロボット制御サービスが一時的に利用できません",
+        "ko": "로봇 제어 서비스가 일시적으로 연결되지 않았습니다",
+    },
 }
 
 _SAFETY_FALLBACK = {
@@ -212,6 +236,15 @@ class DialogueEngine:
         phase = str(active.get("phase") or "")
         return kind in ("nav", "vip_welcome") and phase in ("", "STARTING", "NAVIGATING", "RETURNING_ORIGIN")
 
+    def _has_active_nav_task(self) -> bool:
+        if self._is_robot_navigating():
+            return True
+        active = self.state.get_active_task()
+        return bool(
+            isinstance(active, dict)
+            and str(active.get("kind") or "") in ("nav", "vip_welcome")
+        )
+
     def _get_history(self, session_id: str) -> list[dict[str, str]]:
         now = self._clock()
         with self._lock:
@@ -246,9 +279,17 @@ class DialogueEngine:
         reply: str,
         lang: str,
         tool_calls_out: list[dict[str, Any]],
+        intent: str = "",
+        tool_results_out: list[dict[str, Any]] | None = None,
     ) -> bool:
         """Deterministically trigger OTA on clear guest praise/thanks/farewell with per-session cooldown."""
         if not reply.strip():
+            return False
+        if intent in ("guide", "guide_offer", "guide_tour", "guide_to"):
+            return False
+        if any(tc.get("name") in ("guide_to", "guide_tour") for tc in tool_calls_out):
+            return False
+        if any(not bool(res.get("ok")) for res in (tool_results_out or [])):
             return False
         if any(tc.get("name") == "trigger_ota" for tc in tool_calls_out):
             with self._lock:
@@ -277,6 +318,14 @@ class DialogueEngine:
         if call.name == "guide_to":
             poi_id = str(args.get("poi_id") or "")
             return self.robot_service.goto_poi(poi_id, lang=lang)
+        if call.name == "guide_tour":
+            raw_pois = args.get("poi_ids")
+            poi_ids = (
+                [str(p).strip() for p in raw_pois if isinstance(p, str) and p.strip()]
+                if isinstance(raw_pois, list)
+                else []
+            )
+            return self.robot_service.start_lobby_tour(poi_ids, lang=lang)
         if call.name == "cancel_guide":
             mode = str(args.get("mode") or "return_origin")
             return self.robot_service.cancel_nav(return_origin=(mode == "return_origin"), lang=lang)
@@ -297,6 +346,30 @@ class DialogueEngine:
         logger.warning("unknown_dialogue_tool name=%s", call.name)
         return {"ok": False, "error": "UNKNOWN_TOOL", "name": call.name}
 
+    @staticmethod
+    def _prepare_slow_tool_calls(calls: list[ToolCall]) -> list[ToolCall]:
+        """Coalesce multiple guide_to calls into guide_tour and run navigation before gestures."""
+        guide_tos = [c for c in calls if c.name == "guide_to"]
+        if len(guide_tos) >= 2:
+            tour_pois = [str(c.arguments.get("poi_id") or "").strip() for c in guide_tos]
+            coalesced: list[ToolCall] = []
+            emitted_tour = False
+            for call in calls:
+                if call.name == "guide_to":
+                    if not emitted_tour:
+                        coalesced.append(ToolCall("guide_tour", {"poi_ids": tour_pois}))
+                        emitted_tour = True
+                else:
+                    coalesced.append(call)
+            calls = coalesced
+
+        has_nav = any(c.name in ("guide_to", "guide_tour") for c in calls)
+        if has_nav and any(c.name == "perform_gesture" for c in calls):
+            nav_first = [c for c in calls if c.name in ("guide_to", "guide_tour")]
+            others = [c for c in calls if c.name not in ("guide_to", "guide_tour")]
+            return nav_first + others
+        return list(calls)
+
     def _update_dialogue_head_screen(
         self,
         *,
@@ -307,7 +380,7 @@ class DialogueEngine:
     ) -> None:
         """Update lowest-priority DIALOGUE head-screen slot after non-noise turn without preempting higher layers."""
         workflow_succeeded = any(
-            tc.get("name") in ("guide_to", "perform_gesture") and bool(res.get("ok"))
+            tc.get("name") in ("guide_to", "guide_tour", "perform_gesture") and bool(res.get("ok"))
             for tc, res in zip(tool_calls_out, tool_results_out)
         )
         if workflow_succeeded:
@@ -377,8 +450,26 @@ class DialogueEngine:
                         parts.append(self.fast_channel.guide_reply(poi_id, lang))
                 else:
                     parts.append(self._failure_note(lang, res))
+            elif call.name == "guide_tour":
+                if res.get("ok"):
+                    # A tour consisting of one physical stop is dispatched as a single goto.
+                    raw_pois = res.get("poi_ids") or call.arguments.get("poi_ids") or []
+                    if res.get("mode") is None and res.get("poi_id"):
+                        raw_pois = [res["poi_id"]]
+                    poi_ids = [str(p).strip() for p in raw_pois if isinstance(p, str) and p.strip()]
+                    if res.get("already_here") is True:
+                        pid = str(res.get("poi_id") or (poi_ids[0] if poi_ids else ""))
+                        parts.append(self.fast_channel.already_here_reply(pid, lang))
+                    elif len(poi_ids) == 1:
+                        parts.append(self.fast_channel.guide_reply(poi_ids[0], lang))
+                    elif poi_ids:
+                        parts.append(self.fast_channel.guide_tour_reply(poi_ids, lang))
+                else:
+                    parts.append(self._failure_note(lang, res))
             elif call.name == "cancel_guide":
-                if res.get("was_idle") is True:
+                if not res.get("ok"):
+                    parts.append(self._failure_note(lang, res))
+                elif res.get("was_idle") is True:
                     parts.append(self._idle_cancel_reply(lang))
                 else:
                     mode = str(call.arguments.get("mode") or "return_origin")
@@ -421,6 +512,7 @@ class DialogueEngine:
             normalized,
             session_id=session_id,
             is_navigating=self._is_robot_navigating(),
+            has_active_nav=self._has_active_nav_task(),
         )
         if fast is not None and fast.intent == "noise":
             elapsed_ms = (time.perf_counter() - started) * 1000
@@ -441,7 +533,7 @@ class DialogueEngine:
         if (
             callable(nav_mode_fn)
             and callable(pause_return_fn)
-            and (fast is None or fast.intent not in ("cancel_return", "stop_hold", "stop_speech", "guide"))
+            and (fast is None or fast.intent not in ("cancel_return", "stop_hold", "stop_speech", "guide", "guide_tour"))
         ):
             try:
                 if nav_mode_fn() == "returning":
@@ -454,7 +546,18 @@ class DialogueEngine:
             intent = fast.intent
             reply = fast.reply
 
-            if fast.intent == "guide" and fast.poi_id:
+            if fast.intent == "guide_offer" and fast.poi_id in ("elevator", "restaurant", "restroom"):
+                # A question while stopped needs directions, not a fresh offer to walk.
+                active = self.state.get_active_task() or {}
+                target = "elevator" if fast.poi_id == "restaurant" else fast.poi_id
+                if (
+                    active.get("kind") in ("nav", "vip_welcome")
+                    and active.get("phase") in ("DWELLING", "WAITING_CONVERSATION")
+                    and active.get("target_poi") == target
+                ):
+                    self.fast_channel.pop_pending_guide(session_id)
+                    reply = self.fast_channel.already_here_reply(fast.poi_id, lang)
+            elif fast.intent == "guide" and fast.poi_id:
                 call = ToolCall("guide_to", {"poi_id": fast.poi_id})
                 res = self._execute_tool(call, lang=lang, session_id=session_id)
                 tool_calls_out.append({"name": call.name, "arguments": call.arguments})
@@ -463,6 +566,19 @@ class DialogueEngine:
                     reply = self._failure_note(lang, res)
                 elif res.get("already_here") is True:
                     reply = self.fast_channel.already_here_reply(fast.poi_id, lang)
+            elif fast.intent == "guide_tour" and fast.poi_ids:
+                tour_pois = list(fast.poi_ids)
+                call = ToolCall("guide_tour", {"poi_ids": tour_pois})
+                res = self._execute_tool(call, lang=lang, session_id=session_id)
+                tool_calls_out.append({"name": call.name, "arguments": call.arguments})
+                tool_results_out.append(res)
+                if not res.get("ok"):
+                    reply = self._failure_note(lang, res)
+                elif res.get("already_here") is True:
+                    pid = str(res.get("poi_id") or tour_pois[0])
+                    reply = self.fast_channel.already_here_reply(pid, lang)
+                elif res.get("mode") is None and res.get("poi_id"):
+                    reply = self.fast_channel.guide_reply(str(res["poi_id"]), lang)
             elif fast.intent == "gesture" and fast.gesture_id:
                 call = ToolCall("perform_gesture", {"gesture_id": fast.gesture_id})
                 res = self._execute_tool(call, lang=lang, session_id=session_id)
@@ -476,7 +592,9 @@ class DialogueEngine:
                 res = self._execute_tool(call, lang=lang, session_id=session_id)
                 tool_calls_out.append({"name": call.name, "arguments": call.arguments})
                 tool_results_out.append(res)
-                if res.get("was_idle") is True:
+                if not res.get("ok"):
+                    reply = self._failure_note(lang, res)
+                elif res.get("was_idle") is True:
                     reply = self._idle_cancel_reply(lang)
 
             if on_delta and reply:
@@ -501,9 +619,16 @@ class DialogueEngine:
                 on_delta=_wrapped_delta if on_delta is not None else None,
             )
 
+            prepared_calls = self._prepare_slow_tool_calls(calls)
             executed: list[tuple[ToolCall, dict[str, Any]]] = []
-            for call in calls:
+            nav_started_moving = False
+            for call in prepared_calls:
+                if call.name == "perform_gesture" and nav_started_moving:
+                    logger.info("skip_gesture_while_nav_moving gesture_id=%s", call.arguments.get("gesture_id"))
+                    continue
                 res = self._execute_tool(call, lang=lang, session_id=session_id)
+                if call.name in ("guide_to", "guide_tour") and res.get("ok") and res.get("already_here") is not True:
+                    nav_started_moving = True
                 executed.append((call, res))
                 tool_calls_out.append({"name": call.name, "arguments": call.arguments})
                 tool_results_out.append(res)
@@ -519,27 +644,38 @@ class DialogueEngine:
             else:
                 notes: list[str] = []
                 for call, res in executed:
-                    if call.name in ("guide_to", "perform_gesture") and not res.get("ok"):
+                    if call.name in ("guide_to", "guide_tour", "perform_gesture") and not res.get("ok"):
                         notes.append(self._failure_note(lang, res))
-                    elif call.name == "cancel_guide" and res.get("was_idle") is True:
-                        notes.append(self._idle_cancel_reply(lang))
+                    elif call.name == "cancel_guide":
+                        if not res.get("ok"):
+                            notes.append(self._failure_note(lang, res))
+                        elif res.get("was_idle") is True:
+                            notes.append(self._idle_cancel_reply(lang))
                 if notes:
                     extra = " ".join(dict.fromkeys(notes))
                     reply = f"{reply} {extra}".strip()
                     if on_delta is not None and emitted_any:
                         on_delta(f" {extra}")
 
-            if calls:
+            if executed:
+                intent = executed[0][0].name
+            elif calls:
                 intent = calls[0].name
 
         # Deterministic post-reply OTA trigger for clear praise/thanks/farewell.
-        if intent not in ("cancel_return", "stop_hold", "stop_speech"):
+        any_tool_failed = any(not bool(res.get("ok")) for res in tool_results_out)
+        if (
+            intent not in ("cancel_return", "stop_hold", "stop_speech", "guide", "guide_offer", "guide_tour", "guide_to")
+            and not any_tool_failed
+        ):
             self._maybe_trigger_post_reply_ota(
                 session_id=session_id,
                 normalized_text=normalized,
                 reply=reply,
                 lang=lang,
                 tool_calls_out=tool_calls_out,
+                intent=intent,
+                tool_results_out=tool_results_out,
             )
 
         self._update_dialogue_head_screen(
@@ -551,7 +687,7 @@ class DialogueEngine:
 
         # Refresh chat activity / farewell hint on RobotService unless this turn started a new guide leg.
         started_moving_guide = any(
-            tc.get("name") == "guide_to" and bool(res.get("ok")) and res.get("already_here") is not True
+            tc.get("name") in ("guide_to", "guide_tour") and bool(res.get("ok")) and res.get("already_here") is not True
             for tc, res in zip(tool_calls_out, tool_results_out)
         )
         note_activity_fn = getattr(self.robot_service, "note_chat_activity", None)
@@ -559,7 +695,7 @@ class DialogueEngine:
             try:
                 is_farewell = (
                     self.fast_channel.is_farewell_only(normalized)
-                    and intent not in ("guide", "guide_offer")
+                    and intent not in ("guide", "guide_offer", "guide_tour")
                 )
                 note_activity_fn(is_farewell=is_farewell)
             except Exception:
