@@ -30,7 +30,6 @@ if (props.asCopy) {
 const editingId = props.asCopy ? undefined : props.source?.program_id
 const isReviewed = computed(() => !!props.source?.review_state && props.source.review_state !== 'manual')
 const { draft, current, index, dirty, canUndo, canRedo, patchTitle, patchStep, insert, select, move, remove, applyTemplate, undo, redo } = useTimeline(initial)
-const themes = THEME_OPTIONS.filter(t => t.value !== 'vip_ceremony')
 const panel = ref<'items' | 'templates'>('items')
 const saving = ref(false)
 const error = ref('')
@@ -257,7 +256,7 @@ defineExpose({ canLeave })
     </header>
     <fieldset v-if="summaryOpen" class="grid gap-3 border-b border-nanhu-border bg-nanhu-mist/50 p-3 sm:grid-cols-[15rem_1fr]" :disabled="saving">
       <label class="p2-field">适用场景<select :value="draft.theme" @change="patchTitle('theme', ($event.target as HTMLSelectElement).value)">
-        <option v-for="t in themes" :key="t.value" :value="t.value">{{ t.label }}</option>
+        <option v-for="t in THEME_OPTIONS" :key="t.value" :value="t.value">{{ t.label }}</option>
       </select></label>
       <label class="p2-field">节目简介<input :value="draft.description" maxlength="400" @input="patchTitle('description', ($event.target as HTMLInputElement).value)" /></label>
     </fieldset>

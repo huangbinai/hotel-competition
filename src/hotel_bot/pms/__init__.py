@@ -1,5 +1,6 @@
-"""Pluggable PMS adapter layer (Phase 1 embedded SQLite implementation)."""
+"""Local, demonstration and external hotel data sources."""
 
 from .adapter import EmbeddedPmsAdapter, PmsAdapter
+from .sources import HttpPmsAdapter, PmsManager
 
-__all__ = ["EmbeddedPmsAdapter", "PmsAdapter"]
+__all__ = ["EmbeddedPmsAdapter", "PmsAdapter", "HttpPmsAdapter", "PmsManager"]

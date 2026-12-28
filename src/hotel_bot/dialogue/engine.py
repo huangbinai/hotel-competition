@@ -326,7 +326,7 @@ class DialogueEngine:
             return False
         kind = str(active.get("kind") or "")
         phase = str(active.get("phase") or "")
-        return kind in ("nav", "vip_welcome") and phase in ("", "STARTING", "NAVIGATING", "RETURNING_ORIGIN")
+        return kind == "nav" and phase in ("", "STARTING", "NAVIGATING", "RETURNING_ORIGIN")
 
     def _has_active_nav_task(self) -> bool:
         if self._is_robot_navigating():
@@ -334,7 +334,7 @@ class DialogueEngine:
         active = self.state.get_active_task()
         return bool(
             isinstance(active, dict)
-            and str(active.get("kind") or "") in ("nav", "vip_welcome")
+            and str(active.get("kind") or "") == "nav"
         )
 
     def _live_history_locked(self, session_id: str, now: float) -> list[dict[str, str]]:
@@ -808,7 +808,7 @@ class DialogueEngine:
                 active = self.state.get_active_task() or {}
                 target = self.fast_channel.guide_stop(fast.poi_id)
                 if (
-                    active.get("kind") in ("nav", "vip_welcome")
+                    active.get("kind") == "nav"
                     and active.get("phase") in ("DWELLING", "WAITING_CONVERSATION")
                     and active.get("target_poi") == target
                 ):

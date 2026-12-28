@@ -81,7 +81,7 @@ def test_dashboard_summary_mock_auto_seed_and_demo_reset(tmp_path: Path) -> None
         # Mutate state (create booking + ack alert), then verify /api/demo/reset restores clean baseline
         extra = client.post(
             "/api/pms/bookings",
-            json={"booking_ref": "TMP99", "guest_label": "钱先生", "room_no": "1501", "vip": False},
+            json={"booking_ref": "TMP99", "guest_label": "钱先生", "room_no": "1501"},
         )
         assert extra.status_code == 200
         alert_id = client.get("/api/alerts").json()["alerts"][0]["id"]
@@ -93,7 +93,9 @@ def test_dashboard_summary_mock_auto_seed_and_demo_reset(tmp_path: Path) -> None
         rdata = reset.json()
         assert rdata["ok"] is True and rdata["seeded"] is True
         assert rdata["summary"]["unacked_alerts_count"] == 1
-        assert len(client.get("/api/pms/bookings").json()["bookings"]) == 5
+        restored = client.get("/api/pms/bookings").json()["bookings"]
+        assert len(restored) == 21 and not any(b["booking_ref"] == "TMP99" for b in restored)
+        assert sum(b["status"] == "checked_in" for b in restored) == 19
 
 
 def test_real_mode_never_auto_seeds_and_forbids_demo_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -209,7 +211,7 @@ def test_program_timeline_put_delete_and_countdown_photo_step(tmp_path: Path) ->
             "/api/programs",
             json={
                 "name": "评委迎宾定制节目",
-                "theme": "vip_ceremony",
+                "theme": "lobby_activity",
                 "description": "测试时间轴编排",
                 "items": [
                     {"type": "expression", "label": "欢迎表情", "duration_sec": 0.05, "params": {"asset_id": "hotel_expr_welcome"}},
@@ -271,7 +273,7 @@ def test_mock_seed_timestamps_never_exceed_now(hour: int, minute: int) -> None:
     try:
         state = AppState(db, pois=pois, mock=True)
         robot = RobotService(MockRobotBackend(), state, db, pois=pois)
-        pms = EmbeddedPmsAdapter(db, robot_service=robot, state=state)
+        pms = EmbeddedPmsAdapter(db, state=state)
 
         assert seed_mock_showcase(db, state, force_reset=True, now=fixed_now) is True
 
@@ -300,7 +302,7 @@ def test_mock_seed_timestamps_never_exceed_now(hour: int, minute: int) -> None:
         db.close()
 
 
-def test_checkin_welcome_endpoint_and_zero_vip_in_mock_seed(tmp_path: Path) -> None:
+def test_bookings_have_no_membership_or_welcome_dispatch(tmp_path: Path) -> None:
     _copy_config(tmp_path)
     isolated = Settings(root=tmp_path, mock=True, voice_enabled=False, llm_api_key="")
     app = create_app(isolated, mock=True, enable_voice=False)
@@ -309,7 +311,8 @@ def test_checkin_welcome_endpoint_and_zero_vip_in_mock_seed(tmp_path: Path) -> N
         # 1. Confirm zero VIP / 贵宾 clutter in seeded mock bookings, programs, and events
         ov = client.get("/api/pms/overview").json()
         assert ov["bookings"]
-        assert all(b["vip"] is False for b in ov["bookings"])
+        assert all("vip" not in b for b in ov["bookings"])
+        assert {"vip_bookings", "manual_welcome"}.isdisjoint(ov["stats"])
         assert all("vip" not in b["guest_label"].lower() and "贵宾" not in b["guest_label"] for b in ov["bookings"])
 
         progs = client.get("/api/programs").json()["programs"]
@@ -321,30 +324,22 @@ def test_checkin_welcome_endpoint_and_zero_vip_in_mock_seed(tmp_path: Path) -> N
             assert "vip" not in ev["name"].lower()
             assert "vip" not in str(ev.get("payload", {})).lower()
 
-        # 2. Standard non-VIP booking works via POST /api/pms/bookings/{id}/welcome
-        created = client.post(
-            "/api/pms/bookings",
-            json={"booking_ref": "STD001", "guest_label": "孙先生", "room_no": "1501", "vip": False},
-        )
-        assert created.status_code == 200
+        # Older clients may still send a retired flag or try either old dispatch route.
+        created = client.post("/api/pms/bookings", json={
+            "booking_ref": "STD001", "guest_label": "孙先生", "room_no": "1501", "vip": True,
+        })
+        assert created.status_code == 200 and "vip" not in created.json()["booking"]
         bid = created.json()["booking"]["id"]
-
-        w = client.post(f"/api/pms/bookings/{bid}/welcome")
-        assert w.status_code == 200
-        wdata = w.json()
-        assert wdata["ok"] is True and wdata["nav"]["ok"] is True and wdata["tts"]["ok"] is True
-
-        tts_cmds = [c for c in app.state.backend.commands if c["cmd"] == "play_tts"]
-        assert tts_cmds and tts_cmds[-1]["text"] == "您好，欢迎莅临嘉兴南湖雷迪森酒店，前台已为您准备好办理入住。"
-        assert "贵宾" not in tts_cmds[-1]["text"] and "VIP" not in tts_cmds[-1]["text"]
-
-        events = app.state.db.list_events(limit=10)
-        assert any(ev["category"] == "pms" and ev["name"] == "checkin_welcome_dispatched" for ev in events)
-
-        # Cancel active nav so backward-compatible /vip-welcome alias also dispatches cleanly
-        client.post("/api/robot/cancel", json={"return_origin": False})
-        alias = client.post(f"/api/pms/bookings/{bid}/vip-welcome")
-        assert alias.status_code == 200 and alias.json()["ok"] is True
+        schema = app.openapi()
+        assert "vip" not in schema["components"]["schemas"]["BookingCreateBody"]["properties"]
+        for path in ("welcome", "vip-welcome"):
+            assert f"/api/pms/bookings/{{booking_id}}/{path}" not in schema["paths"]
+            assert client.post(f"/api/pms/bookings/{bid}/{path}").status_code in (404, 405)
+        assert client.post(f"/api/pms/bookings/{bid}/checkin").json()["ok"]
+        assert client.post(f"/api/pms/bookings/{bid}/checkout").json()["ok"]
+        assert app.state.state.get_active_task() is None
+        assert not any(c["cmd"] in {"navigate", "play_tts", "play_action", "play_mcap"} for c in app.state.backend.commands)
+        assert all("welcome" not in ev["name"] for ev in app.state.db.list_events(limit=10) if ev["category"] == "pms")
 
         # Default check-in session guest label is 宾客 (not 贵宾)
         chk = client.post("/api/checkin/sessions", json={})

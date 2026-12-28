@@ -14,7 +14,7 @@ flowchart LR
         Knowledge --> Slow
         Slow["Slow Channel (Ark LLM + Prefix Cache + Tools)"]
         Safety["RobotService Safety Interlocks + motion_paused"]
-        PMS["Native PMS (30 Rooms + 13 Consumables Forecast)"]
+        PMS["Switchable PMS (local sample / 225-room simulation / read-only HTTP) + 13-item stock ledger"]
         WF["Workflows (Program Studio, Live Director, Schedules, Check-in Companion)"]
         DB[("SQLite (WAL)")]
         Logs["Redacted Ring-Buffer + File Logs"]

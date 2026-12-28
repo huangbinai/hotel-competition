@@ -22,6 +22,7 @@ const lastUpdatedAt = ref('')
 const toastMessage = ref('')
 const toastTone = ref<'info' | 'warn' | 'error'>('info')
 const programEvent = ref<{ id: number; name: string; payload: Record<string, unknown> } | null>(null)
+const pmsEvent = ref(0)
 let taskEpoch = 0
 let refreshEpoch = 0
 let stateRead = 0
@@ -196,6 +197,7 @@ function connectWs() {
         } else if (msg.type === 'event') {
           const event = msg.data
           const payload = (event.payload || {}) as Record<string, unknown>
+          if (event.category === 'pms' || event.name === 'demo_reset') pmsEvent.value++
           if (event.name === 'active_task_changed') {
             invalidateMotion()
             snapshot.active_task = payload.active_task ?? null
@@ -354,6 +356,7 @@ export function useBotState() {
     batteryPct,
     activeTask,
     programEvent,
+    pmsEvent,
     motionPaused,
     motionKnown,
     motionRevision,

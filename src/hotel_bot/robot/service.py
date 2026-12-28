@@ -635,7 +635,7 @@ class RobotService:
                 return "returning"
             return "outbound"
 
-        if active_kind in ("nav", "vip_welcome"):
+        if active_kind == "nav":
             if phase == "RETURNING_ORIGIN":
                 return "returning"
             if phase == "RETURN_PAUSED":
@@ -1062,7 +1062,7 @@ class RobotService:
                     end, reason = False, "guest_request"
                 else:
                     return self._stale_request()
-            unregistered = (active.get("kind") in ("nav", "vip_welcome") and active.get("phase") == "STARTING"
+            unregistered = (active.get("kind") == "nav" and active.get("phase") == "STARTING"
                             and active.get("owner_id") != owner)
             if owner_id is not None and owner_id != (active.get("owner_id") if unregistered else owner):
                 return {"ok": False, "error": "NAV_CHANGED", "detail": "带路任务已变化，请刷新"}
@@ -1113,7 +1113,7 @@ class RobotService:
             stop = self._nav_stop_event
             leg = self._nav_leg
             if not owner or not stop or active.get("owner_id") != owner:
-                if self._nav_preflights or (active.get("kind") in ("nav", "vip_welcome")
+                if self._nav_preflights or (active.get("kind") == "nav"
                                             and active.get("phase") == "STARTING"):
                     return {"ok": True, "departure_vetoed": True, "returning_origin": False, "phase": "ENDED"}
                 return {"ok": False, "error": "NO_ACTIVE_LEG", "detail": "当前没有行进中的路线"}
@@ -1292,7 +1292,7 @@ class RobotService:
                 and target_poi == "welcome_origin"
                 and not (pause_ev is not None and pause_ev.is_set())
                 and not (active_mode == "tour" and active_phase in ("STARTING", "NAVIGATING"))
-                and (active_kind in ("nav", "vip_welcome") or active_phase == "RETURNING_ORIGIN")
+                and (active_kind == "nav" or active_phase == "RETURNING_ORIGIN")
             )
             if not is_returning:
                 return {"ok": False, "paused": False, "reason": "not_returning"}
@@ -1353,7 +1353,7 @@ class RobotService:
         """Return True for P4 nav states that may seamlessly yield to a new guest goto_poi."""
         if not isinstance(task, dict):
             return False
-        if task.get("kind") not in ("nav", "vip_welcome"):
+        if task.get("kind") != "nav":
             return False
         phase = str(task.get("phase") or "").upper()
         return phase in ("DWELLING", "WAITING_CONVERSATION", "RETURNING_ORIGIN", "RETURN_PAUSED")
@@ -1689,7 +1689,7 @@ class RobotService:
         # Short-circuit: already arrived at the same (or colocated) POI during DWELLING / WAITING_CONVERSATION,
         # or already actively returning to welcome_origin.
         active_now = self.state.get_active_task()
-        if isinstance(active_now, dict) and active_now.get("kind") in ("nav", "vip_welcome"):
+        if isinstance(active_now, dict) and active_now.get("kind") == "nav":
             active_phase = str(active_now.get("phase") or "").upper()
             active_target = str(active_now.get("target_poi") or active_now.get("poi_id") or "")
             if active_phase in ("DWELLING", "WAITING_CONVERSATION") and active_target == target_poi:
@@ -1761,9 +1761,8 @@ class RobotService:
         if (self.state.safety_epoch != safety_epoch or generation != self._stop_generation
                 or (expected_revision is not None and expected_revision != self.motion_revision)):
             return self._stale_request()
-        task_kind = "vip_welcome" if int(priority) == int(TaskPriority.PMS_VIP) else "nav"
         pending_task = {
-            "kind": task_kind,
+            "kind": "nav",
             "owner_id": nav_owner,
             "poi_id": poi_id,
             "target_poi": target_poi,
@@ -3319,7 +3318,7 @@ class RobotService:
                 moving_now = self._nav_in_motion
             if (
                 isinstance(active_now, dict)
-                and active_now.get("kind") in ("nav", "vip_welcome")
+                and active_now.get("kind") == "nav"
                 and str(active_now.get("phase") or "").upper() in ("DWELLING", "WAITING_CONVERSATION", "RETURN_PAUSED")
                 and not moving_now
             ):

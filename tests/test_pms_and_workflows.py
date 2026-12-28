@@ -21,27 +21,23 @@ def _env():
     state = AppState(db, pois=pois, mock=True)
     backend = MockRobotBackend()
     robot = RobotService(backend, state, db, pois=pois)
-    pms = EmbeddedPmsAdapter(db, robot_service=robot, state=state)
+    pms = EmbeddedPmsAdapter(db, state=state)
     wf = WorkflowManager(db, robot, state)
     return db, state, backend, robot, pms, wf
 
 
-def test_pms_rooms_bookings_vip_and_forecast() -> None:
-    db, _, backend, _, pms, _ = _env()
+def test_pms_rooms_bookings_and_forecast_without_robot_dispatch() -> None:
+    db, _, backend, robot, pms, _ = _env()
     try:
         ov = pms.overview()
         assert len(ov["rooms"]) == 30
         assert len(ov["forecast"]) == 13
 
-        bk = pms.create_booking(booking_ref="V100", guest_label="林先生", room_no="2001", vip=True)
+        bk = pms.create_booking(booking_ref="V100", guest_label="林先生", room_no="2001")
         ci = pms.checkin_booking(bk["id"])
         assert ci["ok"] is True
         assert ci["room"]["status"] == "occupied"
-
-        welcome = pms.dispatch_vip_welcome(bk["id"])
-        assert welcome["ok"] is True
-        assert any(c["cmd"] == "navigate" and c["poi_id"] == "front_desk" for c in backend.commands)
-        assert any(c["cmd"] == "play_tts" for c in backend.commands)
+        assert not any(c["cmd"] in {"navigate", "play_tts"} for c in backend.commands)
 
         forecast_after = {f["item"]: f for f in pms.consumables_forecast()}
         assert forecast_after["water"]["day1_demand"] >= 2
@@ -49,6 +45,33 @@ def test_pms_rooms_bookings_vip_and_forecast() -> None:
         co = pms.checkout_booking(bk["id"])
         assert co["ok"] is True
         assert co["room"]["status"] == "dirty"
+    finally:
+        robot.shutdown()
+        db.close()
+
+
+def test_legacy_membership_column_is_ignored_without_losing_orders(tmp_path) -> None:
+    db = Database(tmp_path / "legacy.sqlite3")
+    db.open()
+    try:
+        with db.transaction() as conn:
+            assert "vip" not in {r["name"] for r in conn.execute("PRAGMA table_info(pms_bookings)")}
+            conn.execute("ALTER TABLE pms_bookings ADD COLUMN vip INTEGER NOT NULL DEFAULT 0")
+            conn.execute("INSERT INTO pms_bookings(booking_ref,guest_label,room_no,status,vip,created_at) "
+                         "VALUES ('OLD','宾客','1501','reserved',1,'2026-01-01')")
+        db.close()
+        db.open()
+        pms = EmbeddedPmsAdapter(db)
+        old = db.get_booking_by_ref("OLD")
+        assert old and "vip" not in old
+        assert db.get_booking(old["id"]) == db.list_bookings()[0] == pms.overview()["bookings"][0] == old
+        for transition in (pms.checkin_booking, pms.checkout_booking):
+            result = transition(old["id"])
+            assert result["ok"] and "vip" not in result["booking"]
+        new = pms.create_booking(booking_ref="NEW", guest_label="宾客", room_no="1502")
+        assert "vip" not in new and "vip" not in pms.cancel_booking(new["id"])["booking"]
+        with db.transaction() as conn:
+            assert conn.execute("SELECT vip FROM pms_bookings WHERE booking_ref='OLD'").fetchone()[0] == 1
     finally:
         db.close()
 
@@ -191,7 +214,7 @@ def test_checkin_privacy_hold_terminal_guard_and_idle_timeout() -> None:
         db.close()
 
 
-def test_pms_validation_atomicity_and_vip_priority() -> None:
+def test_pms_validation_atomicity_and_navigation_independence() -> None:
     import pytest
     from hotel_bot.pms.adapter import PmsValidationError
 
@@ -205,7 +228,7 @@ def test_pms_validation_atomicity_and_vip_priority() -> None:
             pms.update_room_status("1501", "banana")
         assert e_status.value.code == "INVALID_ROOM_STATUS"
 
-        bk1 = pms.create_booking(booking_ref="BK100", guest_label="陈先生", room_no="1501", vip=True)
+        bk1 = pms.create_booking(booking_ref="BK100", guest_label="陈先生", room_no="1501")
         with pytest.raises(PmsValidationError) as e_dup:
             pms.create_booking(booking_ref="BK100", guest_label="李先生", room_no="1502")
         assert e_dup.value.code == "DUPLICATE_BOOKING_REF" and e_dup.value.http_status == 409
@@ -218,21 +241,22 @@ def test_pms_validation_atomicity_and_vip_priority() -> None:
         # Double check-in rejected
         assert pms.checkin_booking(bk1["id"])["error"] == "INVALID_BOOKING_STATE"
 
-        # Second booking for same already-occupied room cannot check in
-        bk2 = pms.create_booking(booking_ref="BK101", guest_label="周女士", room_no="1501")
-        ci2 = pms.checkin_booking(bk2["id"])
-        assert ci2["ok"] is False and ci2["error"] == "ROOM_ALREADY_OCCUPIED"
+        # Reject the overlap at reservation time, before any check-in is possible.
+        with pytest.raises(PmsValidationError, match="ROOM_DATE_CONFLICT"):
+            pms.create_booking(booking_ref="BK101", guest_label="周女士", room_no="1501")
 
         # After checkout, room is dirty -> cannot check in bk2 until room is vacant_clean
         assert pms.checkout_booking(bk1["id"])["ok"] is True
+        bk2 = pms.create_booking(booking_ref="BK101", guest_label="周女士", room_no="1501")
         ci2_dirty = pms.checkin_booking(bk2["id"])
         assert ci2_dirty["ok"] is False and ci2_dirty["error"] == "ROOM_NOT_READY"
 
-        # VIP welcome (P5) politely yields while P4 guest nav is active
+        # A booking change must not interfere with the active route.
         nav = robot.goto_poi("restroom")
         assert nav["ok"] is True
-        vip_res = pms.dispatch_vip_welcome(bk1["id"])
-        assert vip_res["ok"] is False and vip_res["error"] == "TASK_BUSY"
+        assert pms.update_room_status("1501", "vacant_clean")
+        assert pms.checkin_booking(bk2["id"])["ok"]
+        assert state.get_active_task()["owner_id"] == nav["owner_id"]
         assert state.get_active_task()["poi_id"] == "restroom"
         robot.cancel_nav(return_origin=False)
     finally:

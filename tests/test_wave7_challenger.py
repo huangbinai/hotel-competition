@@ -15,7 +15,7 @@ from hotel_bot.dialogue.linksoul_adapter import LinkSoulAdapter
 from hotel_bot.dialogue.slow_channel import SlowChannel
 from hotel_bot.robot.backend import MockRobotBackend
 from hotel_bot.robot.service import RobotService
-from hotel_bot.state import AppState, TaskPriority
+from hotel_bot.state import AppState
 
 
 def _wait_until(pred, timeout: float = 2.0) -> bool:
@@ -44,8 +44,7 @@ def test_phonetic_info_only_alias_with_digit_must_not_bypass_to_1f_ballroom() ->
     assert fast.match("带我去2楼会义室") is None
 
 
-def test_on_greet_signal_ignored_during_active_vip_welcome_dwelling() -> None:
-    """Reproduces handle_greet_signal missing kind='vip_welcome' in active_task guard."""
+def test_platform_greeting_does_not_interrupt_front_desk_dwell() -> None:
     now_t = [100.0]
     settings = Settings.load()
     pois = settings.load_pois()["pois"]
@@ -76,12 +75,15 @@ def test_on_greet_signal_ignored_during_active_vip_welcome_dwelling() -> None:
     )
     adapter = LinkSoulAdapter(settings, engine, clock=lambda: now_t[0])
     try:
-        vip = robot.goto_poi("front_desk", lang="zh", priority=TaskPriority.PMS_VIP)
-        assert vip["ok"] is True
-        backend.complete_nav(vip["task_id"], "SUCCEEDED")
+        nav = robot.goto_poi("front_desk", lang="zh")
+        assert nav["ok"] is True
+        backend.complete_nav(nav["task_id"], "SUCCEEDED")
         assert _wait_until(lambda: robot.navigation_mode() == "dwelling", timeout=1.0)
 
-        assert adapter.handle_greet_signal("a1", "g_vip") == "ignored_active_task"
+        before = list(backend.commands)
+        adapter._build_asr_callback(None).on_greet_signal("a1", "g1", None, None)
+        assert backend.commands == before and robot.navigation_mode() == "dwelling"
+        assert state.get_active_task()["owner_id"] == nav["owner_id"]
     finally:
         robot.cancel_nav(return_origin=False)
         robot.shutdown()

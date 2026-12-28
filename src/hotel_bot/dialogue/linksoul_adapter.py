@@ -86,8 +86,6 @@ class LinkSoulAdapter:
         *,
         mode: str | None = None,
         clock: Callable[[], float] = time.monotonic,
-        greet_cooldown_sec: float = 25.0,
-        greet_tts_enabled: bool = False,
     ) -> None:
         self.settings = settings
         self.engine = engine
@@ -126,9 +124,7 @@ class LinkSoulAdapter:
         self._return_pause_handler: Callable[[str], dict[str, Any]] | None = None
         self._chat_activity_observer: Callable[[bool], None] | None = None
         self._active_asr_sessions: dict[tuple[str, str], list[Any]] = {}
-        self._greet_cooldown_sec: float = max(0.0, float(greet_cooldown_sec))
-        self._greet_tts_enabled: bool = bool(greet_tts_enabled)
-        self._last_greet_at: float | None = None
+        self._greet_signal_seen = False
 
         robot_svc = getattr(engine, "robot_service", None)
         set_nav_cue = getattr(robot_svc, "set_nav_cue_checker", None)
@@ -194,7 +190,7 @@ class LinkSoulAdapter:
         active = self.engine.state.get_active_task()
         return bool(
             isinstance(active, dict)
-            and str(active.get("kind") or "") in ("nav", "vip_welcome")
+            and str(active.get("kind") or "") == "nav"
         )
 
     def _route_context(self) -> _RouteContext:
@@ -845,7 +841,7 @@ class LinkSoulAdapter:
                 return True
             if was_nav_cue and not reply_pois:
                 active = self.engine.state.get_active_task()
-                if isinstance(active, dict) and active.get("kind") in ("nav", "vip_welcome"):
+                if isinstance(active, dict) and active.get("kind") == "nav":
                     if fast.poi_id in (active.get("poi_id"), active.get("target_poi")):
                         return True
         return False
@@ -905,72 +901,13 @@ class LinkSoulAdapter:
             return True
         return False
 
-    def handle_greet_signal(
-        self,
-        agent_id: str,
-        event_id: str,
-        response: Any = None,
-        *,
-        param: Any = None,
-    ) -> str:
-        """Handle visual proactive greet signal safely (head screen only, never motion/blackout)."""
-        if self.engine.state.proactive_muted:
-            logger.debug("voice_greet_ignored reason=proactive_muted event_id=%s", event_id)
-            return "ignored_muted"
-        if self.is_speaking_or_echo_guard():
-            logger.debug("voice_greet_ignored reason=speaking_or_echo_guard event_id=%s", event_id)
-            return "ignored_speaking"
-        if self.is_voice_busy():
-            logger.debug("voice_greet_ignored reason=voice_busy event_id=%s", event_id)
-            return "ignored_busy"
-        if self.is_robot_moving():
-            logger.debug("voice_greet_ignored reason=robot_moving event_id=%s", event_id)
-            return "ignored_moving"
-        active_task = self.engine.state.get_active_task()
-        if active_task and str(active_task.get("kind") or "") in (
-            "program",
-            "checkin",
-            "nav",
-            "vip_welcome",
-            "action",
-            "dance",
-        ):
-            logger.debug(
-                "voice_greet_ignored reason=active_task kind=%s event_id=%s",
-                active_task.get("kind"),
-                event_id,
-            )
-            return "ignored_active_task"
-
-        now = self._clock()
+    def _note_greet_signal(self) -> None:
+        """LinkSoul owns stranger greetings. Discard recognition data at both SDK entry points."""
         with self._state_lock:
-            if self._last_greet_at is not None and (now - self._last_greet_at) < self._greet_cooldown_sec:
-                logger.debug("voice_greet_ignored reason=cooldown event_id=%s", event_id)
-                return "ignored_cooldown"
-            self._last_greet_at = now
-
-        try:
-            self.engine.robot_service.play_head_screen(
-                "hotel_expr_welcome",
-                layer=_dialogue_screen_layer(),
-                source="dialogue",
-                ttl_sec=6.0,
-            )
-        except Exception:
-            logger.debug("voice_greet_head_screen_failed event_id=%s", event_id)
-
-        if self._greet_tts_enabled and response is not None:
-            tts_delta = getattr(response, "on_greet_tts_delta", None)
-            tts_done = getattr(response, "on_greet_tts_done", None)
-            if callable(tts_delta) and callable(tts_done):
-                try:
-                    tts_delta(event_id, "您好，欢迎光临嘉兴南湖雷迪森酒店！")
-                    tts_done(event_id)
-                except Exception:
-                    logger.debug("voice_greet_response_tts_failed event_id=%s", event_id)
-
-        logger.info("voice_greet_signal_handled event_id=%s", event_id)
-        return "greeted"
+            if self._greet_signal_seen:
+                return
+            self._greet_signal_seen = True
+        logger.warning("收到灵心迎宾信号，本地不回复。若需平台迎宾，请将灵心「用户信息识别」设为「系统自动回应」。")
 
     def handle_audio_commit(
         self,
@@ -1185,10 +1122,7 @@ class LinkSoulAdapter:
                 return None
 
             def on_greet_signal(self, agent_id, event_id, param, response):
-                try:
-                    adapter.handle_greet_signal(agent_id, event_id, response, param=param)
-                except Exception:
-                    logger.exception("voice_greet_signal_failed event_id=%s", event_id)
+                adapter._note_greet_signal()
 
             def on_state(self, agent_id, event_id, state_name, state_value):
                 adapter.handle_state(agent_id, event_id, state_name, state_value)
@@ -1238,10 +1172,7 @@ class LinkSoulAdapter:
                 return None
 
             def on_greet_signal(self, agent_id, event_id, param, response):
-                try:
-                    adapter.handle_greet_signal(agent_id, event_id, response, param=param)
-                except Exception:
-                    logger.exception("voice_greet_signal_failed event_id=%s", event_id)
+                adapter._note_greet_signal()
 
             def on_state(self, agent_id, event_id, state_name, state_value):
                 adapter.handle_state(agent_id, event_id, state_name, state_value)

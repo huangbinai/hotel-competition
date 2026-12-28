@@ -114,18 +114,11 @@ def test_priority_mutex_preemption_and_polite_rejection(robot_env) -> None:
     svc, backend, state, db = robot_env
     wf = WorkflowManager(db, svc, state, mock_max_step_sec=0.3)
 
-    # P5 VIP welcome starts cleanly
-    vip = svc.goto_poi("front_desk", priority=TaskPriority.PMS_VIP)
-    assert vip["ok"] is True and state.get_active_task()["priority"] == int(TaskPriority.PMS_VIP)
-
-    # P4 Nav preempts P5 VIP welcome
     nav = svc.goto_poi("elevator", priority=TaskPriority.NAV)
     assert nav["ok"] is True and state.get_active_task()["poi_id"] == "elevator"
-    assert any(c["cmd"] == "cancel_nav" and c["task_id"] == vip["task_id"] for c in backend.commands)
+    assert state.get_active_task()["priority"] == int(TaskPriority.NAV)
 
-    # Lower-priority P5 VIP and equal-priority P4 Nav / gesture are politely rejected without clobbering active_task
-    vip_blocked = svc.goto_poi("front_desk", priority=TaskPriority.PMS_VIP)
-    assert vip_blocked["ok"] is False and vip_blocked["error"] == "TASK_BUSY"
+    # Equal-priority navigation and gestures do not replace the current route.
     nav_blocked = svc.goto_poi("restroom", priority=TaskPriority.NAV)
     assert nav_blocked["ok"] is False and nav_blocked["error"] == "TASK_BUSY"
     gest_blocked = svc.perform_gesture("wave_hands")
@@ -135,6 +128,7 @@ def test_priority_mutex_preemption_and_polite_rejection(robot_env) -> None:
     # P3 Check-in preempts P4 Nav
     chk = wf.start_checkin("林先生", "zh")
     assert chk["ok"] is True and state.get_active_task()["kind"] == "checkin"
+    assert any(c["cmd"] == "cancel_nav" and c["task_id"] == nav["task_id"] for c in backend.commands)
     assert svc.goto_poi("front_desk")["error"] == "TASK_BUSY"
 
     # P2 Program preempts P3 Check-in and blocks lower priorities

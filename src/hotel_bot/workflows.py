@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from datetime import datetime
 import logging
-import re
 import threading
 import time
 from typing import Any
 from uuid import uuid4
 
 from .db import Database
+from .guest_labels import sanitize_guest_label
 from .robot.service import RobotService
 from .programs.manager import ProgramManager
 from .programs.schedules import cron_matches, parse_cron_expression
@@ -73,20 +73,6 @@ CHECKIN_TIMEOUT_PROMPTS: dict[str, str] = {
     "ja": "セルフチェックイン案内はタイムアウトにより終了いたしました。必要な際は1階フロントへお声がけください。",
     "ko": "셀프 체크인 안내가 시간 초과로 종료되었습니다. 도움이 필요하시면 1층 프런트에 문의해 주세요.",
 }
-
-_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
-_ID_CARD_RE = re.compile(r"(?<!\d)\d{15}(?:\d{2}[0-9Xx])?(?!\d)")
-
-
-def sanitize_guest_label(raw: str) -> str:
-    """Mask accidental mobile/ID numbers in guest_label so PII never enters DB or logs."""
-    cleaned = (raw or "").strip()
-    if not cleaned:
-        return "宾客"
-    cleaned = _ID_CARD_RE.sub("***", cleaned)
-    cleaned = _PHONE_RE.sub("***", cleaned)
-    return cleaned[:32] or "宾客"
-
 
 class WorkflowManager(ProgramManager):
     """Runs hotel programs (priority mutex + scheduler + clean abort) and check-in companion sessions."""

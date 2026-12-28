@@ -31,7 +31,6 @@ class TaskPriority(IntEnum):
     PROGRAM = 2
     CHECKIN = 3
     NAV = 4
-    PMS_VIP = 5
 
 
 PRIORITY_LABELS: dict[int, str] = {
@@ -40,7 +39,6 @@ PRIORITY_LABELS: dict[int, str] = {
     int(TaskPriority.PROGRAM): "节目演出(P2)",
     int(TaskPriority.CHECKIN): "自助入住陪护(P3)",
     int(TaskPriority.NAV): "点位导览/动作(P4)",
-    int(TaskPriority.PMS_VIP): "入住迎宾联动(P5)",
 }
 
 
@@ -61,7 +59,6 @@ def _infer_priority(task: dict[str, Any]) -> int:
         "nav": int(TaskPriority.NAV),
         "action": int(TaskPriority.NAV),
         "gesture": int(TaskPriority.NAV),
-        "vip_welcome": int(TaskPriority.PMS_VIP),
     }.get(kind, int(TaskPriority.NAV))
 
 
@@ -232,13 +229,13 @@ class AppState:
                     return False, deepcopy(cur)
                 if only_if_idle and cur is not None:
                     return False, deepcopy(cur)
-                retained_nav = bool(cur and cur.get("kind") in ("nav", "vip_welcome") and self._active_preempt_cb)
-                if (cur is not None and cur.get("kind") in ("nav", "vip_welcome")
+                retained_nav = bool(cur and cur.get("kind") == "nav" and self._active_preempt_cb)
+                if (cur is not None and cur.get("kind") == "nav"
                         and (cur.get("phase") in ("STARTING", "GUEST_STOPPING", "WAITING_GUEST",
                                                   "GUEST_RESUMING", "STOP_UNCONFIRMED")
                              or self._active_owner_id == eff_owner)
                         and prio > int(TaskPriority.MOTION_PAUSE)):
-                    # Check under the task mutex, including same-owner and VIP preemption.
+                    # Check under the task mutex, including same-owner requests and preemption.
                     # Only the navigation service may transition a retained route.
                     return False, deepcopy(cur)
                 cur_owner = self._active_owner_id
@@ -376,7 +373,7 @@ class AppState:
                 self._motion_revision = uuid4().hex
                 # Navigation releases its own owner only after the physical stop.
                 # Keep pending and unconfirmed brakes visible even under a global lock.
-                if cur.get("kind") not in ("nav", "vip_welcome") or preempt_cb is None:
+                if cur.get("kind") != "nav" or preempt_cb is None:
                     self.active_task = None
                     self._active_owner_id = None
                     self._active_priority = None

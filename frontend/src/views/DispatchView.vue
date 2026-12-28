@@ -81,9 +81,9 @@ const CHECKIN_STEP_META: Array<{ key: string; label: string }> = [
 ]
 
 const floor = computed(() => String(robotTelemetry.value.pose?.floor || '楼层未确认'))
-const activePoiId = computed(() => ['nav', 'vip_welcome'].includes(activeTask.value?.kind || '')
+const activePoiId = computed(() => activeTask.value?.kind === 'nav'
   ? String(activeTask.value?.poi_id || activeTask.value?.target_poi || '') : '')
-const navPhase = computed(() => ['nav', 'vip_welcome'].includes(activeTask.value?.kind || '') ? activeTask.value?.phase || '' : '')
+const navPhase = computed(() => activeTask.value?.kind === 'nav' ? activeTask.value?.phase || '' : '')
 const waitingGuest = computed(() => navPhase.value === 'WAITING_GUEST')
 const stopPending = computed(() => ['GUEST_STOPPING', 'STOP_UNCONFIRMED'].includes(navPhase.value))
 const returning = computed(() => activeTask.value?.paused_returning ||
@@ -540,7 +540,7 @@ onMounted(() => void loadAll())
                 />
                 {{ estopActive ? '安全急停锁定' : stopPending ? formatRobotMode(navPhase) : motionPaused ? '全局暂停移动' : !robotOnline ? '机器人暂未连接' : !motionKnown ? '正在核实导航状态' : navPhase ? formatRobotMode(navPhase) : canDispatch ? '大堂待命可派发' : '暂不可派发' }}
               </span>
-              <span v-if="activePoiId" data-testid="nav-target">· {{ activeTask?.kind === 'vip_welcome' ? '贵宾迎宾' : returning ? '返航' : '目标' }} · {{ waitDestination }}</span>
+              <span v-if="activePoiId" data-testid="nav-target">· {{ returning ? '返航' : '目标' }} · {{ waitDestination }}</span>
               <span>· {{ floor }}</span>
               <span class="inline-flex items-center gap-1 tabular-nums">
                 <BatteryCharging class="h-3.5 w-3.5 text-emerald-600" />

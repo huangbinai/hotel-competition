@@ -23,7 +23,7 @@ import DialogueOtaChart from '@/components/DialogueOtaChart.vue'
 import FirstAudioPanel from '@/components/FirstAudioPanel.vue'
 import TopDemandsChart from '@/components/TopDemandsChart.vue'
 import { useBotState } from '@/composables/useBotState'
-import { formatHumanEvent, formatPoiName, formatRobotMode, toPct, type HumanEventView } from '@/data/hotelCatalog'
+import { formatHumanEvent, formatRobotMode, toPct, type HumanEventView } from '@/data/hotelCatalog'
 
 const {
   health,
@@ -59,10 +59,9 @@ const robotStatusText = computed(() => {
   if (motionPaused.value) return '移动已暂停'
   if (!motionKnown.value) return '正在核实机器人状态'
   const task = activeTask.value
-  if (task && ['nav', 'vip_welcome'].includes(task.kind || '')) {
+  if (task?.kind === 'nav') {
     if (task.phase === 'WAITING_GUEST' && task.paused_returning) return '返航暂停 · 等待客人'
-    const mode = formatRobotMode(task.phase || 'NAVIGATING')
-    return task.kind === 'vip_welcome' ? `${mode} · ${formatPoiName(task.poi_id || task.target_poi)}` : mode
+    return formatRobotMode(task.phase || 'NAVIGATING')
   }
   if (motionPending.value) return '正在核实移动请求'
   if (activeTask.value?.kind === 'program') return '盛典演出中'
@@ -219,7 +218,7 @@ onMounted(() => {
           <div class="flex items-center justify-between text-xs text-white/80">
             <span class="inline-flex items-center gap-1.5">
               <BedDouble class="h-3.5 w-3.5 text-nanhu-gold-light" />
-              今日客房入住率
+              今日客房入住率<span v-if="pmsSummary?.source_label"> · {{ pmsSummary.source_label }}</span>
             </span>
             <ArrowUpRight class="h-3.5 w-3.5 text-white/70 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
           </div>
@@ -365,6 +364,7 @@ onMounted(() => {
               </RouterLink>
             </div>
 
+            <p v-if="pmsSummary?.sync_error" class="text-xs text-nanhu-cinnabar">同步失败，以下为上次成功同步的数据</p>
             <div class="rounded-xl border border-nanhu-border bg-[#f8faf9] px-3 py-2">
               <div class="flex items-center justify-between text-xs tabular-nums text-nanhu-ink-muted">
                 <span>在住 {{ occupancy ? `${occupancy.occupied}/${occupancy.total} 间` : '—' }} · 待洁 {{ occupancy?.dirty ?? '—' }} 间</span>

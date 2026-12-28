@@ -182,7 +182,7 @@ async function toggleMute() {
   const next = !voiceMuted.value
   try {
     await api.setVoiceMute(next)
-    showToast(next ? '已静音主动迎宾语音' : '已恢复主动迎宾语音', 'info')
+    showToast(next ? '已静音本地问答' : '已恢复本地问答', 'info')
     await refreshAll(true)
   } catch (err) {
     showToast(formatApiError(err), 'error')
@@ -193,7 +193,7 @@ async function toggleMute() {
 
 async function handleResetDemo() {
   if (resettingDemo.value || !health.value?.mock) return
-  if (typeof window.confirm === 'function' && !window.confirm('确认重置演示数据为标准酒店接待样本吗？')) return
+  if (typeof window.confirm === 'function' && !window.confirm('将停止当前模拟任务，重置本地样本的对话、告警、房态、预订、库存和流水。全店模拟与外部来源不受影响。确认重置吗？')) return
   resettingDemo.value = true
   opsOpen.value = false
   try {
@@ -499,6 +499,7 @@ onBeforeUnmount(() => {
                     type="button"
                     role="menuitem"
                     data-testid="toggle-voice-mute"
+                    title="控制本地语音问答和入住超时提示，灵心陌生人迎宾由平台独立控制"
                     :disabled="muteLoading"
                     class="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-medium transition hover:bg-nanhu-mist disabled:opacity-50"
                     :class="voiceMuted ? 'bg-nanhu-mist text-nanhu-jade' : 'text-nanhu-ink'"
@@ -507,7 +508,7 @@ onBeforeUnmount(() => {
                     <span class="inline-flex items-center gap-2">
                       <MicOff v-if="voiceMuted" class="h-3.5 w-3.5 text-nanhu-gold-dark" />
                       <Mic v-else class="h-3.5 w-3.5 text-nanhu-jade" />
-                      {{ voiceMuted ? '恢复语音' : '语音静音' }}
+                      {{ voiceMuted ? '恢复本地问答' : '静音本地问答' }}
                     </span>
                     <span class="text-[10px]" :class="voiceMuted ? 'font-semibold text-nanhu-gold-dark' : 'text-nanhu-ink-subtle'">
                       {{ voiceMuted ? '已静音' : '开启' }}
@@ -607,7 +608,7 @@ onBeforeUnmount(() => {
             class="inline-flex items-center gap-1 rounded-full border border-nanhu-border bg-white px-2.5 py-0.5 text-[11px] font-medium text-nanhu-ink-muted"
           >
             <MicOff class="h-3 w-3 text-nanhu-gold-dark" />
-            主动语音已静音
+            本地问答已静音
           </span>
         </div>
 

@@ -8,8 +8,8 @@ import logging
 import time
 from typing import Any, Callable
 
-from fastapi import FastAPI, Header, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -23,6 +23,7 @@ from ..dialogue.linksoul_adapter import LinkSoulAdapter
 from ..dialogue.slow_channel import LlmCaller, SlowChannel
 from ..logging_setup import get_ring_buffer, setup_logging
 from ..pms.adapter import EmbeddedPmsAdapter, PmsValidationError
+from ..pms.sources import PmsManager
 from ..programs.composer import ProgramComposer
 from ..programs.plan import compile_plan
 from ..programs.templates import builtins as program_templates
@@ -113,7 +114,6 @@ class BookingCreateBody(BaseModel):
     guest_label: str = Field(..., min_length=1)
     room_no: str = Field(..., min_length=1)
     status: str = "reserved"
-    vip: bool = False
     check_in: str | None = None
     check_out: str | None = None
 
@@ -121,6 +121,19 @@ class BookingCreateBody(BaseModel):
 class RoomStatusBody(BaseModel):
     status: str
     guest_label: str = ""
+
+
+class PmsSourceBody(BaseModel):
+    mode: str
+    source_revision: str
+
+
+class InventoryBody(BaseModel):
+    operation: str
+    revision: int = Field(ge=0, strict=True)
+    quantity: int | None = Field(None, strict=True)
+    safety: int | None = Field(None, strict=True)
+    daily_bias: int | None = Field(None, strict=True)
 
 
 class ProgramCreateBody(BaseModel):
@@ -249,7 +262,7 @@ def create_app(
             state=state,
             db=db,
         )
-        pms = EmbeddedPmsAdapter(db, robot_service=robot, state=state)
+        pms = PmsManager(EmbeddedPmsAdapter(db, state=state), cfg, state, mock=use_mock)
         workflows = WorkflowManager(db, robot, state)
         workflows.start_scheduler(interval_sec=1.0)
 
@@ -296,6 +309,7 @@ def create_app(
             voice.stop()
             if tunnel is not None:
                 tunnel.stop()
+            pms.close()
             db.close()
             logger.info("hotel_bot_v2_stopped")
 
@@ -655,57 +669,59 @@ def create_app(
     def cancel_checkin(session_id: str) -> dict[str, Any]:
         return app.state.workflows.cancel_checkin(session_id)
 
-    # --- Native PMS ---
+    # --- PMS. Hold the source lock in the endpoint thread, never across a FastAPI yield. ---
+
+    @app.exception_handler(PmsValidationError)
+    async def pms_error(_request: Request, exc: PmsValidationError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content={"error": exc.code, "detail": str(exc)})
+
+    @app.post("/api/pms/source")
+    def pms_source(body: PmsSourceBody) -> dict[str, Any]:
+        return app.state.pms.switch(body.mode, body.source_revision)
+
+    @app.post("/api/pms/inventory/{item}")
+    def pms_inventory(item: str, body: InventoryBody, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            updated = pms.change_inventory(item, **body.model_dump())
+            return {"ok": True, "inventory": updated, "forecast": pms.consumables_forecast()}
 
     @app.get("/api/pms/overview")
     def pms_overview() -> dict[str, Any]:
         return app.state.pms.overview()
 
     @app.patch("/api/pms/rooms/{room_no}")
-    def pms_update_room(room_no: str, body: RoomStatusBody) -> dict[str, Any]:
-        try:
-            room = app.state.pms.update_room_status(room_no, body.status, body.guest_label)
-        except PmsValidationError as exc:
-            raise HTTPException(status_code=exc.http_status, detail=f"{exc.code}: {exc.message}") from exc
+    def pms_update_room(room_no: str, body: RoomStatusBody, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            room = pms.update_room_status(room_no, body.status, body.guest_label)
         if room is None:
             raise HTTPException(status_code=404, detail="room_not_found")
         return {"ok": True, "room": room}
 
     @app.get("/api/pms/bookings")
     def list_bookings(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
-        items = app.state.pms.list_bookings(limit=limit)
+        items = app.state.pms.overview()["bookings"][:limit]
         return {"count": len(items), "bookings": items}
 
     @app.post("/api/pms/bookings")
-    def create_booking(body: BookingCreateBody) -> dict[str, Any]:
-        try:
-            created = app.state.pms.create_booking(**body.model_dump())
-        except PmsValidationError as exc:
-            raise HTTPException(status_code=exc.http_status, detail=f"{exc.code}: {exc.message}") from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"booking_create_failed: {exc}") from exc
-        app.state.state.publish_event(
-            "pms",
-            "booking_created",
-            {"booking_ref": created["booking_ref"], "room_no": created["room_no"]},
-        )
+    def create_booking(body: BookingCreateBody, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            created = pms.create_booking(**body.model_dump())
         return {"ok": True, "booking": created}
 
     @app.post("/api/pms/bookings/{booking_id}/checkin")
-    def pms_checkin(booking_id: int) -> dict[str, Any]:
-        return app.state.pms.checkin_booking(booking_id)
+    def pms_checkin(booking_id: int, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            return pms.checkin_booking(booking_id)
 
     @app.post("/api/pms/bookings/{booking_id}/checkout")
-    def pms_checkout(booking_id: int) -> dict[str, Any]:
-        return app.state.pms.checkout_booking(booking_id)
+    def pms_checkout(booking_id: int, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            return pms.checkout_booking(booking_id)
 
-    @app.post("/api/pms/bookings/{booking_id}/welcome")
-    def pms_checkin_welcome(booking_id: int) -> dict[str, Any]:
-        return app.state.pms.dispatch_checkin_welcome(booking_id)
-
-    @app.post("/api/pms/bookings/{booking_id}/vip-welcome")
-    def pms_vip_welcome(booking_id: int) -> dict[str, Any]:
-        return app.state.pms.dispatch_checkin_welcome(booking_id)
+    @app.post("/api/pms/bookings/{booking_id}/cancel")
+    def pms_cancel(booking_id: int, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            return pms.cancel_booking(booking_id)
 
     # --- Realtime WS ---
 

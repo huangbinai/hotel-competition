@@ -1,35 +1,21 @@
-"""Embedded native PMS adapter (30 rooms, validated bookings CRUD, VIP welcome, 13-item 3-day forecast)."""
+"""PMS contract, inventory ledger and the transactional embedded implementation."""
 
 from __future__ import annotations
 
-import sqlite3
-from typing import Any, Protocol
+from datetime import date, datetime, timedelta
+import re
+from typing import Any, Protocol, runtime_checkable
 
-from ..db import Database
-from ..state import TaskPriority
-from ..workflows import sanitize_guest_label
-
-
-ITEMS_ORDER = (
-    "water", "dental", "slippers", "shampoo", "wash", "paper",
-    "comb", "shower_cap", "shaving_kit", "child_dental", "child_slippers", "coffee", "tea",
-)
-
-# Full turnover & daily stayover quotas matching legacy module_b_pms/forecast.py.
-QUOTAS: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {
-    "king":   ((2, 2, 2, 1, 1, 1, 1, 1, 1, 0, 0, 2, 2), (1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1)),
-    "twin":   ((2, 2, 2, 1, 1, 1, 1, 1, 1, 0, 0, 2, 2), (1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1)),
-    "family": ((3, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 2, 2), (2, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1)),
-    "suite":  ((4, 4, 4, 2, 2, 2, 2, 2, 1, 0, 0, 4, 4), (2, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 2, 2)),
-}
+from ..db import CN_TZ, Database, now_iso
+from ..guest_labels import sanitize_guest_label
+from .forecast import forecast
 
 VALID_ROOM_STATUSES = frozenset({"vacant_clean", "occupied", "dirty", "maintenance"})
 VALID_BOOKING_STATUSES = frozenset({"reserved", "checked_in", "checked_out", "cancelled"})
+REF_PATTERN = re.compile(r"[a-zA-Z0-9_-]{1,40}")
 
 
 class PmsValidationError(ValueError):
-    """Structured PMS domain validation error."""
-
     def __init__(self, code: str, message: str, *, http_status: int = 400) -> None:
         self.code = code
         self.message = message
@@ -37,245 +23,261 @@ class PmsValidationError(ValueError):
         super().__init__(f"{code}: {message}")
 
 
+def conflict(code: str, message: str) -> PmsValidationError:
+    return PmsValidationError(code, message, http_status=409)
+
+
+def hotel_today() -> date:
+    return datetime.now(CN_TZ).date()
+
+
+def booking_dates(check_in: str | None, check_out: str | None, today: date) -> tuple[str, str]:
+    # Older callers without dates create a one-night stay. Never guess a missing endpoint.
+    if check_in is None and check_out is None:
+        return today.isoformat(), (today + timedelta(days=1)).isoformat()
+    try:
+        start = date.fromisoformat(check_in or "")
+        end = date.fromisoformat(check_out or "")
+    except ValueError as exc:
+        raise PmsValidationError("INVALID_STAY_DATES", "请填写有效的入住和离店日期") from exc
+    if start.isoformat() != check_in or end.isoformat() != check_out or end <= start:
+        raise PmsValidationError("INVALID_STAY_DATES", "日期格式为 YYYY-MM-DD，离店日须晚于入住日")
+    return check_in, check_out
+
+
+@runtime_checkable
 class PmsAdapter(Protocol):
-    def list_bookings(self, limit: int = 100) -> list[dict[str, Any]]: ...
-    def create_booking(
-        self,
-        *,
-        booking_ref: str,
-        guest_label: str,
-        room_no: str,
-        status: str = "reserved",
-        vip: bool = False,
-        check_in: str | None = None,
-        check_out: str | None = None,
-    ) -> dict[str, Any]: ...
-    def summary(self) -> dict[str, Any]: ...
+    mode: str
+    label: str
+    read_only: bool
+
+    def refresh(self) -> None: ...
+    def list_rooms(self) -> list[dict]: ...
+    def update_room_status(self, room_no: str, status: str, guest_label: str = "") -> dict | None: ...
+    def list_bookings(self, limit: int = 100) -> list[dict]: ...
+    def create_booking(self, *, booking_ref: str, guest_label: str, room_no: str, status: str = "reserved",
+                       check_in: str | None = None, check_out: str | None = None) -> dict: ...
+    def checkin_booking(self, booking_id: int) -> dict: ...
+    def checkout_booking(self, booking_id: int) -> dict: ...
+    def cancel_booking(self, booking_id: int) -> dict: ...
+    def consumables_forecast(self, today: date | None = None) -> list[dict]: ...
+    def change_inventory(self, item: str, *, operation: str, revision: int, quantity: int | None = None,
+                         safety: int | None = None, daily_bias: int | None = None) -> dict: ...
+    def summary(self) -> dict: ...
+    def overview(self, today: date | None = None) -> dict: ...
+    def close(self) -> None: ...
 
 
-class EmbeddedPmsAdapter:
-    """Single-process SQLite PMS backend replacing module_b_pms + iframe."""
+class BasePmsAdapter:
+    """Common read model. External PMS data is read-only, its inventory is managed locally."""
 
-    def __init__(self, db: Database, robot_service: Any | None = None, state: Any | None = None) -> None:
+    read_only = True
+    mode: str
+    label: str
+    synced_at: str | None = None
+    sync_error: str | None = None
+
+    def __init__(self, db: Database, *, state: Any = None, owns_db: bool = False) -> None:
         self.db = db
-        self.robot_service = robot_service
         self.state = state
+        self._owns_db = owns_db
 
-    def list_rooms(self) -> list[dict[str, Any]]:
-        return self.db.list_rooms()
+    def close(self) -> None:
+        if self._owns_db:
+            self.db.close()
 
-    def update_room_status(self, room_no: str, status: str, guest_label: str = "") -> dict[str, Any] | None:
-        clean_room = room_no.strip()
-        clean_status = status.strip()
-        if clean_status not in VALID_ROOM_STATUSES:
-            raise PmsValidationError(
-                "INVALID_ROOM_STATUS",
-                f"非法房态 {status!r}，允许值: {', '.join(sorted(VALID_ROOM_STATUSES))}",
-            )
-        safe_label = sanitize_guest_label(guest_label) if guest_label.strip() else ""
-        updated = self.db.update_room_status(clean_room, clean_status, safe_label)
-        if updated and self.state is not None:
-            self.state.publish_event("pms", "room_updated", {"room_no": clean_room, "status": clean_status})
+    def _event(self, name: str, **payload: Any) -> None:
+        if self.state is not None:
+            self.state.publish_event("pms", name, {"source": self.mode, **payload})
+
+    def refresh(self) -> None:
+        self.db.ping()
+
+    def _snapshot(self) -> tuple[list[dict], list[dict]]:
+        raise NotImplementedError
+
+    def list_rooms(self) -> list[dict]:
+        return self._snapshot()[0]
+
+    def list_bookings(self, limit: int = 100) -> list[dict]:
+        return self._snapshot()[1][:max(1, min(limit, 500))]
+
+    def _readonly(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise PmsValidationError("PMS_READ_ONLY", "此数据源仅供查看，房态及预订请在酒店系统中操作", http_status=403)
+
+    update_room_status = create_booking = checkin_booking = checkout_booking = _readonly
+    cancel_booking = _readonly
+
+    def change_inventory(self, item: str, *, operation: str, revision: int, quantity: int | None = None,
+                         safety: int | None = None, daily_bias: int | None = None) -> dict:
+        def valid(value: Any, low: int) -> bool:
+            return type(value) is int and low <= value <= 1_000_000
+
+        with self.db.transaction(immediate=True) as conn:
+            old = conn.execute("SELECT * FROM pms_inventory WHERE item=?", (item,)).fetchone()
+            if not old:
+                raise PmsValidationError("UNKNOWN_ITEM", "找不到该耗材", http_status=404)
+            if type(revision) is not int or old["revision"] != revision:
+                raise conflict("STALE_INVENTORY", "库存已变化，请刷新后核对数量")
+            stock = old["stock"]
+            if operation == "settings":
+                if quantity is not None or not valid(safety, 0) or not valid(daily_bias, -1_000_000):
+                    raise PmsValidationError("INVALID_SETTINGS", "请填写有效的安全库存和每日修正量")
+            elif operation in {"receive", "issue", "count"}:
+                if safety is not None or daily_bias is not None or not valid(quantity, 0 if operation == "count" else 1):
+                    raise PmsValidationError("INVALID_QUANTITY", "请填写有效的整数数量，入库和领用须大于零")
+                assert quantity is not None
+                stock = quantity if operation == "count" else stock + (quantity if operation == "receive" else -quantity)
+                if stock < 0:
+                    raise conflict("INSUFFICIENT_STOCK", "领用数量超过可用库存")
+                safety, daily_bias = old["safety"], old["daily_bias"]
+            else:
+                raise PmsValidationError("INVALID_OPERATION", "无效的库存操作")
+            conn.execute("UPDATE pms_inventory SET stock=?, safety=?, daily_bias=?, revision=revision+1 WHERE item=?",
+                         (stock, safety, daily_bias, item))
+            conn.execute("INSERT INTO pms_inventory_moves (ts,item,operation,stock_before,stock_after,safety_before,"
+                         "safety_after,bias_before,bias_after) VALUES (?,?,?,?,?,?,?,?,?)",
+                         (now_iso(), item, operation, old["stock"], stock, old["safety"], safety, old["daily_bias"], daily_bias))
+            updated = dict(conn.execute("SELECT * FROM pms_inventory WHERE item=?", (item,)).fetchone())
+        self._event("inventory_updated", item=item, operation=operation, stock=stock)
         return updated
 
-    def list_bookings(self, limit: int = 100) -> list[dict[str, Any]]:
-        return self.db.list_bookings(limit=limit)
+    def consumables_forecast(self, today: date | None = None) -> list[dict]:
+        with self.db.transaction():
+            return forecast(*self._snapshot(), self.db.list_inventory(), today or hotel_today())[0]
 
-    def create_booking(
-        self,
-        *,
-        booking_ref: str,
-        guest_label: str,
-        room_no: str,
-        status: str = "reserved",
-        vip: bool = False,
-        check_in: str | None = None,
-        check_out: str | None = None,
-    ) -> dict[str, Any]:
-        clean_ref = booking_ref.strip()
-        clean_room = room_no.strip()
-        clean_status = status.strip() or "reserved"
-        if not clean_ref:
-            raise PmsValidationError("INVALID_BOOKING_REF", "预订号不能为空")
-        if not guest_label or not guest_label.strip():
-            raise PmsValidationError("INVALID_GUEST_LABEL", "客人称呼不能为空")
-        if clean_status not in VALID_BOOKING_STATUSES:
-            raise PmsValidationError(
-                "INVALID_BOOKING_STATUS",
-                f"非法预订状态 {status!r}，允许值: {', '.join(sorted(VALID_BOOKING_STATUSES))}",
-            )
-        room = self.db.get_room(clean_room)
-        if room is None:
-            raise PmsValidationError("ROOM_NOT_FOUND", f"房间号不存在: {clean_room}")
-        if self.db.get_booking_by_ref(clean_ref) is not None:
-            raise PmsValidationError(
-                "DUPLICATE_BOOKING_REF",
-                f"预订号已存在: {clean_ref}",
-                http_status=409,
-            )
-        if clean_status == "checked_in":
-            if room["status"] == "occupied":
-                raise PmsValidationError(
-                    "ROOM_ALREADY_OCCUPIED",
-                    f"房间 {clean_room} 当前已在住",
-                    http_status=409,
-                )
-            if room["status"] != "vacant_clean":
-                raise PmsValidationError(
-                    "ROOM_NOT_READY",
-                    f"房间 {clean_room} 当前状态为 {room['status']}，不可直接入住",
-                    http_status=409,
-                )
+    def summary(self) -> dict:
+        return self.overview()["stats"]
 
-        safe_label = sanitize_guest_label(guest_label)
-        try:
-            created = self.db.create_booking(
-                booking_ref=clean_ref,
-                guest_label=safe_label,
-                room_no=clean_room,
-                status=clean_status,
-                vip=vip,
-                check_in=check_in,
-                check_out=check_out,
-            )
-        except sqlite3.IntegrityError as exc:
-            raise PmsValidationError(
-                "DUPLICATE_BOOKING_REF",
-                f"预订号已存在: {clean_ref}",
-                http_status=409,
-            ) from exc
+    def overview(self, today: date | None = None) -> dict:
+        today = today or hotel_today()
+        with self.db.transaction():
+            rooms, bookings = self._snapshot()
+            rows, plan = forecast(rooms, bookings, self.db.list_inventory(), today)
+            moves = self.db.inventory_moves()
+            total = len(bookings) if self.read_only else self.db.count_bookings()
+        occupied = sum(r["status"] == "occupied" for r in rooms)
+        active: dict[str, list[int]] = {}
+        for bk in bookings:
+            if bk["status"] == "checked_in":
+                active.setdefault(bk["room_no"], []).append(bk["id"])
+        for r in rooms:
+            ids = active.get(r["room_no"], [])
+            r["active_booking_ids"] = ids
+            r["needs_review"] = len(ids) != int(r["status"] == "occupied")
+        return {
+            "rooms": rooms, "bookings": bookings, "forecast": rows, "inventory_moves": moves,
+            "plan": plan, "business_date": today.isoformat(),
+            "stats": {"mode": self.mode, "label": self.label, "read_only": self.read_only,
+                      "synced_at": self.synced_at, "sync_error": self.sync_error,
+                      "total_rooms": len(rooms), "occupied_rooms": occupied,
+                      "occupancy_rate": round(occupied / len(rooms), 3) if rooms else 0.0,
+                      "total_bookings": total,
+                      "shortage_items": sum(f["replenish_qty"] > 0 for f in rows)},
+        }
 
-        if clean_status == "checked_in":
-            self.db.update_room_status(clean_room, "occupied", safe_label)
+
+class EmbeddedPmsAdapter(BasePmsAdapter):
+    mode = "embedded_sqlite"
+    label = "本地样本"
+    read_only = False
+
+    def _snapshot(self) -> tuple[list[dict], list[dict]]:
+        return self.db.pms_snapshot()
+
+    def update_room_status(self, room_no: str, status: str, guest_label: str = "") -> dict | None:
+        room_no, status = room_no.strip(), status.strip()
+        if status not in VALID_ROOM_STATUSES:
+            raise PmsValidationError("INVALID_ROOM_STATUS", "未知房态")
+        with self.db.transaction(immediate=True) as conn:
+            room = self.db.get_room(room_no)
+            if not room:
+                return None
+            if status == "occupied":
+                raise conflict("CHECKIN_REQUIRED", "请通过预订办理入住")
+            active = conn.execute("SELECT status FROM pms_bookings WHERE room_no=? AND status IN ('checked_in','reserved')",
+                                  (room_no,)).fetchall()
+            if any(b["status"] == "checked_in" for b in active):
+                raise conflict("ROOM_IN_USE", "房间关联在住订单，请先办理退房")
+            if active and status == "maintenance":
+                raise conflict("ROOM_RESERVED", "房间已有预订，转维修前请先处理预订")
+            if room["status"] == "occupied" and status != "dirty":
+                raise conflict("ROOM_REVIEW_REQUIRED", "在住房未关联订单，请核对后先转待洁")
+            updated = self.db.update_room_status(room_no, status, "")
+        self._event("room_updated", room_no=room_no, status=status)
+        return updated
+
+    def create_booking(self, *, booking_ref: str, guest_label: str, room_no: str, status: str = "reserved",
+                       check_in: str | None = None, check_out: str | None = None) -> dict:
+        ref, room_no, status = booking_ref.strip(), room_no.strip(), status.strip() or "reserved"
+        if not REF_PATTERN.fullmatch(ref) or re.search(r"\d{11}", ref):
+            raise PmsValidationError("INVALID_BOOKING_REF", "单号限字母、数字、短横线或下划线，请勿填写个人信息")
+        if not guest_label.strip():
+            raise PmsValidationError("INVALID_GUEST_LABEL", "请填写脱敏称呼")
+        if status not in {"reserved", "checked_in"}:
+            raise PmsValidationError("INVALID_BOOKING_STATUS", "仅可新建预订或直接办理入住")
+        today = hotel_today()
+        start, end = booking_dates(check_in, check_out, today)
+        if start < today.isoformat() or (status == "checked_in" and start != today.isoformat()):
+            raise PmsValidationError("INVALID_STAY_DATES", "新预订不得早于今天，直接入住须选今天")
+        with self.db.transaction(immediate=True) as conn:
+            room = self.db.get_room(room_no)
+            if not room:
+                raise PmsValidationError("ROOM_NOT_FOUND", "房间号不存在")
+            if self.db.get_booking_by_ref(ref):
+                raise conflict("DUPLICATE_BOOKING_REF", "该预订号已存在")
+            if room["status"] == "maintenance":
+                raise conflict("ROOM_MAINTENANCE", "维修房暂不可预订或入住")
+            if status == "checked_in" and room["status"] != "vacant_clean":
+                raise conflict("ROOM_ALREADY_OCCUPIED" if room["status"] == "occupied" else "ROOM_NOT_READY",
+                               "仅空净房可直接入住")
+            # Intervals are [arrival, departure). Undated legacy stays block until resolved.
+            overlap = conn.execute(
+                "SELECT 1 FROM pms_bookings WHERE room_no=? AND status IN ('reserved','checked_in') AND "
+                "(check_in IS NULL OR check_out IS NULL OR (check_in < ? AND check_out > ?)) LIMIT 1",
+                (room_no, end, start),
+            ).fetchone()
+            if overlap or (room["status"] == "occupied" and not conn.execute(
+                "SELECT 1 FROM pms_bookings WHERE room_no=? AND status='checked_in'", (room_no,),
+            ).fetchone()):
+                raise conflict("ROOM_DATE_CONFLICT", "该房间在所选日期已有订单或房态待核对，请更换房间或日期")
+            created = self.db.create_booking(booking_ref=ref, guest_label=sanitize_guest_label(guest_label),
+                                             room_no=room_no, status="reserved", check_in=start, check_out=end)
+            if status == "checked_in":
+                result = self.db.checkin_booking_atomic(created["id"])
+                if not result["ok"]:
+                    raise conflict(result["error"], result.get("detail", "入住失败"))
+                created = result["booking"]
+        self._event("booking_checked_in" if status == "checked_in" else "booking_created",
+                    booking_id=created["id"], room_no=room_no)
         return created
 
-    def checkin_booking(self, booking_id: int) -> dict[str, Any]:
-        result = self.db.checkin_booking_atomic(booking_id)
-        if result.get("ok") and self.state is not None:
-            booking = result["booking"]
-            self.state.publish_event(
-                "pms",
-                "booking_checked_in",
-                {"booking_id": booking_id, "room_no": booking["room_no"], "vip": booking["vip"]},
-            )
+    def checkin_booking(self, booking_id: int) -> dict:
+        with self.db.transaction(immediate=True):
+            b = self.db.get_booking(booking_id)
+            today = hotel_today().isoformat()
+            if b and b["status"] == "reserved" and not (b["check_in"] or today) <= today < (b["check_out"] or "9999-12-31"):
+                return {"ok": False, "error": "OUTSIDE_STAY", "detail": "当前日期不在预订入住期间"}
+            result = self.db.checkin_booking_atomic(booking_id)
+        if result["ok"]:
+            self._event("booking_checked_in", booking_id=booking_id, room_no=result["booking"]["room_no"])
         return result
 
-    def checkout_booking(self, booking_id: int) -> dict[str, Any]:
-        result = self.db.checkout_booking_atomic(booking_id)
-        if result.get("ok") and self.state is not None:
-            booking = result["booking"]
-            self.state.publish_event(
-                "pms",
-                "booking_checked_out",
-                {"booking_id": booking_id, "room_no": booking["room_no"]},
-            )
+    def checkout_booking(self, booking_id: int) -> dict:
+        with self.db.transaction(immediate=True):
+            result = self.db.checkout_booking_atomic(booking_id)
+        if result["ok"]:
+            self._event("booking_checked_out", booking_id=booking_id, room_no=result["booking"]["room_no"],
+                        status=result["room"]["status"])
         return result
 
-    def dispatch_checkin_welcome(self, booking_id: int) -> dict[str, Any]:
-        """Dispatch standard check-in welcome guidance + greeting for any booking (P5 priority)."""
-        booking = self.db.get_booking(booking_id)
-        if booking is None:
-            return {"ok": False, "error": "BOOKING_NOT_FOUND"}
-        if self.robot_service is None:
-            return {"ok": False, "error": "ROBOT_SERVICE_UNAVAILABLE"}
-
-        # P5 PMS check-in welcome yields politely to any higher-priority task (P0..P4).
-        nav_res = self.robot_service.goto_poi("front_desk", lang="zh", priority=TaskPriority.PMS_VIP)
-        if not nav_res.get("ok") and nav_res.get("error") == "TASK_BUSY":
-            return {
-                "ok": False,
-                "error": "TASK_BUSY",
-                "detail": nav_res.get("detail") or "机器人正在执行更高优先级任务，入住迎宾联动已礼貌推迟",
-                "nav": nav_res,
-                "tts": {"ok": False, "skipped": True, "reason": "TASK_BUSY"},
-            }
-
-        # Privacy rule: speak generic greeting without exposing full name or room number.
-        greeting = "您好，欢迎莅临嘉兴南湖雷迪森酒店，前台已为您准备好办理入住。"
-        tts_res: dict[str, Any]
-        if self.state is not None and getattr(self.state, "proactive_muted", False):
-            tts_res = {"ok": False, "skipped": True, "reason": "PROACTIVE_MUTED"}
-        else:
-            tts_res = self.robot_service.play_tts(greeting, lang="zh")
-
-        if self.state is not None:
-            self.state.publish_event(
-                "pms",
-                "checkin_welcome_dispatched",
-                {"booking_id": booking_id, "nav_ok": bool(nav_res.get("ok")), "tts_ok": bool(tts_res.get("ok"))},
-            )
-        return {"ok": bool(nav_res.get("ok") or tts_res.get("ok")), "nav": nav_res, "tts": tts_res}
-
-    def dispatch_vip_welcome(self, booking_id: int) -> dict[str, Any]:
-        """Backward-compatible alias for `dispatch_checkin_welcome`."""
-        return self.dispatch_checkin_welcome(booking_id)
-
-    def consumables_forecast(self) -> list[dict[str, Any]]:
-        """Project 3-day demand for all 13 consumables from current rooms and bookings."""
-        rooms = self.db.list_rooms()
-        rooms_by_no = {r["room_no"]: r for r in rooms}
-        bookings = self.db.list_bookings(limit=500)
-        inventory = self.db.list_inventory()
-
-        occupied_types = [r["room_type"] for r in rooms if r["status"] == "occupied"]
-        turnover_types = [r["room_type"] for r in rooms if r["status"] == "dirty"]
-        for bk in bookings:
-            if bk["status"] == "reserved":
-                rm = rooms_by_no.get(bk["room_no"])
-                if rm is not None:
-                    turnover_types.append(rm["room_type"])
-
-        # Day 1 includes turnovers + occupied stayovers; days 2 & 3 assume stayover replenishment.
-        result: list[dict[str, Any]] = []
-        for idx, inv in enumerate(inventory):
-            item_key = inv["item"]
-            if item_key in ITEMS_ORDER:
-                q_idx = ITEMS_ORDER.index(item_key)
-            else:
-                q_idx = idx
-            day1 = sum(QUOTAS.get(rt, QUOTAS["king"])[0][q_idx] for rt in turnover_types)
-            day1 += sum(QUOTAS.get(rt, QUOTAS["king"])[1][q_idx] for rt in occupied_types)
-            day2 = sum(QUOTAS.get(rt, QUOTAS["king"])[1][q_idx] for rt in (occupied_types + turnover_types))
-            day3 = day2
-            bias = max(0, int(inv.get("daily_bias") or 0))
-            demand_3d = day1 + day2 + day3 + bias * 3
-            stock = int(inv["stock"])
-            safety = int(inv["safety"])
-            needed = max(0, demand_3d + safety - stock)
-            result.append(
-                {
-                    "item": item_key,
-                    "label_zh": inv["label_zh"],
-                    "unit": inv["unit"],
-                    "stock": stock,
-                    "safety": safety,
-                    "day1_demand": day1,
-                    "demand_3d": demand_3d,
-                    "replenish_qty": needed,
-                    "status": "shortage" if needed > 0 else "ok",
-                }
-            )
-        return result
-
-    def summary(self) -> dict[str, Any]:
-        rooms = self.db.list_rooms()
-        bookings = self.db.list_bookings(limit=500)
-        forecast = self.consumables_forecast()
-        occupied = sum(1 for r in rooms if r["status"] == "occupied")
-        return {
-            "mode": "embedded_sqlite",
-            "total_rooms": len(rooms),
-            "occupied_rooms": occupied,
-            "occupancy_rate": round(occupied / len(rooms), 3) if rooms else 0.0,
-            "total_bookings": len(bookings),
-            "vip_bookings": sum(1 for b in bookings if b.get("vip")),
-            "shortage_items": sum(1 for f in forecast if f["status"] == "shortage"),
-        }
-
-    def overview(self) -> dict[str, Any]:
-        return {
-            "rooms": self.list_rooms(),
-            "bookings": self.list_bookings(),
-            "forecast": self.consumables_forecast(),
-            "stats": self.summary(),
-        }
+    def cancel_booking(self, booking_id: int) -> dict:
+        with self.db.transaction(immediate=True):
+            b = self.db.get_booking(booking_id)
+            if not b:
+                return {"ok": False, "error": "BOOKING_NOT_FOUND", "detail": "预订不存在"}
+            if b["status"] != "reserved":
+                return {"ok": False, "error": "INVALID_BOOKING_STATE", "detail": "仅待入住的预订可取消"}
+            updated = self.db.update_booking_status(booking_id, "cancelled")
+        self._event("booking_cancelled", booking_id=booking_id, room_no=b["room_no"])
+        return {"ok": True, "booking": updated}

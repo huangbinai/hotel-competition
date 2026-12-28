@@ -16,7 +16,7 @@ from .config import Settings
 from .db import Database
 from .dialogue.fast_channel import FastChannel
 from .dialogue.routing import protected_answer
-from .pms.adapter import EmbeddedPmsAdapter
+from .pms.sources import PmsReader
 from .robot.service import RobotService, _extract_battery_min_pct
 from .state import AppState
 
@@ -186,7 +186,7 @@ def _resolve_active_mode(state: AppState, telemetry: dict[str, Any], active_task
             return "PROGRAM_PERFORMING"
         if kind == "checkin":
             return "CHECKIN_GUIDE"
-        if kind in ("nav", "vip_welcome", "action"):
+        if kind in ("nav", "action"):
             phase = str(active_task.get("phase") or "")
             if phase in ("WAITING_GUEST", "GUEST_RESUMING", "RETURN_PAUSED", "RETURNING_ORIGIN",
                          "ARRIVED", "SPEAKING_ARRIVAL", "DWELLING", "WAITING_CONVERSATION", "STARTING"):
@@ -199,7 +199,7 @@ def build_dashboard_summary(
     db: Database,
     robot: RobotService,
     state: AppState,
-    pms: EmbeddedPmsAdapter,
+    pms: PmsReader,
     *,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -310,15 +310,16 @@ def build_dashboard_summary(
     ]
 
     # --- PMS occupancy & replenishment alerts ---
-    rooms = pms.list_rooms()
-    bookings = pms.list_bookings(limit=500)
-    forecast = pms.consumables_forecast()
+    view = pms.overview(today_date)
+    rooms, bookings, forecast = view["rooms"], view["bookings"], view["forecast"]
 
     total_rooms = len(rooms)
     occupied_rooms = sum(1 for r in rooms if r.get("status") == "occupied")
     dirty_rooms = sum(1 for r in rooms if r.get("status") == "dirty")
-    checked_out_count = sum(1 for b in bookings if b.get("status") == "checked_out")
-    checked_in_today_bookings = sum(1 for b in bookings if b.get("status") == "checked_in")
+    checked_out_count = sum(1 for b in bookings if b["status"] == "checked_out"
+                            and (b.get("departed_on") or b["check_out"]) == today_date.isoformat())
+    checked_in_today_bookings = sum(1 for b in bookings if b["status"] == "checked_in"
+                                  and (b.get("arrived_on") or b["check_in"]) == today_date.isoformat())
     stayovers = max(0, occupied_rooms - checked_in_today_bookings)
 
     shortage_rows = [f for f in forecast if int(f.get("replenish_qty") or 0) > 0]
@@ -379,6 +380,10 @@ def build_dashboard_summary(
             },
         },
         "pms_summary": {
+            "source_label": view["stats"]["label"],
+            "sync_error": view["stats"]["sync_error"],
+            "synced_at": view["stats"]["synced_at"],
+            "source_revision": view.get("source_revision"),
             "occupancy": {
                 "occupied": occupied_rooms,
                 "total": total_rooms,
@@ -410,11 +415,11 @@ _DEMO_OCCUPIED_ROOMS: tuple[tuple[str, str], ...] = (
 _DEMO_DIRTY_ROOMS: tuple[str, ...] = ("1408", "1509")
 
 _DEMO_BOOKINGS: tuple[dict[str, Any], ...] = (
-    {"booking_ref": "NH261201", "guest_label": "陈先生", "room_no": "2001", "status": "checked_in", "vip": False},
-    {"booking_ref": "NH261202", "guest_label": "林女士", "room_no": "2002", "status": "checked_in", "vip": False},
-    {"booking_ref": "NH261203", "guest_label": "周先生", "room_no": "1502", "status": "checked_in", "vip": False},
-    {"booking_ref": "NH261204", "guest_label": "王女士", "room_no": "1604", "status": "reserved", "vip": False},
-    {"booking_ref": "NH261205", "guest_label": "赵先生", "room_no": "1408", "status": "checked_out", "vip": False},
+    {"booking_ref": "NH261201", "guest_label": "陈先生", "room_no": "2001", "status": "checked_in"},
+    {"booking_ref": "NH261202", "guest_label": "林女士", "room_no": "2002", "status": "checked_in"},
+    {"booking_ref": "NH261203", "guest_label": "周先生", "room_no": "1502", "status": "checked_in"},
+    {"booking_ref": "NH261204", "guest_label": "王女士", "room_no": "1604", "status": "reserved"},
+    {"booking_ref": "NH261205", "guest_label": "赵先生", "room_no": "1408", "status": "checked_out"},
 )
 
 # Synthetic dashboard history only. Empty fast replies are rendered by the real offline matcher.
@@ -517,16 +522,22 @@ def seed_mock_showcase(
         for room_no in _DEMO_DIRTY_ROOMS:
             db.update_room_status(room_no, "dirty", "")
 
-        # 2. Seed 5 realistic bookings (incl. 2 VIP with masked labels).
-        for bk in _DEMO_BOOKINGS:
+        # Each occupied room has a checkout-capable stay. Keep the original five sample references.
+        existing = {b["room_no"] for b in _DEMO_BOOKINGS}
+        stays = [
+            {"booking_ref": f"STAY-{room}", "guest_label": guest, "room_no": room, "status": "checked_in"}
+            for room, guest in _DEMO_OCCUPIED_ROOMS if room not in existing
+        ]
+        for bk in [*stays, *_DEMO_BOOKINGS]:
+            past = bk["status"] == "checked_out"
+            arrival = current.date() - timedelta(days=1 if past or bk["booking_ref"].startswith("STAY-") else 0)
             db.create_booking(
                 booking_ref=bk["booking_ref"],
                 guest_label=bk["guest_label"],
                 room_no=bk["room_no"],
                 status=bk["status"],
-                vip=bk["vip"],
-                check_in=current.date().isoformat(),
-                check_out=(current.date() + timedelta(days=2)).isoformat(),
+                check_in=arrival.isoformat(),
+                check_out=(current.date() + timedelta(days=0 if past else 2)).isoformat(),
             )
 
         # 3. Seed realistic 4-lang dialogue turns chronologically (oldest -> newest, all <= current).
@@ -636,5 +647,5 @@ def seed_mock_showcase(
             "自助入住机护照核验提醒：外宾证件建议由一楼前台人工协助办理",
             ts=_ago(11),
         )
-    logger.info("mock_showcase_seeded turns=%d bookings=%d occupied=%d", len(_DEMO_DIALOGUE_TURNS), len(_DEMO_BOOKINGS), len(_DEMO_OCCUPIED_ROOMS))
+    logger.info("mock_showcase_seeded turns=%d bookings=%d occupied=%d", len(_DEMO_DIALOGUE_TURNS), db.count_bookings(), len(_DEMO_OCCUPIED_ROOMS))
     return True

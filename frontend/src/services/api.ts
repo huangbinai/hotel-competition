@@ -141,6 +141,10 @@ export interface DashboardSummary {
   top_demands: TopDemandItem[]
   dialogue_stats: DialogueStats
   pms_summary: {
+    source_label?: string
+    source_revision?: string
+    synced_at?: string | null
+    sync_error?: string | null
     occupancy: {
       occupied: number
       total: number
@@ -233,6 +237,8 @@ export interface PmsRoom {
   label: string
   status: string
   guest_label: string
+  active_booking_ids?: number[]
+  needs_review?: boolean
 }
 
 export interface PmsBooking {
@@ -241,7 +247,6 @@ export interface PmsBooking {
   guest_label: string
   room_no: string
   status: string
-  vip: boolean
   check_in?: string | null
   check_out?: string | null
   created_at: string
@@ -254,6 +259,11 @@ export interface ConsumableForecast {
   stock: number
   safety: number
   day1_demand: number
+  daily_demand: number[]
+  base_demand: number[]
+  daily_bias: number
+  shortage_date: string | null
+  revision: number
   demand_3d: number
   replenish_qty: number
   status: 'ok' | 'shortage'
@@ -261,19 +271,48 @@ export interface ConsumableForecast {
 
 export interface PmsStats {
   mode: string
+  label: string
+  read_only: boolean
+  synced_at?: string | null
+  sync_error?: string | null
   total_rooms: number
   occupied_rooms: number
   occupancy_rate: number
   total_bookings: number
-  vip_bookings: number
   shortage_items: number
 }
 
 export interface PmsOverview {
+  business_date: string
+  source_revision: string
+  sources: { mode: string; label: string; read_only: boolean }[]
+  plan: { date: string; turnovers: number; stayovers: number }[]
+  inventory_moves: InventoryMove[]
   rooms: PmsRoom[]
   bookings: PmsBooking[]
   forecast: ConsumableForecast[]
   stats: PmsStats
+}
+
+export type InventoryOperation = 'receive' | 'issue' | 'count' | 'settings'
+export interface InventoryChange {
+  operation: InventoryOperation
+  revision: number
+  quantity?: number
+  safety?: number
+  daily_bias?: number
+}
+export interface InventoryMove {
+  id: number
+  ts: string
+  item: string
+  operation: InventoryOperation
+  stock_before: number
+  stock_after: number
+  safety_before: number
+  safety_after: number
+  bias_before: number
+  bias_after: number
 }
 
 export type ProgramItemType = 'speech' | 'head_screen' | 'expression' | 'gesture' | 'dance' | 'countdown_photo' | 'wait' | 'scene'
@@ -477,6 +516,12 @@ async function directorRequest<T>(url: string, init?: RequestInit): Promise<T> {
 // Correlates reads within this tab. This is not an operator identity or a credential.
 const dashboardPage = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16)).join('-')
 
+function pmsWrite<T>(path: string, revision: string, data?: unknown, method = 'POST') {
+  return req<T>(`/api/pms/${path}`, {
+    method, headers: { 'X-Pms-Revision': revision }, body: data ? JSON.stringify(data) : undefined
+  })
+}
+
 export const api = {
   getHealth: () => robotRequest<HealthStatus>('/api/health'),
   getState: () => robotRequest<Record<string, unknown>>('/api/state', { headers: { 'X-Dashboard-Page': dashboardPage } }),
@@ -673,27 +718,15 @@ export const api = {
       `/api/checkin/sessions/${encodeURIComponent(session_id)}/cancel`,
       { method: 'POST' }
     ),
-  getPmsOverview: () => req<PmsOverview>('/api/pms/overview'),
-  updateRoomStatus: (room_no: string, status: string, guest_label = '') =>
-    req<{ ok: boolean; room?: PmsRoom; error?: string; detail?: string }>(
-      `/api/pms/rooms/${encodeURIComponent(room_no)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ status, guest_label })
-      }
-    ),
-  createBooking: (body: { booking_ref: string; guest_label: string; room_no: string; vip?: boolean }) =>
-    req<{ ok: boolean; booking?: PmsBooking; error?: string; detail?: string }>('/api/pms/bookings', {
-      method: 'POST',
-      body: JSON.stringify({ ...body, vip: false })
-    }),
-  checkinBooking: (id: number) =>
-    req<{ ok: boolean; error?: string; detail?: string }>(`/api/pms/bookings/${id}/checkin`, { method: 'POST' }),
-  checkoutBooking: (id: number) =>
-    req<{ ok: boolean; error?: string; detail?: string }>(`/api/pms/bookings/${id}/checkout`, { method: 'POST' }),
-  dispatchCheckinWelcome: (id: number) =>
-    req<{ ok: boolean; error?: string; detail?: string; nav?: ActionResponse; tts?: ActionResponse }>(
-      `/api/pms/bookings/${id}/welcome`,
-      { method: 'POST' }
-    )
+  getPmsOverview: () => req<PmsOverview>('/api/pms/overview', { cache: 'no-store' }),
+  switchPmsSource: (mode: string, source_revision: string) =>
+    req<PmsOverview>('/api/pms/source', { method: 'POST', body: JSON.stringify({ mode, source_revision }) }),
+  changeInventory: (item: string, change: InventoryChange, revision: string) =>
+    pmsWrite<{ ok: boolean }>(`inventory/${encodeURIComponent(item)}`, revision, change),
+  updateRoomStatus: (room: string, status: string, revision: string) =>
+    pmsWrite<{ ok: boolean; room: PmsRoom }>(`rooms/${encodeURIComponent(room)}`, revision, { status }, 'PATCH'),
+  createBooking: (body: { booking_ref: string; guest_label: string; room_no: string; check_in: string; check_out: string }, revision: string) =>
+    pmsWrite<{ ok: boolean; booking: PmsBooking }>('bookings', revision, body),
+  bookingAction: (id: number, action: 'checkin' | 'checkout' | 'cancel', revision: string) =>
+    pmsWrite<{ ok: boolean; detail?: string; error?: string; room?: PmsRoom }>(`bookings/${id}/${action}`, revision)
 }

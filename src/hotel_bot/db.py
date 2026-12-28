@@ -11,8 +11,12 @@ import sqlite3
 import threading
 from typing import Any, Iterator
 
+from .guest_labels import sanitize_guest_label
+
 
 CN_TZ = timezone(timedelta(hours=8))
+# Old databases can retain retired columns. Only expose fields in the active PMS contract.
+BOOKING_COLUMNS = "id, booking_ref, guest_label, room_no, status, check_in, check_out, created_at, arrived_on, departed_on"
 logger = logging.getLogger(__name__)
 
 
@@ -101,8 +105,9 @@ SEED_PROGRAMS: list[dict[str, Any]] = [
 class Database:
     """Thread-safe SQLite store shared by every V2 subsystem."""
 
-    def __init__(self, path: Path | str) -> None:
+    def __init__(self, path: Path | str, *, seed_rooms: list[tuple[str, int, str, str, str]] | None = None) -> None:
         self.path = Path(path)
+        self._seed_rooms = SEED_ROOMS if seed_rooms is None else seed_rooms
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._tx_depth = 0
@@ -134,12 +139,14 @@ class Database:
         return self._conn
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         """Thread-safe nestable atomic SQLite transaction with rollback on error."""
         with self._lock:
             conn = self._require()
             self._tx_depth += 1
             try:
+                if immediate and self._tx_depth == 1:
+                    conn.execute("BEGIN IMMEDIATE")
                 yield conn
                 if self._tx_depth == 1:
                     conn.commit()
@@ -206,7 +213,6 @@ class Database:
                 guest_label TEXT NOT NULL,
                 room_no TEXT NOT NULL,
                 status TEXT NOT NULL,
-                vip INTEGER NOT NULL DEFAULT 0,
                 check_in TEXT,
                 check_out TEXT,
                 created_at TEXT NOT NULL
@@ -229,6 +235,19 @@ class Database:
                 stock INTEGER NOT NULL,
                 safety INTEGER NOT NULL,
                 daily_bias INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS pms_room_bookings ON pms_bookings (room_no, status);
+            CREATE TABLE IF NOT EXISTS pms_inventory_moves (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                item TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                stock_before INTEGER NOT NULL,
+                stock_after INTEGER NOT NULL,
+                safety_before INTEGER NOT NULL,
+                safety_after INTEGER NOT NULL,
+                bias_before INTEGER NOT NULL,
+                bias_after INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS programs (
@@ -277,6 +296,8 @@ class Database:
         ts = now_iso()
         # Existing V2 installations keep all edited timelines and historical runs.
         for table, additions in {
+            "pms_inventory": {"revision": "INTEGER NOT NULL DEFAULT 0"},
+            "pms_bookings": {"arrived_on": "TEXT", "departed_on": "TEXT"},
             "programs": {
                 "revision": "INTEGER NOT NULL DEFAULT 1",
                 "is_template": "INTEGER NOT NULL DEFAULT 0",
@@ -331,18 +352,26 @@ class Database:
             "INSERT OR IGNORE INTO floor_whitelist (role, floors_json, updated_at) VALUES (?, ?, ?)",
             ("staff", json.dumps(["1F", "2F", "12F", "13F", "14F", "18F"]), ts),
         )
-        for room_no, floor, room_type, label, status in SEED_ROOMS:
+        for room_no, floor, room_type, label, status in self._seed_rooms:
             conn.execute(
                 "INSERT OR IGNORE INTO pms_rooms (room_no, floor, room_type, label, status, guest_label, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, '', ?)",
                 (room_no, floor, room_type, label, status, ts),
             )
         for item, label_zh, unit, stock, safety, daily_bias in SEED_INVENTORY:
+            if not self._seed_rooms:  # External room data uses a separate, uninitialised local stock ledger.
+                stock = safety = daily_bias = 0
             conn.execute(
                 "INSERT OR IGNORE INTO pms_inventory (item, label_zh, unit, stock, safety, daily_bias) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (item, label_zh, unit, stock, safety, daily_bias),
             )
+        # Older installations accepted free text. Do not expose old labels on the public dashboard.
+        for table in ("pms_bookings", "pms_rooms", "checkin_sessions"):
+            for row in conn.execute(f"SELECT rowid AS rid, guest_label FROM {table} WHERE guest_label <> ''"):
+                safe = sanitize_guest_label(row["guest_label"])
+                if safe != row["guest_label"]:
+                    conn.execute(f"UPDATE {table} SET guest_label=? WHERE rowid=?", (safe, row["rid"]))
         # Preserve explicit deletions as well as edits across application restarts.
         first_install = conn.execute(
             "INSERT OR IGNORE INTO program_migrations (name, applied_at) VALUES ('baseline-library', ?)", (ts,),
@@ -621,6 +650,23 @@ class Database:
             rows = self._require().execute("SELECT * FROM pms_inventory ORDER BY rowid").fetchall()
         return [dict(row) for row in rows]
 
+    def inventory_moves(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require().execute(
+                "SELECT * FROM pms_inventory_moves ORDER BY id DESC LIMIT ?", (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def pms_snapshot(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Keep all active stays, even when newer closed records exceed the history window."""
+        with self._lock:
+            rooms = self.list_rooms()
+            rows = self._require().execute(
+                f"SELECT {BOOKING_COLUMNS} FROM pms_bookings WHERE status IN ('reserved','checked_in') OR id IN "
+                "(SELECT id FROM pms_bookings ORDER BY id DESC LIMIT 500) ORDER BY id DESC"
+            ).fetchall()
+        return rooms, [dict(row) for row in rows]
+
     def create_booking(
         self,
         *,
@@ -628,7 +674,6 @@ class Database:
         guest_label: str,
         room_no: str,
         status: str = "reserved",
-        vip: bool = False,
         check_in: str | None = None,
         check_out: str | None = None,
     ) -> dict[str, Any]:
@@ -637,10 +682,10 @@ class Database:
             cur = conn.execute(
                 """
                 INSERT INTO pms_bookings (
-                    booking_ref, guest_label, room_no, status, vip, check_in, check_out, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    booking_ref, guest_label, room_no, status, check_in, check_out, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (booking_ref, guest_label, room_no, status, int(bool(vip)), check_in, check_out, ts),
+                (booking_ref, guest_label, room_no, status, check_in, check_out, ts),
             )
             booking_id = int(cur.lastrowid)
         return {
@@ -649,7 +694,6 @@ class Database:
             "guest_label": guest_label,
             "room_no": room_no,
             "status": status,
-            "vip": bool(vip),
             "check_in": check_in,
             "check_out": check_out,
             "created_at": ts,
@@ -657,33 +701,33 @@ class Database:
 
     def get_booking(self, booking_id: int) -> dict[str, Any] | None:
         with self._lock:
-            row = self._require().execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
-        return {**dict(row), "vip": bool(row["vip"])} if row else None
+            row = self._require().execute(f"SELECT {BOOKING_COLUMNS} FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
+        return dict(row) if row else None
 
     def get_booking_by_ref(self, booking_ref: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._require().execute(
-                "SELECT * FROM pms_bookings WHERE booking_ref = ?",
+                f"SELECT {BOOKING_COLUMNS} FROM pms_bookings WHERE booking_ref = ?",
                 (booking_ref,),
             ).fetchone()
-        return {**dict(row), "vip": bool(row["vip"])} if row else None
+        return dict(row) if row else None
 
     def update_booking_status(self, booking_id: int, status: str) -> dict[str, Any] | None:
         with self.transaction() as conn:
             cur = conn.execute("UPDATE pms_bookings SET status = ? WHERE id = ?", (status, booking_id))
             if cur.rowcount == 0:
                 return None
-            row = conn.execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
-        return {**dict(row), "vip": bool(row["vip"])} if row else None
+            row = conn.execute(f"SELECT {BOOKING_COLUMNS} FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
+        return dict(row) if row else None
 
     def checkin_booking_atomic(self, booking_id: int) -> dict[str, Any]:
         """Atomically validate booking + room state and perform check-in."""
         ts = now_iso()
         with self.transaction() as conn:
-            bk_row = conn.execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
+            bk_row = conn.execute(f"SELECT {BOOKING_COLUMNS} FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
             if bk_row is None:
                 return {"ok": False, "error": "BOOKING_NOT_FOUND"}
-            bk = {**dict(bk_row), "vip": bool(bk_row["vip"])}
+            bk = dict(bk_row)
             if bk["status"] != "reserved":
                 return {
                     "ok": False,
@@ -705,16 +749,20 @@ class Database:
                     "error": "ROOM_NOT_READY",
                     "detail": f"房间 {bk['room_no']} 当前状态为 {rm_row['status']}，暂不可入住",
                 }
-            conn.execute("UPDATE pms_bookings SET status = 'checked_in' WHERE id = ?", (booking_id,))
+            if conn.execute(
+                "SELECT 1 FROM pms_bookings WHERE room_no=? AND status='checked_in'", (bk["room_no"],),
+            ).fetchone():
+                return {"ok": False, "error": "ROOM_ALREADY_OCCUPIED", "detail": "已有在住订单，请先核对房态"}
+            conn.execute("UPDATE pms_bookings SET status = 'checked_in', arrived_on=? WHERE id = ?", (ts[:10], booking_id))
             conn.execute(
                 "UPDATE pms_rooms SET status = 'occupied', guest_label = ?, updated_at = ? WHERE room_no = ?",
                 (bk["guest_label"], ts, bk["room_no"]),
             )
-            updated_bk = conn.execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
+            updated_bk = conn.execute(f"SELECT {BOOKING_COLUMNS} FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
             updated_rm = conn.execute("SELECT * FROM pms_rooms WHERE room_no = ?", (bk["room_no"],)).fetchone()
         return {
             "ok": True,
-            "booking": {**dict(updated_bk), "vip": bool(updated_bk["vip"])},
+            "booking": dict(updated_bk),
             "room": dict(updated_rm),
         }
 
@@ -722,36 +770,41 @@ class Database:
         """Atomically validate booking state and perform check-out."""
         ts = now_iso()
         with self.transaction() as conn:
-            bk_row = conn.execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
+            bk_row = conn.execute(f"SELECT {BOOKING_COLUMNS} FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
             if bk_row is None:
                 return {"ok": False, "error": "BOOKING_NOT_FOUND"}
-            bk = {**dict(bk_row), "vip": bool(bk_row["vip"])}
+            bk = dict(bk_row)
             if bk["status"] != "checked_in":
                 return {
                     "ok": False,
                     "error": "INVALID_BOOKING_STATE",
                     "detail": f"当前预订状态为 {bk['status']}，仅 checked_in 状态可办理退房",
                 }
-            conn.execute("UPDATE pms_bookings SET status = 'checked_out' WHERE id = ?", (booking_id,))
+            conn.execute("UPDATE pms_bookings SET status = 'checked_out', departed_on=? WHERE id = ?", (ts[:10], booking_id))
+            # A legacy duplicate must never evict the other guest when one stay ends.
+            remaining = conn.execute(
+                "SELECT guest_label FROM pms_bookings WHERE room_no=? AND status='checked_in' ORDER BY id DESC LIMIT 1",
+                (bk["room_no"],),
+            ).fetchone()
             conn.execute(
-                "UPDATE pms_rooms SET status = 'dirty', guest_label = '', updated_at = ? WHERE room_no = ?",
-                (ts, bk["room_no"]),
+                "UPDATE pms_rooms SET status = ?, guest_label = ?, updated_at = ? WHERE room_no = ?",
+                ("occupied" if remaining else "dirty", remaining["guest_label"] if remaining else "", ts, bk["room_no"]),
             )
-            updated_bk = conn.execute("SELECT * FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
+            updated_bk = conn.execute(f"SELECT {BOOKING_COLUMNS} FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
             updated_rm = conn.execute("SELECT * FROM pms_rooms WHERE room_no = ?", (bk["room_no"],)).fetchone()
         return {
             "ok": True,
-            "booking": {**dict(updated_bk), "vip": bool(updated_bk["vip"])},
+            "booking": dict(updated_bk),
             "room": dict(updated_rm) if updated_rm else None,
         }
 
     def list_bookings(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._require().execute(
-                "SELECT * FROM pms_bookings ORDER BY id DESC LIMIT ?",
+                f"SELECT {BOOKING_COLUMNS} FROM pms_bookings ORDER BY id DESC LIMIT ?",
                 (max(1, min(limit, 500)),),
             ).fetchall()
-        return [{**dict(row), "vip": bool(row["vip"])} for row in rows]
+        return [dict(row) for row in rows]
 
     def count_bookings(self) -> int:
         with self._lock:
@@ -976,8 +1029,12 @@ class Database:
         """Reset transient demo tables and restore clean baseline rooms/programs (mock-only)."""
         ts = now_iso()
         with self.transaction() as conn:
-            for tbl in ("events", "dialogue_turns", "alerts", "pms_bookings", "program_runs", "checkin_sessions"):
+            for tbl in ("events", "dialogue_turns", "alerts", "pms_bookings", "pms_inventory_moves", "program_runs", "checkin_sessions"):
                 conn.execute(f"DELETE FROM {tbl}")
+            conn.executemany(
+                "UPDATE pms_inventory SET stock=?, safety=?, daily_bias=?, revision=revision+1 WHERE item=?",
+                [(stock, safety, bias, item) for item, _, _, stock, safety, bias in SEED_INVENTORY],
+            )
             conn.execute("UPDATE pms_rooms SET status = 'vacant_clean', guest_label = '', updated_at = ?", (ts,))
             for prog in SEED_PROGRAMS:
                 conn.execute(

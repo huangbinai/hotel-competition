@@ -133,7 +133,6 @@ export const THEME_OPTIONS = [
   { value: 'wedding', label: '四季宴会厅 · 婚宴' },
   { value: 'banquet', label: '宴会厅盛典' },
   { value: 'lobby_activity', label: '1F 大堂 · 迎宾快闪' },
-  { value: 'vip_ceremony', label: '1F 大堂 · 迎宾快闪' },
   { value: 'festival', label: '佳节庆典' },
   { value: 'custom', label: '自定义编排' }
 ] as const
@@ -189,7 +188,8 @@ export const RESOLUTION_OPTIONS = [
 export const ROOM_STATUS_LABELS: Record<string, string> = {
   vacant_clean: '空净',
   occupied: '在住',
-  dirty: '待洁'
+  dirty: '待洁',
+  maintenance: '维修'
 }
 
 export const LANG_LABELS: Record<string, string> = {
@@ -529,16 +529,24 @@ export function formatHumanEvent(ev: {
       setStatus('completed')
     } else if (name === 'booking_checked_out') {
       title = '宾客退房离店'
-      summary = roomNo ? `${roomNo} 已转为待洁` : '房态已更新'
+      summary = p.status === 'occupied' ? `${roomNo} 仍有在住订单` : roomNo ? `${roomNo} 已转为待洁` : '房态已更新'
+      setStatus('completed')
+    } else if (name === 'booking_cancelled') {
+      title = '取消预订'
+      summary = `${roomNo} 已释放预订时段`
+      setStatus('completed')
+    } else if (name === 'source_changed' || name === 'source_refreshed') {
+      title = name === 'source_changed' ? '房态数据源已切换' : '房态已同步'
+      summary = String(p.label || '')
+      setStatus('completed')
+    } else if (name === 'inventory_updated') {
+      title = '耗材库存更新'
+      summary = '已登记库存变更，补货建议已重算'
       setStatus('completed')
     } else if (name === 'room_updated') {
       const st = ROOM_STATUS_LABELS[String(p.status || '')] || '已更新'
-      title = '房态状态更新'
+      title = '客房状态更新'
       summary = roomNo ? `${roomNo} · ${st}` : st
-    } else if (name === 'checkin_welcome_dispatched' || name === 'vip_welcome_dispatched') {
-      title = '入住迎宾联动'
-      summary = p.nav_ok ? '已派发机器人前往前台迎候' : '已完成入住迎宾问候'
-      setStatus(p.nav_ok || p.tts_ok ? 'completed' : 'blocked')
     } else {
       title = '前台房态联动'
       summary = roomNo || '数据已同步'
@@ -607,8 +615,8 @@ export function formatHumanEvent(ev: {
       summary = '安全检查已执行'
     }
   } else if (cat === 'voice') {
-    title = p.muted ? '主动语音已静音' : '主动语音已恢复'
-    summary = p.muted ? '当前保持安静候场状态' : '大堂主动迎宾问候已开启'
+    title = p.muted ? '本地问答已静音' : '本地问答已恢复'
+    summary = '灵心平台的陌生人迎宾由平台独立控制'
   }
 
   return {

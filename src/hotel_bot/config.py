@@ -67,6 +67,8 @@ class Settings:
     log_level: str = "INFO"
 
     mock: bool = False
+    pms_snapshot_url: str = ""
+    pms_token: str = ""
     bridge_url: str = "http://127.0.0.1:18739"
     bridge_token: str = ""
     ssh_host: str = ""
@@ -194,6 +196,8 @@ class Settings:
             port=_as_int(get("HOTEL_PORT"), 8080),
             log_level=get("HOTEL_LOG_LEVEL", "INFO").upper(),
             mock=_as_bool(get("HOTEL_MOCK"), False),
+            pms_snapshot_url=get("HOTEL_PMS_SNAPSHOT_URL").strip(),
+            pms_token=get("HOTEL_PMS_TOKEN").strip(),
             bridge_url=bridge_url,
             bridge_token=bridge_token,
             ssh_host=ssh_host,
@@ -227,6 +231,7 @@ class Settings:
 
     def secret_values(self) -> list[str]:
         raw = [
+            self.pms_token,
             self.bridge_token,
             self.llm_api_key,
             self.volc_asr_api_key,

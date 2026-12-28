@@ -882,7 +882,7 @@
           <span class="task-metric">响应 ≤ 2s · 准确率 ≥ 90%</span>
         </div>
         <ul class="bullet-list">
-          <li><strong>语音入口与分寸感控制</strong>：集成 ASR 酒店与嘉兴本地专名纠错（如嘉咖啡、云禾、南湖、月河等），叠加回声抑制与主动迎宾冷却机制，避免大堂嘈杂误触发或反复打扰宾客。</li>
+          <li><strong>大堂迎宾与问答</strong>　灵心平台按“系统自动回应”配置问候陌生来宾，问候间隔由平台管理。宾客开口后，本地系统处理问询和带路，并对酒店专名进行语音纠错、抑制回声。</li>
           <li><strong>快慢双通道融合大脑</strong>：高频服务问答（房型/早餐/退房/寄存）、显式导览指令及停止/取消走<strong>确定性规则快通道（&lt;50ms 直出）</strong>，并内置否定句、引号转述、多停点及非 1F 防误触保护；复杂文旅与多轮咨询无缝落入 <strong>Ark 大模型慢通道</strong>，依托字节级一致系统提示词与专属知识库实现 <strong>95%–99% 前缀缓存命中</strong>，并挂载 5 个原生工具（带路、取消、手势、评价引导、呼叫前台）。</li>
           <li><strong>声画动作协同</strong>：问答与问候同步联动 A3-Ultra 曲面头屏（内置 <strong>21 套</strong>酒店主题与表情素材）及礼仪手势，兼顾响应速度、准确度与高端酒店服务礼仪。</li>
         </ul>
@@ -943,11 +943,11 @@
             <span class="task-title">酒店 PMS / 房态系统对接</span>
           </div>
           <p class="body-p">
-            内置<strong>原生嵌入式 SQLite PMS</strong>（覆盖 30 间客房、4 类房型、预订/原子入住/退房及脱敏称呼校验）。检测到入住或 VIP 抵店时，以<strong>低优先级（P5）</strong>礼貌联动机器人前往前台迎宾，绝不抢占正在进行的宾客导览或演出。同时抽象标准化 <code>PmsAdapter</code> 接口，酒店开放真实 PMS 后仅替换适配模块即可无缝切换。
+            酒店 14–22 层共有<strong>225 间客房</strong>。看板支持 30 间样本和全店模拟。全店房型总量来自酒店资料，每层 25 间、房号及各层房型分布均为模拟。支持按日期预订、取消、入住、退房、维修和称呼脱敏。<strong>入住与房态同步更新</strong>，不触发机器人移动。外部房态只读接入待酒店授权联调。
           </p>
           <div style="margin-top:1.8mm; display:flex; gap:1.6mm; flex-wrap:wrap;">
-            <span class="status-pill">已落地：30 房原生 PMS</span>
-            <span class="status-ext">预留：外部 PMS 适配器</span>
+            <span class="status-pill">225 间模拟房源</span>
+            <span class="status-ext">酒店 PMS 待联调</span>
           </div>
         </div>
 
@@ -985,7 +985,7 @@
             <span class="task-title">店长端免登录响应式总控台</span>
           </div>
           <p class="body-p">
-            V2 主进程直出 Vue 3 单页看板（桌面与手机自适应，免登录即开即用），集成五大视图：<strong>经营总览</strong>（首音延迟与 2s 达标率、带路统计、8 大宾客 TOP 需求、四语种与 OTA 分布、电量/健康与告警抽屉）、<strong>9 点位派发/全览导览/21 套头屏试播</strong>、<strong>原生 PMS</strong>、<strong>节目工作室</strong>及<strong>对话调试与脱敏日志</strong>；顶栏常驻「暂停运动」「语音静音」「紧急急停」。
+            V2 主进程直出 Vue 3 单页看板（桌面与手机自适应，免登录即开即用），集成五大视图：<strong>经营总览</strong>（首音延迟与 2s 达标率、带路统计、8 大宾客 TOP 需求、四语种与 OTA 分布、电量/健康与告警抽屉）、<strong>9 点位派发/全览导览/21 套头屏试播</strong>、<strong>原生 PMS</strong>、<strong>节目工作室</strong>及<strong>对话调试与脱敏日志</strong>。顶栏可暂停运动、静音本地问答或紧急制动。
           </p>
           <div style="margin-top:1.8mm; display:flex; gap:1.6mm; flex-wrap:wrap;">
             <span class="status-pill">已落地：5 视图免登录看板</span>
@@ -1008,10 +1008,10 @@
         <div class="task-head">
           <span class="tag tag-gold">加分任务 P1</span>
           <span class="task-title">客房耗材 3 天需求预测与补货预警</span>
-          <span class="task-metric">4 类房型 × 13 种耗材</span>
+          <span class="task-metric">5 类客房 · 13 种耗材</span>
         </div>
         <p class="body-p">
-          与原生 PMS 房态深度打通：建立<strong>大床、双床、家庭、套房 4 类房型 × 13 种标准耗材</strong>（矿泉水、牙具、拖鞋、洗护、纸品、儿童用品、茶咖等）配额模型，精准区分“退房翻台全额配发”与“续住每日补给”并叠加历史日消耗偏差，结合实时库存与安全阈值自动测算未来 3 天需求量，在店长看板直接输出<strong>补货建议清单与缺货预警</strong>。
+          结合预订日期、待洁房和在住订单，逐房测算<strong>今天、明天、后天的 13 种耗材用量</strong>。同房同日翻房只计一次，续住按需补给，无障碍房暂按标准间配额计算。前台可查看首次低于安全库存的日期、<strong>导出补货清单</strong>，并登记到货、领用和盘点。每次变更均有流水，补货建议随库存更新。
         </p>
       </div>
 
@@ -1079,7 +1079,7 @@
         <div style="display:grid; grid-template-columns:repeat(3,1fr); gap:2.6mm; font-size:7.35pt; color:#3b5356; line-height:1.45;">
           <div><strong style="color:#0f564d;">架构形态</strong>：多进程双隧道 → 单进程直出 + HDU 极薄桥接，开机自启</div>
           <div><strong style="color:#0f564d;">演出能力</strong>：固定脚本 → 三轨事件联动 + 3D 彩排 + AI 审核 + 导演台</div>
-          <div><strong style="color:#0f564d;">业务落地</strong>：规划模拟 → 原生 30 房 PMS、13 耗材预测与 5 步陪护全打通</div>
+          <div><strong style="color:#0f564d;">业务演示</strong>　225 间模拟房源、13 种耗材预测与 5 步入住陪护</div>
         </div>
       </div>
     </section>
@@ -1203,7 +1203,7 @@
         </div>
         <div class="support-card">
           <h4>并发治理与头屏 6 层栈</h4>
-          <p>统一任务优先级抢占互斥（急停 &gt; 演出 &gt; 入住陪护 &gt; 导览 &gt; PMS 迎宾）；曲面头屏内置 6 层优先级槽位栈，安全警示层最高，TTL 到期自动回落中性表情。</p>
+          <p>任务按优先级调度（急停 &gt; 暂停运动 &gt; 演出 &gt; 入住陪护 &gt; 导览）。曲面头屏内置 6 层优先级槽位栈，安全警示层最高，TTL 到期自动回落中性表情。</p>
         </div>
         <div class="support-card">
           <h4>全天候遥测与能源守护</h4>
@@ -1256,7 +1256,7 @@
           <div class="pillar-num">5</div>
           <div class="pillar-content">
             <h3>跨酒店快速复制的解耦适配与经营数据闭环</h3>
-            <p>核心服务与具体酒店 PMS、自助机、梯控品牌彻底解耦，新门店落地仅需替换轻量适配模块并更新配置源；免登录看板同步沉淀 8 大宾客 TOP 需求与 13 种耗材 3 天预测补货，直接助力前台提效与精细化备货。</p>
+            <p>看板支持切换房态数据源，汇总 8 类宾客需求，并按未来 3 日用量给出 13 种耗材的补货建议。接入新门店时，需与酒店核对房型、耗材配额和接口字段，并完成现场联调。</p>
           </div>
         </div>
       </div>

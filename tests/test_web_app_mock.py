@@ -172,13 +172,13 @@ def test_web_app_mock_end_to_end(tmp_path: Path) -> None:
 
         ov = client.get("/api/pms/overview").json()
         assert len(ov["rooms"]) == 30 and len(ov["forecast"]) == 13
-        bad_b = client.post("/api/pms/bookings", json={"booking_ref": "B_BAD", "guest_label": "陈先生", "room_no": "1808", "vip": True})
+        bad_b = client.post("/api/pms/bookings", json={"booking_ref": "B_BAD", "guest_label": "陈先生", "room_no": "1808"})
         assert bad_b.status_code == 400 and "ROOM_NOT_FOUND" in bad_b.text
 
-        b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": "1501", "vip": True})
+        b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": "1501"})
         assert b.status_code == 200 and b.json()["ok"] is True
 
-        dup_b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": "1502", "vip": False})
+        dup_b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": "1502"})
         assert dup_b.status_code == 409 and "DUPLICATE_BOOKING_REF" in dup_b.text
 
         bad_rm = client.patch("/api/pms/rooms/1501", json={"status": "invalid_state"})

@@ -173,7 +173,7 @@ function makeFetchMock(overrides: Record<string, (url: string, init?: RequestIni
           {
             program_id: 'prog_flash',
             name: '大堂活力迎宾快闪',
-            theme: 'vip_ceremony',
+            theme: 'lobby_activity',
             description: '大堂快闪迎宾',
             items: [{ type: 'gesture', label: '挥手致意', gesture_id: 'wave_hands', duration_sec: 2 }]
           }
@@ -209,7 +209,6 @@ function makeFetchMock(overrides: Record<string, (url: string, init?: RequestIni
             guest_label: '陈先生',
             room_no: '1502',
             status: 'reserved',
-            vip: false,
             created_at: '2026-12-27T10:00:00+08:00'
           }
         ],
@@ -232,7 +231,6 @@ function makeFetchMock(overrides: Record<string, (url: string, init?: RequestIni
           occupied_rooms: 19,
           occupancy_rate: 0.633,
           total_bookings: 1,
-          vip_bookings: 0,
           shortage_items: 1
         }
       })
@@ -300,8 +298,8 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     wrapper.unmount()
   })
 
-  it('switches PmsView 3 sub-tabs cleanly with zero VIP text and triggers general check-in welcome', async () => {
-    const welcomeSpy = vi.fn(() => ({ ok: true, nav: { ok: true }, tts: { ok: true } }))
+  it('keeps PMS orders independent of robot dispatch while handling room conflicts', async () => {
+    const welcomeSpy = vi.fn()
     const checkinSpy = vi.fn(() => ({ ok: false, error: 'ROOM_ALREADY_OCCUPIED', detail: '目标房间已被占用' }))
     vi.stubGlobal(
       'fetch',
@@ -320,28 +318,126 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
 
     expect(wrapper.text().toLowerCase()).not.toContain('vip')
     expect(wrapper.text()).not.toContain('贵宾')
-    expect(wrapper.text()).toContain('前台预订与接待')
+    expect(wrapper.text()).toContain('房态与预订')
 
     await wrapper.find('[data-testid="pms-tab-bookings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('input[placeholder="单号（选填）"]').exists()).toBe(true)
 
-    const welcomeBtn = wrapper.findAll('button').find((b) => b.text().trim() === '迎宾联动')
-    expect(welcomeBtn).toBeDefined()
-    await welcomeBtn!.trigger('click')
-    await flushPromises()
-    expect(welcomeSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).not.toContain('手动召至前台')
 
     const checkinBtn = wrapper.findAll('button').find((b) => b.text().trim() === '入住')
     expect(checkinBtn).toBeDefined()
     await checkinBtn!.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('目标房间已被占用')
+    expect(welcomeSpy).not.toHaveBeenCalled()
 
     await wrapper.find('[data-testid="pms-tab-forecast"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('饮用水')
 
+    wrapper.unmount()
+  })
+
+  it('distinguishes the hotel totals from simulated floor and room assignments', async () => {
+    const view = (await (await makeFetchMock()('/api/pms/overview')).json()) as any
+    Object.assign(view.stats, { mode: 'demo_225', total_rooms: 225, label: '全店模拟' })
+    vi.stubGlobal('fetch', makeFetchMock({ '/api/pms/overview': () => view }))
+    const wrapper = mount(PmsView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('14–22 层共 225 间')
+    expect(wrapper.text()).toContain('每层 25 间、房号、各层房型分布和订单均为模拟')
+    wrapper.unmount()
+  })
+
+  it('inspects a room without changing status, filters maintenance and confirms cancellation with the source revision', async () => {
+    const view = (await (await makeFetchMock()('/api/pms/overview')).json()) as any
+    Object.assign(view, { business_date: '2026-12-28', source_revision: 'sample', sources: [] })
+    view.rooms.push({ room_no: '1601', floor: 16, label: '标准间', room_type: 'twin', status: 'maintenance' })
+    view.bookings[0].room_no = '1501'
+    const patchRoom = vi.fn()
+    const cancel = vi.fn((_url: string, init?: RequestInit) => {
+      expect(init?.headers).toMatchObject({ 'X-Pms-Revision': 'sample' })
+      view.bookings[0].status = 'cancelled'
+      return { ok: true }
+    })
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/pms/overview': () => structuredClone(view), '/api/pms/rooms/': patchRoom, '/api/pms/bookings/7/cancel': cancel
+    }))
+    const wrapper = mount(PmsView)
+    await flushPromises()
+    await wrapper.get('[data-testid="room-1501"]').trigger('click')
+    expect(patchRoom).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="room-actions"]').text()).not.toContain('转维修')
+    await wrapper.findAll('.filter').find(b => b.text().includes('维修'))!.trigger('click')
+    expect(wrapper.findAll('.tile')).toHaveLength(1)
+    await wrapper.get('[data-testid="pms-tab-bookings"]').trigger('click')
+    expect(wrapper.get('[aria-label="选择房号"]').text()).not.toContain('1601')
+    expect(wrapper.findAll('input[type="date"]').map(i => (i.element as HTMLInputElement).value)).toEqual(['2026-12-28', '2026-12-29'])
+    await wrapper.findAll('button').find(b => b.text() === '取消预订')!.trigger('click')
+    expect(cancel).not.toHaveBeenCalled()
+    await wrapper.findAll('button').find(b => b.text() === '确认取消')!.trigger('click')
+    await flushPromises()
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="booking-7"]').text()).toContain('已取消')
+    wrapper.unmount()
+  })
+
+  it('requires a new room choice if another desk takes the selected room', async () => {
+    const view = (await (await makeFetchMock()('/api/pms/overview')).json()) as any
+    Object.assign(view, { business_date: '2026-12-28', source_revision: 'sample', sources: [] })
+    view.rooms.push({ room_no: '1503', floor: 15, label: '标准间', room_type: 'twin', status: 'vacant_clean' })
+    const create = vi.fn()
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/pms/overview': () => structuredClone(view), '/api/pms/bookings': create
+    }))
+    const wrapper = mount(PmsView)
+    await flushPromises()
+    await wrapper.get('[data-testid="pms-tab-bookings"]').trigger('click')
+    const room = wrapper.get('[aria-label="选择房号"]')
+    await room.setValue('1501')
+    await wrapper.get('input[placeholder*="脱敏称呼"]').setValue('宾客')
+    view.bookings.push({ ...view.bookings[0], id: 8, room_no: '1501', check_in: '2026-12-28', check_out: '2026-12-30' })
+    await wrapper.findAll('button').find(b => b.text() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect((room.element as HTMLSelectElement).value).toBe('')
+    expect(wrapper.get('[role="alert"]').text()).toContain('1501 室在所选时段不可订')
+    await wrapper.get('form').trigger('submit')
+    expect(create).not.toHaveBeenCalled()
+    await room.setValue('1503')
+    expect(wrapper.get('button[type="submit"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('previews partial receipt, updates shortages and displays the inventory ledger after confirmation', async () => {
+    const view = (await (await makeFetchMock()('/api/pms/overview')).json()) as any
+    view.source_revision = 'source-test'
+    const water = view.forecast[0]
+    Object.assign(water, { revision: 4, daily_demand: [24, 26, 26], base_demand: [24, 26, 26], daily_bias: 0 })
+    const receive = vi.fn((_url: string, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body))).toEqual({ operation: 'receive', revision: 4, quantity: 24 })
+      expect(init?.headers).toMatchObject({ 'X-Pms-Revision': 'source-test' })
+      Object.assign(water, { stock: 44, replenish_qty: 52, revision: 5 })
+      view.inventory_moves = [{ id: 1, ts: '2026-12-28T10:00:00+08:00', stock_before: 20, stock_after: 44, item: 'water', operation: 'receive' }]
+      return { ok: true }
+    })
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/pms/overview': () => structuredClone(view), '/api/pms/inventory/water': receive
+    }))
+    const wrapper = mount(PmsView)
+    await flushPromises()
+    await wrapper.get('[data-testid="pms-tab-forecast"]').trigger('click')
+    await wrapper.get('[aria-label="管理饮用水库存"]').trigger('click')
+    await wrapper.get('[data-testid="stock-quantity"]').setValue('24')
+    expect(wrapper.get('form').text()).toContain('仍需补货 52')
+    expect(receive).not.toHaveBeenCalled()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(receive).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="inventory-water"]').text()).toContain('+52')
+    expect(wrapper.get('details').text()).toContain('20 → 44')
     wrapper.unmount()
   })
 
@@ -420,7 +516,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     )
 
     expect(parseBatteryPct([80, 90])).toBe(85)
-    expect(formatHumanEvent({ id: 1, ts: '2026-12-27T09:05:00+08:00', category: 'pms', name: 'checkin_welcome_dispatched', payload: { nav_ok: true } })?.title).toBe('入住迎宾联动')
+    expect(formatHumanEvent({ id: 1, ts: '2026-12-27T09:05:00+08:00', category: 'pms', name: 'booking_cancelled', payload: { room_no: '1501' } })?.title).toBe('取消预订')
 
     const router = makeRouter()
     router.push('/')
@@ -549,14 +645,14 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     wrapper.unmount()
   })
 
-  it('shows the VIP target, counts down voice access, and hands a failed stop to staff with a new hold', async () => {
+  it('shows the front desk target, counts down voice access, and hands a failed stop to staff with a new hold', async () => {
     vi.useFakeTimers()
     const task = {
-      kind: 'vip_welcome', owner_id: 'vip-7', phase: 'WAITING_GUEST', target_poi: 'front_desk',
+      kind: 'nav', owner_id: 'nav-7', phase: 'WAITING_GUEST', target_poi: 'front_desk',
       resume_authority: 'voice', hold_id: 'guest-hold', voice_remaining_sec: 3
     }
     const retry = vi.fn((_url, init) => {
-      expect(JSON.parse(init.body)).toEqual({ owner_id: 'vip-7', hold_id: 'guest-hold' })
+      expect(JSON.parse(init.body)).toEqual({ owner_id: 'nav-7', hold_id: 'guest-hold' })
       Object.assign(task, { phase: 'WAITING_GUEST', resume_authority: 'staff_takeover', hold_id: 'staff-hold' })
       return { ok: true, paused: true }
     })
@@ -568,7 +664,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     const wrapper = mount(DispatchView)
     await flushPromises()
     const button = () => wrapper.get('[data-testid="guide-wait-toggle"]')
-    expect(wrapper.get('[data-testid="nav-target"]').text()).toContain('贵宾迎宾 · 大堂前台')
+    expect(wrapper.get('[data-testid="nav-target"]').text()).toContain('目标 · 大堂前台')
     expect(wrapper.text()).toContain('去程暂停')
     expect(wrapper.text()).toContain('语音续带剩余 3 秒')
     await vi.advanceTimersByTimeAsync(2000)

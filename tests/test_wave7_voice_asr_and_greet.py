@@ -20,10 +20,8 @@ from hotel_bot.dialogue.linksoul_adapter import LinkSoulAdapter
 from hotel_bot.dialogue.slow_channel import SlowChannel
 from hotel_bot.dialogue.volc_asr import VolcRealtimeAsr, VolcRealtimeAsrConfig
 from hotel_bot.robot.backend import MockRobotBackend
-from hotel_bot.robot.head_screen import HeadScreenPriority
 from hotel_bot.robot.service import RobotService
 from hotel_bot.state import AppState
-from hotel_bot.workflows import WorkflowManager
 
 
 class _FakeResponse:
@@ -351,62 +349,28 @@ def test_audio_callback_stale_captured_retrigger_and_echo_filter() -> None:
         db.close()
 
 
-def test_on_greet_signal_guards_head_screen_and_no_motion_no_blackout() -> None:
+def test_platform_greeting_does_not_trigger_local_responses_or_block_voice(caplog) -> None:
     from linksoul_agentsdk.passive import Asr2LlmCallback, Audio2LlmCallback
 
     now_t = [500.0]
     settings, engine, robot, backend, state, db = _build_env(clock=lambda: now_t[0])
-    wf = WorkflowManager(db, robot, state, mock_max_step_sec=0.5)
     try:
-        adapter = LinkSoulAdapter(settings, engine, clock=lambda: now_t[0], greet_cooldown_sec=25.0)
+        adapter = LinkSoulAdapter(settings, engine, clock=lambda: now_t[0])
         audio_cb = adapter._build_audio_callback(None, None, base_cls=Audio2LlmCallback)
         asr_cb = adapter._build_asr_callback(None, base_cls=Asr2LlmCallback)
-
-        # 1. Idle greet signal shows hotel_expr_welcome on head screen, NO wave_hands, NO play_tts, NO echo blackout
-        resp1 = _FakeResponse()
-        audio_cb.on_greet_signal("a1", "g1", None, resp1)
-        assert robot.last_head_screen == "hotel_expr_welcome"
-        assert not any(c["cmd"] in ("play_action", "play_mcap", "play_tts") for c in backend.commands)
-        assert adapter.is_speaking_or_echo_guard() is False
-        # Immediate voice query 0.15s after greet signal MUST succeed!
-        now_t[0] += 0.15
+        response = _FakeResponse()
+        before = list(backend.commands)
+        screen = robot.last_head_screen
+        with caplog.at_level(logging.DEBUG, logger="hotel_bot.dialogue.linksoul_adapter"):
+            for delay, cb in ((0, audio_cb), (0.1, asr_cb), (15, audio_cb), (26, asr_cb)):
+                now_t[0] += delay
+                cb.on_greet_signal("private-agent", "private-event", {"face": "private-face"}, response)
+        assert caplog.text.count("系统自动回应") == 1 and "private-" not in caplog.text
+        assert not response.greet_tts and not response.greet_done and not response.deltas and not response.done
+        assert backend.commands == before and robot.last_head_screen == screen
+        assert state.get_active_task() is None and not adapter.is_speaking_or_echo_guard()
         assert adapter.process_text_event("a1", "v1", "早餐几点", _FakeResponse()) == "replied"
-        now_t[0] += 10.0
-
-        # 2. Cooldown (25s) blocks second greet inside window, then allows after 25s
-        assert adapter.handle_greet_signal("a1", "g2", _FakeResponse()) == "ignored_cooldown"
-        now_t[0] += 20.0
-        asr_cb.on_greet_signal("a1", "g3", None, _FakeResponse())
-        # Still inside 25s from g1 (0.15 + 10 + 20 = 30.15s >= 25s -> actually allowed!)
-        assert robot.last_head_screen == "hotel_expr_welcome"
-        assert adapter.handle_greet_signal("a1", "g4", _FakeResponse()) == "ignored_cooldown"
-
-        # 3. Guards: proactive_muted, speaking/echo, voice_busy, robot_moving, active tasks (do NOT consume cooldown)
-        now_t[0] += 30.0
-        state.proactive_muted = True
-        assert adapter.handle_greet_signal("a1", "gm") == "ignored_muted"
-        state.proactive_muted = False
-
-        adapter.handle_state("a1", "gs", "tts_status", '{"state": "playing"}')
-        assert adapter.handle_greet_signal("a1", "gsp") == "ignored_speaking"
-        adapter.handle_state("a1", "gf", "tts_status", '{"state": "finished"}')
-        now_t[0] += 2.0
-
-        moving = [True]
-        adapter.set_moving_checker(lambda: moving[0])
-        assert adapter.handle_greet_signal("a1", "gmv") == "ignored_moving"
-        moving[0] = False
-
-        # Active checkin task blocks greet
-        chk = wf.start_checkin("张先生", "zh")
-        assert chk["ok"] is True
-        assert adapter.handle_greet_signal("a1", "gchk") == "ignored_active_task"
-        wf.cancel_checkin(chk["session"]["session_id"])
-
-        # Since none of the blocked signals consumed cooldown, next idle greet succeeds immediately!
-        assert adapter.handle_greet_signal("a1", "g_ok") == "greeted"
     finally:
-        wf.shutdown()
         robot.shutdown()
         db.close()
 

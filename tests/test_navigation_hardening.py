@@ -353,10 +353,10 @@ def test_brake_negations_and_mentions_are_not_commands(route, phrase):
 @pytest.mark.parametrize("phrase", ["继续", "走吧", "取消", "取消导航", "返回迎宾点", "带我去洗手间"])
 def test_dashboard_hold_cannot_be_bypassed_by_voice_or_higher_priority(route, phrase):
     engine, robot, be, state, _, _ = route
-    nav = robot.goto_poi("front_desk", priority=TaskPriority.PMS_VIP)
+    nav = robot.goto_poi("front_desk")
     held = robot.pause_nav(reason="dashboard", owner_id=nav["owner_id"])
     engine.handle_text("stranger", phrase)
-    assert not robot.goto_poi("restroom")["ok"]
+    assert not robot.goto_poi("restroom", priority=TaskPriority.CHECKIN)["ok"]
     assert not robot.start_lobby_tour(["restroom", "front_desk"])["ok"]
     assert not robot.goto_poi("welcome_origin", owner_id=nav["owner_id"])["ok"]
     assert be.nav_states == {nav["task_id"]: "CANCELLED"}
@@ -878,7 +878,7 @@ def test_cancellation_return_preflight_keeps_the_original_owner_and_can_be_vetoe
 @pytest.mark.parametrize("fails", [True, False])
 def test_priority_preemption_keeps_ownership_until_verified_stop(route, monkeypatch, fails):
     _, robot, be, state, _, _ = route
-    nav = robot.goto_poi("front_desk", priority=TaskPriority.PMS_VIP)
+    nav = robot.goto_poi("front_desk")
     called, release = threading.Event(), threading.Event()
     cancel = be.cancel_nav
     robot.nav_stop_timeout_sec = 0.5
@@ -892,7 +892,7 @@ def test_priority_preemption_keeps_ownership_until_verified_stop(route, monkeypa
 
     monkeypatch.setattr(be, "cancel_nav", brake)
     result = []
-    worker = threading.Thread(target=lambda: result.append(robot.goto_poi("restroom")))
+    worker = threading.Thread(target=lambda: result.append(robot.goto_poi("restroom", priority=TaskPriority.CHECKIN)))
     worker.start()
     try:
         assert called.wait(1)
