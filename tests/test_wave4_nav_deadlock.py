@@ -286,6 +286,8 @@ def test_arrival_waits_for_tts_completion_before_dwell_and_is_cancellable() -> N
         )
         t0 = time.monotonic()
         res = svc_b.cancel_nav(return_origin=False)
+        if res.get("error") == "GUEST_STOPPING":
+            res = svc_b.stop_feedback(res["stop_id"]).result(timeout=0.5)
         elapsed = time.monotonic() - t0
         assert res["ok"] is True and res["was_idle"] is False and res["returning_origin"] is False
         assert elapsed < 0.5
@@ -344,7 +346,9 @@ def test_cancel_nav_backend_failure_records_alert_and_returns_ok_false() -> None
         assert res["was_idle"] is False
         assert res["returning_origin"] is False
         assert "cancel timed out" in res["detail"]
-        assert state.get_active_task() is None
+        assert state.motion_paused and state.get_active_task()["phase"] == "STOP_UNCONFIRMED"
+        assert state.get_active_task()["ending_route"] is True
+        assert not svc.goto_poi("front_desk")["ok"]
         assert any(a["code"] == "NAV_CANCEL_FAILED" for a in db.list_alerts(only_open=True))
     finally:
         svc.shutdown()

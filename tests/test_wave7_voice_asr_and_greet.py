@@ -214,6 +214,8 @@ def test_audio_callback_stale_captured_retrigger_and_echo_filter() -> None:
         adapter = LinkSoulAdapter(settings, engine, clock=lambda: now_t[0])
 
         class _FakeSession:
+            final_confirmed = True
+
             def __init__(self, script_text: str) -> None:
                 self.script_text = script_text
                 self.total_bytes = 0
@@ -333,7 +335,7 @@ def test_audio_callback_stale_captured_retrigger_and_echo_filter() -> None:
         now_t[0] += 1.20
         cb.on_request("a1", "ev_f", 0, b"", None, _FakeResponse())
         assert sess_f.aborted is False
-        assert adapter._active_asr_sessions["ev_f"][2] is False
+        assert adapter._active_asr_sessions[("a1", "ev_f")][2] is False
         resp_f = _FakeResponse()
         cb.on_request("a1", "ev_f", 2, b"\x02\x00" * 100, None, resp_f)
         assert sess_f.total_bytes == 600

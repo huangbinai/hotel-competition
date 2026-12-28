@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from hotel_bot.analytics import classify_demand_category
@@ -256,6 +257,169 @@ def test_mid_tour_safety_denied_emits_apology_alert_and_releases() -> None:
         db.close()
 
 
+@pytest.mark.parametrize("during_dwell", [False, True])
+def test_pause_mid_tour_continues_unvisited_stops_and_returns_once(during_dwell):
+    svc, be, state, db = _make_env(nav_poll_interval_sec=0.005, tour_stop_dwell_sec=0.12 if during_dwell else 0.01,
+                                   return_dwell_sec=0.01, auto_return_origin=False)
+    stops = ["front_desk", "restroom", "ballroom"]
+    try:
+        initial = svc.start_lobby_tour(stops, lang="en", auto_return=True)
+        be.complete_nav(initial["task_id"])
+        if during_dwell:
+            assert _wait_until(lambda: svc.navigation_mode() == "dwelling")
+        else:
+            assert _wait_until(lambda: (state.get_active_task() or {}).get("tour_index") == 1
+                               and svc.navigation_mode() == "outbound" and len(be.nav_states) == 2)
+        hold = svc.pause_nav()
+        assert hold["paused"] and hold["poi_id"] == stops[1]
+        assert state.get_active_task()["tour_index"] == 1
+        assert state.get_active_task()["tour_stops"] == stops
+        assert not svc.goto_poi("elevator")["ok"]
+        second = svc.resume_nav(hold["hold_id"])
+        assert second["poi_id"] == "restroom" and second["owner_id"] == initial["owner_id"]
+        be.complete_nav(second["task_id"])
+        assert _wait_until(lambda: (state.get_active_task() or {}).get("tour_index") == 2
+                           and (state.get_active_task() or {}).get("task_id") is not None)
+        be.complete_nav(state.get_active_task()["task_id"])
+        assert _wait_until(lambda: (state.get_active_task() or {}).get("phase") == "RETURNING_ORIGIN")
+        ret = svc.pause_nav()
+        assert ret["paused"] and ret["poi_id"] == "welcome_origin"
+        resumed = svc.resume_nav(ret["hold_id"])
+        assert resumed["phase"] == "RETURNING_ORIGIN"
+        be.complete_nav(resumed["task_id"])
+        assert _wait_until(lambda: state.get_active_task() is None)
+        expected = ["front_desk"] + ["restroom"] * (1 if during_dwell else 2) + ["ballroom", "welcome_origin", "welcome_origin"]
+        assert [c["poi_id"] for c in be.commands if c["cmd"] == "navigate"] == expected
+        events = db.list_events(limit=100)
+        assert sorted(e["payload"]["tour_index"] for e in events if e["name"] == "tour_stop_arrived") == [0, 1, 2]
+        assert sum(e["name"] == "tour_completed" for e in events) == 1
+        assert sum(e["name"] == "returned_origin" for e in events) == 1
+    finally:
+        svc.shutdown()
+        db.close()
+
+
+def test_tour_stop_during_arrival_waits_for_action_and_resumes_at_next_station(monkeypatch):
+    svc, be, state, db = _make_env(nav_poll_interval_sec=0.005, auto_return_origin=False)
+    entered, finish = threading.Event(), threading.Event()
+    play = be.play_mcap
+
+    def blocked(*args, **kwargs):
+        result = play(*args, **kwargs)
+        entered.set()
+        finish.wait(3)
+        return result
+
+    monkeypatch.setattr(be, "play_mcap", blocked)
+    try:
+        first = svc.start_lobby_tour(["front_desk", "restroom"])
+        be.complete_nav(first["task_id"])
+        assert entered.wait(1)
+        hold = svc.pause_nav(owner_id=first["owner_id"])
+        assert hold["error"] == "GUEST_STOPPING"
+        assert not svc.resume_nav(hold["hold_id"])["ok"]
+        assert len(be.nav_states) == 1
+        finish.set()
+        assert _wait_until(lambda: (state.get_active_task() or {}).get("phase") == "WAITING_GUEST")
+        wait = state.get_active_task()
+        assert wait["tour_index"] == 1 and wait["poi_id"] == "restroom"
+        second = svc.resume_nav(hold["hold_id"])
+        assert second["ok"] and second["poi_id"] == "restroom"
+        assert [c["poi_id"] for c in be.commands if c["cmd"] == "navigate"] == ["front_desk", "restroom"]
+    finally:
+        finish.set()
+        svc.shutdown()
+        db.close()
+
+
+@pytest.mark.parametrize("action", ["hold", "cancel", "global", "resume_then_hold"])
+def test_stop_before_navigate_receipt_never_resurrects_initial_or_resumed_leg(action):
+    entered, finish = threading.Event(), threading.Event()
+
+    class Delayed(MockRobotBackend):
+        delay = False
+
+        def navigate(self, poi_id, goal=None):
+            res = super().navigate(poi_id, goal)
+            if self.delay:
+                entered.set()
+                finish.wait(2)
+            return res
+
+    svc, be, state, db = _make_env(backend=Delayed(), nav_poll_interval_sec=0.005)
+    try:
+        if action == "resume_then_hold":
+            svc.goto_poi("restroom")
+            token = svc.pause_nav()["hold_id"]
+            command = lambda: svc.resume_nav(token)
+        else:
+            command = lambda: svc.goto_poi("restroom")
+        be.delay = True
+        results = []
+        t = threading.Thread(target=lambda: results.append(command()), daemon=True)
+        t.start()
+        assert entered.wait(1)
+        if action in ("hold", "resume_then_hold"):
+            pending = svc.pause_nav()
+            assert pending["error"] == "GUEST_STOPPING"
+            assert not svc.resume_nav(pending["hold_id"])["ok"]
+        elif action == "cancel":
+            assert not svc.cancel_nav(return_origin=True)["returning_origin"]
+        else:
+            state.set_motion_paused(True)
+            state.set_motion_paused(False)
+        assert not svc.goto_poi("front_desk")["ok"]
+        finish.set()
+        t.join(2)
+        assert not t.is_alive() and not results[0]["ok"]
+        assert all(s == "CANCELLED" for s in be.nav_states.values())
+        assert not any(c["cmd"] in ("play_tts", "play_mcap") for c in be.commands)
+        if action in ("hold", "resume_then_hold"):
+            assert svc.navigation_mode() == "waiting_guest"
+            assert svc.resume_nav(pending["hold_id"])["ok"]
+        else:
+            assert state.get_active_task() is None
+    finally:
+        finish.set()
+        svc.shutdown()
+        db.close()
+
+
+def test_two_resumes_and_a_new_stop_during_safety_check_do_not_start_motion():
+    svc, be, state, db = _make_env(nav_poll_interval_sec=0.01)
+    entered, finish = threading.Event(), threading.Event()
+    try:
+        svc.goto_poi("restroom")
+        token = svc.pause_nav(reason="dashboard")["hold_id"]
+        fresh = be.fresh_telemetry
+
+        def delayed():
+            entered.set()
+            finish.wait(2)
+            return fresh()
+
+        be.fresh_telemetry = delayed
+        replies = []
+        t = threading.Thread(target=lambda: replies.append(svc.resume_nav(token)), daemon=True)
+        t.start()
+        assert entered.wait(1)
+        assert not svc.resume_nav(token)["ok"]
+        be.fresh_telemetry = fresh
+        veto = svc.pause_nav(session_id="guest")
+        assert veto["paused"]
+        finish.set()
+        t.join(2)
+        assert not replies[0]["ok"] and len(be.nav_states) == 1
+        assert state.get_active_task()["phase"] == "WAITING_GUEST"
+        assert state.get_active_task()["pause_reason"] == "dashboard"
+        assert not svc.resume_nav(veto["hold_id"], session_id="guest")["ok"]
+        assert len(be.nav_states) == 1
+    finally:
+        finish.set()
+        svc.shutdown()
+        db.close()
+
+
 def test_mid_transition_preemption_cancels_runaway_and_priority_rules() -> None:
     # 1. Preemption while leg 1 navigate() is in-flight cancels runaway new_tid.
     class _SlowLegTwoBackend(MockRobotBackend):
@@ -285,7 +449,9 @@ def test_mid_transition_preemption_cancels_runaway_and_priority_rules() -> None:
         assert be.leg2_entered.wait(timeout=1.5)
 
         # Cancel while leg 1 navigate() is mid-flight, then allow navigate() to return
-        svc.cancel_nav(return_origin=False)
+        pending = svc.cancel_nav(return_origin=False)
+        assert pending["error"] == "GUEST_STOPPING"
+        assert state.get_active_task()["phase"] == "GUEST_STOPPING"
         be.leg2_release.set()
 
         restroom_nav = next(c for c in be.commands if c["cmd"] == "navigate" and c["poi_id"] == "restroom")
@@ -293,7 +459,8 @@ def test_mid_transition_preemption_cancels_runaway_and_priority_rules() -> None:
             lambda: any(c["cmd"] == "cancel_nav" and c["task_id"] == restroom_nav["task_id"] for c in be.commands),
             timeout=1.5,
         )
-        assert state.get_active_task() is None
+        assert svc.stop_feedback(pending["stop_id"]).result(timeout=1.5)["ok"]
+        assert state.get_active_task() is None and not state.motion_paused
     finally:
         svc.shutdown()
         db.close()
@@ -344,7 +511,8 @@ def test_tour_http_endpoint_and_analytics_classification(tmp_path: Path) -> None
 
         resp = client.post(
             "/api/robot/tour",
-            json={"poi_ids": ["front_desk", "self_checkin"], "lang": "zh"},
+            json={"poi_ids": ["front_desk", "self_checkin"], "lang": "zh",
+                  "motion_revision": client.get("/api/state").json()["motion_revision"]},
         )
         assert resp.status_code == 200
         body = resp.json()

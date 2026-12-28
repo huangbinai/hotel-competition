@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from http.server import HTTPServer
+from http.server import HTTPServer, ThreadingHTTPServer
 from socketserver import TCPServer
+import json
 import sys
 import threading
 import time
@@ -76,8 +77,8 @@ def _wait_until(pred, timeout: float = 2.0) -> bool:
     return pred()
 
 
-def _start_real_bridge_http(bridge: hdu_bridge.Bridge, token: str = "tok-incident-test"):
-    class _TestBridgeHTTPServer(HTTPServer):
+def _start_real_bridge_http(bridge: hdu_bridge.Bridge, token: str = "tok-incident-test", *, threaded=False):
+    class _TestBridgeHTTPServer(ThreadingHTTPServer if threaded else HTTPServer):
         def server_bind(self) -> None:
             TCPServer.server_bind(self)
             self.server_name, self.server_port = self.server_address[:2]
@@ -562,8 +563,8 @@ def test_r1_arrival_prompt_without_nav_cue_stall_while_preserving_non_nav_yield_
 # ---------------------------------------------------------------------------
 
 
-def test_r2_paused_resume_and_abort_plus_idle_and_subthreshold_jitter() -> None:
-    # Case A: PNC PAUSED triggers resume at warn threshold, survives resume error, and aborts at abort threshold
+def test_r2_unknown_pause_warns_and_aborts_plus_idle_and_subthreshold_jitter() -> None:
+    # A pause of unknown origin is never cleared by the stall monitor.
     class _PausedBackend(MockRobotBackend):
         def __init__(self) -> None:
             super().__init__()
@@ -592,7 +593,7 @@ def test_r2_paused_resume_and_abort_plus_idle_and_subthreshold_jitter() -> None:
         nav = svc_a.goto_poi("elevator", lang="zh")
         assert nav["ok"] is True
         assert _wait_until(lambda: state_a.get_active_task() is None, timeout=1.5)
-        assert be_paused.resume_calls == 1
+        assert be_paused.resume_calls == 0
         assert any(c["cmd"] == "cancel_nav" and c["task_id"] == nav["task_id"] for c in be_paused.commands)
         assert any(a["code"] == "NAV_STALLED" for a in db_a.list_alerts(only_open=True))
         assert any(c["cmd"] == "play_tts" and c["text"] == STALL_WARN_PROMPTS["zh"] for c in be_paused.commands)
@@ -675,6 +676,409 @@ def test_r2_paused_resume_and_abort_plus_idle_and_subthreshold_jitter() -> None:
         db_c.close()
 
 
+def test_guest_stop_interrupts_inflight_http_and_rechecks_fresh_telemetry() -> None:
+    """Run the actual HTTP client/handler on loopback with a blocked simulated PNC response."""
+    entered, finish = threading.Event(), threading.Event()
+
+    class DelayedRPC(_IncidentHttpRpcStub):
+        floor = "1F"
+
+        def call(self, method, payload):
+            res = super().call(method, payload)
+            if method == "Telemetry":
+                res["pose"]["floor"] = self.floor
+            if method == "PlanningNaviToGoal":
+                entered.set()
+                finish.wait(3)
+            return res
+
+    rpc = DelayedRPC()
+    bridge = hdu_bridge.Bridge(rpc, allow_motion=True, resources=hdu_bridge.load_default_resources(), clock=_FakeClock())
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[3.0]), source="/scan")
+    server, _ = _start_real_bridge_http(bridge, threaded=True)
+    backend = HduHttpBackend(f"http://127.0.0.1:{server.server_address[1]}", token="tok-incident-test")
+    svc, _, state, db = _make_service(backend=backend, mock=False, bindings={"front_desk": VALID_GOAL_FRONT_DESK},
+                                      auto_monitor=False)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(svc.goto_poi("front_desk")), daemon=True)
+    try:
+        thread.start()
+        assert entered.wait(1.5)
+        pending = svc.pause_nav()
+        assert pending["error"] == "GUEST_STOPPING"
+        assert state.get_active_task()["phase"] == "GUEST_STOPPING"
+        first_id = next(body["task_id"] for op, body in rpc.calls if op == "PlanningNaviToGoal")
+        assert any(op == "ActionCancel" and body["task_id"] == first_id for op, body in rpc.calls)
+        finish.set()
+        thread.join(2)
+        assert results and not results[0]["ok"]
+        assert bridge.health()["active_pnc_task_id"] is None
+        assert svc.navigation_mode() == "waiting_guest"
+        assert backend.telemetry()["pose"]["floor"] == "1F"
+        # The clock is frozen. A normal cached telemetry request would still see 1F.
+        rpc.floor = "2F"
+        assert svc.resume_nav(pending["hold_id"])["error"] == "NON_1F_FLOOR"
+        assert sum(op == "PlanningNaviToGoal" for op, _ in rpc.calls) == 1
+        rpc.floor = "1F"
+        new = svc.resume_nav(pending["hold_id"])
+        assert new["ok"] and new["task_id"] != first_id
+        assert svc.pause_nav()["ok"]
+        assert bridge.health()["active_pnc_task_id"] is None
+    finally:
+        finish.set()
+        thread.join(2)
+        svc.shutdown()
+        db.close()
+        server.shutdown()
+        server.server_close()
+        bridge.close()
+
+
+@pytest.fixture
+def braking_loopback():
+    """Actual HTTP client, handler, reservations and controller with no hardware transport."""
+    rpc = _IncidentHttpRpcStub()
+    bridge = hdu_bridge.Bridge(rpc, allow_motion=True, resources=hdu_bridge.load_default_resources(), clock=_FakeClock())
+    bridge.sensor.update("scan", SimpleNamespace(ranges=[3.0]), source="/scan")
+    server, thread = _start_real_bridge_http(bridge, threaded=True)
+    backend = HduHttpBackend(f"http://127.0.0.1:{server.server_address[1]}", token="tok-incident-test")
+    svc, _, state, db = _make_service(backend=backend, mock=False, bindings={"front_desk": VALID_GOAL_FRONT_DESK},
+                                     auto_monitor=False, nav_stop_timeout_sec=0.6, nav_stop_poll_sec=0.01)
+    try:
+        yield rpc, bridge, backend, svc, state, db
+    finally:
+        svc.shutdown()
+        db.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(1)
+        bridge.close()
+
+
+@pytest.mark.parametrize("same_map", [True, False])
+def test_http_hecheng_dispatches_only_the_saved_native_point_on_the_bound_map(braking_loopback, tmp_path, same_map):
+    rpc, _, backend, svc, state, _ = braking_loopback
+    map_id = VALID_GOAL_FRONT_DESK["map_id"] if same_map else "123"
+    path = tmp_path / "test-bindings.json"
+    goal = {
+        "floor": "1F",
+        "target": {"source": "map", "id": 21},
+        "path": "/rpc/aimdk.protocol.PncService/PlanningNaviToGoal",
+        "payload": {"map_id": map_id, "target_id": 21, "guide_line_id": 0, "ackerman_mode": False},
+    }
+    path.write_text(json.dumps({"map_id": map_id, "pois": {"hecheng": goal}}), encoding="utf-8")
+    svc._bindings = svc._load_bindings(str(path))
+    result = svc.goto_poi("hecheng", auto_return=False)
+    issued = [(method, payload) for method, payload in rpc.calls if method in hdu_bridge.PNC_GOALS]
+    if not same_map:
+        assert not result["ok"] and not issued
+        assert backend.health()["active_pnc_task_id"] is None and state.get_active_task() is None
+        return
+    assert result["ok"] and result["target_poi"] == "hecheng"
+    assert issued == [("PlanningNaviToGoal", dict(goal["payload"], task_id=result["task_id"]))]
+    assert state.get_active_task()["poi_id"] == "hecheng"
+    assert svc.cancel_nav(return_origin=False)["ok"]
+    assert backend.health()["active_pnc_task_id"] is None and state.get_active_task() is None
+
+
+@pytest.mark.parametrize("stage", ["validating", "pending_success", "pending_failure"])
+@pytest.mark.parametrize("action", ["pause", "cancel"])
+def test_http_stop_before_navigation_receipt(braking_loopback, monkeypatch, action, stage):
+    rpc, bridge, backend, svc, state, db = braking_loopback
+    entered, finish = threading.Event(), threading.Event()
+    call = rpc.call
+    motion_snapshot = bridge._motion_snapshot
+
+    def blocked_snapshot():
+        entered.set()
+        assert finish.wait(3)
+        return motion_snapshot()
+
+    def blocked_call(method, payload):
+        response = call(method, payload)
+        if method == "PlanningNaviToGoal":
+            entered.set()
+            assert finish.wait(3)
+            if stage == "pending_failure":
+                raise hdu_bridge.BridgeError(502, "UPSTREAM_ERROR")
+        return response
+
+    if stage == "validating":
+        monkeypatch.setattr(bridge, "_motion_snapshot", blocked_snapshot)
+    else:
+        monkeypatch.setattr(rpc, "call", blocked_call)
+    results = []
+    sender = threading.Thread(target=lambda: results.append(svc.goto_poi("front_desk")))
+    sender.start()
+    try:
+        assert entered.wait(1.5)
+        owner = state.get_active_task()["owner_id"]
+        pending = svc.pause_nav() if action == "pause" else svc.cancel_nav(return_origin=True)
+        assert pending["error"] == "GUEST_STOPPING" and not pending["returning_origin"]
+        assert backend.health()["pnc_pending"] is True
+        assert any(method == "ActionCancel" for method, _ in rpc.calls)
+        assert state.get_active_task()["owner_id"] == owner
+        assert state.get_active_task()["phase"] == "GUEST_STOPPING"
+        assert not svc.resume_nav(pending["hold_id"])["ok"]
+        assert not svc.goto_poi("front_desk")["ok"]
+        assert not state.motion_paused and not db.list_alerts()
+        assert svc.pause_nav()["duplicate"]
+    finally:
+        finish.set()
+        sender.join(3)
+    assert results and not results[0]["ok"]
+    assert svc.stop_feedback(pending["stop_id"]).result(timeout=1)["ok"]
+    assert not state.motion_paused and not db.list_alerts()
+    assert backend.health()["active_pnc_task_id"] is None and not backend.health()["pnc_pending"]
+    if action == "pause":
+        assert state.get_active_task()["phase"] == "WAITING_GUEST"
+    else:
+        assert state.get_active_task() is None
+    issued = [body for method, body in rpc.calls if method == "PlanningNaviToGoal"]
+    assert len(issued) == int(stage != "validating")
+    if issued:
+        assert sum(method == "ActionCancel" and body["task_id"] == issued[0]["task_id"]
+                   for method, body in rpc.calls) >= 2
+
+
+@pytest.mark.parametrize("terminal", ["SUCCEEDED", "IDLE", "other_id", "cached", "UNDEFINED", "RUNNING", "missing_id"])
+def test_http_cancel_at_natural_arrival_requires_new_matching_terminal(braking_loopback, monkeypatch, terminal):
+    rpc, bridge, backend, svc, state, db = braking_loopback
+    tid = svc.goto_poi("front_desk")["task_id"]
+    assert backend.pnc_state(tid)["state"] == "RUNNING"  # force a contradictory poll cache
+    rpc.pnc_cancel_mode = "fail"
+    rpc.pnc_state = "PncServiceState_SUCCESS" if terminal not in ("IDLE", "UNDEFINED", "RUNNING") else terminal
+    call = rpc.call
+
+    def reply(method, payload):
+        res = call(method, payload)
+        if method == "ActionGetState":
+            if terminal == "other_id":
+                res["task_id"] = tid + 1
+            elif terminal == "cached":
+                res["cached"] = True
+            elif terminal == "missing_id":
+                del res["task_id"]
+        return res
+
+    monkeypatch.setattr(rpc, "call", reply)
+    result = svc.cancel_nav(return_origin=False)
+    assert sum(method == "ActionGetState" for method, _ in rpc.calls) >= 2
+    assert result["ok"] is (terminal in ("SUCCEEDED", "IDLE"))
+    assert not result["returning_origin"]
+    if result["ok"]:
+        assert backend.health()["active_pnc_task_id"] is None and not state.motion_paused
+        assert state.get_active_task() is None
+    else:
+        assert state.motion_paused and result["stop_unconfirmed"]
+        assert state.get_active_task()["phase"] == "STOP_UNCONFIRMED"
+        assert backend.health()["active_pnc_task_id"] == tid
+        assert db.list_alerts()[0]["code"] == "NAV_CANCEL_FAILED"
+
+
+@pytest.mark.parametrize("fault", ["pre_cancel", "stale", "no_timestamp", "moving", "slowing", "cached", "nested_cached"])
+def test_http_cancel_needs_post_command_wheel_sample(braking_loopback, monkeypatch, fault):
+    rpc, _, backend, svc, state, _ = braking_loopback
+    svc.goto_poi("front_desk")
+    svc.nav_stop_timeout_sec = 0.28
+    old = time.time_ns() // 1_000_000 - 10
+    call = rpc.call
+    readings = []
+
+    def read(method, payload):
+        result = call(method, payload)
+        if method == "Telemetry":
+            readings.append(True)
+            if fault == "pre_cancel":
+                result["timestamp_ms"] = old
+            elif fault == "stale":
+                result["timestamp_ms"] -= 1000
+            elif fault == "no_timestamp":
+                del result["timestamp_ms"]
+            elif fault == "cached":
+                result["cached"] = True
+            elif fault == "nested_cached":
+                return {"ok": True, "data": {**result, "cached": True}}
+            else:
+                result["stationary"] = fault == "slowing" and len(readings) >= 6
+        return result
+
+    monkeypatch.setattr(rpc, "call", read)
+    result = svc.pause_nav()
+    assert backend.health()["active_pnc_task_id"] is None
+    if fault == "slowing":
+        assert result["ok"] and len(readings) == 6
+        assert svc.navigation_mode() == "waiting_guest"
+    else:
+        assert not result["ok"] and result["stop_unconfirmed"]
+        assert state.get_active_task()["phase"] == "STOP_UNCONFIRMED"
+        assert not svc.resume_nav(result["hold_id"])["ok"]
+
+
+def test_http_stop_deadline_survives_blocked_telemetry_and_late_result(braking_loopback, monkeypatch):
+    rpc, _, _, svc, state, db = braking_loopback
+    tid = svc.goto_poi("front_desk")["task_id"]
+    started, release, sent = threading.Event(), threading.Event(), threading.Event()
+    call = rpc.call
+    svc.nav_stop_timeout_sec = 0.25
+
+    def blocked(method, payload):
+        if method == "Telemetry":
+            started.set()
+            assert release.wait(3)
+            sent.set()
+        return call(method, payload)
+
+    monkeypatch.setattr(rpc, "call", blocked)
+    before = time.monotonic()
+    try:
+        result = svc.pause_nav()
+        assert started.is_set() and not release.is_set()
+        assert 0.20 <= time.monotonic() - before < 1.0
+        assert any(method == "ActionCancel" and body["task_id"] == tid for method, body in rpc.calls)
+        assert result["stop_unconfirmed"]
+        assert db.list_alerts()[0]["code"] == "NAV_STOP_UNCONFIRMED"
+    finally:
+        release.set()
+    assert sent.wait(1)
+    assert state.get_active_task()["phase"] == "STOP_UNCONFIRMED"
+    assert not svc.resume_nav(result["hold_id"])["ok"]
+
+
+@pytest.mark.parametrize(("linear", "angular", "stationary"), [
+    (0.02, 0.05, True), (0.02001, 0, False), (0, 0.05001, False), (float("nan"), 0, None),
+])
+def test_ros_wheel_evidence_uses_acquisition_time_and_original_limits(linear, angular, stationary):
+    clock = _FakeClock()
+    ros = hdu_bridge.RosTelemetry(clock=clock)
+    axis = SimpleNamespace(x=0, y=0, z=0, w=1)
+    msg = SimpleNamespace(
+        header=SimpleNamespace(frame_id="map", stamp=SimpleNamespace(sec=1, nanosec=0)),
+        pose=SimpleNamespace(pose=SimpleNamespace(position=axis, orientation=axis)),
+        twist=SimpleNamespace(twist=SimpleNamespace(linear=SimpleNamespace(x=linear, y=0, z=0),
+                                                   angular=SimpleNamespace(x=0, y=0, z=angular))),
+    )
+    ros.receive(hdu_bridge.ODOM_TOPIC, msg, 1_003_000_001)
+    snapshot = ros.snapshot()
+    assert snapshot["velocity_sample_ms"] == clock() - 4
+    assert snapshot["stationary"] is stationary
+    clock.advance(496)
+    assert ros.snapshot()["velocity_sample_ms"] == clock() - 500
+    clock.advance(1)
+    assert "velocity_sample_ms" not in ros.snapshot()
+    ros.receive(hdu_bridge.ODOM_TOPIC, msg, 999_999_999)
+    assert "velocity_sample_ms" not in ros.snapshot()
+    ros.receive(hdu_bridge.ODOM_TOPIC, None, 1_050_000_000)
+    assert "stationary" not in ros.snapshot()
+
+
+@pytest.mark.parametrize("late_sample", [True, False])
+@pytest.mark.parametrize("redirect", [False, True])
+def test_http_lost_resume_receipt_waits_for_post_pending_velocity(braking_loopback, monkeypatch, late_sample, redirect):
+    rpc, bridge, backend, svc, state, db = braking_loopback
+    svc._bindings["restroom"] = VALID_GOAL_RESTROOM
+    assert svc.goto_poi("front_desk")["ok"]
+    old = svc.pause_nav(session_id="g")["hold_id"]
+    started, cancelled, release, sampling = (threading.Event() for _ in range(4))
+    call, request = rpc.call, backend._request
+    stamp, markers = [0], []
+
+    def local_http(endpoint, payload=None, **kwargs):
+        if endpoint == "pnc/navigate":
+            kwargs["timeout"] = 0.12
+        answer = request(endpoint, payload, **kwargs)
+        if endpoint == "pnc/control":
+            markers.append(answer["velocity_clock_ms"])
+            cancelled.set()
+        return answer
+
+    def blocked(method, payload):
+        reply = call(method, payload)
+        if method == "PlanningNaviToGoal":
+            started.set()
+            assert release.wait(3)
+        if sampling.is_set() and method == "Telemetry" and not late_sample:
+            reply["timestamp_ms"] = stamp[0]
+        return reply
+
+    monkeypatch.setattr(backend, "_request", local_http)
+    monkeypatch.setattr(rpc, "call", blocked)
+    result = []
+    revision = svc.motion_revision
+
+    def submit():
+        if redirect:
+            return svc.redirect_nav("niandai", lang="zh", dining_id=None, session_id="g", hold_id=old,
+                                    expected_revision=revision)
+        return svc.resume_nav(old, session_id="g")
+
+    worker = threading.Thread(target=lambda: result.append(submit()))
+    worker.start()
+    try:
+        assert started.wait(1) and cancelled.wait(1)
+        assert backend.health()["pnc_pending"]
+        assert state.get_active_task()["phase"] == "GUEST_STOPPING"
+        assert state.get_active_task()["poi_id"] == ("niandai" if redirect else "front_desk")
+        assert not submit()["ok"]
+        assert not svc.resume_nav(old)["ok"] and not svc.goto_poi("front_desk")["ok"]
+        # Only allow a sample newer than the cancellation, but taken while the
+        # original RPC is still pending. It must not be used after the late job exits.
+        assert _wait_until(lambda: bridge._velocity_clock_ms() > markers[0])
+        stamp[0] = bridge._velocity_clock_ms()
+        sampling.set()
+    finally:
+        release.set()
+        worker.join(3)
+    assert not worker.is_alive() and result and not result[0]["ok"]
+    assert sum(method == "PlanningNaviToGoal" for method, _ in rpc.calls) == 2
+    assert [p["target_id"] for method, p in rpc.calls if method == "PlanningNaviToGoal"] == [
+        VALID_GOAL_FRONT_DESK["payload"]["target_id"],
+        (VALID_GOAL_RESTROOM if redirect else VALID_GOAL_FRONT_DESK)["payload"]["target_id"],
+    ]
+    assert not backend.health()["pnc_pending"] and backend.health()["active_pnc_task_id"] is None
+    assert not svc.resume_nav(old)["ok"]
+    if late_sample:
+        assert result[0]["resume_stage"] == "taken_over"
+        assert state.get_active_task()["resume_authority"] == "staff_takeover"
+        assert state.get_active_task()["phase"] == "WAITING_GUEST" and not db.list_alerts()
+    else:
+        assert result[0]["resume_stage"] == "unconfirmed" and db.list_alerts()
+        assert state.get_active_task()["phase"] == "STOP_UNCONFIRMED"
+
+
+def test_http_cancel_bypasses_blocked_state_poll(braking_loopback, monkeypatch):
+    rpc, bridge, backend, svc, state, _ = braking_loopback
+    tid = svc.goto_poi("front_desk")["task_id"]
+    entered, finish = threading.Event(), threading.Event()
+    call = rpc.call
+    observed = []
+
+    def blocked(method, payload):
+        if method == "ActionGetState":
+            entered.set()
+            assert finish.wait(3)
+        return call(method, payload)
+
+    def poll():
+        try:
+            backend.pnc_state(tid)
+        except RobotBackendError as exc:
+            observed.append(exc.code)
+
+    monkeypatch.setattr(rpc, "call", blocked)
+    worker = threading.Thread(target=poll)
+    worker.start()
+    try:
+        assert entered.wait(1)
+        assert svc.pause_nav()["ok"]
+        assert state.get_active_task()["phase"] == "WAITING_GUEST"
+        assert bridge.health()["active_pnc_task_id"] is None
+    finally:
+        finish.set()
+        worker.join(2)
+    assert observed == ["TASK_CHANGED"]
+
+
 def test_r2_bridge_cancel_reconciliation_and_post_freeze_recovery_e2e() -> None:
     clock = _FakeClock(start_ms=80_000)
     rpc = _IncidentHttpRpcStub()
@@ -715,8 +1119,7 @@ def test_r2_bridge_cancel_reconciliation_and_post_freeze_recovery_e2e() -> None:
         tour_stop_dwell_sec=0.02,
     )
     try:
-        # 1. Simulate live freeze: ActionCancel times out AND initial ActionGetState fails during timeout cleanup,
-        #    leaving active_pnc_task_id orphaned on bridge while AppState.active_task becomes None.
+        # 1. Simulate a freeze. A failed cleanup must keep the original owner visible.
         rpc.pnc_cancel_mode = "timeout"
         rpc.pnc_state = "PncServiceState_RUNNING"
         rpc.pnc_get_state_error = hdu_bridge.BridgeError(502, "UPSTREAM_ERROR")
@@ -726,6 +1129,22 @@ def test_r2_bridge_cancel_reconciliation_and_post_freeze_recovery_e2e() -> None:
         sent = next(data for method, data in rpc.calls if method == "PlanningNaviToPose2D")
         assert sent["pose"] == bindings["elevator"]["payload"]["pose"] and "target_id" not in sent
         stuck_tid = nav1["task_id"]
+        assert _wait_until(lambda: (state.get_active_task() or {}).get("phase") == "STOP_UNCONFIRMED", timeout=2.0)
+        assert state.motion_paused and state.get_active_task()["task_id"] == stuck_tid
+        assert not svc.goto_poi("restroom")["ok"]
+        assert backend.health()["active_pnc_task_id"] == stuck_tid
+        rpc.pnc_get_state_error = None
+        rpc.pnc_state = "PncServiceState_IDLE"
+        assert svc.pause_nav(owner_id=nav1["owner_id"], reason="dashboard")["ok"]
+        assert state.motion_paused and state.get_active_task() is None
+        state.set_motion_paused(False)
+
+        # A bridge may still have a job that predates this application process.
+        # Seed one independently of the service to keep the orphan recovery check.
+        stuck_tid = backend.navigate("elevator", bindings["elevator"])["task_id"]
+        rpc.pnc_get_state_error = hdu_bridge.BridgeError(502, "UPSTREAM_ERROR")
+        with pytest.raises(RobotBackendError):
+            backend.cancel_nav(stuck_tid)
         assert _wait_until(lambda: state.get_active_task() is None, timeout=2.0)
         assert backend.health()["active_pnc_task_id"] == stuck_tid
 
@@ -745,6 +1164,17 @@ def test_r2_bridge_cancel_reconciliation_and_post_freeze_recovery_e2e() -> None:
         nav2 = svc.goto_poi("elevator", lang="zh")
         assert nav2["ok"] is True
         stuck_tid2 = nav2["task_id"]
+        assert _wait_until(lambda: (state.get_active_task() or {}).get("phase") == "STOP_UNCONFIRMED", timeout=2.0)
+        assert state.motion_paused and state.get_active_task()["task_id"] == stuck_tid2
+        rpc.pnc_get_state_error = None
+        rpc.pnc_state = "PncServiceState_IDLE"
+        assert svc.pause_nav(owner_id=nav2["owner_id"], reason="dashboard")["ok"]
+        assert state.motion_paused and state.get_active_task() is None
+        state.set_motion_paused(False)
+        stuck_tid2 = backend.navigate("elevator", bindings["elevator"])["task_id"]
+        rpc.pnc_get_state_error = hdu_bridge.BridgeError(502, "UPSTREAM_ERROR")
+        with pytest.raises(RobotBackendError):
+            backend.cancel_nav(stuck_tid2)
         assert _wait_until(lambda: state.get_active_task() is None, timeout=2.0)
         assert backend.health()["active_pnc_task_id"] == stuck_tid2
 

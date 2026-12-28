@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "嘉兴南湖雷迪森酒店统一 POI 点位注册表",
-  "version": "1.4.0",
-  "description": "仅登记机器人执行目标及禁导别名，不作为酒店场所或服务目录。共9个逻辑点位（其中luggage与front_desk合法共位、restaurant与elevator合法共位，物理标定仅需7点）。",
+  "version": "1.6.0",
+  "description": "仅登记机器人执行目标及禁导别名，不作为酒店场所或服务目录。共11个逻辑点位，luggage与front_desk、restaurant与elevator、niandai与restroom分别共位，物理标定共8点。",
   "dining_aliases": {
     "yunhe": ["云禾", "云禾餐厅", "中餐厅", "Chinese restaurant", "Yunhe", "Yunhe Chinese Restaurant", "Yunhe Restaurant", "中華レストラン", "中華料理店", "ユンハー", "ユンハー中華レストラン", "중식당", "중식 레스토랑", "중국식 레스토랑", "중국 요리 식당", "윤허", "윤허 중식당"],
     "hexiaoguan": ["禾小馆", "禾小馆餐厅", "禾小馆海鲜餐厅", "海鲜餐厅", "平价海鲜餐厅", "He Xiaoguan", "Hexiaoguan", "He Xiaoguan Seafood Restaurant", "seafood restaurant", "ホーシャオグアン", "海鮮レストラン", "ホーシャオグアン海鮮レストラン", "허샤오관", "해산물 식당", "허샤오관 해산물 식당"],
@@ -12,7 +12,7 @@
   },
   "information_only": [
     {"aliases": ["南湖厅", "Nanhu Hall", "ナンフホール", "난후홀"]},
-    {"aliases": ["草坪", "嬉水池", "年代厅", "禾城会客厅", "Niandai Hall", "Nian Dai Hall", "Hecheng Hall", "Hecheng Reception Room", "Hecheng Lounge", "年代ホール", "ニエンダイ", "禾城応接室", "ホーチョン", "녠다이", "허청"]},
+    {"aliases": ["草坪", "嬉水池"]},
     {"aliases": ["中兴厅", "科创厅", "集贤厅", "科圣厅", "智慧厅", "菱舟厅", "菱舟会客厅", "会议区", "包厢", "包间", "健身房", "儿童乐园", "洗衣房", "中華料理", "중식", "중국식", "중국 요리"]}
   ],
   "pois": [
@@ -74,6 +74,38 @@
       "next_workflow": null,
       "voice_triggers": ["洗手间", "卫生间", "厕所", "WC", "restroom", "toilet", "お手洗い", "トイレ", "화장실"],
       "guide_targets": ["洗手间", "卫生间", "厕所", "WC", "restroom", "toilet", "お手洗い", "トイレ", "화장실"]
+    },
+    {
+      "poi_id": "niandai",
+      "name_zh": "年代厅",
+      "name_en": "Niandai Hall",
+      "guide_name_zh": "年代厅指引点",
+      "guide_name_en": "guidance point for Niandai Hall",
+      "guide_name_ja": "年代ホールへのご案内地点",
+      "guide_name_ko": "녠다이홀 안내 지점",
+      "floor": "1F",
+      "category": "event",
+      "is_origin": false,
+      "colocated_with": "restroom",
+      "next_workflow": null,
+      "voice_triggers": ["年代厅", "Niandai Hall", "Nian Dai Hall", "年代ホール", "ニエンダイホール", "ニエンダイ", "녠다이홀", "녠다이 홀", "녠다이"],
+      "guide_targets": ["年代厅", "Niandai Hall", "Nian Dai Hall", "年代ホール", "ニエンダイホール", "ニエンダイ", "녠다이홀", "녠다이 홀", "녠다이"]
+    },
+    {
+      "poi_id": "hecheng",
+      "name_zh": "禾城会客厅",
+      "name_en": "Hecheng Reception Room",
+      "guide_name_zh": "通往禾城会客厅的走廊入口",
+      "guide_name_en": "hallway entrance for the Hecheng Reception Room",
+      "guide_name_ja": "ホーチョン応接室へ続く廊下の入口",
+      "guide_name_ko": "허청 응접실로 가는 복도 입구",
+      "floor": "1F",
+      "category": "event",
+      "required_map_point_id": 21,
+      "is_origin": false,
+      "next_workflow": null,
+      "voice_triggers": ["禾城会客厅", "Hecheng Hall", "Hecheng Reception Room", "Hecheng Lounge", "禾城応接室", "ホーチョン応接室", "ホーチョンホール", "허청 응접실", "허청홀", "허청 홀"],
+      "guide_targets": ["禾城会客厅", "Hecheng Hall", "Hecheng Reception Room", "Hecheng Lounge", "禾城応接室", "ホーチョン応接室", "ホーチョンホール", "허청 응접실", "허청홀", "허청 홀"]
     },
     {
       "poi_id": "luggage",

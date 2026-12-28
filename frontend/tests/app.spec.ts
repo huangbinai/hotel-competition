@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import AppShell from '@/components/AppShell.vue'
@@ -7,7 +7,7 @@ import DebugView from '@/views/DebugView.vue'
 import DispatchView from '@/views/DispatchView.vue'
 import PmsView from '@/views/PmsView.vue'
 import ProgramsView from '@/views/ProgramsView.vue'
-import { __resetBotStateForTests, parseBatteryPct } from '@/composables/useBotState'
+import { __resetBotStateForTests, parseBatteryPct, refreshNavigation } from '@/composables/useBotState'
 import { formatHumanEvent } from '@/data/hotelCatalog'
 
 function mockJsonResponse(data: unknown, status = 200) {
@@ -134,6 +134,14 @@ const defaultAlerts = {
   ]
 }
 
+function navigationState(task: unknown = null, revision = 'revision-1') {
+  return {
+    motion_revision: revision, dashboard_motion_pending: false, motion_paused: false,
+    active_task: task, robot_telemetry: { ...defaultSummary.robot, pose: { floor: '1F' } },
+    robot_status: { online: true, telemetry: defaultSummary.robot }
+  }
+}
+
 function makeFetchMock(overrides: Record<string, (url: string, init?: RequestInit) => unknown> = {}) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
@@ -148,11 +156,8 @@ function makeFetchMock(overrides: Record<string, (url: string, init?: RequestIni
     if (url.startsWith('/api/state')) {
       return mockJsonResponse({
         mock: true,
-        motion_paused: false,
+        ...navigationState(),
         proactive_muted: false,
-        active_task: null,
-        robot_telemetry: {},
-        robot_status: { online: true, telemetry: defaultSummary.robot },
         open_alerts: [],
         recent_events: defaultSummary.recent_events
       })
@@ -252,7 +257,12 @@ function makeRouter() {
 describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
   beforeEach(() => {
     __resetBotStateForTests()
+    vi.stubGlobal('WebSocket', undefined)
     vi.stubGlobal('fetch', makeFetchMock())
+  })
+  afterEach(() => {
+    __resetBotStateForTests()
+    vi.useRealTimers()
   })
 
   it('renders restrained 4-tab header with zero VIP/jargon/raw JSON on homepage', async () => {
@@ -439,6 +449,83 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     wrapper.unmount()
   })
 
+  it('pauses and resumes the same route independently of the global motion lock', async () => {
+    let floor: string | null = null
+    const task = { kind: 'nav', phase: 'NAVIGATING', owner_id: 'route-1', poi_id: 'front_desk', hold_id: '', pause_reason: '' }
+    const pause = vi.fn((_url, init) => {
+      expect(JSON.parse(init.body)).toEqual({ owner_id: 'route-1' })
+      task.phase = 'WAITING_GUEST'
+      task.hold_id = 'hold-1'
+      task.pause_reason = 'dashboard'
+      return { ok: true }
+    })
+    const resume = vi.fn((_url, init) => {
+      expect(JSON.parse(init.body)).toEqual({ hold_id: 'hold-1', motion_revision: 'v-WAITING_GUEST' })
+      task.phase = 'NAVIGATING'
+      return { ok: true }
+    })
+    const fetch = makeFetchMock({
+      '/api/dashboard/summary': () => ({ ...defaultSummary, robot: { ...defaultSummary.robot, floor: '' } }),
+      '/api/state': () => ({ ...navigationState({ ...task }, `v-${task.phase}`), robot_telemetry: { pose: { floor } }, recent_events: [] }),
+      '/api/robot/nav/pause': pause, '/api/robot/nav/resume': resume
+    })
+    vi.stubGlobal('fetch', fetch)
+    const router = makeRouter()
+    await router.push('/dispatch')
+    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+    await flushPromises()
+    const button = () => wrapper.get('[data-testid="guide-wait-toggle"]')
+    expect(button().text()).toBe('暂停带路')
+    await button().trigger('click')
+    await flushPromises()
+    expect(pause).toHaveBeenCalledOnce()
+    expect(button().text()).toBe('继续带路')
+    expect(wrapper.text()).toContain('等待期间不会自动出发')
+    expect(wrapper.text()).toContain('本次由看板暂停')
+    expect(wrapper.text()).toContain('楼层未确认')
+    expect(wrapper.get('[data-testid="tour-preset-btn"]').attributes('disabled')).toBeDefined()
+    expect(button().attributes('disabled')).toBeDefined()
+    await button().trigger('click')
+    expect(resume).not.toHaveBeenCalled()
+    floor = '1F'
+    await refreshNavigation()
+    await flushPromises()
+    await button().trigger('click')
+    await flushPromises()
+    expect(resume).toHaveBeenCalledOnce()
+    expect(button().text()).toBe('暂停带路')
+    expect(fetch.mock.calls.some(([url]) => String(url).includes('motion-pause'))).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['ARRIVED', '暂停带路'],
+    ['SPEAKING_ARRIVAL', '暂停带路'],
+    ['DWELLING', '暂停带路'],
+    ['STOP_UNCONFIRMED', '重试停车'],
+    ['WAITING_GUEST', '继续返航']
+  ])('shows the appropriate tour control for %s', async (phase, label) => {
+    const task = {
+      kind: 'nav', mode: 'tour', owner_id: 'route-2', tour_index: 0, total_stops: 2, phase,
+      poi_id: phase === 'WAITING_GUEST' ? 'welcome_origin' : 'front_desk',
+      paused_returning: phase === 'WAITING_GUEST', hold_id: 'hold-2'
+    }
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/state': () => navigationState(task)
+    }))
+    const router = makeRouter()
+    await router.push('/dispatch')
+    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="guide-wait-toggle"]').text()).toBe(label)
+    if (phase === 'STOP_UNCONFIRMED') {
+      expect(wrapper.text()).toContain('必要时使用硬件急停')
+      expect(wrapper.text()).not.toContain('已停稳')
+      expect(wrapper.get('[data-testid="tour-start-btn"]').attributes('disabled')).toBeDefined()
+    }
+    wrapper.unmount()
+  })
+
   it('shows a same-floor walk for the lobby bar at the shared corridor entrance', async () => {
     const task = {
       kind: 'nav', poi_id: 'elevator', target_poi: 'elevator',
@@ -459,6 +546,191 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     expect(wrapper.text()).not.toContain('乘梯指引 · 1楼')
     const arrival = formatHumanEvent({ category: 'nav', name: 'arrived', payload: task })
     expect(arrival?.summary).toBe('电梯通道口 · 同层步行指引至曜大堂吧')
+    wrapper.unmount()
+  })
+
+  it('shows the VIP target, counts down voice access, and hands a failed stop to staff with a new hold', async () => {
+    vi.useFakeTimers()
+    const task = {
+      kind: 'vip_welcome', owner_id: 'vip-7', phase: 'WAITING_GUEST', target_poi: 'front_desk',
+      resume_authority: 'voice', hold_id: 'guest-hold', voice_remaining_sec: 3
+    }
+    const retry = vi.fn((_url, init) => {
+      expect(JSON.parse(init.body)).toEqual({ owner_id: 'vip-7', hold_id: 'guest-hold' })
+      Object.assign(task, { phase: 'WAITING_GUEST', resume_authority: 'staff_takeover', hold_id: 'staff-hold' })
+      return { ok: true, paused: true }
+    })
+    const resume = vi.fn(() => ({ ok: true }))
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/state': () => navigationState({ ...task }, `page-${task.hold_id}`),
+      '/api/robot/nav/pause': retry, '/api/robot/nav/resume': resume
+    }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    const button = () => wrapper.get('[data-testid="guide-wait-toggle"]')
+    expect(wrapper.get('[data-testid="nav-target"]').text()).toContain('贵宾迎宾 · 大堂前台')
+    expect(wrapper.text()).toContain('去程暂停')
+    expect(wrapper.text()).toContain('语音续带剩余 3 秒')
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(wrapper.text()).toContain('语音续带剩余 1 秒')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(wrapper.text()).toContain('语音续带已过期')
+    expect(wrapper.text()).toContain('不会自动返航')
+    expect(button().attributes('disabled')).toBeDefined()
+    await button().trigger('click')
+    expect(resume).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="nav-return"]').attributes('disabled')).toBeDefined()
+    task.phase = 'STOP_UNCONFIRMED'
+    await refreshNavigation()
+    expect(button().text()).toBe('重试停车')
+    await button().trigger('click')
+    await flushPromises()
+    expect(retry).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain('已由工作人员接管，仅可通过看板继续')
+    await button().trigger('click')
+    await flushPromises()
+    expect(resume).toHaveBeenCalledWith('/api/robot/nav/resume', expect.objectContaining({
+      body: JSON.stringify({ hold_id: 'staff-hold', motion_revision: 'page-staff-hold' })
+    }))
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['NAVIGATING', 'guide-wait-toggle', '/api/robot/nav/pause'],
+    ['STOP_UNCONFIRMED', 'guide-wait-toggle', '/api/robot/nav/pause'],
+    ['WAITING_GUEST', 'guide-wait-toggle', '/api/robot/nav/resume'],
+    ['NAVIGATING', 'nav-end', '/api/robot/cancel'],
+    ['NAVIGATING', 'nav-return', '/api/robot/cancel'],
+    ['', 'goto-front_desk', '/api/robot/goto'],
+    ['', 'tour-preset-btn', '/api/robot/tour']
+  ])('times out %s %s including a hung body, refreshes, never resends or treats timeout as a stop', async (phase, id, endpoint) => {
+    vi.useFakeTimers()
+    const task = phase ? { kind: 'nav', phase, owner_id: 'route', hold_id: phase === 'NAVIGATING' ? undefined : 'h' } : null
+    const hanging = new Promise<never>(() => {})
+    const request = vi.fn(() => hanging)
+    let state = navigationState(task)
+    const read = vi.fn(() => state)
+    vi.stubGlobal('fetch', makeFetchMock({ '/api/state': read, [endpoint]: request }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    const button = wrapper.get(`[data-testid="${id}"]`)
+    await Promise.all([button.trigger('click'), button.trigger('click')])
+    expect(request).toHaveBeenCalledOnce()
+    expect(button.attributes('disabled')).toBeDefined()
+    state = { ...navigationState(task, 'pending'), dashboard_motion_pending: true }
+    const reads = read.mock.calls.length
+    await vi.advanceTimersByTimeAsync(7100)
+    await flushPromises()
+    expect(read.mock.calls.length).toBeGreaterThan(reads)
+    expect(wrapper.text()).toContain('后台仍在处理移动请求')
+    expect(wrapper.text()).not.toContain('确认中…')
+    expect(wrapper.get('[data-testid="tour-preset-btn"]').attributes('disabled')).toBeDefined()
+    if (phase === 'WAITING_GUEST') expect(button.attributes('disabled')).toBeDefined()
+    state = navigationState(null, 'settled')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(wrapper.get('[data-testid="tour-preset-btn"]').attributes('disabled')).toBeUndefined()
+    expect(request).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('keeps movement blocked after failed refresh and ignores out-of-order reads while allowing a stop', async () => {
+    vi.useFakeTimers()
+    const waiting = { kind: 'nav', phase: 'WAITING_GUEST', hold_id: 'h', owner_id: 'o', paused_returning: true }
+    const read = vi.fn<() => unknown>(() => navigationState(waiting))
+    const resume = vi.fn(() => { throw new Error('disconnected') })
+    const stop = vi.fn(() => ({ ok: true }))
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/state': read, '/api/robot/nav/resume': resume, '/api/robot/nav/pause': stop
+    }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    const button = () => wrapper.get('[data-testid="guide-wait-toggle"]')
+    expect(wrapper.text()).toContain('返航暂停')
+    read.mockImplementationOnce(() => new Promise(() => {}))
+    await button().trigger('click')
+    await vi.advanceTimersByTimeAsync(3600)
+    expect(button().text()).toBe('继续返航')
+    expect(button().attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('状态待核实')
+    expect(resume).toHaveBeenCalledOnce()
+    let late!: (data: unknown) => void
+    read.mockImplementationOnce(() => new Promise(resolve => { late = resolve }))
+    const old = refreshNavigation()
+    read.mockImplementation(() => ({ ...navigationState({ ...waiting, phase: 'GUEST_RESUMING' }, 'next'), dashboard_motion_pending: true }))
+    await refreshNavigation()
+    late(navigationState(null, 'stale'))
+    await old
+    expect(wrapper.text()).toContain('正在复检并确认返航')
+    expect(button().text()).toBe('暂停返航')
+    await button().trigger('click')
+    await flushPromises()
+    expect(stop).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it.each([
+    { motion_paused: true }, { dashboard_motion_pending: true }, { motion_revision: '' },
+    { robot_status: { online: false } }, { robot_telemetry: { pose: { floor: '2F' } } },
+    { robot_status: { online: true }, robot_telemetry: { pose: { floor: '1F' } } },
+    { robot_status: { online: true }, robot_telemetry: undefined },
+    { robot_telemetry: { estop: true } }, { robot_telemetry: { charging: true } },
+    { robot_telemetry: { localization_ok: false } }
+  ])('never enables dispatch with stale or unsafe state %o', async patch => {
+    const goto = vi.fn()
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/state': () => ({ ...navigationState(), ...patch }), '/api/robot/goto': goto
+    }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    const button = wrapper.get('[data-testid="goto-front_desk"]')
+    expect(button.attributes('disabled')).toBeDefined()
+    await button.trigger('click')
+    expect(goto).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('dispatches Niandai Hall by its own id while displaying the shared restroom stop', async () => {
+    const goto = vi.fn((_url: string, _init?: RequestInit) => ({ ok: true }))
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/robot/goto': goto,
+      '/api/catalog': () => ({
+        pois: [
+          { poi_id: 'niandai', name_zh: '年代厅', name_en: 'Niandai Hall', floor: '1F', category: 'event', colocated_with: 'restroom' },
+          { poi_id: 'restroom', name_zh: '洗手间', name_en: 'Restroom', floor: '1F', category: 'facility' }
+        ],
+        gestures: [], dances: [], head_screen: []
+      })
+    }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('共位 · 大堂洗手间')
+    expect(wrapper.text()).toContain('直走至道路尽头后右转')
+    await wrapper.get('[data-testid="goto-niandai"]').trigger('click')
+    await flushPromises()
+    expect(goto).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(goto.mock.calls[0][1]?.body))).toMatchObject({ poi_id: 'niandai', motion_revision: 'revision-1' })
+    expect(formatHumanEvent({ category: 'nav', name: 'arrived', payload: { poi_id: 'niandai', target_poi: 'restroom' } })?.summary).toBe('年代厅（步行指引）')
+    wrapper.unmount()
+  })
+
+  it('dispatches the Hecheng hallway entrance as an independent stop with left guidance', async () => {
+    const goto = vi.fn((_url: string, _init?: RequestInit) => ({ ok: true }))
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/robot/goto': goto,
+      '/api/catalog': () => ({
+        pois: [{ poi_id: 'hecheng', name_zh: '禾城会客厅', name_en: 'Hecheng Reception Room', floor: '1F', category: 'event' }],
+        gestures: [], dances: [], head_screen: []
+      })
+    }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('停在走廊入口，向左指引')
+    expect(wrapper.text()).not.toContain('共位 ·')
+    await wrapper.get('[data-testid="goto-hecheng"]').trigger('click')
+    await flushPromises()
+    expect(goto).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(goto.mock.calls[0][1]?.body))).toMatchObject({ poi_id: 'hecheng', motion_revision: 'revision-1' })
+    expect(formatHumanEvent({ category: 'nav', name: 'arrived', payload: { poi_id: 'hecheng', target_poi: 'hecheng' } })?.summary).toBe('禾城会客厅（步行指引）')
     wrapper.unmount()
   })
 
@@ -516,6 +788,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     expect(tourSpy).toHaveBeenCalledTimes(1)
     const sentBody = JSON.parse(String(tourSpy.mock.calls[0][1]?.body || '{}'))
     expect(sentBody.poi_ids).toEqual(['front_desk', 'self_checkin', 'ballroom', 'elevator', 'restroom'])
+    expect(sentBody.motion_revision).toBe('revision-1')
 
     // Toggle off front_desk and start custom 4-stop route
     await wrapper.find('[data-testid="tour-stop-front_desk"]').trigger('click')

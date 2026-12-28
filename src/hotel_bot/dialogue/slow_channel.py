@@ -96,14 +96,14 @@ class SentenceSmoother:
 
 
 def build_tools(guidable_pois: list[str]) -> list[dict[str, Any]]:
-    """Build the 6 native OpenAI tool definitions dispatched directly in-process."""
+    """Build model tools. Navigation stop and resume commands stay local."""
     gesture_ids = sorted(GESTURE_RESOURCES.keys())
     return [
         {
             "type": "function",
             "function": {
                 "name": "guide_to",
-                "description": "仅在客人明确要求带路到已标定点位时调用。ballroom 仅用于四季国际宴会厅，restaurant 仅用于嘉咖啡西餐厅。其他餐饮指引（含曜大堂吧）由本地按具体名称匹配，不得替换成 restaurant 或 elevator。泛称先澄清，未标定场所不可替代。elevator 和 restaurant 只到一楼电梯通道入口，luggage 到前台咨询。仅输出工具调用。",
+                "description": "仅在客人明确要求带路到已标定点位时调用。ballroom 仅用于四季国际宴会厅，年代厅只用 niandai 带到步行指引点，不能用 restroom 代替。禾城会客厅只用 hecheng 带到走廊入口。restaurant 仅用于嘉咖啡西餐厅。其他餐饮指引（含曜大堂吧）由本地按具体名称匹配，不得替换成 restaurant 或 elevator。泛称先澄清，未标定场所不可替代。elevator 和 restaurant 只到一楼电梯通道入口，luggage 到前台咨询。仅输出工具调用。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -129,20 +129,6 @@ def build_tools(guidable_pois: list[str]) -> list[dict[str, Any]]:
                         },
                     },
                     "required": ["poi_ids"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "cancel_guide",
-                "description": "当客人要求取消当前带路返航原点，或要求原地停住等待时调用。调用时只返回工具调用，不先输出承诺文本。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "mode": {"type": "string", "enum": ["return_origin", "stop_hold"]},
-                    },
-                    "required": ["mode"],
                 },
             },
         },

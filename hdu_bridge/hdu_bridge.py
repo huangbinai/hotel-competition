@@ -687,6 +687,10 @@ class RosTelemetry:
                     blockers.append(source + "_STALE")
                 else:
                     fields.update(sample[1])
+                    if topic == ODOM_TOPIC:
+                        # Same clock as the cancellation receipt. A fresh HTTP response
+                        # alone does not prove that the wheels were sampled after braking.
+                        fields["velocity_sample_ms"] = sample[0]
                     blockers.extend(fields.pop("blockers", []))
         return dict(fields, blockers=blockers)
 
@@ -1046,6 +1050,8 @@ class Bridge:
         self._normalized_cache = None
         self._next_poll = 0
         self._pnc_generation = 0
+        self._pnc_checks = set()
+        self._cancelled_pnc = {}
         self._cached_generation = None
         self._cached = None
         # A Control PC may use a canonical path or its locally configured alias.
@@ -1233,6 +1239,17 @@ class Bridge:
             raise BridgeError(503, "HEAD_SCREEN_UNAVAILABLE") from None
         return dict(ok=True, accepted=True, cmd_id=cmd, **played)
 
+    def _velocity_clock_ms(self):
+        # Native ROS acquisition times have already been translated to the bridge
+        # clock. Normalized adapters supply epoch milliseconds on the source frame.
+        if isinstance(self.rpc, HttpRpc) and "Telemetry" not in self.rpc.routes:
+            return self.clock()
+        return time.time_ns() // 1_000_000
+
+    def _pnc_pending_locked(self):
+        job = self._active.get("pnc")
+        return bool(self._pnc_checks or (job and job.pending))
+
     def health(self):
         with self._lock:
             def active(channel):
@@ -1248,6 +1265,8 @@ class Bridge:
                         estop_latched=self._estop, lease_expired=self._expired_session is not None,
                         active_session_id=self._session, ros_available=self.sensor.ros_available,
                         sensor_source=self.sensor.source, active_pnc_task_id=active("pnc"),
+                        pnc_pending=self._pnc_pending_locked(),
+                        velocity_clock_ms=self._velocity_clock_ms(),
                         active_action_cmd_id=active("action"), active_tts_trace_id=active("tts"))
 
     def _telemetry_rpcs(self, *, force_fresh: bool = False):
@@ -1319,7 +1338,7 @@ class Bridge:
             try:
                 reply = self._call("Telemetry", {})
                 fields = reply.get("data", reply) if upstream_ok(reply) else {}
-                if not isinstance(fields, dict):
+                if not isinstance(fields, dict) or reply.get("cached") or fields.get("cached"):
                     fields = {}
             except BridgeError:
                 fields = {}
@@ -1396,8 +1415,10 @@ class Bridge:
             result["motion_free"] = None
             if not any(b.startswith("MOTION_INFO_") for b in blockers):
                 blockers = [*blockers, "MOTION_INFO_UNAVAILABLE"]
+        velocity_stamp = fields.get("velocity_sample_ms" if live else "timestamp_ms")
         return dict(ok=any(fields.get(k) is not None and v is not None for k, v in result.items()),
-                    timestamp_ms=now_ms, **result, blockers=blockers)
+                    timestamp_ms=now_ms, velocity_sample_ms=velocity_stamp if type(velocity_stamp) is int else None,
+                    **result, blockers=blockers)
 
     def _lease(self, data):
         session = text(data.get("session_id"))
@@ -1475,6 +1496,10 @@ class Bridge:
                 return False, None, "TASK_NOT_ACTIVE"
             if job and job.identifier == identifier:
                 job.interrupted = True
+                if channel == "pnc":
+                    # Invalidate any poll already in progress. Never wait for its
+                    # network read before acknowledging the independent stop RPC.
+                    self._pnc_generation += 1
                 if isinstance(job, MotionJob):
                     if job.method == "SelectDanceType":
                         if job.interrupt_ms is not None:
@@ -1532,6 +1557,7 @@ class Bridge:
             stopped = (
                 acknowledged(reply, stop=True, allow_unknown_state=True)
                 and matches_id(reply, key, identifier)
+                and not reply.get("cached")
                 and reply.get("error_message", "") == ""
             )
         else:
@@ -1578,28 +1604,26 @@ class Bridge:
                     norm_state = raw_state
                 terminal_states = (
                     "IDLE", "SUCCEEDED", "COMPLETED", "CANCELLED", "CANCELED",
-                    "FAILED", "ABORTED", "UNDEFINED",
+                    "FAILED", "ABORTED",
                 )
-                if (upstream_ok(state_reply) and matches_id(state_reply, "task_id", identifier)
+                if (upstream_ok(state_reply) and "task_id" in state_reply
+                        and matches_id(state_reply, "task_id", identifier)
+                        and not state_reply.get("cached") and not state_reply.get("error_message")
                         and norm_state in terminal_states):
                     if job:
                         self._finish("pnc", job, norm_state)
-                    with self._poll_lock:
-                        with self._lock:
-                            active_pnc = self._active.get("pnc")
-                            generation = self._pnc_generation
-                        if active_pnc is None or active_pnc.identifier == identifier:
-                            self._next_poll = self.clock() + POLL_MS
-                            self._cached_generation = generation
-                            self._cached = dict(
-                                ok=True,
-                                task_id=identifier,
-                                state=norm_state,
-                                cached=False,
-                                next_poll_in_ms=POLL_MS,
-                                reply=state_reply,
-                                error=None,
-                            )
+                    if self._poll_lock.acquire(blocking=False):
+                        try:
+                            with self._lock:
+                                active_pnc = self._active.get("pnc")
+                                generation = self._pnc_generation
+                            if active_pnc is None:
+                                self._next_poll = self.clock() + POLL_MS
+                                self._cached_generation = generation
+                                self._cached = dict(ok=True, task_id=identifier, state=norm_state, cached=False,
+                                                    next_poll_in_ms=POLL_MS, reply=state_reply, error=None)
+                        finally:
+                            self._poll_lock.release()
                     return True, state_reply, None
             return False, reply, call_error or "STOP_FAILED"
         if reply is None:
@@ -1630,11 +1654,13 @@ class Bridge:
                     self._finish(channel, job, "ABORTED")
         elif stopped and job:
             self._finish(channel, job, "ABORTED")
-            if channel == "pnc":
-                with self._poll_lock:
+            if channel == "pnc" and self._poll_lock.acquire(blocking=False):
+                try:
                     if self._cached and self._cached.get("task_id") == identifier:
                         self._cached = None
                         self._next_poll = 0
+                finally:
+                    self._poll_lock.release()
         return stopped, reply, None if stopped else "STOP_FAILED"
 
     def _abort(self, reason, *, include_pnc=True, include_tts=True):
@@ -1717,6 +1743,8 @@ class Bridge:
         with self._lock:
             self._gate()
             job = self._active.get(channel)
+            if channel == "pnc" and identifier in self._cancelled_pnc:
+                raise BridgeError(409, "INTERRUPTED")
             if control:
                 if not job or job.identifier != identifier or job.pending or job.interrupted:
                     raise BridgeError(409, "TASK_NOT_ACTIVE")
@@ -1832,6 +1860,8 @@ class Bridge:
             with self._lock:
                 job = self._active.get("pnc")
                 generation = self._pnc_generation
+                if number in self._pnc_checks or (job and job.identifier == number and job.pending):
+                    raise BridgeError(409, "TASK_PENDING")
             wait = self._next_poll - self.clock()
             if wait > 0:
                 if (self._cached and self._cached["task_id"] == number
@@ -1839,18 +1869,20 @@ class Bridge:
                     return dict(self._cached, cached=True, next_poll_in_ms=wait)
                 return dict(ok=False, task_id=number, cached=True, next_poll_in_ms=wait,
                             reply=None, state=None, error="POLL_RATE_LIMITED")
-            if job and job.identifier == number and job.pending:
-                raise BridgeError(409, "TASK_PENDING")
             try:
                 reply = self._call("ActionGetState", {"task_id": number})
                 state = reply.get("state")
                 if isinstance(state, str) and state.startswith("PncServiceState_"):
                     state = PNC_STATES.get(state)
-                ok = upstream_ok(reply) and isinstance(state, str) and matches_id(reply, "task_id", number)
+                ok = (upstream_ok(reply) and not reply.get("cached") and not reply.get("error_message")
+                      and isinstance(state, str) and "task_id" in reply and matches_id(reply, "task_id", number))
                 error = None if ok else "UPSTREAM_ERROR"
             except BridgeError as exc:
                 reply = state = None
                 ok, error = False, exc.error
+            with self._lock:
+                if generation != self._pnc_generation:
+                    return dict(ok=False, task_id=number, cached=False, state=None, error="TASK_CHANGED")
             self._next_poll = self.clock() + POLL_MS
             self._cached_generation = generation
             self._cached = dict(ok=ok, task_id=number, state=state, cached=False,
@@ -1873,18 +1905,35 @@ class Bridge:
             require(task_id(payload) == number)
         if "map_id" in payload:
             require(type(payload["map_id"]) in (int, str) and payload["map_id"] == data["map_id"])
-        sample = self._motion_snapshot()
-        if str(sample["map_id"]) != str(data["map_id"]):
-            raise BridgeError(409, "FLOOR_UNCONFIRMED")
-        result = self._submit("pnc", number, method, dict(payload, task_id=number))
-        return dict(result, task_id=number)
+        with self._lock:
+            if self._pnc_checks:
+                raise BridgeError(409, "CHANNEL_BUSY")
+            self._pnc_checks.add(number)
+        try:
+            sample = self._motion_snapshot()
+            if str(sample["map_id"]) != str(data["map_id"]):
+                raise BridgeError(409, "FLOOR_UNCONFIRMED")
+            result = self._submit("pnc", number, method, dict(payload, task_id=number))
+            return dict(result, task_id=number)
+        finally:
+            with self._lock:
+                self._pnc_checks.discard(number)
 
     def _control(self, data):
         number, action = task_id(data), text(data.get("action"))
         require(action in CONTROLS)
         if action == "cancel":
+            # HTTP delivery can invert the two requests, even before _submit reserves
+            # a job. Never dispatch a cancelled number after a slow motion snapshot.
+            with self._lock:
+                cutoff = self.clock() - 60_000
+                self._cancelled_pnc = {tid: at for tid, at in self._cancelled_pnc.items()
+                                       if at >= cutoff or tid in self._pnc_checks}
+                self._cancelled_pnc[number] = self.clock()
             ok, reply, error = self._stop("pnc", number, "CANCEL")
-            result = dict(ok=ok, accepted=ok, reply=reply, error=error)
+            with self._lock:
+                result = dict(ok=ok, accepted=ok, reply=reply, error=error,
+                              velocity_clock_ms=self._velocity_clock_ms(), pnc_pending=self._pnc_pending_locked())
         else:
             if action == "resume":
                 self._motion_snapshot()
@@ -2235,7 +2284,7 @@ class Bridge:
                 if path == "/api/v1/health":
                     return 200, self.health()
                 if path == "/api/v1/telemetry":
-                    return 200, self.telemetry()
+                    return 200, self.telemetry(force_fresh=param("fresh", "0") == "1")
                 if path == "/api/v1/clearance":
                     return 200, self.sensor.report(float(param("radius_m", "2.0")))
                 if path == "/api/v1/aimdk/tts/status":

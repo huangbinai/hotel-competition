@@ -4,6 +4,7 @@ wake-up TTS overlap, echo guard exemptions, guardrails, and cancel failure recov
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 
@@ -15,6 +16,7 @@ from hotel_bot.dialogue.asr_corrector import AsrCorrector
 from hotel_bot.dialogue.engine import DialogueEngine
 from hotel_bot.dialogue.fast_channel import FastChannel
 from hotel_bot.dialogue.linksoul_adapter import LinkSoulAdapter
+from hotel_bot.dialogue.models import ToolCall
 from hotel_bot.dialogue.slow_channel import SlowChannel
 from hotel_bot.robot.backend import MockRobotBackend, RobotBackendError
 from hotel_bot.robot.service import RobotService
@@ -47,6 +49,8 @@ class _FakeVoiceResponse:
 
 
 class _FakeAsrSession:
+    final_confirmed = True
+
     def __init__(self, script_text: str) -> None:
         self.script_text = script_text
         self.total_bytes = 0
@@ -117,6 +121,7 @@ def _build_env(
         return_chat_idle_sec=return_chat_idle_sec,
         return_chat_farewell_sec=return_chat_farewell_sec,
         return_chat_max_hold_sec=return_chat_max_hold_sec,
+        voice_clock=clock or time.monotonic,
     )
     fast = FastChannel.from_files(settings.fast_intents_path, settings.pois_path)
     slow = SlowChannel.from_settings(settings, llm_caller=llm_caller)
@@ -140,6 +145,587 @@ def _build_env(
     adapter.set_return_pause_handler(robot.pause_return_for_chat)
     adapter.set_conversation_activity_observer(lambda is_fw: robot.note_chat_activity(is_farewell=is_fw))
     return settings, engine, robot, be, state, db, adapter
+
+
+@pytest.fixture
+def escort():
+    now = [100.0]
+    calls = []
+
+    def offline(*args):
+        calls.append(args)
+        return "收到。", [], 0
+
+    _, engine, robot, backend, state, db, adapter = _build_env(clock=lambda: now[0], llm_caller=offline)
+    try:
+        yield engine, robot, backend, state, adapter, now, calls
+    finally:
+        robot.shutdown()
+        db.close()
+
+
+@pytest.mark.parametrize("second_turn", ["带我去云云禾中餐厅。", "是的."])
+def test_yunhe_onsite_transcripts_use_one_local_escort(escort, second_turn):
+    engine, _, backend, state, adapter, now, calls = escort
+    heard = "带我去银河中餐厅。"
+    first = _FakeVoiceResponse()
+    assert adapter.process_text_event("guest", "ask", heard, first, report_asr=True) == "replied"
+    assert first.asr_finals == [heard]  # A different name is not an authoritative alias.
+    prompt = "".join(first.deltas)
+    assert "云禾中餐厅" in prompt and "十二楼" in prompt and "电梯通道口" in prompt and "？" in prompt
+    assert not calls and not state.get_active_task()
+    assert not any(c["cmd"] == "navigate" for c in backend.commands)
+    now[0] += 10
+    second = _FakeVoiceResponse()
+    assert adapter.process_text_event("guest", "go", second_turn, second, report_asr=True) == "replied"
+    if "云云" in second_turn:
+        assert second.asr_finals == ["带我去云禾中餐厅。"]
+    assert "云禾中餐厅" in "".join(second.deltas) and not calls
+    task = state.get_active_task()
+    assert (task["target_poi"], task["dining_id"], task["dining_floor"]) == ("elevator", "yunhe", 12)
+    assert engine.fast_channel.pop_pending_guide("guest", now=now[0]) is None
+    now[0] += 10
+    assert adapter.process_text_event("guest", "again", "是的.", _FakeVoiceResponse()) == "ignored_moving"
+    assert [c["poi_id"] for c in backend.commands if c["cmd"] == "navigate"] == ["elevator"]
+
+
+@pytest.mark.parametrize("case", ["partial", "superseded", "interrupted_output", "failed_output"])
+def test_unfinished_yunhe_offer_cannot_authorize_a_later_yes(escort, case):
+    engine, _, backend, state, _, now, _ = escort
+    valid = [case != "superseded"]
+
+    def output(_text):
+        if case == "interrupted_output":
+            valid[0] = False
+        elif case == "failed_output":
+            raise RuntimeError("simulated speech output failure")
+
+    def offer():
+        return engine.handle_text("guest", "带我去银河中餐厅。", brake_only=case == "partial",
+                                  is_current=lambda: valid[0], on_delta=output)
+
+    if case == "failed_output":
+        with pytest.raises(RuntimeError, match="simulated speech output failure"):
+            offer()
+    else:
+        assert not offer().tool_calls
+    now[0] += 2
+    assert not engine.handle_text("guest", "是的.").tool_calls
+    assert not state.get_active_task()
+    assert not any(c["cmd"] == "navigate" for c in backend.commands)
+
+
+@pytest.mark.parametrize("case", [
+    "early_audio", "delta_rejected", "item_rejected", "sdk_rejected", "sdk_error", "intervening_turn",
+])
+def test_yunhe_confirmation_must_follow_accepted_voice_output(escort, case):
+    engine, _, backend, state, adapter, now, _ = escort
+    before_offer = adapter._route_context()
+    now[0] += 1
+
+    class Output(_FakeVoiceResponse):
+        def on_vlm_item_delta(self, event_id, item_id, chunk):
+            super().on_vlm_item_delta(event_id, item_id, chunk)
+            if case == "delta_rejected":
+                return False
+
+        def on_vlm_item_done(self, event_id, item_id):
+            super().on_vlm_item_done(event_id, item_id)
+            if case == "item_rejected":
+                return False
+
+        def on_vlm_done(self, event_id):
+            super().on_vlm_done(event_id)
+            if case == "sdk_rejected":
+                return False
+            if case == "sdk_error":
+                raise RuntimeError("simulated SDK failure")
+            if case == "intervening_turn":
+                # The earlier output must not recreate its offer after the topic changed.
+                assert engine.handle_text("guest", "早餐几点").intent == "faq"
+
+    status = adapter.process_text_event("guest", "offer", "带我去银河中餐厅。", Output())
+    assert status == ("error" if case.endswith("_rejected") or case == "sdk_error" else "replied")
+    now[0] += 10
+    adapter.handle_audio_commit("guest", "yes", "是的.", 80, _FakeVoiceResponse(),
+                                captured_route=before_offer if case == "early_audio" else None)
+    assert not state.get_active_task()
+    assert not any(c["cmd"] == "navigate" for c in backend.commands)
+
+
+@pytest.mark.parametrize("block", ["charging", "floor", "dashboard", "voice_wait"])
+def test_yunhe_candidate_does_not_override_a_motion_block_or_saved_route(escort, block):
+    engine, robot, backend, state, _, now, _ = escort
+    if block in ("dashboard", "voice_wait"):
+        assert robot.goto_poi("front_desk")["ok"]
+        if block == "dashboard":
+            assert robot.pause_nav(reason="dashboard")["ok"]
+        else:
+            assert engine.handle_text("guest", "等等我").tool_results[0]["ok"]
+    else:
+        backend.mock_telemetry.update({"charging": True} if block == "charging" else {"pose": {"floor": None}})
+    before = len(backend.nav_states)
+    ask = engine.handle_text("guest", "带我去银河中餐厅。")
+    assert not ask.tool_calls
+    now[0] += 10
+    yes = engine.handle_text("guest", "是的.")
+    if block in ("dashboard", "voice_wait"):
+        assert ask.intent == "information_only" and not yes.tool_calls
+        assert state.get_active_task()["phase"] == "WAITING_GUEST"
+        assert state.get_active_task()["poi_id"] == "front_desk"
+    else:
+        assert ask.intent == "guide_offer"
+        assert yes.tool_results[0]["error"] == ("ROBOT_CHARGING" if block == "charging" else "FLOOR_UNCONFIRMED")
+        assert "请随我来" not in yes.reply
+    assert len(backend.nav_states) == before
+
+
+@pytest.mark.parametrize("text,resume", [
+    ("停", "继续"), ("快停下", "好了，继续走吧"), ("等一下，我还没跟上", "继续带路"),
+    ("小森小森，停一下", "小森小森，继续走"), ("小孙，小孙，小孙。", "走吧"),
+    ("小森小森", "我跟上了，继续吧"), ("等一等", "可以继续了"), ("等等我", "继续导航"),
+    ("先别走", "继续走"), ("我没跟上", "接着走吧"), ("暂停导航", "恢复导航"),
+    ("停一停", "继续带路吧"), ("给我停下", "走吧"), ("等一下我还没跟上", "继续走"),
+    ("稍等一下", "继续走"), ("停下来等等我", "走吧"), ("先走慢一点", "继续"),
+    ("稍等我一下", "我们可以走了"), ("你走得太快了", "咱们走吧"),
+    ("小森小森，能不能先停一下？", "走吧"), ("可以等我一下吗", "继续走吧"),
+    ("停一下导航", "继续带路"), ("停止一下导航", "继续带路"), ("等我下", "继续走"),
+    ("Could you please wait for me?", "Please continue"),
+    ("停下来，不要返回", "继续走"), ("不要返回，停一下", "接着走"),
+    ("暂停导航，不要返航", "继续带路"), ("别继续走", "继续导航"),
+    ("Please stop!", "Resume navigation"), ("Wait for me", "Let's go"),
+    ("ちょっと待ってください", "案内を続けてください"), ("ここで止まって", "案内を再開してください"),
+    ("잠깐만 기다려 주세요", "계속 안내해 주세요"), ("잠시만요", "계속 가요"),
+])
+def test_commands_brake_and_resume_during_tts_without_llm(escort, text, resume):
+    _, robot, be, state, adapter, _, calls = escort
+    start = robot.goto_poi("front_desk")
+    adapter.notify_external_tts("前方通道受阻，请您稍微让一下，谢谢。")
+    adapter.handle_state("guest", "tts", "tts_status", {"state": "playing"})
+    assert adapter.process_text_event("guest", "stop", text, _FakeVoiceResponse(), captured_during_tts=True) == "replied"
+    assert be.nav_states[start["task_id"]] == "CANCELLED"
+    wait = state.get_active_task()
+    assert wait["phase"] == "WAITING_GUEST" and wait["task_id"] is None
+    assert wait["poi_id"] == "front_desk" and wait["owner_id"] == start["owner_id"]
+    assert not robot.is_navigating() and not state.motion_paused
+    assert adapter.process_text_event("guest", "resume", resume, _FakeVoiceResponse()) == "replied"
+    assert robot.navigation_mode() == "outbound"
+    assert state.get_active_task()["task_id"] != start["task_id"]
+    assert [c["poi_id"] for c in be.commands if c["cmd"] == "navigate"] == ["front_desk", "front_desk"]
+    assert not calls
+
+
+@pytest.mark.parametrize("text", [
+    "不要停", "别停下来", "不能停一下", "可以不要停吗", "能不能不停下来", "不要取消导航",
+    "怎么取消导航", "什么时候停止营业", "停车场在哪里",
+    "我没说取消导航", "如果不取消导航", "怎么让你停止带路", "不要停止导航", "我们在讨论取消带路这件事",
+    "Can you explain how to cancel navigation", "I didn't say stop navigating", "What if I cancel the navigation?",
+    "案内をキャンセルする方法を教えて", "길 안내 취소 방법이 뭐예요?",
+    "「暂停导航」怎么说", "等一下要去吃饭吗", "能不能介绍一下餐厅", "小孙今天上班吗",
+    "Don't stop", "Do not cancel navigation", "How do you say stop?", "止まらないで", "멈추지 마세요",
+])
+def test_negative_quotes_and_chatter_do_not_touch_moving_route(escort, text):
+    _, robot, be, _, adapter, _, calls = escort
+    first = robot.goto_poi("restroom")
+    assert adapter.process_text_event("g", "chat", text, _FakeVoiceResponse()) == "ignored_moving"
+    assert be.nav_states == {first["task_id"]: "RUNNING"} and not calls
+
+
+def test_wake_followup_is_heard_and_wait_never_auto_resumes(escort):
+    engine, robot, be, state, adapter, now, _ = escort
+    robot.nav_leg_timeout_sec = 0.06
+    robot.nav_stall_enabled = True
+    robot.nav_stall_warn_sec = 0.02
+    robot.nav_stall_abort_sec = 0.04
+    robot.return_chat_idle_sec = robot.return_chat_max_hold_sec = 0.03
+    robot.goto_poi("welcome_origin")
+    assert adapter.process_text_event("g", "wake", "小孙，小孙。", _FakeVoiceResponse()) == "replied"
+    resp = _FakeVoiceResponse()
+    assert adapter.process_text_event("g", "q", "早餐几点", resp, captured_during_tts=True) == "replied"
+    assert "10:30" in "".join(resp.deltas)
+    token = state.get_active_task()["hold_id"]
+    time.sleep(0.13)
+    assert robot.navigation_mode() == "waiting_guest"
+    for msg in ("谢谢你", "好的", "不要继续", "继续带路是什么意思", "继续带路？", "先别走"):
+        engine.handle_text("g", msg)
+    assert not engine.handle_text("another", "继续带路").tool_results[0]["ok"]
+    now[0] += 91
+    expired = engine.handle_text("g", "继续带路")
+    assert expired.tool_results[0]["error"] == "VOICE_EXPIRED" and "原路线已结束" in expired.reply
+    assert robot.navigation_mode() == "idle" and state.get_active_task() is None
+    assert not any(c["cmd"] in ("pnc_resume", "play_tts") for c in be.commands)
+    assert len(be.nav_states) == 1
+    assert not robot.resume_nav(token)["ok"]
+    assert len(be.nav_states) == 1 and robot.navigation_mode() == "idle"
+
+
+def test_only_current_wait_can_resume_and_never_via_model_or_echo(escort):
+    engine, robot, be, state, adapter, _, _ = escort
+    robot.goto_poi("front_desk")
+    engine.handle_text("g", "停下")
+    token = state.get_active_task()["hold_id"]
+    engine.slow_channel._llm_caller = lambda *_: ("", [ToolCall("resume_guide", {})], 0)
+    assert not engine.handle_text("g", "请推荐一个旅游景点").tool_calls
+    adapter.notify_external_tts("准备好后，您可以说继续带路。")
+    assert adapter.process_text_event("g", "echo", "继续带路", _FakeVoiceResponse()) == "ignored_echo"
+    assert len(be.nav_states) == 1
+    assert adapter.process_text_event("g", "event", "好了，走吧", _FakeVoiceResponse()) == "replied"
+    engine.handle_text("g", "等等我")
+    assert not robot.resume_nav(token)["ok"]
+    assert adapter.process_text_event("g", "event", "好了，走吧", _FakeVoiceResponse()) == "ignored_duplicate"
+    assert robot.navigation_mode() == "waiting_guest"
+    assert len(be.nav_states) == 2
+
+
+def test_reused_sdk_event_id_cannot_suppress_braking_or_rescue(escort):
+    _, robot, be, state, adapter, _, _ = escort
+    robot.goto_poi("front_desk")
+    for msg, mode in (("停", "waiting_guest"), ("继续走", "outbound"), ("停", "waiting_guest"),
+                      ("有人晕倒了", "idle")):
+        assert adapter.process_text_event("g", "reused", msg, _FakeVoiceResponse()) == "replied"
+        assert robot.navigation_mode() == mode
+    assert state.get_active_task() is None
+    assert list(be.nav_states.values()) == ["CANCELLED", "CANCELLED"]
+
+
+def test_return_keeps_moving_on_continue_and_explicit_wait_allows_immediate_faq(escort):
+    _, robot, be, _, adapter, _, _ = escort
+    robot.goto_poi("welcome_origin")
+    assert adapter.process_text_event("g", "already", "继续走", _FakeVoiceResponse()) == "ignored_moving"
+    assert robot.navigation_mode() == "returning"
+    assert adapter.process_text_event("g", "stop", "等一下", _FakeVoiceResponse()) == "replied"
+    voice = _FakeVoiceResponse()
+    assert adapter.process_text_event("g", "ask", "早餐几点", voice, captured_during_tts=True) == "replied"
+    assert "10:30" in "".join(voice.deltas) and len(be.nav_states) == 1
+    assert robot.navigation_mode() == "waiting_guest"
+
+
+def test_slow_channel_cannot_convert_negated_origin_question_into_return(escort):
+    engine, robot, be, _, _, _, _ = escort
+    robot.goto_poi("front_desk")
+    engine.handle_text("g", "等等我")
+    engine.slow_channel._llm_caller = lambda *_: ("", [ToolCall("cancel_guide", {"mode": "return_origin"})], 0)
+    reply = engine.handle_text("g", "我没说要返回迎宾点，怎么确认你在等我？")
+    assert not reply.tool_calls and len(be.nav_states) == 1
+    assert robot.navigation_mode() == "waiting_guest"
+
+
+def test_directions_while_waiting_only_change_target_on_an_explicit_authorized_request(escort):
+    engine, robot, be, state, _, _, _ = escort
+    robot.goto_poi("front_desk")
+    engine.handle_text("g", "等等我")
+    for msg in ("洗手间在哪里", "我想去电梯", "去电梯", "继续返航"):
+        reply = engine.handle_text("g", msg)
+        assert not reply.tool_calls and "原路线" in reply.reply and "需要我带" not in reply.reply
+        if msg == "洗手间在哪里":
+            assert "一楼" in reply.reply
+        assert engine.fast_channel.pop_pending_guide("g") is None
+    assert not engine.handle_text("another", "带我去电梯").tool_calls
+    assert state.get_active_task()["poi_id"] == "front_desk" and len(be.nav_states) == 1
+    assert engine.handle_text("g", "带我去电梯").tool_results[0]["poi_id"] == "elevator"
+    assert state.get_active_task()["phase"] == "NAVIGATING" and len(be.nav_states) == 2
+
+
+@pytest.mark.parametrize("old_command", ["继续走", "取消导航", "带我去年代厅", "停止"])
+def test_audio_recorded_before_another_brake_cannot_release_the_same_wait(escort, old_command):
+    _, robot, be, state, adapter, _, _ = escort
+    robot.goto_poi("restroom")
+    resp = _FakeVoiceResponse()
+    assert adapter.process_text_event("g", "stop1", "等一下", resp) == "replied"
+    token = state.get_active_task()["hold_id"]
+    cb = adapter._build_audio_callback(None, _FakeAsr([old_command]))
+    cb.on_request("g", "old", 0, bytes(640), None, resp)
+    assert adapter.process_text_event("g", "stop2", "先别走", resp) == "replied"
+    cb.on_request("g", "old", 2, bytes(640), None, resp)
+    assert state.get_active_task()["hold_id"] == token
+    assert robot.navigation_mode() == "waiting_guest" and len(be.nav_states) == 1
+
+
+def test_dashboard_stop_retry_does_not_authorize_guest_voice(escort, monkeypatch):
+    engine, robot, be, state, _, _, _ = escort
+    route = robot.goto_poi("restroom")
+    with monkeypatch.context() as m:
+        m.setitem(be.mock_telemetry, "stationary", False)
+        assert robot.pause_nav(owner_id=route["owner_id"], reason="dashboard")["stop_unconfirmed"]
+    assert engine.handle_text("g", "等一下").tool_results[0]["ok"]
+    assert state.get_active_task()["pause_reason"] == "dashboard"
+    assert not engine.handle_text("g", "继续").tool_results[0]["ok"]
+    assert robot.navigation_mode() == "waiting_guest" and len(be.nav_states) == 1
+
+
+@pytest.mark.parametrize("stage", ["first", "cancelling", "return"])
+def test_spoken_stop_during_start_or_cancel_vetoes_pending_departure(escort, monkeypatch, stage):
+    _, robot, be, state, adapter, _, _ = escort
+    entered, finish = threading.Event(), threading.Event()
+    if stage != "first":
+        robot.goto_poi("front_desk")
+    method = {"first": "telemetry", "cancelling": "cancel_nav", "return": "fresh_telemetry"}[stage]
+    original = getattr(be, method)
+    seen = []
+
+    def blocked(*args):
+        seen.append(True)
+        if stage != "return" or len(seen) == 2:
+            entered.set()
+            finish.wait(3)
+        return original(*args)
+
+    monkeypatch.setattr(be, method, blocked)
+    run = (lambda: robot.goto_poi("restroom")) if stage == "first" else (lambda: robot.cancel_nav(return_origin=True))
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(1)
+        assert adapter.process_text_event("g", "stop", "停止", _FakeVoiceResponse()) == "replied"
+    finally:
+        finish.set()
+        thread.join(2)
+    assert not thread.is_alive() and state.get_active_task() is None
+    assert len(be.nav_states) == (0 if stage == "first" else 1)
+    assert "RUNNING" not in be.nav_states.values()
+
+
+def test_priority_brake_survives_asr_rejection_mute_and_busy_turn(escort):
+    _, robot, be, _, adapter, _, _ = escort
+    nav = robot.goto_poi("restroom")
+    adapter.engine.state.proactive_muted = True
+    stopped = threading.Event()
+
+    class RejectSpeech(_FakeVoiceResponse):
+        def on_asr_final(self, event_id, text):
+            assert be.nav_states[nav["task_id"]] == "CANCELLED"
+            stopped.set()
+            return False
+
+    with adapter._turn_lock:
+        thread = threading.Thread(target=adapter.handle_audio_commit,
+                                  args=("g", "audio", "快停下", 100, RejectSpeech()), daemon=True)
+        thread.start()
+        assert stopped.wait(1)
+    thread.join(1)
+    assert robot.navigation_mode() == "waiting_guest"
+    assert adapter.process_text_event("g", "resume", "继续走", _FakeVoiceResponse()) == "ignored_muted"
+    assert len(be.nav_states) == 1
+
+
+def test_old_audio_cannot_resume_a_later_wait_and_both_callback_modes_can_stop(escort):
+    _, robot, be, state, adapter, _, _ = escort
+    robot.goto_poi("restroom")
+    asr = _FakeAsr(["继续走", "小森小森，停一下", "继续带路"])
+    cb = adapter._build_audio_callback(None, asr)
+    direct = adapter._build_asr_callback(None)
+    resp = _FakeVoiceResponse()
+    cb.on_request("g", "stale", 0, bytes(640), None, resp)
+    direct.on_request("g", "brake", "快停下", None, resp)
+    first_hold = state.get_active_task()["hold_id"]
+    cb.on_request("g", "stale", 2, bytes(640), None, resp)
+    assert state.get_active_task()["hold_id"] == first_hold
+    assert len(be.nav_states) == 1
+    direct.on_request("g", "fresh", "继续走", None, resp)
+    assert robot.navigation_mode() == "outbound"
+    for event in ("hold", "go"):
+        cb.on_request("g", event, 0, bytes(640), None, resp)
+        cb.on_request("g", event, 1, b"\x01\x00" * 320, None, resp)
+        cb.on_request("g", event, 2, bytes(640), None, resp)
+        assert robot.navigation_mode() == ("waiting_guest" if event == "hold" else "outbound")
+    assert len(be.nav_states) == 3
+
+
+@pytest.mark.parametrize("phrase", ["停", "小森小森", "取消导航", "停止带路", "停止", "别走了"])
+def test_incomplete_audio_can_only_brake_and_never_depart(escort, phrase):
+    _, robot, be, state, adapter, _, calls = escort
+    nav = robot.goto_poi("front_desk")
+    asr = _FakeAsr([phrase, "继续", "带我去电梯", "有人摔倒了", "带我去电梯"])
+    for session in asr._sessions:
+        session.final_confirmed = False
+    cb = adapter._build_audio_callback(None, asr)
+    response = _FakeVoiceResponse()
+    for event in ("brake", "resume", "redirect"):
+        cb.on_request("g", event, 2, bytes(640), None, response)
+        assert robot.navigation_mode() == "waiting_guest"
+        assert state.get_active_task()["poi_id"] == "front_desk"
+        assert be.nav_states == {nav["task_id"]: "CANCELLED"}
+    assert "已停稳" in "".join(response.deltas)
+    cb.on_request("g", "rescue", 2, bytes(640), None, response)
+    assert "120" in "".join(response.deltas)
+    cb.on_request("g", "depart", 2, bytes(640), None, response)
+    assert state.get_active_task() is None and len(be.nav_states) == 1
+    assert not calls and not response.asr_finals
+
+
+def test_stationary_audio_probe_records_signal_only_while_motion_locked(escort, caplog):
+    _, _, be, state, adapter, _, _ = escort
+    state.set_motion_paused(True)
+    asr = _FakeAsr([""])
+    asr._sessions[0].final_confirmed = False
+    asr._sessions[0].signal_stats = lambda: {"duration_ms": 200, "rms": 0, "peak": 0, "zero_fraction": 1}
+    cb = adapter._build_audio_callback(None, asr)
+    with caplog.at_level("INFO", logger="hotel_bot.dialogue.linksoul_adapter"):
+        cb.on_request("g", "probe", 2, bytes(6400), None, _FakeVoiceResponse())
+    probe = next(r.getMessage() for r in caplog.records if "voice_nav_audio" in r.getMessage())
+    assert "mode=idle" in probe and "has_text=False" in probe and "final=False" in probe
+    assert "'zero_fraction': 1" in probe and "'duration_ms': 200" in probe
+    assert "bytes=6400" in probe and "\\x00" not in probe and not be.nav_states
+
+
+def test_interrupted_model_cannot_emit_a_late_reply_or_dispatch_motion(escort):
+    engine, robot, be, _, adapter, _, _ = escort
+    entered, finish = threading.Event(), threading.Event()
+
+    def delayed(*_):
+        entered.set()
+        finish.wait(2)
+        return "请跟我来。", [ToolCall("guide_to", {"poi_id": "front_desk"})], 0
+
+    engine.slow_channel._llm_caller = delayed
+    response = _FakeVoiceResponse()
+    thread = threading.Thread(target=adapter.process_text_event,
+                              args=("g", "slow", "请帮忙规划一下旅游路线", response), daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(1)
+        robot.goto_poi("restroom")
+        assert adapter.process_text_event("g", "stop", "快停下", _FakeVoiceResponse()) == "replied"
+        assert robot.navigation_mode() == "waiting_guest"
+    finally:
+        finish.set()
+        thread.join(2)
+    assert not response.deltas and not thread.is_alive()
+    assert len(be.nav_states) == 1
+
+
+@pytest.mark.parametrize("phrase", ["快停下，有人摔倒了", "有人晕倒了", "停止导航，帮我叫救护车"])
+def test_rescue_cancels_before_voice_output_without_return_or_resume(escort, phrase):
+    engine, robot, be, state, adapter, _, calls = escort
+    nav = robot.goto_poi("front_desk")
+
+    class Observer(_FakeVoiceResponse):
+        def on_interrupt(self, *args):
+            assert be.nav_states[nav["task_id"]] == "CANCELLED"
+            super().on_interrupt(*args)
+
+    resp = Observer()
+    assert adapter.process_text_event("g", "help", phrase, resp, captured_during_tts=True) == "replied"
+    assert "120" in "".join(resp.deltas) and state.get_active_task() is None
+    assert not engine.handle_text("g", "继续带路").tool_results[0]["ok"]
+    assert len(be.nav_states) == 1 and not calls
+
+
+@pytest.mark.parametrize("change,error", [
+    ({"charging": True}, "ROBOT_CHARGING"), ({"estop": True}, "ESTOP_ACTIVE"),
+    ({"battery_pct": [90, 8]}, "LOW_BATTERY"), ({"pose": {"floor": "2F"}}, "NON_1F_FLOOR"),
+    ({"localization_ok": False}, "LOCALIZATION_UNAVAILABLE"), ({"stationary": None}, "STOP_UNCONFIRMED"),
+    ({"motion_free": False}, "CHANNEL_BUSY"), ({"motion_free": None}, "CHANNEL_BUSY"),
+    ({"ok": False}, "TELEMETRY_UNAVAILABLE"), ({"battery_pct": None}, "TELEMETRY_UNAVAILABLE"),
+])
+def test_resume_rechecks_live_interlocks(escort, change, error):
+    engine, robot, be, state, _, _, _ = escort
+    robot.goto_poi("elevator")
+    engine.handle_text("g", "等等我")
+    be.mock_telemetry.update(change)
+    result = engine.handle_text("g", "继续带路")
+    assert result.tool_results[0]["error"] == error and "跟我来" not in result.reply
+    assert len(be.nav_states) == 1
+    if error == "ESTOP_ACTIVE":
+        assert state.motion_paused and state.get_active_task() is None
+
+
+@pytest.mark.parametrize("action", ["cancel", "global", "estop", "emergency"])
+def test_cancel_global_pause_and_estop_invalidate_old_wait(escort, action):
+    engine, robot, be, state, _, _, _ = escort
+    robot.goto_poi("front_desk")
+    engine.handle_text("guest", "等等我")
+    token = state.get_active_task()["hold_id"]
+    if action == "cancel":
+        robot.cancel_nav(return_origin=False)
+    elif action == "global":
+        state.set_motion_paused(True)
+        state.set_motion_paused(False)
+    elif action == "estop":
+        robot.trigger_estop()
+        robot.clear_estop()
+    else:
+        engine.handle_text("guest", "有人晕倒了")
+    assert not robot.resume_nav(token)["ok"]
+    assert not engine.handle_text("guest", "继续导航").tool_results[0]["ok"]
+    assert state.get_active_task() is None and len(be.nav_states) == 1
+
+
+@pytest.mark.parametrize("fault", ["receipt", "velocity", "active", "timeout"])
+def test_unconfirmed_stop_blocks_restart_and_never_claims_stopped(escort, monkeypatch, fault):
+    engine, robot, be, state, _, _, _ = escort
+    nav = robot.goto_poi("restroom")
+    with monkeypatch.context() as m:
+        if fault == "receipt":
+            m.setattr(be, "cancel_nav", lambda tid: {"ok": True, "accepted": True, "task_id": tid + 1})
+        elif fault == "velocity":
+            m.setitem(be.mock_telemetry, "stationary", False)
+        elif fault == "active":
+            m.setattr(be, "health", lambda: {"ok": True, "active_pnc_task_id": nav["task_id"]})
+        else:
+            def failing(tid):
+                raise RobotBackendError("BRIDGE_TIMEOUT", "no receipt")
+            m.setattr(be, "cancel_nav", failing)
+        result = engine.handle_text("g", "快停下")
+        assert not result.tool_results[0]["ok"] and "已停稳" not in result.reply
+        assert state.get_active_task()["phase"] == "STOP_UNCONFIRMED"
+        assert not robot.goto_poi("front_desk")["ok"]
+        assert not robot.resume_nav(state.get_active_task()["hold_id"])["ok"]
+        assert not engine.handle_text("g", "继续带路").tool_results[0]["ok"]
+        assert len(be.nav_states) == 1
+    assert engine.handle_text("g", "停一下").tool_results[0]["ok"]
+    assert engine.handle_text("g", "继续带路").tool_results[0]["ok"]
+
+
+def test_failed_return_chat_stop_never_starts_idle_timer(escort, monkeypatch):
+    _, robot, be, state, _, _, _ = escort
+    robot.return_chat_idle_sec = robot.return_chat_max_hold_sec = 0.02
+    robot.goto_poi("welcome_origin")
+    monkeypatch.setattr(be, "cancel_nav", lambda tid: {"ok": False})
+    result = robot.pause_return_for_chat()
+    assert not result["paused"] and not result["ok"]
+    time.sleep(0.08)
+    assert len(be.nav_states) == 1 and state.get_active_task()["phase"] == "STOP_UNCONFIRMED"
+
+
+@pytest.mark.parametrize("fault", ["velocity", "active"])
+def test_cancel_from_wait_rechecks_stop_even_without_a_task_number(escort, monkeypatch, fault):
+    engine, robot, be, state, _, _, _ = escort
+    robot.goto_poi("front_desk")
+    assert engine.handle_text("g", "等一下").tool_results[0]["ok"]
+    assert state.get_active_task()["task_id"] is None
+    if fault == "velocity":
+        monkeypatch.setitem(be.mock_telemetry, "stationary", False)
+    else:
+        monkeypatch.setattr(be, "health", lambda: {"ok": True, "active_pnc_task_id": 123})
+    reply = engine.handle_text("g", "取消导航")
+    result = reply.tool_results[0]
+    assert result["stop_unconfirmed"] and not result["returning_origin"]
+    assert len(be.nav_states) == 1 and state.motion_paused
+    assert "未确认停稳" in reply.reply
+
+
+def test_cancel_while_stop_unconfirmed_cannot_start_return(escort, monkeypatch):
+    engine, robot, be, state, _, _, _ = escort
+    robot.goto_poi("front_desk")
+    with monkeypatch.context() as m:
+        m.setitem(be.mock_telemetry, "stationary", False)
+        assert robot.pause_nav()["stop_unconfirmed"]
+    result = engine.handle_text("g", "取消导航").tool_results[0]
+    assert result["ok"] and not result["returning_origin"] and result["paused"]
+    assert state.get_active_task()["resume_authority"] == "dashboard"
+    assert not engine.handle_text("g", "继续").tool_results[0]["ok"]
+    assert robot.cancel_nav(return_origin=False)["ok"]
+    assert state.get_active_task() is None and len(be.nav_states) == 1
+
+
+def test_cancellation_reports_actual_return_outcome(escort):
+    engine, robot, be, _, _, _, _ = escort
+    robot.goto_poi("front_desk")
+    be.mock_telemetry["estop"] = True
+    result = engine.handle_text("g", "停止导航")
+    assert result.tool_results[0]["returning_origin"] is False
+    assert "返回" not in result.reply and len(be.nav_states) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -178,7 +764,7 @@ def test_r2_outbound_cancel_return_variants_via_voice(utterance: str) -> None:
 
 @pytest.mark.parametrize(
     "utterance",
-    ["让它停下来", "让它停一下", "停止", "暂停", "别，别跳，停止，停止。"],
+    ["让它停下来", "让它停一下", "停止", "暂停", "别，别跳，停止，停止。", "停一下", "先别走了"],
 )
 def test_r2_outbound_stop_hold_variants_via_voice(utterance: str) -> None:
     _, _, robot, backend, state, db, adapter = _build_env()
@@ -194,8 +780,17 @@ def test_r2_outbound_stop_hold_variants_via_voice(utterance: str) -> None:
 
         assert any(c["cmd"] == "cancel_nav" and c["task_id"] == nav["task_id"] for c in backend.commands)
         assert not any(c["cmd"] == "navigate" and c["poi_id"] == "welcome_origin" for c in backend.commands)
-        assert robot.navigation_mode() == "idle"
-        assert state.get_active_task() is None
+        if utterance == "停止":
+            assert robot.navigation_mode() == "idle" and state.get_active_task() is None
+            assert "本次带路已结束" in "".join(resp.deltas) and "等您" not in "".join(resp.deltas)
+            assert adapter.process_text_event("g1", "e_resume", "继续带路", _FakeVoiceResponse()) == "replied"
+            assert robot.navigation_mode() == "idle" and len(backend.nav_states) == 1
+            return
+        assert robot.navigation_mode() == "waiting_guest"
+        assert state.get_active_task()["owner_id"] == nav["owner_id"]
+        assert adapter.process_text_event("g1", "e_resume", "继续带路", _FakeVoiceResponse()) == "replied"
+        assert robot.navigation_mode() == "outbound"
+        assert state.get_active_task()["poi_id"] == "restroom"
     finally:
         robot.shutdown()
         db.close()
@@ -204,7 +799,7 @@ def test_r2_outbound_stop_hold_variants_via_voice(utterance: str) -> None:
 def test_r2_bare_stop_and_cancel_during_return_paused_and_dwelling() -> None:
     _, _, robot, backend, state, db, adapter = _build_env(return_dwell_sec=5.0)
     try:
-        # 1. RETURN_PAUSED: bare "停止" and "取消" both cancel cleanly to idle (never "interrupted")
+        # 1. A final stop ends a timed consultation. Bare cancellation keeps a formal wait.
         for idx, phrase in enumerate(("停止", "取消")):
             ret = robot.goto_poi("welcome_origin", lang="zh")
             assert ret["ok"] is True and robot.navigation_mode() == "returning"
@@ -215,6 +810,13 @@ def test_r2_bare_stop_and_cancel_during_return_paused_and_dwelling() -> None:
             status = adapter.process_text_event("g1", f"rp_{idx}", phrase, resp)
             assert status == "replied", f"{phrase!r} during return_paused returned {status}"
             assert resp.done == 1
+            assert not any(st == "RUNNING" for st in backend.nav_states.values())
+            if phrase == "取消":
+                assert robot.navigation_mode() == "waiting_guest"
+                assert state.get_active_task()["paused_returning"] is True
+                assert robot.cancel_nav(return_origin=False)["ok"]
+            else:
+                assert "本次带路已结束" in "".join(resp.deltas)
             assert robot.navigation_mode() == "idle"
             assert state.get_active_task() is None
             adapter._tts_echo_guard_until = 0.0
@@ -613,13 +1215,13 @@ def test_pause_return_cancel_nav_failure_recovery_and_error_reporting() -> None:
         return_chat_max_hold_sec=10.0,
     )
     try:
-        # Scenario A: pause_return_for_chat cancel fails -> goto_poi("front_desk") cancels & starts front_desk
+        # A transient failure must be retried before acknowledging a pause or starting a new leg.
         ret1 = robot_a.goto_poi("welcome_origin", lang="zh")
         assert ret1["ok"] is True
         be_a.fail_next_cancel = True
         paused1 = robot_a.pause_return_for_chat("guest_voice_intercept")
         assert paused1["paused"] is True
-        assert be_a.nav_states[ret1["task_id"]] == "RUNNING"
+        assert be_a.nav_states[ret1["task_id"]] == "CANCELLED"
 
         nav_fd = robot_a.goto_poi("front_desk", lang="zh")
         assert nav_fd["ok"] is True
@@ -629,13 +1231,13 @@ def test_pause_return_cancel_nav_failure_recovery_and_error_reporting() -> None:
 
         robot_a.cancel_nav(return_origin=False)
 
-        # Scenario B: pause_return_for_chat cancel fails -> cancel_nav() retries cancelling uncancelled task
+        # Scenario B: an explicit cancellation after the retry stays idle.
         ret2 = robot_a.goto_poi("welcome_origin", lang="zh")
         assert ret2["ok"] is True
         be_a.fail_next_cancel = True
         paused2 = robot_a.pause_return_for_chat("guest_voice_intercept")
         assert paused2["paused"] is True
-        assert be_a.nav_states[ret2["task_id"]] == "RUNNING"
+        assert be_a.nav_states[ret2["task_id"]] == "CANCELLED"
 
         c_res = robot_a.cancel_nav(return_origin=False)
         assert c_res["ok"] is True
@@ -672,7 +1274,7 @@ def test_pause_return_cancel_nav_failure_recovery_and_error_reporting() -> None:
         be_c.fail_next_cancel = True
         paused3 = robot_c.pause_return_for_chat("guest_voice_intercept")
         assert paused3["paused"] is True
-        assert be_c.nav_states[ret3["task_id"]] == "RUNNING"
+        assert be_c.nav_states[ret3["task_id"]] == "CANCELLED"
 
         assert _wait_until(
             lambda: sum(1 for c in be_c.commands if c["cmd"] == "navigate" and c["poi_id"] == "welcome_origin") == 2,

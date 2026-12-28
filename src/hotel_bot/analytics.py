@@ -103,10 +103,9 @@ def classify_demand_category(
     """Classify a dialogue turn into one of the 8 official Chinese hotel demand categories."""
     tool_names = {str(tc.get("name") or "") for tc in (tool_calls or []) if isinstance(tc, dict)}
     if (
-        intent in ("guide", "guide_to", "guide_tour", "start_lobby_tour", "cancel_return", "stop_hold")
-        or "guide_to" in tool_names
-        or "guide_tour" in tool_names
-        or "start_lobby_tour" in tool_names
+        intent in ("guide", "guide_to", "guide_tour", "start_lobby_tour", "cancel_return", "stop_hold",
+                   "wake_hold", "resume_guide")
+        or tool_names.intersection({"guide_to", "guide_tour", "start_lobby_tour", "pause_guide", "resume_guide"})
     ):
         return "大堂带路"
     if intent in ("gesture", "perform_gesture", "trigger_ota") or (
@@ -175,6 +174,8 @@ def _parse_ts_cn(raw: str | None) -> datetime | None:
 def _resolve_active_mode(state: AppState, telemetry: dict[str, Any], active_task: dict[str, Any] | None) -> str:
     if telemetry.get("estop") is True:
         return "ESTOP"
+    if active_task and active_task.get("phase") in ("GUEST_STOPPING", "STOP_UNCONFIRMED"):
+        return str(active_task["phase"])
     if telemetry.get("charging") is True:
         return "RECHARGING"
     if state.motion_paused:
@@ -186,6 +187,10 @@ def _resolve_active_mode(state: AppState, telemetry: dict[str, Any], active_task
         if kind == "checkin":
             return "CHECKIN_GUIDE"
         if kind in ("nav", "vip_welcome", "action"):
+            phase = str(active_task.get("phase") or "")
+            if phase in ("WAITING_GUEST", "GUEST_RESUMING", "RETURN_PAUSED", "RETURNING_ORIGIN",
+                         "ARRIVED", "SPEAKING_ARRIVAL", "DWELLING", "WAITING_CONVERSATION", "STARTING"):
+                return phase
             return "NAVIGATING"
     return "IDLE"
 
@@ -204,6 +209,7 @@ def build_dashboard_summary(
     yesterday_date = today_date - timedelta(days=1)
 
     robot_status = robot.get_status()
+    robot.refresh_wait_status()
     telemetry = robot_status.get("telemetry") if isinstance(robot_status.get("telemetry"), dict) else {}
     if not telemetry:
         telemetry = dict(state.robot_telemetry)
@@ -341,7 +347,7 @@ def build_dashboard_summary(
             "charging": telemetry.get("charging") if isinstance(telemetry.get("charging"), bool) else None,
             "estop": telemetry.get("estop") if isinstance(telemetry.get("estop"), bool) else None,
             "localization_ok": bool(telemetry.get("localization_ok")) if telemetry else False,
-            "floor": str(pose.get("floor") or "1F"),
+            "floor": str(pose.get("floor") or ""),
             "motion_paused": bool(state.motion_paused),
             "motion_pause_reason": state.motion_pause_reason,
             "proactive_muted": bool(state.proactive_muted),

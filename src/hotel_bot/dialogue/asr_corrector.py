@@ -402,6 +402,7 @@ _STUTTER_CANONICAL_TOKENS: tuple[str, ...] = tuple(
             "早餐厅",
             "西餐厅",
             "嘉咖啡",
+            "云禾中餐厅",
             "四季国际宴会厅",
             "四季宴会厅",
             "宴会厅",

@@ -23,7 +23,7 @@ import DialogueOtaChart from '@/components/DialogueOtaChart.vue'
 import FirstAudioPanel from '@/components/FirstAudioPanel.vue'
 import TopDemandsChart from '@/components/TopDemandsChart.vue'
 import { useBotState } from '@/composables/useBotState'
-import { formatHumanEvent, formatRobotMode, toPct, type HumanEventView } from '@/data/hotelCatalog'
+import { formatHumanEvent, formatPoiName, formatRobotMode, toPct, type HumanEventView } from '@/data/hotelCatalog'
 
 const {
   health,
@@ -33,6 +33,8 @@ const {
   batteryPct,
   activeTask,
   motionPaused,
+  motionKnown,
+  motionPending,
   estopActive,
   robotOnline,
   refreshAll
@@ -46,16 +48,24 @@ const dialogueStats = computed(() => summary.value?.dialogue_stats)
 const topDemands = computed(() => summary.value?.top_demands ?? [])
 const pmsSummary = computed(() => summary.value?.pms_summary)
 
-const charging = computed(() => Boolean(robot.value?.charging ?? robotTelemetry.value.charging))
-const floor = computed(() => String(robot.value?.floor || robotTelemetry.value.pose?.floor || '1F'))
+const charging = computed(() => Boolean(robotTelemetry.value.charging ?? robot.value?.charging))
+const floor = computed(() => String(robotTelemetry.value.pose?.floor || '楼层未确认'))
 
 const robotStatusText = computed(() => {
   if (!health.value && !summary.value) return '连接中'
   if (estopActive.value) return '安全急停'
   if (!robotOnline.value) return '暂未连接'
+  if (['GUEST_STOPPING', 'STOP_UNCONFIRMED'].includes(activeTask.value?.phase || '')) return formatRobotMode(activeTask.value?.phase)
   if (motionPaused.value) return '移动已暂停'
+  if (!motionKnown.value) return '正在核实机器人状态'
+  const task = activeTask.value
+  if (task && ['nav', 'vip_welcome'].includes(task.kind || '')) {
+    if (task.phase === 'WAITING_GUEST' && task.paused_returning) return '返航暂停 · 等待客人'
+    const mode = formatRobotMode(task.phase || 'NAVIGATING')
+    return task.kind === 'vip_welcome' ? `${mode} · ${formatPoiName(task.poi_id || task.target_poi)}` : mode
+  }
+  if (motionPending.value) return '正在核实移动请求'
   if (activeTask.value?.kind === 'program') return '盛典演出中'
-  if (activeTask.value?.kind === 'nav') return '带路引导中'
   if (activeTask.value?.kind === 'checkin') return '入住陪护中'
   return formatRobotMode(robot.value?.active_mode ?? robotTelemetry.value.active_mode ?? robotTelemetry.value.mode)
 })

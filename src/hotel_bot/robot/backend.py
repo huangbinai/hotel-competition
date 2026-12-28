@@ -10,7 +10,7 @@ import re
 import secrets as _secrets
 import threading
 import time
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
@@ -46,6 +46,7 @@ class RobotBackend(Protocol):
 
     def health(self) -> dict[str, Any]: ...
     def telemetry(self) -> dict[str, Any]: ...
+    def fresh_telemetry(self) -> dict[str, Any]: ...
     def clearance(self, radius_m: float = 2.0) -> dict[str, Any]: ...
     def navigate(self, poi_id: str, goal: dict[str, Any] | None = None) -> dict[str, Any]: ...
     def pnc_state(self, task_id: int) -> dict[str, Any]: ...
@@ -283,9 +284,15 @@ class HduHttpBackend:
         payload: dict[str, Any],
         *,
         timeout: float | None = None,
+        stop: threading.Event | None = None,
+        authorize: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Run a leased write request, transparently recovering once if bridge lease expired."""
         self.ensure_lease()
+        if stop is not None and stop.is_set():
+            raise RobotBackendError("NAV_CHANGED", "导航已中断")
+        if authorize:
+            authorize()
         try:
             return self._request(endpoint, payload, timeout=timeout)
         except RobotBackendError as exc:
@@ -293,18 +300,32 @@ class HduHttpBackend:
                 raise
             # Bridge rejected at _gate() before any hardware side-effect; re-acquire lease and retry once.
             self.ensure_lease(force=True)
+            if stop is not None and stop.is_set():
+                raise RobotBackendError("NAV_CHANGED", "导航已中断")
+            if authorize:
+                authorize()
             return self._request(endpoint, payload, timeout=timeout)
 
-    def health(self) -> dict[str, Any]:
-        return self._request("health")
+    def health(self, *, timeout: float | None = None) -> dict[str, Any]:
+        return self._request("health", timeout=timeout)
 
     def telemetry(self) -> dict[str, Any]:
         return self._request("telemetry", timeout=min(self.timeout, 1.0))
+
+    def fresh_telemetry(self, *, timeout: float | None = None) -> dict[str, Any]:
+        return self._request("telemetry", fresh=1, timeout=timeout or max(self.timeout, 1.0))
 
     def clearance(self, radius_m: float = 2.0) -> dict[str, Any]:
         return self._request("clearance", radius_m=radius_m)
 
     def navigate(self, poi_id: str, goal: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.navigate_interruptible(poi_id, goal)
+
+    def navigate_interruptible(
+        self, poi_id: str, goal: dict[str, Any] | None, *,
+        stop: threading.Event | None = None, reserved: Callable[[int], None] | None = None,
+        authorize: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(goal, dict):
             raise RobotBackendError("POI_UNBOUND", f"点位 {poi_id} 未绑定导航坐标，请检查 ROBOT_BINDINGS_PATH")
         path = goal.get("path")
@@ -334,7 +355,13 @@ class HduHttpBackend:
             "target": target,
             "payload": body,
         }
-        return self._leased_request("pnc/navigate", payload, timeout=max(self.timeout, 5.0))
+        if reserved is not None:
+            reserved(tid)
+        result = self._leased_request("pnc/navigate", payload, timeout=max(self.timeout, 5.0), stop=stop,
+                                      authorize=authorize)
+        if result.get("task_id") != tid:
+            raise RobotBackendError("NAV_UNCONFIRMED", "导航回执与本次请求不匹配")
+        return result
 
     def pnc_state(self, task_id: int) -> dict[str, Any]:
         return self._request("pnc/state", {"task_id": int(task_id)}, timeout=min(self.timeout, 1.5))
@@ -345,8 +372,9 @@ class HduHttpBackend:
             return self._leased_request("pnc/control", payload)
         return self._request("pnc/control", payload, timeout=max(self.timeout, 2.5))
 
-    def cancel_nav(self, task_id: Any) -> dict[str, Any]:
-        return self.pnc_control(int(task_id), "cancel")
+    def cancel_nav(self, task_id: Any, *, timeout: float | None = None) -> dict[str, Any]:
+        return self._request("pnc/control", {"task_id": int(task_id), "action": "cancel"},
+                             timeout=timeout or max(self.timeout, 2.5))
 
     def play_action(
         self,
@@ -494,9 +522,15 @@ class MockRobotBackend:
         return None
 
     def health(self) -> dict[str, Any]:
+        with self._lock:
+            active = next((tid for tid, status in self.nav_states.items() if status in ("RUNNING", "PAUSED")), None)
         return {
             "ok": True,
             "version": "mock-2.0",
+            "active_pnc_task_id": active,
+            "active_action_cmd_id": None,
+            "pnc_pending": False,
+            "velocity_clock_ms": time.monotonic_ns() / 1_000_000,
             "allow_motion": True,
             "estop_latched": bool(self.mock_telemetry.get("estop")),
             "ros_available": False,
@@ -510,6 +544,11 @@ class MockRobotBackend:
                 "timestamp_ms": int(time.time() * 1000),
                 "pose": dict(self.mock_telemetry.get("pose") or {}),
             }
+
+    def fresh_telemetry(self) -> dict[str, Any]:
+        frame = self.telemetry()
+        frame.setdefault("velocity_sample_ms", time.monotonic_ns() / 1_000_000)
+        return frame
 
     def clearance(self, radius_m: float = 2.0) -> dict[str, Any]:
         with self._lock:
@@ -559,7 +598,8 @@ class MockRobotBackend:
         return {"ok": True, "accepted": True, "task_id": tid, "action": action, "status": "CANCELLED" if action == "cancel" else "OK"}
 
     def cancel_nav(self, task_id: Any) -> dict[str, Any]:
-        return self.pnc_control(int(task_id), "cancel")
+        return {**self.pnc_control(int(task_id), "cancel"), "velocity_clock_ms": time.monotonic_ns() / 1_000_000,
+                "pnc_pending": False}
 
     def play_action(
         self,

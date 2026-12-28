@@ -8,7 +8,9 @@ from datetime import datetime, timedelta, timezone
 from enum import IntEnum
 import logging
 import threading
+import time
 from typing import Any, Callable
+from uuid import uuid4
 
 from .db import Database
 
@@ -72,6 +74,10 @@ class AppState:
         self.mock = mock
         self._lock = threading.RLock()
         self._transition_lock = threading.RLock()
+        self._motion_revision = uuid4().hex
+        self._dashboard_pending = False
+        self._dashboard_views: dict[str, tuple[str, str, float]] = {}
+        self._safety_epoch = 0
         self.motion_paused: bool = False
         self.motion_pause_reason: str = ""
         self.active_task: dict[str, Any] | None = None
@@ -119,13 +125,20 @@ class AppState:
     def latch_emergency_pause(self, reason: str) -> None:
         """Close the local motion gate without waiting for storage, callbacks or I/O."""
         with self._lock:
+            self._safety_epoch += 1
+            self._motion_revision = uuid4().hex
             self.motion_paused = True
             self.motion_pause_reason = reason
 
-    def set_motion_paused(self, paused: bool, reason: str = "") -> dict[str, Any]:
+    def set_motion_paused(self, paused: bool, reason: str = "", *,
+                          expected_revision: str | None = None) -> dict[str, Any] | None:
         paused_bool = bool(paused)
         clean_reason = reason.strip() if paused_bool else ""
         with self._lock:
+            if not paused_bool and expected_revision is not None and expected_revision != self._motion_revision:
+                return None
+            self._safety_epoch += 1
+            self._motion_revision = uuid4().hex
             self.motion_paused = paused_bool
             self.motion_pause_reason = clean_reason
         if paused_bool:
@@ -141,6 +154,53 @@ class AppState:
         with self._lock:
             return deepcopy(self.active_task) if self.active_task is not None else None
 
+    @property
+    def motion_revision(self) -> str:
+        with self._lock:
+            return self._motion_revision
+
+    @property
+    def safety_epoch(self) -> int:
+        with self._lock:
+            return self._safety_epoch
+
+    def invalidate_motion_requests(self) -> None:
+        with self._lock:
+            self._motion_revision = uuid4().hex
+
+    def issue_dashboard_view(self, revision: str, page: str = "") -> str:
+        """A read can replace its tab's previous view, never grant motion from a stale snapshot."""
+        with self._lock:
+            if revision != self._motion_revision:
+                return ""
+            now = time.monotonic()
+            self._dashboard_views = {
+                key: view for key, view in self._dashboard_views.items()
+                if view[0] == revision and view[2] > now and (not page or view[1] != page)
+            }
+            if len(self._dashboard_views) >= 512:
+                self._dashboard_views.pop(next(iter(self._dashboard_views)))
+            token = uuid4().hex
+            self._dashboard_views[token] = (revision, page, now + 20.0)
+            return token
+
+    def claim_dashboard_motion(self, revision: str, *, unlocking: bool = False) -> str | None:
+        """Consume a page snapshot once, even when a write loses its HTTP response."""
+        with self._lock:
+            view = self._dashboard_views.pop(revision, None)
+            if (self._dashboard_pending or not view or view[0] != self._motion_revision
+                    or view[2] <= time.monotonic() or (self.motion_paused and not unlocking)
+                    or (unlocking and (self.active_task or {}).get("phase") in ("GUEST_STOPPING", "STOP_UNCONFIRMED"))):
+                return None
+            self._dashboard_pending = True
+            self._motion_revision = uuid4().hex
+            return self._motion_revision
+
+    def finish_dashboard_motion(self) -> None:
+        with self._lock:
+            self._dashboard_pending = False
+            self._motion_revision = uuid4().hex
+
     def acquire_task(
         self,
         task: dict[str, Any],
@@ -151,6 +211,7 @@ class AppState:
         reason: str = "",
         allow_same_priority_if: Callable[[dict[str, Any]], bool] | None = None,
         only_if_idle: bool = False,
+        expected_revision: str | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
         """Atomically acquire active_task with strict priority preemption.
 
@@ -166,7 +227,19 @@ class AppState:
         with self._transition_lock:
             with self._lock:
                 cur = self.active_task
+                initial_safety = self._safety_epoch
+                if expected_revision is not None and self._motion_revision != expected_revision:
+                    return False, deepcopy(cur)
                 if only_if_idle and cur is not None:
+                    return False, deepcopy(cur)
+                retained_nav = bool(cur and cur.get("kind") in ("nav", "vip_welcome") and self._active_preempt_cb)
+                if (cur is not None and cur.get("kind") in ("nav", "vip_welcome")
+                        and (cur.get("phase") in ("STARTING", "GUEST_STOPPING", "WAITING_GUEST",
+                                                  "GUEST_RESUMING", "STOP_UNCONFIRMED")
+                             or self._active_owner_id == eff_owner)
+                        and prio > int(TaskPriority.MOTION_PAUSE)):
+                    # Check under the task mutex, including same-owner and VIP preemption.
+                    # Only the navigation service may transition a retained route.
                     return False, deepcopy(cur)
                 cur_owner = self._active_owner_id
                 cur_prio = self._active_priority if self._active_priority is not None else (
@@ -175,6 +248,7 @@ class AppState:
                 if cur is not None and cur_owner == eff_owner:
                     merged = {**cur, **task, "priority": min(prio, cur_prio if cur_prio is not None else prio), "owner_id": eff_owner}
                     self.active_task = merged
+                    self._motion_revision = uuid4().hex
                     if on_preempt is not None:
                         self._active_preempt_cb = on_preempt
                     task_snapshot = deepcopy(merged)
@@ -192,10 +266,11 @@ class AppState:
                     if cur is not None:
                         preempt_cb = self._active_preempt_cb
                         preempted_task = deepcopy(cur)
-                        self.active_task = None
-                        self._active_owner_id = None
-                        self._active_priority = None
-                        self._active_preempt_cb = None
+                        if not retained_nav:
+                            self.active_task = None
+                            self._active_owner_id = None
+                            self._active_priority = None
+                            self._active_preempt_cb = None
 
             if not same_owner:
                 if preempt_cb is not None:
@@ -204,6 +279,9 @@ class AppState:
                         preempt_cb(preempt_reason)
                     except Exception:
                         logger.exception("task_preempt_callback_failed reason=%s", preempt_reason)
+                    with self._lock:
+                        if retained_nav and self.active_task is not None:
+                            return False, deepcopy(self.active_task)
                 if preempted_task is not None:
                     self.publish_event(
                         "robot",
@@ -222,7 +300,10 @@ class AppState:
                     "started_at": task.get("started_at") or _now_iso(),
                 }
                 with self._lock:
+                    if initial_safety != self._safety_epoch and prio > int(TaskPriority.MOTION_PAUSE):
+                        return False, deepcopy(self.active_task)
                     self.active_task = installed
+                    self._motion_revision = uuid4().hex
                     self._active_owner_id = eff_owner
                     self._active_priority = prio
                     self._active_preempt_cb = on_preempt
@@ -237,26 +318,38 @@ class AppState:
         with self._lock:
             return self.active_task is not None and self._active_owner_id == owner_id
 
-    def update_active_task(self, owner_id: str, patch: dict[str, Any], *, emit_event: bool = False) -> bool:
+    def update_active_task(
+        self, owner_id: str, patch: dict[str, Any], *, emit_event: bool = False,
+        unless_stopped: threading.Event | None = None,
+    ) -> bool:
         with self._lock:
             if self.active_task is None or self._active_owner_id != owner_id:
                 return False
+            if unless_stopped is not None and unless_stopped.is_set():
+                return False
+            if any(k in patch and patch[k] != self.active_task.get(k)
+                   for k in ("phase", "hold_id", "task_id", "poi_id", "tour_index", "resume_authority")):
+                self._motion_revision = uuid4().hex
             self.active_task.update(patch)
             snap = deepcopy(self.active_task)
         if emit_event:
             self.publish_event("robot", "active_task_changed", {"active_task": snap})
         return True
 
-    def release_task(self, owner_id: str | None = None, *, kind: str | None = None) -> bool:
+    def release_task(self, owner_id: str | None = None, *, kind: str | None = None,
+                     unless_stopped: threading.Event | None = None) -> bool:
         released = False
         with self._lock:
             if self.active_task is None:
+                return False
+            if unless_stopped is not None and unless_stopped.is_set():
                 return False
             if owner_id is not None and self._active_owner_id != owner_id:
                 return False
             if owner_id is None and kind is not None and self.active_task.get("kind") != kind:
                 return False
             self.active_task = None
+            self._motion_revision = uuid4().hex
             self._active_owner_id = None
             self._active_priority = None
             self._active_preempt_cb = None
@@ -280,10 +373,14 @@ class AppState:
                     return None
                 preempt_cb = self._active_preempt_cb
                 preempted = deepcopy(cur)
-                self.active_task = None
-                self._active_owner_id = None
-                self._active_priority = None
-                self._active_preempt_cb = None
+                self._motion_revision = uuid4().hex
+                # Navigation releases its own owner only after the physical stop.
+                # Keep pending and unconfirmed brakes visible even under a global lock.
+                if cur.get("kind") not in ("nav", "vip_welcome") or preempt_cb is None:
+                    self.active_task = None
+                    self._active_owner_id = None
+                    self._active_priority = None
+                    self._active_preempt_cb = None
             if preempt_cb is not None:
                 try:
                     preempt_cb(reason)
@@ -300,12 +397,13 @@ class AppState:
                     "reason": reason,
                 },
             )
-            self.publish_event("robot", "active_task_changed", {"active_task": None})
+            self.publish_event("robot", "active_task_changed", {"active_task": self.get_active_task()})
         return preempted
 
     def set_active_task(self, task: dict[str, Any] | None) -> None:
         """Backward-compatible direct setter."""
         with self._lock:
+            self._motion_revision = uuid4().hex
             if task is None:
                 self.active_task = None
                 self._active_owner_id = None
@@ -390,6 +488,8 @@ class AppState:
                 "started_at": self.started_at,
                 "motion_paused": self.motion_paused,
                 "motion_pause_reason": self.motion_pause_reason,
+                "motion_revision": self._motion_revision,
+                "dashboard_motion_pending": self._dashboard_pending,
                 "proactive_muted": self._manual_proactive_muted or self._program_proactive_muted,
                 "active_task": deepcopy(self.active_task) if self.active_task is not None else None,
                 "robot_telemetry": deepcopy(self.robot_telemetry),

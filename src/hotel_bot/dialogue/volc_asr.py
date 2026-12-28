@@ -274,15 +274,15 @@ def pcm16_rms(pcm_bytes: bytes) -> float:
     return math.sqrt(total / len(samples)) / 32768.0
 
 
-def _pcm16_stats(pcm_bytes: bytes) -> tuple[int, int]:
+def _pcm16_stats(pcm_bytes: bytes) -> tuple[int, int, int, int]:
     usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
     if usable <= 0:
-        return 0, 0
+        return 0, 0, 0, 0
     samples = array.array("h")
     samples.frombytes(pcm_bytes[:usable])
     if sys.byteorder != "little":
         samples.byteswap()
-    return sum(v * v for v in samples), len(samples)
+    return sum(v * v for v in samples), len(samples), max(abs(min(samples)), abs(max(samples))), samples.count(0)
 
 
 def _is_meaningful_transcript(text: str) -> bool:
@@ -357,8 +357,11 @@ class VolcRealtimeAsrSession:
         self._total_bytes = 0
         self._sum_sq = 0
         self._sample_count = 0
+        self._peak = 0
+        self._zero_samples = 0
         self._latest_text = ""
         self._final_text = ""
+        self._sent_final = False
         self._error_code = ""
         self._ws: Any = None
         self._worker: threading.Thread | None = None
@@ -369,6 +372,12 @@ class VolcRealtimeAsrSession:
     def total_bytes(self) -> int:
         with self._state_lock:
             return self._total_bytes
+
+    @property
+    def final_confirmed(self) -> bool:
+        """Only an explicit, non-empty final response can authorize movement."""
+        with self._state_lock:
+            return bool(self._sent_final and self._final_text and not self._error_code and not self._abort_event.is_set())
 
     def _build_full_client_payload(self) -> dict[str, Any]:
         audio: dict[str, Any] = {
@@ -429,11 +438,13 @@ class VolcRealtimeAsrSession:
             return b""
         ready = bytes(self._pending_pcm[:usable])
         del self._pending_pcm[:usable]
-        sum_sq, count = _pcm16_stats(ready)
+        sum_sq, count, peak, zeros = _pcm16_stats(ready)
         with self._state_lock:
             self._total_bytes += len(ready)
             self._sum_sq += sum_sq
             self._sample_count += count
+            self._peak = max(self._peak, peak)
+            self._zero_samples += zeros
         return ready
 
     def append(self, chunk: bytes | None) -> None:
@@ -448,16 +459,16 @@ class VolcRealtimeAsrSession:
         if ready:
             self._queue.put(("chunk", ready))
 
-    def _is_too_short_or_silent(self) -> bool:
+    def signal_stats(self) -> dict[str, float]:
+        """Return aggregate signal measurements only. No PCM or transcript is retained here."""
         with self._state_lock:
-            sr = self._sample_rate
-            total = self._total_bytes
-            sum_sq = self._sum_sq
             count = self._sample_count
-        if total < int(sr * 2 * _MIN_AUDIO_SEC) or count <= 0:
-            return True
-        rms = math.sqrt(sum_sq / count) / 32768.0
-        return rms < _MIN_RMS
+            return {
+                "duration_ms": count * 1000 / self._sample_rate,
+                "rms": math.sqrt(self._sum_sq / max(count, 1)) / 32768.0,
+                "peak": self._peak / 32768.0,
+                "zero_fraction": self._zero_samples / max(count, 1),
+            }
 
     def _send_binary(self, ws: Any, frame: bytes) -> None:
         ws.send_binary(frame)
@@ -495,7 +506,8 @@ class VolcRealtimeAsrSession:
                 self._latest_text = text
         if resp.is_last_package:
             with self._state_lock:
-                self._final_text = text or self._latest_text
+                # Keep partial text available for braking, but never promote it on an empty tail.
+                self._final_text = text
             self._done_event.set()
             return True
         return False
@@ -661,13 +673,15 @@ class VolcRealtimeAsrSession:
                             self._send_binary(ws, build_audio_only_request(seq, part, is_last=False))
                             seq += 1
                             if self._drain_readable(ws):
-                                break
-                        if not self._done_event.is_set() and not self._abort_event.is_set():
-                            self._send_binary(ws, build_audio_only_request(seq, parts[-1], is_last=True))
-                            seq += 1
+                                return
+                        last_chunk = parts[-1]
                     else:
-                        self._send_binary(ws, build_audio_only_request(seq, b"", is_last=True))
-                        seq += 1
+                        last_chunk = b""
+                    if self._done_event.is_set() or self._abort_event.is_set():
+                        return
+                    self._send_binary(ws, build_audio_only_request(seq, last_chunk, is_last=True))
+                    with self._state_lock:
+                        self._sent_final = True
                     final_deadline = time.monotonic() + self._config.timeout_seconds
                     self._wait_for_ack_and_final(ws, deadline=final_deadline, wait_for_final=True)
                     break
@@ -723,16 +737,18 @@ class VolcRealtimeAsrSession:
         started = time.perf_counter()
         ready = self._ingest_chunk(final_chunk) if final_chunk else b""
         with self._state_lock:
-            self._finished = True
             total_bytes = self._total_bytes
 
-        if self._is_too_short_or_silent():
+        signal = self.signal_stats()
+        if signal["duration_ms"] < _MIN_AUDIO_SEC * 1000 or signal["rms"] < _MIN_RMS:
             logger.info("volc_asr_short_or_silent bytes=%d", total_bytes)
             self.abort()
             return "", 0.0, total_bytes
 
-        if not self._started:
-            self.start()
+        # A LinkSoul final packet can contain the entire utterance. start() rejects a finished session.
+        self.start()
+        with self._state_lock:
+            self._finished = True
         self._queue.put(("final", ready))
 
         wait_sec = self._config.timeout_seconds if timeout is None else max(0.5, float(timeout))

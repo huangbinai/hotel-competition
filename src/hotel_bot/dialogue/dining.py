@@ -82,13 +82,16 @@ class DiningGuide:
                 self._aliases[_key(alias)] = key
         self.exclusions.update(a for a in knowledge.private_room_aliases if "包厢" not in a)
 
-    def response(self, key: str, lang: str, *, offer: bool) -> FastMatchResult:
+    def response(self, key: str, lang: str, *, offer: bool, verify_name: bool = False) -> FastMatchResult:
         venue = self.knowledge.dining[key]
         poi_id = dining_route_poi(venue)
         if not poi_id:
             return FastMatchResult("information_only", self._format(_NO_ROUTE, venue, lang), lang)
         templates = self._offer if offer else self._departure
         reply = self._format(templates["lobby_bar" if key == "lobby_bar" else "restaurant"], venue, lang)
+        if offer and verify_name and lang == "zh":
+            reply = (f"您说的可能是{spoken_floor(venue.floor, lang)}楼的{venue.spoken_name(lang)}。"
+                     "需要我带您到一楼电梯通道口吗？")
         # Jia Café retains its dedicated shortcut. Other routes share the entrance
         # and carry a locally resolved destination so their arrival speech stays distinct.
         return FastMatchResult("guide_offer" if offer else "guide", reply, lang,
@@ -116,6 +119,10 @@ class DiningGuide:
             if m := re.fullmatch(pattern, phrase):
                 if m[1] in _MEAL:
                     return "meal", _MEAL[m[1]]
+                # Observed ASR confusion. A different proper name is only a candidate
+                # in an explicit request, never a global alias or a dispatch command.
+                if m[1] in ("银河中餐厅", "的银河中餐厅"):
+                    return "verify_name", "yunhe"
                 return "request", self._identify(m[1])
         for pattern in (r"(?:iwant|i'dlike)togoto(?:the)?(.+)", r"(.+?)に行きたい(?:です)?", r"(.+?)에가고싶어요"):
             if m := re.fullmatch(pattern, phrase):
@@ -134,7 +141,7 @@ class DiningGuide:
         mode, key = self._parse(request)
         floors = floors_in(request)
         prior_mode, prior = self._parse(previous) if previous and not complex_request(previous) else ("", "")
-        if request != text and key and mode != "location":
+        if request != text and key and mode not in ("location", "verify_name"):
             mode = "request"
         if prior in ("dining", "private"):
             if floor_reply(text):
@@ -164,7 +171,7 @@ class DiningGuide:
                 "zh": "{name}在{floor}楼。", "en": "You’ll find {name} on the {floor} floor.",
                 "ja": "{name}は{floor}階です。", "ko": "{name} 위치는 {floor}층입니다.",
             }, venue, lang), lang)
-        return self.response(key, lang, offer=mode != "request")
+        return self.response(key, lang, offer=mode != "request", verify_name=mode == "verify_name")
 
     def _clarify(self, kind: str, lang: str, floors: set[int]) -> FastMatchResult:
         if kind == "private":

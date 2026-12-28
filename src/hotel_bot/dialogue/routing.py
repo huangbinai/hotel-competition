@@ -118,7 +118,7 @@ def floors_in(text: str) -> set[int]:
 
 
 _MEETING = re.compile(r"会议室|会议厅|宴会厅|会场|会客厅|(?:meeting|conference|banquet)[ -]?(?:room|hall)s?|"
-                      r"ballrooms?|会議室|会議場|会議ホール|宴会場|회의실|회의장|연회장|미팅룸|볼룸", re.I)
+                      r"ballrooms?|reception[ -]rooms?|応接室|会議室|会議場|会議ホール|宴会場|응접실|회의실|회의장|연회장|미팅룸|볼룸", re.I)
 _DINING = re.compile(r"餐厅|餐馆|饭店|restaurants?|dining (?:room|hall)|レストラン|食堂|레스토랑|식당", re.I)
 _COMPOUND = re.compile(
     r"[?？].*[?？]|"
@@ -128,7 +128,8 @@ _COMPOUND = re.compile(
 )
 _DETAIL = re.compile(
     r"报到|价格|多少|几点|时间|预约|预订|可以吃|开票|发票|退房|收费|过敏|忌口|免费|需要什么|需要带|怎么办|"
-    r"面积|平方|容纳|可坐|租|推荐|菜单|能不能用|能用吗|怎么用|怎么操作|(?:宴会厅?|四季)\s*[ABC]\s*(?:厅|区)?|"
+    r"面积|平方|容纳|可坐|租|推荐|菜单|能不能用|能用吗|怎么用|怎么操作|(?:宴会厅?|四季|年代厅|nian\s*dai hall|年代ホール|ニエンダイホール|녠다이\s*홀)\s*[ABC]\s*(?:厅|区)?|"
+    r"(?:禾城会客厅|hecheng (?:hall|reception room|lounge)|禾城応接室|ホーチョン(?:応接室|ホール)|허청\s*(?:홀|응접실))\s*[ABC](?![a-z])|"
     r"\b(?:ballroom|banquet hall)\s+[A-C]\b|宴会場[ABC]|연회장\s*[ABC]|"
     r"打包|外带|可以带走|能带走|带什么|要带证|证件|护照|要钱|押金|怎么收|能办|可以办|能借|能提供|"
     r"几间|几家|几个|哪些|开门|关门|有啥|吃什么|好吃|能坐|有什么|有没有|定制|布置|"
@@ -159,7 +160,7 @@ def complex_request(text: str) -> bool:
 def navigation_question(text: str) -> bool:
     return bool(_DETAIL.search(text) or _DEFERRED.search(text) or re.search(
         r"或者|还是|不要|不是要去|请问能否|能不能用|需要带|是否有|"
-        r"旁边|旁的|隔壁|对面|附近|外面|酒店外|别的|其他|其它|"
+        r"旁边|旁的|隔壁|对面|附近|外面|[前后左右](?:面|边|侧|方)的|酒店外|别的|其他|其它|"
         r"\b(?:next to|beside|opposite|nearby|near|outside|another|other)\b|"
         r"の隣|のそば|の近く|の向かい|近くの|別の|옆|근처|맞은편|다른|"
         r"\b(?:or|instead of|not to|if i|can i use)\b|ではなく|じゃなく|말고|아니라", text, re.I,

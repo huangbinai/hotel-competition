@@ -226,7 +226,7 @@ def test_empty_return_chatter_filter_chat_pause_farewell_resume_and_pivot() -> N
         assert robot.navigation_mode() == "outbound"
         assert state.get_active_task()["poi_id"] == "restroom"
 
-        # Cancel outbound and test explicit "停一下" during RETURNING_ORIGIN stays permanently idle
+        # An explicit guest wait on return outlives the conversational idle timer.
         robot.cancel_nav(return_origin=False)
         backend.commands.clear()
         ret2 = robot.goto_poi("welcome_origin", lang="zh")
@@ -237,8 +237,10 @@ def test_empty_return_chatter_filter_chat_pause_farewell_resume_and_pivot() -> N
         r_hold = _FakeVoiceResponse()
         assert adapter.process_text_event("a1", "eh", "停一下", r_hold) == "replied"
         time.sleep(0.12)
-        assert robot.navigation_mode() == "idle"
-        assert state.get_active_task() is None
+        assert robot.navigation_mode() == "waiting_guest"
+        assert state.get_active_task()["poi_id"] == "welcome_origin"
+        assert adapter.process_text_event("a1", "resume", "继续返航", _FakeVoiceResponse()) == "replied"
+        assert robot.navigation_mode() == "returning"
     finally:
         robot.shutdown()
         db.close()
@@ -366,10 +368,11 @@ def test_yingbindian_guide_alias_and_single_threaded_volc_asr() -> None:
         return header + struct.pack(">i", -seq if is_last else seq) + struct.pack(">I", len(body)) + body
 
     class _FakeWs:
-        def __init__(self) -> None:
+        def __init__(self, tail: str = "final") -> None:
             self.sent: list[bytes] = []
             self._recv_q: list[bytes] = []
             self.closed = False
+            self.tail = tail
 
         def settimeout(self, _t: float) -> None:
             return None
@@ -377,8 +380,14 @@ def test_yingbindian_guide_alias_and_single_threaded_volc_asr() -> None:
         def send_binary(self, data: bytes) -> None:
             self.sent.append(data)
             seq = struct.unpack(">i", data[4:8])[0]
-            if seq == 1:
+            if seq == 1 and self.tail == "premature":
+                self._recv_q.append(_encode_server_resp(1, "继续", is_last=True))
+            elif seq == 1:
                 self._recv_q.append(_encode_server_resp(1, "", is_last=False))
+            elif seq < 0 and self.tail != "final":
+                self._recv_q.append(_encode_server_resp(abs(seq), "继续", is_last=False))
+                if self.tail == "empty":
+                    self._recv_q.append(_encode_server_resp(abs(seq) + 1, "", is_last=True))
             elif seq < 0:
                 self._recv_q.append(_encode_server_resp(abs(seq), "带我去迎宾点", is_last=True))
             else:
@@ -388,6 +397,11 @@ def test_yingbindian_guide_alias_and_single_threaded_volc_asr() -> None:
             return bool(self._recv_q)
 
         def recv(self) -> bytes:
+            if not self._recv_q and self.tail == "timeout":
+                time.sleep(0.01)
+                raise TimeoutError("no terminal frame")
+            if not self._recv_q and self.tail == "disconnect":
+                raise ConnectionError("closed before terminal frame")
             return self._recv_q.pop(0)
 
         def close(self, timeout: float = 0) -> None:
@@ -405,9 +419,28 @@ def test_yingbindian_guide_alias_and_single_threaded_volc_asr() -> None:
     for _ in range(10):
         sess.append(pcm_chunk)
     text, ms, nbytes = sess.finish()
-    assert text == "带我去迎宾点"
+    assert text == "带我去迎宾点" and sess.final_confirmed
     assert nbytes == 6400
     assert ms >= 0.0
     assert len(fake_ws.sent) <= 4  # ACK request + coalesced audio + negative-seq final
     assert struct.unpack(">i", fake_ws.sent[-1][4:8])[0] < 0
     assert fake_ws.closed is True
+
+    # One final SDK packet, no prior start/append. The ASR sender must still run.
+    fake_ws = _FakeWs()
+    session = asr.create_session(sample_rate=16000)
+    text, _, nbytes = session.finish(final_chunk=pcm_chunk * 8 + bytes(1280))
+    assert text == "带我去迎宾点" and session.final_confirmed and nbytes == 6400 and fake_ws.closed
+    stats = session.signal_stats()
+    assert stats["duration_ms"] == 200 and stats["zero_fraction"] == 0.2
+    assert 0 < stats["rms"] < stats["peak"] == 2000 / 32768
+    silence = asr.create_session(sample_rate=16000)
+    assert silence.finish(final_chunk=bytes(6400))[0] == ""
+    assert silence.signal_stats()["zero_fraction"] == 1
+    assert not silence.final_confirmed
+
+    for tail in ("timeout", "disconnect", "empty", "premature"):
+        fake_ws = _FakeWs(tail)
+        incomplete = asr.create_session()
+        assert incomplete.finish(final_chunk=pcm_chunk * 10, timeout=0.5)[0] == "继续"
+        assert not incomplete.final_confirmed

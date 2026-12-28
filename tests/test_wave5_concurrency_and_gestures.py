@@ -105,6 +105,8 @@ def test_global_left_right_mcap_swap_parity_across_all_four_sources() -> None:
     assert GESTURE_RESOURCES["point_front"][1] == FRONT_MCAP
     assert ARRIVAL_GESTURE_ACTION_BY_POI == {
         "restroom": "point_front",
+        "niandai": "point_front",
+        "hecheng": "point_left",
         "front_desk": "point_left",
         "luggage": "point_left",
         "self_checkin": "point_left",

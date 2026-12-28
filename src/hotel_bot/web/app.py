@@ -6,9 +6,9 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 import time
-from typing import Any
+from typing import Any, Callable
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -37,8 +37,9 @@ logger = logging.getLogger(__name__)
 
 
 class MotionPauseBody(BaseModel):
-    paused: bool
+    paused: bool = Field(..., strict=True)
     reason: str = ""
+    motion_revision: str = ""
 
 
 class VoiceMuteBody(BaseModel):
@@ -47,21 +48,37 @@ class VoiceMuteBody(BaseModel):
 
 class EstopBody(BaseModel):
     reason: str = "dashboard_estop"
+    motion_revision: str = ""
 
 
 class GotoBody(BaseModel):
     poi_id: str
     lang: str = "zh"
+    motion_revision: str = ""
 
 
 class TourBody(BaseModel):
     poi_ids: list[str] = Field(..., min_length=1, max_length=6)
     lang: str = "zh"
+    motion_revision: str = ""
 
 
 class CancelBody(BaseModel):
-    return_origin: bool = True
+    return_origin: bool = Field(False, strict=True)
     lang: str = "zh"
+    owner_id: str | None = None
+    hold_id: str | None = None
+    motion_revision: str = ""
+
+
+class NavPauseBody(BaseModel):
+    owner_id: str = Field(..., min_length=1)
+    hold_id: str | None = None
+
+
+class NavResumeBody(BaseModel):
+    hold_id: str = Field(..., min_length=1)
+    motion_revision: str = ""
 
 
 class ActionBody(BaseModel):
@@ -219,7 +236,9 @@ def create_app(
 
         fast = FastChannel.from_files(cfg.fast_intents_path, cfg.pois_path)
         robot = RobotService(backend, state, db, pois=pois, bindings_path=cfg.bindings_path,
-                             knowledge=fast.knowledge)
+                             knowledge=fast.knowledge, voice_resume_ttl_sec=cfg.voice_resume_ttl_sec,
+                             nav_stop_timeout_sec=None if use_mock else cfg.nav_stop_timeout_sec,
+                             nav_stop_poll_sec=None if use_mock else cfg.nav_stop_poll_sec)
         slow = SlowChannel.from_settings(cfg, llm_caller=llm_caller)
         corrector = AsrCorrector.from_file(cfg.asr_corrections_path)
         dialogue = DialogueEngine(
@@ -299,12 +318,16 @@ def create_app(
         }
 
     @app.get("/api/state")
-    def get_state() -> dict[str, Any]:
+    def get_state(response: Response, x_dashboard_page: str = Header("", max_length=64)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        status = app.state.robot.get_status()
+        app.state.robot.refresh_wait_status()
         snap = app.state.state.snapshot()
-        snap["robot_status"] = app.state.robot.get_status()
+        snap["robot_status"] = status
         snap["pms_summary"] = app.state.pms.summary()
         snap["open_alerts"] = app.state.db.list_alerts(only_open=True, limit=20)
         snap["unacked_alerts_count"] = app.state.db.count_unacked_alerts()
+        snap["motion_revision"] = app.state.state.issue_dashboard_view(snap["motion_revision"], x_dashboard_page)
         return snap
 
     @app.get("/api/dashboard/summary")
@@ -397,7 +420,15 @@ def create_app(
 
     @app.post("/api/robot/motion-pause")
     def set_motion_pause(body: MotionPauseBody) -> dict[str, Any]:
-        event = app.state.state.set_motion_paused(body.paused, body.reason)
+        if not body.paused:
+            return dashboard_motion(body.motion_revision, lambda revision: change_motion_pause(body, revision),
+                                    unlocking=True)
+        return change_motion_pause(body)
+
+    def change_motion_pause(body: MotionPauseBody, revision: str | None = None) -> dict[str, Any]:
+        event = app.state.state.set_motion_paused(body.paused, body.reason, expected_revision=revision)
+        if event is None:
+            return {"ok": False, "error": "NAV_CHANGED", "detail": "安全状态已变化，请重新核实"}
         return {
             "ok": True,
             "motion_paused": app.state.state.motion_paused,
@@ -413,19 +444,50 @@ def create_app(
 
     @app.post("/api/robot/unlock")
     def robot_unlock(body: EstopBody) -> dict[str, Any]:
-        return app.state.robot.clear_estop(body.reason)
+        return dashboard_motion(body.motion_revision, lambda revision: app.state.robot.clear_estop(
+            body.reason, expected_revision=revision), unlocking=True)
+
+    def dashboard_motion(revision: str, command: Callable[[str], dict[str, Any]], *,
+                         unlocking: bool = False) -> dict[str, Any]:
+        state = app.state.state
+        if state.motion_paused and not unlocking:
+            return {"ok": False, "error": "MOTION_PAUSED", "detail": state.motion_pause_reason or "移动已暂停"}
+        claimed = state.claim_dashboard_motion(revision, unlocking=unlocking)
+        if not claimed:
+            return {"ok": False, "error": "NAV_CHANGED", "detail": "操作已过期或正在执行，请刷新并核实任务"}
+        try:
+            return command(claimed)
+        finally:
+            state.finish_dashboard_motion()
 
     @app.post("/api/robot/goto")
     def robot_goto(body: GotoBody) -> dict[str, Any]:
-        return app.state.robot.goto_poi(body.poi_id, lang=body.lang)
+        return dashboard_motion(body.motion_revision, lambda revision: app.state.robot.goto_poi(
+            body.poi_id, lang=body.lang, expected_revision=revision))
 
     @app.post("/api/robot/tour")
     def robot_tour(body: TourBody) -> dict[str, Any]:
-        return app.state.robot.start_lobby_tour(body.poi_ids, lang=body.lang)
+        return dashboard_motion(body.motion_revision, lambda revision: app.state.robot.start_lobby_tour(
+            body.poi_ids, lang=body.lang, expected_revision=revision))
 
     @app.post("/api/robot/cancel")
     def robot_cancel(body: CancelBody) -> dict[str, Any]:
-        return app.state.robot.cancel_nav(return_origin=body.return_origin, lang=body.lang)
+        if not body.return_origin:
+            return app.state.robot.cancel_nav(return_origin=False, lang=body.lang, owner_id=body.owner_id,
+                                              hold_id=body.hold_id)
+        if not body.owner_id:
+            return {"ok": False, "error": "NAV_CHANGED", "detail": "未指定当前带路任务，已阻止返航"}
+        return dashboard_motion(body.motion_revision, lambda revision: app.state.robot.cancel_nav(
+            return_origin=True, lang=body.lang, owner_id=body.owner_id, hold_id=body.hold_id, expected_revision=revision))
+
+    @app.post("/api/robot/nav/pause")
+    def robot_nav_pause(body: NavPauseBody) -> dict[str, Any]:
+        return app.state.robot.pause_nav(owner_id=body.owner_id, reason="dashboard", hold_id=body.hold_id)
+
+    @app.post("/api/robot/nav/resume")
+    def robot_nav_resume(body: NavResumeBody) -> dict[str, Any]:
+        return dashboard_motion(body.motion_revision, lambda revision: app.state.robot.resume_nav(
+            body.hold_id, expected_revision=revision))
 
     @app.post("/api/robot/action")
     def robot_action(body: ActionBody) -> dict[str, Any]:

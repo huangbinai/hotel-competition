@@ -1,4 +1,4 @@
-"""Test the shared elevator approach without a robot or private hotel bindings."""
+"""Test shared stops and onward directions without a robot or private hotel bindings."""
 
 import json
 import time
@@ -62,6 +62,150 @@ def wait_for(predicate):
     while not predicate():
         assert time.monotonic() < deadline
         time.sleep(0.01)
+
+
+@pytest.mark.parametrize("query,lang,name,turn", [
+    ("带我去年代厅", "zh", "年代厅", "道路尽头右转"),
+    ("Take me to Niandai Hall", "en", "Niandai Hall", "turn right at the end"),
+    ("年代ホールに案内してください", "ja", "年代ホール", "突き当たりを右"),
+    ("녠다이홀로 안내해 주세요", "ko", "녠다이홀", "끝에서 오른쪽"),
+])
+def test_niandai_guidance_keeps_the_shared_stop_and_directions_after_pause(guide, query, lang, name, turn):
+    engine, robot, backend = guide
+    goal = {"floor": "1F", "map_id": "test-map", "payload": {"target_id": "test-restroom"}}
+    robot._bindings.update(restroom=goal, niandai={"floor": "1F", "payload": {"target_id": "wrong"}})
+    start = engine.handle_text("hall", query)
+    assert start.channel == "fast" and start.intent == "guide" and start.lang == lang
+    assert name in start.reply and turn not in start.reply
+    assert start.tool_calls == [{"name": "guide_to", "arguments": {"poi_id": "niandai"}}]
+    assert start.tool_results[0]["target_poi"] == "restroom"
+    assert engine.handle_text("hall", "停一下").tool_results[0]["paused"]
+    assert robot.state.get_active_task()["poi_id"] == "niandai"
+    resume = engine.handle_text("hall", "继续带路").tool_results[0]
+    assert resume["ok"] and resume["poi_id"] == "niandai" and resume["target_poi"] == "restroom"
+    assert [(c["poi_id"], c["goal"]) for c in backend.commands if c["cmd"] == "navigate"] == [("restroom", goal)] * 2
+    assert not any(c["cmd"] in ("play_mcap", "play_tts") for c in backend.commands)
+    backend.complete_nav(resume["task_id"])
+    wait_for(lambda: robot.navigation_mode() == "dwelling")
+    spoken, = [c["text"] for c in backend.commands if c["cmd"] == "play_tts"]
+    assert turn in spoken and name in spoken
+    assert not any(s in (start.reply + spoken).lower() for s in ("卫生间", "洗手间", "restroom", "トイレ", "화장실"))
+    if lang == "zh":
+        assert spoken == "请向正前方直走，到道路尽头右转即是年代厅。"
+    assert [c["action_id"] for c in backend.commands if c["cmd"] == "play_mcap"] == ["point_front"]
+    other = engine.handle_text("next", "带我去卫生间")
+    assert other.tool_results[0]["already_here"] and "卫生间" in other.reply and "年代厅" not in other.reply
+    again = engine.handle_text("again", query)
+    assert again.tool_results[0]["already_here"] and again.reply == spoken
+    assert sum(c["cmd"] == "navigate" for c in backend.commands) == 2
+
+
+@pytest.mark.parametrize("pair", [["restroom", "niandai"], ["niandai", "restroom"]])
+def test_niandai_colocated_tour_preserves_directions_in_either_order(guide, pair):
+    _, robot, backend = guide
+    robot._bindings["restroom"] = {"floor": "1F", "payload": {"target_id": "test-restroom"}}
+    started = robot.start_lobby_tour([*pair, "front_desk"])
+    assert started["ok"] and started["poi_ids"] == ["niandai", "front_desk"]
+    assert started["target_poi"] == "restroom"
+    assert [c["poi_id"] for c in backend.commands if c["cmd"] == "navigate"] == ["restroom"]
+
+
+def test_niandai_rejects_a_separate_binding_wrong_floor_and_wrong_stop(guide):
+    _, robot, backend = guide
+    robot._bindings["niandai"] = {"floor": "1F", "payload": {"target_id": "wrong"}}
+    assert robot.goto_poi("niandai")["error"] == "POI_UNBOUND"
+    robot._bindings["restroom"] = {"floor": "2F"}
+    assert robot.goto_poi("niandai")["error"] == "INVALID_BINDING"
+    robot._pois["niandai"]["colocated_with"] = "elevator"
+    assert robot.goto_poi("niandai")["error"] == "INVALID_BINDING"
+    assert not any(c["cmd"] == "navigate" for c in backend.commands)
+
+
+HECHENG_ARRIVAL = "您好，请从我左前方进入走廊，右转后一直往前走，走廊尽头左手边就是禾城会客厅啦"
+
+
+@pytest.fixture
+def hecheng_goal():
+    # The synthetic map has a native named stop. No pose is supplied or inferred.
+    return {
+        "floor": "1F",
+        "map_id": "123",
+        "target": {"source": "map", "id": 21},
+        "path": "/rpc/aimdk.protocol.PncService/PlanningNaviToGoal",
+        "payload": {"map_id": "123", "target_id": 21, "guide_line_id": 0, "ackerman_mode": False},
+    }
+
+
+@pytest.mark.parametrize("query,lang,name,left,right", [
+    ("请带我去一楼的禾城会客厅", "zh", "禾城会客厅", "左前方", "右转"),
+    ("Take me to Hecheng Reception Room", "en", "Hecheng", "left", "right"),
+    ("禾城応接室に案内してください", "ja", "応接室", "左", "右"),
+    ("허청 응접실로 안내해 주세요", "ko", "허청", "왼쪽", "오른쪽"),
+])
+def test_hecheng_only_points_left_at_its_own_corridor_stop_after_resume(guide, hecheng_goal, query, lang, name, left, right):
+    engine, robot, backend = guide
+    robot._bindings["hecheng"] = hecheng_goal
+    start = engine.handle_text("hall", query)
+    assert start.channel == "fast" and start.intent == "guide" and start.lang == lang
+    assert start.tool_calls == [{"name": "guide_to", "arguments": {"poi_id": "hecheng"}}]
+    assert name in start.reply and left not in start.reply and right not in start.reply
+    assert start.tool_results[0]["target_poi"] == "hecheng"
+    assert engine.handle_text("hall", "停一下").tool_results[0]["paused"]
+    resumed = engine.handle_text("hall", "继续带路").tool_results[0]
+    assert resumed["ok"] and resumed["poi_id"] == resumed["target_poi"] == "hecheng"
+    assert [(c["poi_id"], c["goal"]) for c in backend.commands if c["cmd"] == "navigate"] == [("hecheng", hecheng_goal)] * 2
+    assert not any(c["cmd"] in ("play_tts", "play_mcap") for c in backend.commands)
+    backend.complete_nav(resumed["task_id"])
+    wait_for(lambda: robot.navigation_mode() == "dwelling")
+    gesture, = [c for c in backend.commands if c["cmd"] == "play_mcap"]
+    assert (gesture["action_id"], gesture["duration_ms"]) == ("point_left", 6770)
+    spoken, = [c["text"] for c in backend.commands if c["cmd"] == "play_tts"]
+    assert name in spoken and left in spoken and right in spoken
+    if lang == "zh":
+        assert spoken.rstrip("。") == HECHENG_ARRIVAL
+    repeated = engine.handle_text("another", query)
+    assert repeated.tool_results[0]["already_here"] and repeated.reply == spoken
+    assert sum(c["cmd"] == "navigate" for c in backend.commands) == 2
+
+
+def test_hecheng_retains_directions_but_suppresses_left_gesture_below_clearance(guide, hecheng_goal):
+    engine, robot, backend = guide
+    robot._bindings["hecheng"] = hecheng_goal
+    start = engine.handle_text("hall", "带我去禾城会客厅")
+    backend.mock_min_obstacle_m = 0.49
+    backend.complete_nav(start.tool_results[0]["task_id"])
+    wait_for(lambda: robot.navigation_mode() == "dwelling")
+    assert not any(c["cmd"] == "play_mcap" for c in backend.commands)
+    spoken, = [c["text"] for c in backend.commands if c["cmd"] == "play_tts"]
+    assert spoken.rstrip("。") == HECHENG_ARRIVAL
+
+
+@pytest.mark.parametrize("invalid", [
+    "unbound", "wrong_floor", "wrong_target", "wrong_payload", "wrong_map", "wrong_top_map", "pose", "shared",
+])
+def test_hecheng_must_be_bound_to_the_registered_native_stop_before_dispatch(guide, hecheng_goal, invalid):
+    _, robot, backend = guide
+    if invalid != "unbound":
+        robot._bindings["hecheng"] = hecheng_goal
+    if invalid == "wrong_floor":
+        hecheng_goal["floor"] = "2F"
+    elif invalid == "wrong_target":
+        hecheng_goal["target"]["id"] = 18
+    elif invalid == "wrong_payload":
+        hecheng_goal["payload"]["target_id"] = 18
+    elif invalid == "wrong_map":
+        hecheng_goal["payload"]["map_id"] = "456"
+    elif invalid == "wrong_top_map":
+        hecheng_goal["map_id"] = hecheng_goal["payload"]["map_id"] = "456"
+    elif invalid == "pose":
+        robot._bindings["hecheng"] = robot._bindings["elevator"]
+    elif invalid == "shared":
+        robot._pois["hecheng"]["colocated_with"] = "elevator"
+    expected = "POI_UNBOUND" if invalid == "unbound" else "INVALID_BINDING"
+    assert robot.goto_poi("hecheng")["error"] == expected
+    assert robot.start_lobby_tour(["hecheng", "front_desk"])["error"] == expected
+    assert robot.state.get_active_task() is None
+    assert not any(c["cmd"] == "navigate" for c in backend.commands)
 
 
 @pytest.mark.parametrize("language,landmark,turn,floor", [
@@ -172,6 +316,30 @@ def test_lobby_bar_points_forward_and_gives_walking_directions_only_on_arrival(g
     if lang == "zh":
         assert spoken == "您好，请沿着我正前方的通道往前走，左手边就是曜大堂吧啦。祝您度过愉快的时光！"
     assert engine.fast_channel.already_here_reply("elevator", lang, "lobby_bar") == spoken
+
+
+@pytest.mark.parametrize("query,key,expected", [
+    ("带我去云禾中餐厅", "yunhe", ("云禾中餐厅", "十二楼")),
+    ("带我去曜大堂吧", "lobby_bar", ("左手边", "曜大堂吧")),
+    ("Take me to the Chinese restaurant", "yunhe", ("Yunhe", "twelfth")),
+])
+def test_guest_wait_preserves_entrance_binding_arrival_language_and_pointing(guide, query, key, expected):
+    engine, robot, backend = guide
+    result = engine.handle_text("guest", query)
+    original = result.tool_results[0]
+    assert engine.handle_text("guest", "先停一下").tool_results[0]["paused"]
+    assert robot.state.get_active_task()["dining_id"] == key
+    assert robot.state.get_active_task()["lang"] == result.lang
+    assert not any(c["cmd"] in ("play_tts", "play_mcap") for c in backend.commands)
+    new = engine.handle_text("guest", "继续带路").tool_results[0]
+    assert new["ok"] and original["owner_id"] == new["owner_id"] and new["dining_id"] == key
+    assert original["task_id"] != new["task_id"]
+    assert [c["goal"] for c in backend.commands if c["cmd"] == "navigate"] == [robot._bindings["elevator"]] * 2
+    backend.complete_nav(new["task_id"])
+    wait_for(lambda: robot.navigation_mode() == "dwelling")
+    spoken, = [c["text"] for c in backend.commands if c["cmd"] == "play_tts"]
+    assert all(part in spoken for part in expected)
+    assert [c["action_id"] for c in backend.commands if c["cmd"] == "play_mcap"] == ["point_front"]
 
 
 def test_shared_entrance_switches_between_walking_and_elevator_without_moving_again(guide):

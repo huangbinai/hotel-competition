@@ -38,8 +38,18 @@ export interface RobotStatusPayload {
 
 export interface ActiveTask {
   kind?: string
+  owner_id?: string
+  phase?: string
+  hold_id?: string | null
+  pause_reason?: string | null
+  paused_returning?: boolean
+  resume_authority?: 'voice' | 'dashboard' | 'staff_takeover' | 'expired' | 'none' | null
+  voice_remaining_sec?: number
+  ending_route?: boolean
+  tour_index?: number
+  total_stops?: number
   priority?: number
-  task_id?: string
+  task_id?: string | number
   poi_id?: string
   target_poi?: string
   dining_name?: string
@@ -384,6 +394,10 @@ export interface ActionResponse {
   ok: boolean
   error?: string
   detail?: string
+  paused?: boolean
+  returning_origin?: boolean
+  route_retained?: boolean
+  resume_stage?: 'preflight' | 'rejected' | 'taken_over' | 'unconfirmed' | 'changed' | 'ended'
   min_obstacle_m?: number | null
   [key: string]: unknown
 }
@@ -426,6 +440,25 @@ export function formatApiError(err: unknown): string {
   return String(err || '未知错误')
 }
 
+// Bound both connection and body reads. Aborting the browser cannot revoke a
+// command already accepted by FastAPI. Only a fresh state read may follow it.
+async function robotRequest<T>(url: string, init?: RequestInit): Promise<T> {
+  const controller = new AbortController()
+  const write = init?.method === 'POST'
+  let timer: number | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      reject(new Error(write ? '请求超时，后台可能仍在执行，正在核实状态' : '读取机器人状态超时'))
+      controller.abort()
+    }, write ? 7000 : 3500)
+  })
+  try {
+    return await Promise.race([req<T>(url, { ...init, cache: 'no-store', signal: controller.signal }), deadline])
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
 // A half-open connection must not leave the operator waiting indefinitely.
 // A timed-out command may already have arrived, so never retry a write here.
 async function directorRequest<T>(url: string, init?: RequestInit): Promise<T> {
@@ -441,12 +474,15 @@ async function directorRequest<T>(url: string, init?: RequestInit): Promise<T> {
   }
 }
 
+// Correlates reads within this tab. This is not an operator identity or a credential.
+const dashboardPage = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16)).join('-')
+
 export const api = {
-  getHealth: () => req<HealthStatus>('/api/health'),
-  getState: () => req<Record<string, unknown>>('/api/state'),
-  getDashboardSummary: () => req<DashboardSummary>('/api/dashboard/summary'),
+  getHealth: () => robotRequest<HealthStatus>('/api/health'),
+  getState: () => robotRequest<Record<string, unknown>>('/api/state', { headers: { 'X-Dashboard-Page': dashboardPage } }),
+  getDashboardSummary: () => robotRequest<DashboardSummary>('/api/dashboard/summary'),
   getAlerts: (unacknowledgedOnly = false, limit = 50) =>
-    req<{ count: number; unacked_count: number; alerts: AlertRecord[] }>(
+    robotRequest<{ count: number; unacked_count: number; alerts: AlertRecord[] }>(
       `/api/alerts?unacknowledged_only=${unacknowledgedOnly ? 'true' : 'false'}&limit=${limit}`
     ),
   ackAlert: (alertId: number) =>
@@ -474,10 +510,10 @@ export const api = {
     req<{ count: number; logs: LogEntry[] }>(
       `/api/debug/logs?limit=${limit}${level && level !== 'ALL' ? `&level=${encodeURIComponent(level)}` : ''}`
     ),
-  setMotionPause: (paused: boolean, reason = '') =>
-    req<{ ok: boolean; motion_paused: boolean; reason: string }>('/api/robot/motion-pause', {
+  setMotionPause: (paused: boolean, reason = '', motion_revision?: string) =>
+    robotRequest<ActionResponse>('/api/robot/motion-pause', {
       method: 'POST',
-      body: JSON.stringify({ paused, reason })
+      body: JSON.stringify({ paused, reason, motion_revision })
     }),
   setVoiceMute: (muted: boolean) =>
     req<{ ok: boolean; proactive_muted: boolean }>('/api/voice/mute', {
@@ -485,29 +521,39 @@ export const api = {
       body: JSON.stringify({ muted })
     }),
   estop: (reason = '看板顶栏紧急急停') =>
-    req<{ ok: boolean; reason?: string; error?: string; detail?: string }>('/api/robot/estop', {
+    robotRequest<{ ok: boolean; reason?: string; error?: string; detail?: string }>('/api/robot/estop', {
       method: 'POST',
       body: JSON.stringify({ reason })
     }),
-  unlock: (reason = '看板解除急停') =>
-    req<{ ok: boolean; reason?: string; error?: string; detail?: string }>('/api/robot/unlock', {
+  unlock: (motion_revision: string, reason = '看板解除急停') =>
+    robotRequest<ActionResponse>('/api/robot/unlock', {
       method: 'POST',
-      body: JSON.stringify({ reason })
+      body: JSON.stringify({ reason, motion_revision })
     }),
-  gotoPoi: (poi_id: string, lang = 'zh') =>
-    req<ActionResponse>('/api/robot/goto', {
+  gotoPoi: (poi_id: string, motion_revision: string, lang = 'zh') =>
+    robotRequest<ActionResponse>('/api/robot/goto', {
       method: 'POST',
-      body: JSON.stringify({ poi_id, lang })
+      body: JSON.stringify({ poi_id, lang, motion_revision })
     }),
-  startTour: (poi_ids: string[], lang = 'zh') =>
-    req<ActionResponse>('/api/robot/tour', {
+  startTour: (poi_ids: string[], motion_revision: string, lang = 'zh') =>
+    robotRequest<ActionResponse>('/api/robot/tour', {
       method: 'POST',
-      body: JSON.stringify({ poi_ids, lang })
+      body: JSON.stringify({ poi_ids, lang, motion_revision })
     }),
-  cancelNav: (return_origin = true, lang = 'zh') =>
-    req<{ ok: boolean; returning_origin: boolean; error?: string; detail?: string }>('/api/robot/cancel', {
+  cancelNav: (owner_id: string, return_origin: boolean, motion_revision: string, hold_id?: string | null, lang = 'zh') =>
+    robotRequest<ActionResponse>('/api/robot/cancel', {
       method: 'POST',
-      body: JSON.stringify({ return_origin, lang })
+      body: JSON.stringify({ return_origin, lang, owner_id, motion_revision, hold_id: hold_id || undefined })
+    }),
+  pauseNav: (owner_id: string, hold_id?: string | null) =>
+    robotRequest<ActionResponse>('/api/robot/nav/pause', {
+      method: 'POST',
+      body: JSON.stringify({ owner_id, hold_id: hold_id || undefined })
+    }),
+  resumeNav: (hold_id: string, motion_revision: string) =>
+    robotRequest<ActionResponse>('/api/robot/nav/resume', {
+      method: 'POST',
+      body: JSON.stringify({ hold_id, motion_revision })
     }),
   performAction: (gesture_id: string, lang = 'zh', supervised = false) =>
     req<ActionResponse>('/api/robot/action', {

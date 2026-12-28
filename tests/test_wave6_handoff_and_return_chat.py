@@ -76,7 +76,8 @@ def test_outbound_navigating_and_speaking_arrival_reject_new_goto_with_task_busy
             lambda: (state.get_active_task() or {}).get("phase") == "SPEAKING_ARRIVAL",
             timeout=1.0,
         )
-        assert svc.navigation_mode() == "idle"
+        assert svc.navigation_mode() == "arrival"
+        assert state.get_active_task()["phase"] == "SPEAKING_ARRIVAL"
         assert svc.is_navigating() is False
 
         blocked_during_tts = svc.goto_poi("restroom", lang="zh")
@@ -256,7 +257,7 @@ def test_auto_return_pause_chat_refresh_farewell_shorten_and_auto_resume() -> No
         svc.note_chat_activity(is_farewell=True)
         assert _wait_until(lambda: svc.navigation_mode() == "returning", timeout=0.6)
         assert (time.monotonic() - t_farewell) < 0.25
-        assert be.last_head_screen == "hotel_expr_guiding"
+        assert _wait_until(lambda: be.last_head_screen == "hotel_expr_guiding", timeout=0.25)
 
         ret_legs = [c for c in be.commands if c["cmd"] == "navigate" and c["poi_id"] == "welcome_origin"]
         assert len(ret_legs) == 2

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -70,6 +71,9 @@ class Settings:
     bridge_token: str = ""
     ssh_host: str = ""
     bindings_path: str = ""
+    nav_stop_timeout_sec: float = 3.0
+    nav_stop_poll_sec: float = 0.2
+    voice_resume_ttl_sec: float = 180.0
 
     llm_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
     llm_model: str = "deepseek-v4-1-flash-261214"
@@ -92,6 +96,12 @@ class Settings:
     agibot_agent_code: str = "AI_AGENT_7f9ffc45"
 
     extra_secrets: tuple[str, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        for name in ("nav_stop_timeout_sec", "nav_stop_poll_sec", "voice_resume_ttl_sec"):
+            value = getattr(self, name)
+            if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} 必须是有限正数")
 
     @property
     def config_dir(self) -> Path:
@@ -188,6 +198,9 @@ class Settings:
             bridge_token=bridge_token,
             ssh_host=ssh_host,
             bindings_path=bindings_path,
+            nav_stop_timeout_sec=_as_float(get("HOTEL_NAV_STOP_TIMEOUT_SEC"), 3.0),
+            nav_stop_poll_sec=_as_float(get("HOTEL_NAV_STOP_POLL_SEC"), 0.2),
+            voice_resume_ttl_sec=_as_float(get("HOTEL_VOICE_RESUME_TTL_SEC"), 180.0),
             llm_base_url=get("HOTEL_LLM_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3"),
             llm_model=get("HOTEL_LLM_MODEL", "deepseek-v4-1-flash-261214"),
             llm_api_key=llm_key,

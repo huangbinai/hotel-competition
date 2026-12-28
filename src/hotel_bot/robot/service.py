@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
+from dataclasses import dataclass, field
 import json
 import logging
 import math
@@ -16,7 +18,7 @@ from ..db import Database
 from ..config import Settings
 from ..knowledge import DiningVenue, HotelKnowledge, spoken_floor
 from ..state import AppState, TaskPriority, priority_label
-from .backend import MCAP_ACTION_META, RobotBackend, RobotBackendError
+from .backend import HduHttpBackend, MCAP_ACTION_META, RobotBackend, RobotBackendError
 from .head_screen import HeadScreenCoordinator, HeadScreenPriority
 
 
@@ -51,6 +53,8 @@ GESTURE_RESOURCES: dict[str, tuple[str, str, float]] = {
 # Single source of truth: maps each POI to a logical action ID, then derives .mcap paths from GESTURE_RESOURCES.
 ARRIVAL_GESTURE_ACTION_BY_POI: dict[str, str] = {
     "restroom": "point_front",
+    "niandai": "point_front",
+    "hecheng": "point_left",
     "front_desk": "point_left",
     "luggage": "point_left",
     "self_checkin": "point_left",
@@ -78,6 +82,18 @@ ARRIVAL_PROMPTS: dict[str, dict[str, str]] = {
         "en": "The restroom is straight ahead. Just follow the signs on the wall.",
         "ja": "お手洗いはこの先です。壁の案内表示をご覧ください。",
         "ko": "화장실은 바로 앞에 있습니다. 벽에 있는 안내 표지를 따라가시면 됩니다.",
+    },
+    "niandai": {
+        "zh": "请向正前方直走，到道路尽头右转即是年代厅。",
+        "en": "Go straight ahead and turn right at the end of the hallway. You’ll see Niandai Hall there.",
+        "ja": "正面の通路をまっすぐお進みください。突き当たりを右に曲がると、年代ホールがございます。",
+        "ko": "정면으로 쭉 가시다가 통로 끝에서 오른쪽으로 도시면 녠다이홀이 있습니다.",
+    },
+    "hecheng": {
+        "zh": "您好，请从我左前方进入走廊，右转后一直往前走，走廊尽头左手边就是禾城会客厅啦。",
+        "en": "Enter the hallway just ahead on my left. Turn right and walk straight to the end. The Hecheng Reception Room is on your left.",
+        "ja": "私の左斜め前にある廊下に入り、右に曲がってまっすぐお進みください。突き当たりの左手がホーチョン応接室です。",
+        "ko": "제 왼쪽 앞에 있는 복도로 들어가서 오른쪽으로 돌아 쭉 가세요. 복도 끝 왼편에 허청 응접실이 있습니다.",
     },
     "front_desk": {
         "zh": "您好，这边就是酒店前台，入住、退房都可以在这里办理。",
@@ -322,6 +338,48 @@ class SafetyDenied(RuntimeError):
         super().__init__(f"{code}: {message}")
 
 
+@dataclass(frozen=True)
+class _RouteLeg:
+    """The logical destination survives cancellation of an individual PNC task."""
+
+    poi_id: str
+    lang: str
+    auto_return: bool
+    dining: DiningVenue | None = None
+    stops: tuple[str, ...] = ()
+    index: int = 0
+
+    @property
+    def returning(self) -> bool:
+        return self.poi_id == "welcome_origin" and not self.stops
+
+
+@dataclass
+class _GuestWait:
+    """A single stop round. Its owner survives until submission and braking both settle."""
+
+    owner: str
+    leg: _RouteLeg
+    session_id: str | None
+    reason: str
+    token: str = field(default_factory=lambda: uuid4().hex)
+    phase: str = "GUEST_STOPPING"
+    obsolete: threading.Event = field(default_factory=threading.Event)
+    stop_checked: threading.Event = field(default_factory=threading.Event)
+    completion: Future[dict[str, Any]] = field(default_factory=Future)
+    generation: int = 0
+    safety_epoch: int = 0
+    end_route: bool = False
+    return_origin: bool = False
+    settling: bool = False
+    voice_started: float = 0.0
+    voice_last: float = 0.0
+    voice_expired: bool = False
+    resumed_by_voice: bool = False
+    takeover: bool = False
+    terminal_reason: str | None = None
+
+
 class RobotService:
     """Single owner of motion interlocks, robot commands, and arrival guidance lifecycle."""
 
@@ -356,6 +414,11 @@ class RobotService:
         return_chat_idle_sec: float = 10.0,
         return_chat_farewell_sec: float = 3.0,
         return_chat_max_hold_sec: float = 60.0,
+        nav_stop_timeout_sec: float | None = None,
+        nav_stop_poll_sec: float | None = None,
+        voice_resume_ttl_sec: float = 180.0,
+        voice_idle_sec: float = 90.0,
+        voice_clock: Callable[[], float] = time.monotonic,
         auto_monitor: bool = True,
     ) -> None:
         self.backend = backend
@@ -363,6 +426,7 @@ class RobotService:
         self.db = db
         self._pois = {str(p["poi_id"]): p for p in pois if p.get("poi_id")}
         self._knowledge = knowledge
+        self._binding_map_id: str | None = None
         self._bindings = self._load_bindings(bindings_path)
         self.last_head_screen = "hotel_expr_neutral"
         self.auto_return_origin = bool(auto_return_origin)
@@ -400,17 +464,41 @@ class RobotService:
         self.return_chat_farewell_sec = max(0.01, float(return_chat_farewell_sec))
         self.return_chat_max_hold_sec = max(self.return_chat_farewell_sec, float(return_chat_max_hold_sec))
         self.auto_monitor = bool(auto_monitor)
+        self.nav_stop_timeout_sec = nav_stop_timeout_sec if nav_stop_timeout_sec is not None else (0.08 if state.mock else 3.0)
+        self.nav_stop_poll_sec = nav_stop_poll_sec if nav_stop_poll_sec is not None else (0.005 if state.mock else 0.2)
+        self.voice_resume_ttl_sec = voice_resume_ttl_sec
+        self.voice_idle_sec = voice_idle_sec
+        for value in (self.nav_stop_timeout_sec, self.nav_stop_poll_sec, self.voice_resume_ttl_sec, self.voice_idle_sec):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("导航计时参数必须是有限正数")
+        self._voice_clock = voice_clock
 
         self._nav_lock = threading.RLock()
         self._nav_stop_event: threading.Event | None = None
         self._nav_monitor_thread: threading.Thread | None = None
         self._nav_owner_id: str | None = None
+        self._nav_leg: _RouteLeg | None = None
+        self._guest_wait: _GuestWait | None = None
+        self._latest_stop: _GuestWait | None = None
+        self._expired_voice_session: str | None = None
+        self._stop_workers: set[threading.Thread] = set()
+        self._wait_timers: set[threading.Thread] = set()
+        # Remains set until even a late navigate response has been dealt with.
+        self._nav_submitting: threading.Event | None = None
+        self._submission_tid: int | None = None
+        self._arrival_inflight: threading.Event | None = None
+        self._chat_braking: threading.Event | None = None
+        self._idle_braking = False
+        self._nav_preflights = 0
+        self._stop_generation = 0
         self._nav_task_id: int | None = None
         self._uncancelled_nav_task_id: int | None = None
         self._nav_target_poi: str | None = None
         self._nav_in_motion: bool = False
         self._arrival_gesture_active: bool = False
+        self._gesture_stop_lock = threading.Lock()
         self._return_pause_event: threading.Event | None = None
+        self._return_continue = threading.Event()
         self._leg_wake_event: threading.Event | None = None
         self._chat_activity_event: threading.Event | None = None
         self._chat_last_activity_at: float = 0.0
@@ -522,7 +610,7 @@ class RobotService:
         return False
 
     def navigation_mode(self) -> str:
-        """Return fine-grained navigation mode: outbound | returning | return_paused | dwelling | idle."""
+        """Keep an explicit guest wait distinct from the timed return conversation."""
         active = self.state.get_active_task()
         phase = str((active or {}).get("phase") or "").upper() if isinstance(active, dict) else ""
         active_kind = str((active or {}).get("kind") or "") if isinstance(active, dict) else ""
@@ -531,6 +619,12 @@ class RobotService:
         active_target = str((active or {}).get("target_poi") or active_poi) if isinstance(active, dict) else ""
 
         with self._nav_lock:
+            if self._guest_wait is not None:
+                return self._guest_wait.phase.lower()
+            if self._chat_braking is not None or self._idle_braking:
+                return "guest_stopping"
+            if self._nav_preflights and not active_kind:
+                return "outbound"
             in_motion = self._nav_in_motion
             nav_target = self._nav_target_poi
 
@@ -546,6 +640,8 @@ class RobotService:
                 return "returning"
             if phase == "RETURN_PAUSED":
                 return "return_paused"
+            if phase in ("ARRIVED", "SPEAKING_ARRIVAL"):
+                return "arrival"
             if phase in ("DWELLING", "WAITING_CONVERSATION"):
                 return "dwelling"
             if phase in ("STARTING", "NAVIGATING"):
@@ -558,7 +654,16 @@ class RobotService:
 
     def is_navigating(self) -> bool:
         """Return True while the robot is actively moving in an outbound or return leg."""
-        return self.navigation_mode() in ("outbound", "returning")
+        return self.navigation_mode() in ("outbound", "returning", "guest_stopping", "stop_unconfirmed")
+
+    @property
+    def motion_revision(self) -> str:
+        return self.state.motion_revision
+
+    @staticmethod
+    def _stale_request() -> dict[str, Any]:
+        return {"ok": False, "error": "NAV_CHANGED", "returning_origin": False,
+                "detail": "任务或运动状态已变化，请刷新看板后核实"}
 
     def note_chat_activity(self, *, is_farewell: bool = False) -> None:
         """Record guest conversation activity to refresh RETURN_PAUSED / DWELLING timers."""
@@ -568,6 +673,599 @@ class RobotService:
             ev = self._chat_activity_event
         if ev is not None:
             ev.set()
+
+    def continue_return(self, *, expected_revision: str | None = None) -> dict[str, Any]:
+        """Only shorten a confirmed conversation pause. The original worker owns departure."""
+        with self._nav_lock:
+            if expected_revision is not None and expected_revision != self.motion_revision:
+                return self._stale_request()
+            active = self.state.get_active_task() or {}
+            if (self._guest_wait or not self._nav_leg or not self._nav_leg.returning
+                    or not self._nav_owner_id or active.get("owner_id") != self._nav_owner_id
+                    or active.get("phase") != "RETURN_PAUSED" or self.state.motion_paused
+                    or self._nav_stop_event is None or self._nav_stop_event.is_set()
+                    or self._return_continue.is_set() or self._nav_submitting is not None):
+                return {"ok": False, "error": "NAV_CHANGED", "detail": "当前没有可提前结束的返航咨询"}
+            self._return_continue.set()
+            self.state.invalidate_motion_requests()
+            return {"ok": True, "phase": "RETURN_PAUSED", "checking_return": True}
+
+    def _stop_rpc(self, method: str, deadline: float, *args: Any) -> dict[str, Any]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RobotBackendError("STOP_UNCONFIRMED", "确认停车已超时")
+        fn = getattr(self.backend, method)
+        if isinstance(self.backend, HduHttpBackend):
+            # Socket timeouts are per blocking operation. A slow body can keep
+            # producing bytes indefinitely, so also bound the whole RPC here.
+            # Only idempotent brakes and read-only probes are allowed on this path.
+            limit = min(remaining, 1.9 if method == "cancel_nav" else 1.0, self.backend.timeout)
+            result: Future[dict[str, Any]] = Future()
+
+            def invoke() -> None:
+                try:
+                    result.set_result(fn(*args, timeout=limit))
+                except Exception as exc:
+                    result.set_exception(exc)
+
+            threading.Thread(target=invoke, daemon=True, name=f"hotel-stop-{method}").start()
+            try:
+                return result.result(timeout=max(0, min(limit, deadline - time.monotonic())))
+            except TimeoutError as exc:
+                raise RobotBackendError("BRIDGE_TIMEOUT", "停车核查通信超时") from exc
+        return fn(*args)
+
+    @staticmethod
+    def _fresh_wheels(sample: dict[str, Any], health: dict[str, Any], *, after: float = 0) -> bool:
+        stamp, now = sample.get("velocity_sample_ms"), health.get("velocity_clock_ms")
+        return (sample.get("ok") is True and sample.get("stationary") is True and not sample.get("cached")
+                and health.get("ok") is True and not health.get("cached")
+                and type(stamp) in (int, float) and math.isfinite(stamp) and stamp > after
+                and type(now) in (int, float) and math.isfinite(now) and 0 <= now - stamp <= 500)
+
+    def _cancel_and_confirm(self, task_id: int | None) -> None:
+        """Use bridge acquisition time, never an HTTP read timestamp, as wheel evidence."""
+        started = time.monotonic()
+        deadline = started + self.nav_stop_timeout_sec
+        marker = None
+        last_error = None
+        for attempt in range(2):
+            try:
+                if task_id is not None:
+                    receipt = self._stop_rpc("cancel_nav", deadline, task_id)
+                    if (receipt.get("ok") is not True or receipt.get("accepted") is not True
+                            or receipt.get("task_id") != task_id or receipt.get("error") or receipt.get("cached")):
+                        raise RobotBackendError("STOP_UNCONFIRMED", "未收到本次导航的取消确认")
+                else:
+                    receipt = self._stop_rpc("health", deadline)
+                    if receipt.get("ok") is not True or receipt.get("cached"):
+                        raise RobotBackendError("STOP_UNCONFIRMED", "导航桥接状态未确认")
+                marker = receipt.get("velocity_clock_ms")
+                if type(marker) not in (int, float) or not math.isfinite(marker):
+                    raise RobotBackendError("STOP_UNCONFIRMED", "桥接未提供停车时间标记")
+                break
+            except RobotBackendError as exc:
+                logger.warning("nav_stop_request_failed task_id=%s code=%s attempt=%d", task_id, exc.code, attempt + 1)
+                if attempt or time.monotonic() >= deadline:
+                    raise
+                # The upstream controller may not know this reserved number yet.
+                # Do not spend both attempts while the same submission is pending.
+                if task_id is not None:
+                    while time.monotonic() < deadline:
+                        try:
+                            probe = self._stop_rpc("health", deadline)
+                        except RobotBackendError:
+                            logger.warning("nav_stop_pending_probe_failed task_id=%s", task_id, exc_info=True)
+                            break
+                        if probe.get("pnc_pending") is not True:
+                            break
+                        time.sleep(max(0, min(self.nav_stop_poll_sec, deadline - time.monotonic())))
+        pending = receipt.get("pnc_pending") is not False
+        while time.monotonic() < deadline:
+            try:
+                if pending:
+                    # A late start can invalidate every sample taken during the pending
+                    # interval, even if no active task is visible at the next poll.
+                    health = self._stop_rpc("health", deadline)
+                    settled = health.get("velocity_clock_ms")
+                    if (health.get("ok") is True and not health.get("cached")
+                            and health.get("active_pnc_task_id", "unknown") is None
+                            and health.get("pnc_pending") is False and type(settled) in (int, float)
+                            and math.isfinite(settled)):
+                        marker = max(marker, settled)
+                        pending = False
+                if not pending:
+                    sample = self._stop_rpc("fresh_telemetry", deadline)
+                    self.state.update_telemetry(sample)
+                    health = self._stop_rpc("health", deadline)
+                    pending = health.get("pnc_pending") is not False or health.get("active_pnc_task_id", "unknown") is not None
+                    if (not pending and self._fresh_wheels(sample, health, after=marker)
+                            and health.get("active_action_cmd_id", "unknown") is None and time.monotonic() <= deadline):
+                        logger.info("nav_stop_confirmed task_id=%s elapsed_ms=%.1f sample_age_ms=%.1f",
+                                    task_id, (time.monotonic() - started) * 1000,
+                                    health["velocity_clock_ms"] - sample["velocity_sample_ms"])
+                        return
+            except RobotBackendError as exc:
+                last_error = exc
+                logger.warning("nav_stop_probe_failed task_id=%s code=%s", task_id, exc.code)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(self.nav_stop_poll_sec, remaining))
+        raise RobotBackendError("STOP_UNCONFIRMED", "尚未确认底盘停稳，请现场核实，必要时使用硬件急停") from last_error
+
+    def _forget_wait_locked(self) -> None:
+        if self._guest_wait is not None:
+            self._guest_wait.obsolete.set()
+            self._guest_wait.stop_checked.set()
+            self._guest_wait = None
+
+    def _voice_remaining_locked(self, wait: _GuestWait) -> float:
+        if not wait.session_id or wait.voice_expired or wait.end_route:
+            return 0.0
+        now = self._voice_clock()
+        remaining = min(wait.voice_started + self.voice_resume_ttl_sec, wait.voice_last + self.voice_idle_sec) - now
+        if remaining <= 0:
+            wait.voice_expired = True
+            return 0.0
+        return remaining
+
+    def _authority_locked(self, wait: _GuestWait) -> dict[str, Any]:
+        remaining = self._voice_remaining_locked(wait)
+        authority = ("none" if wait.end_route else "staff_takeover" if wait.takeover else
+                     "dashboard" if not wait.session_id else "expired" if not remaining else "voice")
+        return {"resume_authority": authority, "voice_remaining_sec": math.ceil(remaining),
+                "ending_route": wait.end_route, "paused_returning": wait.leg.returning}
+
+    def _watch_voice_wait(self, wait: _GuestWait) -> None:
+        """Wait for the earlier deadline. A chat may extend idle time, never the absolute limit."""
+        while not wait.obsolete.is_set():
+            with self._nav_lock:
+                if self._guest_wait is not wait:
+                    return
+                remaining = self._voice_remaining_locked(wait)
+            if not remaining:
+                # A resume in progress owns its own refusal/receipt handling. If it
+                # rolls back to a wait it checks the deadline again before returning.
+                self.refresh_wait_status(expected=wait)
+                return
+            wait.obsolete.wait(min(remaining, threading.TIMEOUT_MAX))
+
+    def _clear_held_route_locked(self) -> None:
+        self._forget_wait_locked()
+        self._nav_owner_id = self._nav_leg = self._nav_target_poi = None
+        self._nav_stop_event = self._return_pause_event = self._leg_wake_event = self._chat_activity_event = None
+
+    def refresh_wait_status(self, *, expected: _GuestWait | None = None) -> None:
+        """Expire only a confirmed, voice-owned wait. This path never sends a robot command."""
+        with self._nav_lock:
+            wait = self._guest_wait
+            if wait is None or (expected is not None and expected is not wait):
+                return
+            authority = self._authority_locked(wait)
+            if (authority["resume_authority"] != "expired" or wait.phase != "WAITING_GUEST"
+                    or not wait.stop_checked.is_set() or self._nav_in_motion or self._nav_submitting is not None
+                    or self._nav_task_id is not None or self._uncancelled_nav_task_id is not None
+                    or self._nav_owner_id != wait.owner or not self.state.can_run_under_owner(wait.owner)):
+                self.state.update_active_task(wait.owner, authority, unless_stopped=wait.obsolete)
+                return
+            wait.phase = "ENDED"
+            self._expired_voice_session = wait.session_id
+            self._latest_stop = None
+            self._clear_held_route_locked()
+        # The retained AppState owner still blocks dispatch until release_task
+        # invalidates the old revision. Event persistence is outside the motion lock.
+        if self.state.release_task(wait.owner):
+            self.state.publish_event("nav", "guest_wait_expired", {"poi_id": wait.leg.poi_id})
+
+    def owns_voice_hold(self, session_id: str, hold_id: str) -> bool:
+        with self._nav_lock:
+            wait = self._guest_wait
+            return bool(wait and wait.session_id == session_id and wait.token == hold_id
+                        and self._voice_remaining_locked(wait) > 0)
+
+    def notify_voice_activity(self, session_id: str, hold_id: str, *, expired: bool = False) -> None:
+        with self._nav_lock:
+            wait = self._guest_wait
+            if not wait or wait.session_id != session_id or wait.token != hold_id:
+                return
+            if expired:
+                wait.voice_expired = True
+            elif self._voice_remaining_locked(wait) > 0:
+                wait.voice_last = self._voice_clock()
+        self.refresh_wait_status(expected=wait)
+
+    def _wait_denied_locked(self, wait: _GuestWait) -> dict[str, Any]:
+        result = self._authority_locked(wait)
+        self.state.update_active_task(wait.owner, result, unless_stopped=wait.obsolete)
+        expired = result["resume_authority"] == "expired" and wait.phase == "WAITING_GUEST"
+        return {"ok": False, "error": "VOICE_EXPIRED" if expired else "WAIT_RESTRICTED",
+                "returning_origin": False, "detail": "等待已超时，请重新发起带路" if expired else "请由现场工作人员通过看板继续",
+                **result}
+
+    def stop_feedback(self, token: str) -> Future[dict[str, Any]] | None:
+        """Only the latest round can notify the speaker, including after a delayed receipt."""
+        with self._nav_lock:
+            wait = self._latest_stop
+            return wait.completion if wait and wait.token == token else None
+
+    def _stop_worker(self, target: Callable[[], Any], *, timer: bool = False) -> None:
+        workers = self._wait_timers if timer else self._stop_workers
+
+        def run() -> None:
+            try:
+                target()
+            except Exception:
+                logger.exception("nav_wait_timer_failed" if timer else "nav_brake_worker_failed")
+            finally:
+                with self._nav_lock:
+                    workers.discard(threading.current_thread())
+
+        worker = threading.Thread(target=run, daemon=True, name="hotel-nav-wait" if timer else "hotel-nav-brake")
+        with self._nav_lock:
+            workers.add(worker)
+        worker.start()
+
+    def defer_stop_notification(self, callback: Callable[[], Any]) -> None:
+        """Track asynchronous stop logging so shutdown can drain it before closing SQLite."""
+        self._stop_worker(callback)
+
+    @staticmethod
+    def _pending_stop(wait: _GuestWait) -> dict[str, Any]:
+        return {"ok": False, "error": "GUEST_STOPPING", "phase": "GUEST_STOPPING", "hold_id": wait.token,
+                "stop_id": wait.token, "detail": "正在确认停车，请保持距离", "returning_origin": False}
+
+    def _finish_guest_stop(
+        self, wait: _GuestWait, task_id: int | None, error: RobotBackendError | None = None,
+        *, confirmed_by_chat: bool = False,
+    ) -> dict[str, Any]:
+        with self._nav_lock:
+            if self._guest_wait is not wait:
+                return {"ok": False, "error": "NAV_CHANGED", "detail": "原带路任务已结束"}
+            if wait.settling:
+                return self._pending_stop(wait)
+            wait.settling = True
+        if error is None and not confirmed_by_chat:
+            try:
+                self._cancel_and_confirm(task_id)
+            except RobotBackendError as exc:
+                error = exc
+            except Exception:
+                logger.exception("nav_stop_confirmation_failed task_id=%s", task_id)
+                error = RobotBackendError("STOP_UNCONFIRMED", "停车确认异常，请立即现场核实")
+        if error:
+            logger.error("nav_guest_stop_unconfirmed task_id=%s code=%s detail=%s", task_id, error.code, error.detail)
+        return_error = None
+        if not error and wait.return_origin:
+            # Stay on the original owner until the return preflight is over. A
+            # second brake or a change of safety epoch vetoes this departure.
+            wait.stop_checked.set()
+            try:
+                self._check_restart(wait)
+            except (SafetyDenied, RobotBackendError) as exc:
+                return_error = exc.code
+                logger.warning("cancel_return_denied code=%s", exc.code)
+            except Exception:
+                logger.exception("cancel_return_preflight_failed")
+                return_error = "RETURN_CHECK_FAILED"
+        with self._nav_lock:
+            if self._guest_wait is not wait or not self.state.can_run_under_owner(wait.owner):
+                return {"ok": False, "error": "NAV_CHANGED", "detail": "原带路任务已结束"}
+            self._nav_in_motion = error is not None
+            self._uncancelled_nav_task_id = self._nav_task_id = task_id if error else None
+            wait.stop_checked.set()
+            # A delayed receipt may outlive the entire grant. Report the verified
+            # stop using this same completion, without publishing a stale wait.
+            expired = (not error and not wait.end_route and wait.session_id is not None
+                       and not wait.takeover and not self._voice_remaining_locked(wait))
+            if expired:
+                self._expired_voice_session = wait.session_id
+                wait.end_route = True
+                wait.return_origin = False
+            end = wait.end_route
+            leg = wait.leg
+            returning = (not error and end and wait.return_origin and not return_error and not self.state.motion_paused
+                         and self.state.safety_epoch == wait.safety_epoch and self._stop_generation == wait.generation)
+            wait.phase = "STOP_UNCONFIRMED" if error else "ENDED" if end else "WAITING_GUEST"
+            if error and end:
+                # Preserve the task on screen even when the global movement gate must latch.
+                self.state.latch_emergency_pause("取消导航未确认，请立即现场核实")
+            if end and not error:
+                self._clear_held_route_locked()
+                if returning:
+                    self.state.update_active_task(wait.owner, {
+                        "phase": "STARTING", "poi_id": "welcome_origin", "target_poi": "welcome_origin",
+                        "task_id": None, "hold_id": None, "ending_route": False, "paused_returning": True,
+                    })
+            else:
+                patch = {"phase": wait.phase, "pause_reason": wait.reason, "hold_id": wait.token,
+                         "task_id": self._nav_task_id, "poi_id": leg.poi_id, **self._authority_locked(wait),
+                         "target_poi": self._pois[leg.poi_id].get("colocated_with") or leg.poi_id}
+                if leg.stops:
+                    patch["tour_index"] = leg.index
+                self.state.update_active_task(wait.owner, patch, unless_stopped=wait.obsolete)
+        result = {"ok": not error, "phase": wait.phase, "returning_origin": False, "stop_id": wait.token,
+                  "was_idle": False, "cancelled_task_id": task_id, "poi_id": leg.poi_id}
+        if return_error:
+            result["return_error"] = return_error
+        if error:
+            result.update(error=error.code, detail=error.detail, stop_unconfirmed=True, hold_id=wait.token)
+        elif not end:
+            result.update(paused=True, hold_id=wait.token, **self._authority_snapshot(wait))
+        if returning:
+            try:
+                ret = self._start_route(wait.owner, _RouteLeg("welcome_origin", leg.lang, False),
+                                        generation=wait.generation, safety_epoch=wait.safety_epoch)
+                result["returning_origin"] = bool(ret.get("ok"))
+                if not ret.get("ok"):
+                    result["return_error"] = ret.get("error")
+            except Exception:
+                logger.exception("cancel_return_submission_failed")
+                self.state.latch_emergency_pause("返航状态异常，请现场核实")
+                result.update(ok=False, stop_unconfirmed=True, error="STOP_UNCONFIRMED")
+        if not returning and (error or not end) and not wait.completion.done():
+            # The in-memory task is already final. Deliver safety feedback before
+            # an event subscriber or a slow database can delay the notification.
+            wait.completion.set_result(result)
+        if wait.terminal_reason and not error:
+            try:
+                self._report_abnormal_leg(task_id, leg.poi_id, leg.lang, wait.terminal_reason)
+            except Exception:
+                logger.exception("nav_abnormal_status_failed task_id=%s", task_id)
+        try:
+            if end and not error and not returning:
+                self.state.release_task(wait.owner)
+            elif not returning:
+                self.state.update_active_task(wait.owner, {}, emit_event=True, unless_stopped=wait.obsolete)
+        except Exception:
+            logger.exception("nav_stop_state_notification_failed")
+        if error:
+            code = "NAV_CANCEL_FAILED" if end else "NAV_STOP_UNCONFIRMED"
+            try:
+                self.db.record_alert("CRITICAL", code, "导航停车未确认，请立即现场核实")
+            except Exception:
+                logger.exception("nav_stop_alert_persist_failed code=%s", code)
+        if not wait.completion.done():
+            wait.completion.set_result(result)
+        if not error and not end and wait.session_id and not wait.takeover:
+            with self._nav_lock:
+                if self._guest_wait is wait:
+                    self._stop_worker(lambda: self._watch_voice_wait(wait), timer=True)
+        if not result["returning_origin"] and self.stop_feedback(wait.token) is wait.completion:
+            self._safe_clear_head_screen("nav", "nav_stall")
+        try:
+            if error and end:
+                self.state.publish_event("safety", "motion_pause_changed", {"paused": True, "reason": self.state.motion_pause_reason})
+            if error or not wait.terminal_reason:
+                self.state.publish_event("nav", "guest_wait_expired" if expired else result["phase"].lower(),
+                                         {"task_id": task_id, "poi_id": leg.poi_id, "reason": wait.reason})
+        except Exception:
+            logger.exception("nav_stop_event_persist_failed")
+        return wait.completion.result()
+
+    def _authority_snapshot(self, wait: _GuestWait) -> dict[str, Any]:
+        with self._nav_lock:
+            return self._authority_locked(wait)
+
+    def _request_stop(
+        self, *, session_id: str | None, reason: str, owner_id: str | None, end: bool = False,
+        return_origin: bool = False, hold_id: str | None = None, emergency: bool = False, asynchronous: bool = False,
+        expected_revision: str | None = None, preempt: bool = False,
+        terminal_reason: str | None = None, expected_leg: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        with self._nav_lock:
+            active = self.state.get_active_task() or {}
+            owner = self._nav_owner_id
+            if expected_revision is not None and expected_revision != self.motion_revision:
+                if end and not return_origin and not emergency and session_id is not None:
+                    # A route change between ASR and this lock can only reduce
+                    # permission to braking, never end an unrelated route.
+                    end, reason = False, "guest_request"
+                else:
+                    return self._stale_request()
+            unregistered = (active.get("kind") in ("nav", "vip_welcome") and active.get("phase") == "STARTING"
+                            and active.get("owner_id") != owner)
+            if owner_id is not None and owner_id != (active.get("owner_id") if unregistered else owner):
+                return {"ok": False, "error": "NAV_CHANGED", "detail": "带路任务已变化，请刷新"}
+            previous = self._guest_wait
+            if expected_leg is not None and (expected_leg is not self._nav_stop_event or expected_leg.is_set()):
+                return self._stale_request()
+            if preempt and previous is not None and not self.state.motion_paused:
+                return self._wait_denied_locked(previous)
+            if hold_id is not None and session_id is None and (not previous or previous.token != hold_id):
+                return {"ok": False, "error": "NAV_CHANGED", "detail": "等待编号已失效，请刷新"}
+            if not preempt or self.state.motion_paused:
+                self._stop_generation += 1
+            self.state.invalidate_motion_requests()
+            generation = self._stop_generation
+            if previous is not None:
+                if previous.phase == "GUEST_STOPPING":
+                    previous.return_origin = False
+                    # A second explicit "end here" may strengthen a brake from
+                    # the same live conversation. It can never add a return.
+                    if emergency or (end and (session_id is None or (
+                            not return_origin and session_id == previous.session_id
+                            and hold_id == previous.token and self._voice_remaining_locked(previous) > 0))):
+                        previous.end_route = True
+                        previous.session_id = None
+                    elif reason == "dashboard" and previous.session_id:
+                        previous.session_id = None
+                        previous.takeover = True
+                        previous.reason = "dashboard"
+                    self.state.update_active_task(previous.owner, {"pause_reason": previous.reason,
+                                                                   **self._authority_locked(previous)})
+                    return {**self._pending_stop(previous), "duplicate": True}
+                if end and session_id is not None and not emergency and (
+                    session_id != previous.session_id or previous.token != hold_id
+                    or not self._voice_remaining_locked(previous)
+                ):
+                    if previous.phase == "WAITING_GUEST":
+                        return self._wait_denied_locked(previous)
+                    # A stop vetoes a restart even if the speaker cannot end the saved route.
+                    end = False
+                if (not end and previous.phase == "WAITING_GUEST"
+                        and not (reason == "dashboard" and session_id is None and previous.session_id)):
+                    return {"ok": True, "paused": True, "phase": previous.phase, "hold_id": previous.token,
+                            "stop_id": previous.token, "already_waiting": True, "returning_origin": False,
+                            "poi_id": previous.leg.poi_id, **self._authority_locked(previous)}
+                # A retry cannot promote a pause to an automatic return, nor reissue a voice grant.
+                return_origin = False
+                end = end or previous.end_route
+            stop = self._nav_stop_event
+            leg = self._nav_leg
+            if not owner or not stop or active.get("owner_id") != owner:
+                if self._nav_preflights or (active.get("kind") in ("nav", "vip_welcome")
+                                            and active.get("phase") == "STARTING"):
+                    return {"ok": True, "departure_vetoed": True, "returning_origin": False, "phase": "ENDED"}
+                return {"ok": False, "error": "NO_ACTIVE_LEG", "detail": "当前没有行进中的路线"}
+            if leg is None:
+                # The last stop has already been reached. Prevent the pending return.
+                leg = _RouteLeg(active["poi_id"], active.get("lang", "zh"), False)
+                end, return_origin = True, False
+            stop.set()
+            for ev in (self._leg_wake_event, self._chat_activity_event, self._tts_wake_event):
+                if ev:
+                    ev.set()
+            submitting = self._nav_submitting is stop
+            arriving = self._arrival_inflight is stop
+            chat_braking = self._chat_braking is stop
+            task_id = self._nav_task_id if self._nav_in_motion or submitting else self._uncancelled_nav_task_id
+            allowed_return = (end and return_origin and not emergency and not submitting and not arriving
+                              and not leg.returning and active.get("phase") == "NAVIGATING")
+            now = self._voice_clock()
+            wait = _GuestWait(owner, leg, session_id, reason, generation=generation, safety_epoch=self.state.safety_epoch, end_route=end,
+                              return_origin=allowed_return, voice_started=now, voice_last=now, terminal_reason=terminal_reason)
+            if previous is not None:
+                wait.voice_started, wait.voice_last = previous.voice_started, previous.voice_last
+                if session_id is None:
+                    wait.takeover = previous.takeover or bool(previous.session_id)
+                    wait.reason = "dashboard"
+                else:
+                    wait.voice_expired = previous.voice_expired
+                    wait.session_id, wait.reason, wait.takeover = previous.session_id, previous.reason, previous.takeover
+            self._forget_wait_locked()
+            self._guest_wait = self._latest_stop = wait
+            self.state.update_active_task(owner, {"phase": wait.phase, "pause_reason": wait.reason,
+                                                 "hold_id": wait.token, **self._authority_locked(wait)})
+
+        def brake() -> None:
+            if submitting and task_id is not None:
+                try:
+                    self._stop_rpc("cancel_nav", time.monotonic() + self.nav_stop_timeout_sec, task_id)
+                except RobotBackendError as exc:
+                    logger.warning("nav_early_stop_pending task_id=%s code=%s detail=%s", task_id, exc.code, exc.detail)
+            if submitting or arriving or chat_braking:
+                # The sender, arrival worker or return brake transfers its result to this round.
+                self.state.update_active_task(owner, {}, emit_event=True, unless_stopped=wait.stop_checked)
+                return
+            gesture_stopped = self._stop_arrival_gesture("nav_brake", route=stop)
+            self._finish_guest_stop(wait, task_id, None if gesture_stopped or task_id is not None else
+                                    RobotBackendError("STOP_UNCONFIRMED", "到点动作停止未确认，请现场核实"))
+
+        if asynchronous:
+            self._stop_worker(brake)
+            # Keep fast mock/loopback replies synchronous. Slow operations use completion callbacks.
+            if not submitting and not arriving and not chat_braking:
+                try:
+                    return wait.completion.result(timeout=0.035)
+                except TimeoutError:
+                    pass
+        else:
+            brake()
+        if wait.completion.done():
+            return wait.completion.result()
+        return self._pending_stop(wait)
+
+    def pause_nav(
+        self, *, session_id: str | None = None, reason: str = "guest_request", owner_id: str | None = None,
+        asynchronous: bool = False, hold_id: str | None = None,
+    ) -> dict[str, Any]:
+        result = self._request_stop(session_id=session_id, reason=reason, owner_id=owner_id, asynchronous=asynchronous,
+                                    hold_id=hold_id)
+        if result.get("error") == "NO_ACTIVE_LEG" and session_id is not None:
+            return self._check_idle_stop()
+        return result
+
+    def resume_nav(self, hold_id: str, *, session_id: str | None = None,
+                   expected_revision: str | None = None) -> dict[str, Any]:
+        """Only an explicit, current wait may authorize a fresh leg. No timer or model calls this."""
+        return self._resume_wait(hold_id, session_id=session_id, expected_revision=expected_revision)
+
+    def redirect_nav(self, poi_id: str, *, lang: str, dining_id: str | None, session_id: str,
+                     hold_id: str, expected_revision: str) -> dict[str, Any]:
+        """Change destination in place, without opening an idle gap or granting a new hold."""
+        if not session_id or not hold_id or not expected_revision:
+            return self._stale_request()
+        leg = self._guest_leg(poi_id, lang, dining_id, auto_return=None)
+        if isinstance(leg, dict):
+            return leg
+        poi = self._pois[poi_id]
+        target = poi.get("colocated_with") or poi_id
+        if (not poi.get("guide_targets") or poi.get("floor") != "1F" or target == "charging_station"
+                or self._pois.get(target, {}).get("floor") != "1F"):
+            return {"ok": False, "error": "INVALID_BINDING", "detail": "无法确认一楼带路点位"}
+        return self._resume_wait(hold_id, session_id=session_id, expected_revision=expected_revision, destination=leg)
+
+    def _resume_wait(self, hold_id: str, *, session_id: str | None, expected_revision: str | None,
+                     destination: _RouteLeg | None = None) -> dict[str, Any]:
+        self.refresh_wait_status()
+        with self._nav_lock:
+            wait = self._guest_wait
+            if wait is None or wait.phase != "WAITING_GUEST" or wait.end_route:
+                if wait is None and session_id and session_id == self._expired_voice_session:
+                    return {"ok": False, "error": "VOICE_EXPIRED", "route_retained": False,
+                            "detail": "语音等待已过期，原路线已在原地结束"}
+                return {"ok": False, "error": "NO_GUEST_WAIT", "detail": "当前没有可继续的带路任务"}
+            if wait.session_id and not self._voice_remaining_locked(wait):
+                return self._wait_denied_locked(wait)
+            if session_id is not None and (session_id != wait.session_id or hold_id != wait.token
+                                           or wait.takeover):
+                return self._wait_denied_locked(wait)
+            if expected_revision is not None and expected_revision != self.motion_revision:
+                return self._stale_request()
+            if not hold_id or wait.token != hold_id:
+                return {"ok": False, "error": "NAV_CHANGED", "detail": "等待编号已失效，请刷新"}
+            leg = wait.leg
+            if destination and (destination.poi_id, destination.dining) != (leg.poi_id, leg.dining):
+                if (self.state.get_active_task() or {}).get("kind") != "nav":
+                    return self._wait_denied_locked(wait)
+                leg = _RouteLeg(destination.poi_id, destination.lang,
+                                destination.auto_return if leg.returning else leg.auto_return, destination.dining)
+            wait.phase = "GUEST_RESUMING"
+            wait.resumed_by_voice = session_id is not None
+            self.state.update_active_task(wait.owner, {"phase": wait.phase}, unless_stopped=wait.obsolete)
+        self.state.update_active_task(wait.owner, {}, emit_event=True, unless_stopped=wait.obsolete)
+        try:
+            self._check_restart(wait)
+        except (SafetyDenied, RobotBackendError) as exc:
+            with self._nav_lock:
+                if self._guest_wait is not wait:
+                    return {"ok": False, "error": "NAV_CHANGED", "detail": "原任务已变更，请刷新"}
+                wait.phase = "WAITING_GUEST"
+                self.state.update_active_task(wait.owner, {"phase": wait.phase, **self._authority_locked(wait)})
+            self.refresh_wait_status(expected=wait)
+            self.state.update_active_task(wait.owner, {}, emit_event=True, unless_stopped=wait.obsolete)
+            if exc.code == "ESTOP_ACTIVE":
+                self.state.set_motion_paused(True, "检测到急停，原带路任务已终止")
+            return {"ok": False, "error": exc.code, "detail": str(exc), "route_retained": not wait.obsolete.is_set(),
+                    "resume_stage": "preflight" if not wait.obsolete.is_set() else "ended"}
+        return self._start_route(wait.owner, leg, resume=wait)
+
+    def _check_restart(self, wait: _GuestWait | None = None) -> None:
+        sample = self._check_motion_interlocks(fresh=True, resuming=wait)
+        if sample.get("ok") is not True or sample.get("stationary") is not True or sample.get("cached"):
+            raise SafetyDenied("STOP_UNCONFIRMED", "尚未确认底盘停稳")
+        if sample.get("motion_free") is not True or sample.get("blockers") or sample.get("alerts"):
+            raise SafetyDenied("CHANNEL_BUSY", "机器人动作尚未结束或未确认")
+        battery = _extract_battery_min_pct(sample.get("battery_pct"))
+        if battery is None or not math.isfinite(battery) or battery > 100:
+            raise SafetyDenied("TELEMETRY_UNAVAILABLE", "电量未确认")
+        health = self.backend.health()
+        if not self._fresh_wheels(sample, health):
+            raise SafetyDenied("STOP_UNCONFIRMED", "未取得新鲜的底盘静止数据")
+        if (health.get("ok") is not True or health.get("active_pnc_task_id", "unknown") is not None
+                or health.get("pnc_pending") is not False or health.get("active_action_cmd_id", "unknown") is not None
+                or health.get("estop_latched") is not False or health.get("allow_motion") is not True):
+            raise SafetyDenied("CHANNEL_BUSY", "底盘状态未确认或仍有导航任务")
 
     def pause_return_for_chat(self, reason: str = "guest_voice_intercept") -> dict[str, Any]:
         """Synchronously brake an empty return leg to welcome_origin and hold in RETURN_PAUSED."""
@@ -583,39 +1281,62 @@ class RobotService:
             target_poi = self._nav_target_poi
             pause_ev = self._return_pause_event
             wake_ev = self._leg_wake_event
+            stop = self._nav_stop_event
+            leg = self._nav_leg
 
             is_returning = (
                 owner_id is not None
+                and self._guest_wait is None and stop is not None and not stop.is_set() and leg is not None
+                and leg.returning and active.get("owner_id") == owner_id and in_motion
+                and self._nav_submitting is None and task_id is not None
                 and target_poi == "welcome_origin"
                 and not (pause_ev is not None and pause_ev.is_set())
-                and (in_motion or active_phase == "RETURNING_ORIGIN")
                 and not (active_mode == "tour" and active_phase in ("STARTING", "NAVIGATING"))
                 and (active_kind in ("nav", "vip_welcome") or active_phase == "RETURNING_ORIGIN")
             )
             if not is_returning:
                 return {"ok": False, "paused": False, "reason": "not_returning"}
 
-            self._nav_in_motion = False
             self._chat_last_activity_at = time.monotonic()
             self._chat_farewell_hint = False
+            self._chat_braking = stop
+            self.state.update_active_task(owner_id, {"phase": "GUEST_STOPPING", "paused_returning": True,
+                                                     "pause_reason": reason}, unless_stopped=stop)
             if pause_ev is not None:
                 pause_ev.set()
 
-        if task_id is not None:
-            try:
-                self.backend.cancel_nav(task_id)
-                with self._nav_lock:
-                    if self._uncancelled_nav_task_id == task_id:
-                        self._uncancelled_nav_task_id = None
-            except RobotBackendError as exc:
-                with self._nav_lock:
-                    self._uncancelled_nav_task_id = task_id
-                logger.error("pause_return_cancel_nav_failed task_id=%s reason=%s detail=%s", task_id, reason, exc.detail)
+        error = None
+        try:
+            self._cancel_and_confirm(task_id)
+        except RobotBackendError as exc:
+            error = exc
+        except Exception:
+            logger.exception("return_chat_confirmation_failed task_id=%s", task_id)
+            error = RobotBackendError("STOP_UNCONFIRMED", "返航停车未确认，请立即现场核实")
+        with self._nav_lock:
+            if self._chat_braking is stop:
+                self._chat_braking = None
+            if self._nav_stop_event is not stop:
+                return {"ok": False, "paused": False, "error": "NAV_CHANGED"}
+            wait = self._guest_wait
+            if wait is None and stop.is_set():
+                return {"ok": False, "paused": False, "error": "NAV_CHANGED"}
+            if wait is None and error:
+                stop.set()
+                wait = self._guest_wait = self._latest_stop = _GuestWait(owner_id, leg, None, reason)
+                if wake_ev:
+                    wake_ev.set()
+            if wait is None:
+                self._nav_in_motion = False
+                self._nav_task_id = None
+        if wait is not None:
+            result = self._finish_guest_stop(wait, task_id, error, confirmed_by_chat=error is None)
+            return {**result, "paused": False, "intercept_superseded": wait.reason != reason}
 
         self.state.update_active_task(
             owner_id,
-            {"phase": "RETURN_PAUSED", "pause_reason": reason},
-            emit_event=True,
+            {"phase": "RETURN_PAUSED", "pause_reason": reason, "task_id": None, "paused_returning": True},
+            emit_event=True, unless_stopped=stop,
         )
         self._safe_clear_head_screen("nav", "nav_stall")
         self.state.publish_event(
@@ -652,6 +1373,8 @@ class RobotService:
         if not isinstance(data, dict):
             return {}
         top_map_id = data.get("map_id")
+        if isinstance(top_map_id, str) and top_map_id.strip():
+            self._binding_map_id = top_map_id
         # Support official V1/M13.5 {"map_id", "pois": {...}} AND legacy {"goals": {...}}.
         raw_map = data.get("pois") if isinstance(data.get("pois"), dict) else data.get("goals")
         if not isinstance(raw_map, dict):
@@ -668,7 +1391,45 @@ class RobotService:
 
     def _navigation_goal(self, poi_id: str, target_poi: str) -> dict[str, Any] | None:
         """Keep the arrival directions paired with the intended physical stop."""
-        goal = self._bindings.get(target_poi) or self._bindings.get(poi_id)
+        if poi_id == "hecheng":
+            # The left-hand directions are valid only at the surveyed corridor entrance.
+            # PNC executes payload.target_id, not the descriptive target metadata.
+            poi = self._pois[poi_id]
+            point_id = poi.get("required_map_point_id")
+            if (target_poi != poi_id or poi.get("floor") != "1F"
+                    or type(point_id) is not int or point_id <= 0
+                    or (self._knowledge is not None and self._knowledge.floor(66) != 1)):
+                raise RobotBackendError("INVALID_BINDING", "禾城会客厅走廊入口与一楼现场站位不符")
+            goal = self._bindings.get(poi_id)
+            if goal is None:
+                if not self._bindings and self.state.mock:
+                    return None
+                raise RobotBackendError("POI_UNBOUND", "缺少禾城会客厅走廊入口的独立绑定")
+            target, payload = goal.get("target"), goal.get("payload")
+            if (not self._binding_map_id or goal.get("map_id") != self._binding_map_id
+                    or goal.get("floor") != "1F"
+                    or goal.get("path") != "/rpc/aimdk.protocol.PncService/PlanningNaviToGoal"
+                    or not isinstance(target, dict) or target.get("source") != "map"
+                    or type(target.get("id")) is not int or target["id"] != point_id
+                    or not isinstance(payload, dict) or payload.get("map_id") != self._binding_map_id
+                    or type(payload.get("target_id")) is not int or payload["target_id"] != point_id
+                    or "pose" in payload or payload.get("guide_line_id") != 0
+                    or payload.get("ackerman_mode") is not False):
+                raise RobotBackendError("INVALID_BINDING", "禾城会客厅的原厂地图点与下发目标不一致")
+            return goal
+        if poi_id == "niandai":
+            # The walking directions are valid only from the existing restroom stop.
+            if (target_poi != "restroom" or self._pois[poi_id].get("floor") != "1F"
+                    or self._pois.get(target_poi, {}).get("floor") != "1F"
+                    or (self._knowledge is not None and self._knowledge.floor(65) != 1)):
+                raise RobotBackendError("INVALID_BINDING", "年代厅指引点与一楼现场站位不符")
+            goal = self._bindings.get(target_poi)
+            if not goal and (self._bindings or not self.state.mock):
+                raise RobotBackendError("POI_UNBOUND", "缺少年代厅所需的洗手间停靠点绑定")
+            if goal and goal.get("floor") != "1F":
+                raise RobotBackendError("INVALID_BINDING", "年代厅指引点绑定楼层未经确认")
+        else:
+            goal = self._bindings.get(target_poi) or self._bindings.get(poi_id)
         source = self._pois.get(target_poi, {}).get("required_pose_source")
         if not source or goal is None:
             return goal
@@ -692,13 +1453,27 @@ class RobotService:
             raise RobotBackendError("INVALID_BINDING", f"点位 {target_poi} 的导航绑定与指引站位 {source} 不符")
         return goal
 
-    def _check_motion_interlocks(self, *, require_clearance_m: float | None = None) -> dict[str, Any]:
+    def _check_motion_interlocks(
+        self, *, require_clearance_m: float | None = None, fresh: bool = False,
+        resuming: _GuestWait | None = None,
+    ) -> dict[str, Any]:
         """Enforce always-on fail-closed safety rules before ANY physical motion."""
         if self.state.motion_paused:
             reason = self.state.motion_pause_reason or "看板已开启暂停运动"
             raise SafetyDenied("MOTION_PAUSED", reason)
+        with self._nav_lock:
+            if self._idle_braking or self._chat_braking is not None or self._nav_submitting is not None or (
+                self._arrival_inflight is not None and self._arrival_inflight.is_set()
+            ) or (
+                self._guest_wait is not None and self._guest_wait.phase in ("GUEST_STOPPING", "STOP_UNCONFIRMED")
+                and not (resuming is self._guest_wait and resuming.end_route and resuming.return_origin
+                         and resuming.phase == "GUEST_STOPPING" and resuming.stop_checked.is_set())
+            ):
+                raise SafetyDenied("STOP_UNCONFIRMED", "上一段导航状态尚未确认，请现场核实")
+            if self._guest_wait is not resuming:
+                raise SafetyDenied("WAIT_RESTRICTED", "原路线正在等待，请在看板核实任务")
 
-        telemetry = self.backend.telemetry()
+        telemetry = self.backend.fresh_telemetry() if fresh else self.backend.telemetry()
         self.state.update_telemetry(telemetry)
 
         if telemetry.get("estop") is True:
@@ -798,56 +1573,39 @@ class RobotService:
         except Exception:
             logger.exception("head_screen_clear_best_effort_failed sources=%s", sources)
 
-    def _stop_arrival_gesture(self, reason: str) -> None:
-        with self._nav_lock:
-            was_active = self._arrival_gesture_active
-            self._arrival_gesture_active = False
-        if not was_active:
-            return
-        try:
-            self.backend.stop_aimdk(reason, include_tts=False)
-        except RobotBackendError as exc:
-            logger.warning("stop_arrival_gesture_failed reason=%s detail=%s", reason, exc.detail)
+    def _stop_arrival_gesture(self, reason: str, *, route: threading.Event | None = None) -> bool:
+        # A concurrent dwell worker must not clear the flag before its receipt.
+        with self._gesture_stop_lock:
+            with self._nav_lock:
+                if route is not None and self._nav_stop_event is not route:
+                    return False
+                if not self._arrival_gesture_active:
+                    return True
+            try:
+                reply = self.backend.stop_aimdk(reason, include_tts=False)
+                if reply.get("ok") is not True or reply.get("error"):
+                    logger.error("arrival_gesture_stop_unconfirmed reason=%s", reason)
+                    return False
+            except Exception:
+                logger.exception("stop_arrival_gesture_failed reason=%s", reason)
+                return False
+            with self._nav_lock:
+                self._arrival_gesture_active = False
+            return True
 
     def _preempt_nav(self, owner_id: str, reason: str) -> None:
-        """Preemption callback invoked by AppState when higher/yieldable priority preempts navigation."""
-        with self._nav_lock:
-            if self._nav_owner_id != owner_id:
-                return
-            stop_ev = self._nav_stop_event
-            wake_ev = self._leg_wake_event
-            chat_ev = self._chat_activity_event
-            task_id = self._nav_task_id
-            in_motion = self._nav_in_motion
-            uncancelled_tid = self._uncancelled_nav_task_id
-            self._nav_owner_id = None
-            self._nav_task_id = None
-            self._uncancelled_nav_task_id = None
-            self._nav_target_poi = None
-            self._nav_in_motion = False
-            self._nav_stop_event = None
-            self._return_pause_event = None
-            self._leg_wake_event = None
-            self._chat_activity_event = None
-        if stop_ev is not None:
-            stop_ev.set()
-        self._tts_wake_event.set()
-        if wake_ev is not None:
-            wake_ev.set()
-        if chat_ev is not None:
-            chat_ev.set()
-        self._stop_arrival_gesture(reason)
-        to_cancel: list[int] = []
-        if task_id is not None and (in_motion or task_id == uncancelled_tid):
-            to_cancel.append(task_id)
-        if uncancelled_tid is not None and uncancelled_tid not in to_cancel:
-            to_cancel.append(uncancelled_tid)
-        for tid in to_cancel:
-            try:
-                self.backend.cancel_nav(tid)
-            except RobotBackendError as exc:
-                logger.warning("preempt_cancel_nav_failed task_id=%s detail=%s", tid, exc.detail)
-        self._safe_clear_head_screen("nav", "nav_stall")
+        """Higher priority tasks also wait for the original owner's confirmed stop."""
+        result = self._request_stop(session_id=None, reason="preempt", owner_id=owner_id, end=True,
+                                    emergency=self.state.motion_paused, preempt=True)
+        if result.get("error") == "NAV_CHANGED" and self.state.motion_paused:
+            # Global pause between acquiring an owner and entering _send_leg.
+            # The safety epoch vetoes that sender even if the lock is later lifted.
+            with self._nav_lock:
+                unsubmitted = self._nav_owner_id != owner_id and self._nav_submitting is None
+            if unsubmitted:
+                self.state.release_task(owner_id)
+        if not result.get("ok"):
+            logger.warning("nav_preempt_stopping reason=%s code=%s", reason, result.get("error"))
 
     def _busy_response(self, blocking: dict[str, Any] | None) -> dict[str, Any]:
         b_kind = str((blocking or {}).get("kind") or "task")
@@ -860,6 +1618,46 @@ class RobotService:
             "blocking_task": blocking,
         }
 
+    def _check_departure(self) -> None:
+        # A safety read can block. A spoken "stop" during that read must also veto the pending start.
+        with self._nav_lock:
+            self._nav_preflights += 1
+        try:
+            self._check_motion_interlocks()
+        finally:
+            with self._nav_lock:
+                self._nav_preflights -= 1
+
+    def _guest_leg(self, poi_id: str, lang: str, dining_id: str | None,
+                   auto_return: bool | None) -> _RouteLeg | dict[str, Any]:
+        """Share the logical destination and dining checks for dispatch and redirection."""
+        if poi_id not in self._pois:
+            return {"ok": False, "error": "UNKNOWN_POI", "detail": f"未知点位: {poi_id}"}
+        if poi_id == "charging_station":
+            return {"ok": False, "error": "OPS_ONLY_POI", "detail": "充电桩仅限运维控制，不对客导览"}
+        poi = self._pois[poi_id]
+        dining = None
+        if dining_id is not None:
+            if self._knowledge is None:
+                self._knowledge = HotelKnowledge(Settings().load_knowledge_text(), {})
+            dining = self._knowledge.dining.get(dining_id) if isinstance(dining_id, str) else None
+            if (poi_id != "elevator" or (poi.get("colocated_with") or poi_id) != "elevator" or poi.get("floor") != "1F"
+                    or not dining or dining_route_poi(dining) != poi_id):
+                return {"ok": False, "error": "INVALID_DINING_ROUTE", "detail": "无法确认餐饮指引目的地"}
+        return _RouteLeg(poi_id, lang, self.auto_return_origin if auto_return is None else bool(auto_return), dining)
+
+    def _destination_patch(self, leg: _RouteLeg) -> dict[str, Any]:
+        """Replace all fields that describe a route, including co-located and multi-stop destinations."""
+        return {
+            "poi_id": leg.poi_id, "target_poi": self._pois[leg.poi_id].get("colocated_with") or leg.poi_id,
+            "lang": leg.lang, "paused_returning": leg.returning,
+            "mode": "tour" if leg.stops else None, "tour_stops": list(leg.stops) if leg.stops else None,
+            "tour_index": leg.index if leg.stops else None, "total_stops": len(leg.stops) if leg.stops else None,
+            "dining_id": leg.dining.key if leg.dining else None,
+            "dining_name": leg.dining.name if leg.dining else None,
+            "dining_floor": leg.dining.floor if leg.dining else None,
+        }
+
     def goto_poi(
         self,
         poi_id: str,
@@ -869,23 +1667,23 @@ class RobotService:
         owner_id: str | None = None,
         auto_return: bool | None = None,
         dining_id: str | None = None,
+        expected_revision: str | None = None,
     ) -> dict[str, Any]:
-        if poi_id not in self._pois:
-            return {"ok": False, "error": "UNKNOWN_POI", "detail": f"未知点位: {poi_id}"}
-        if poi_id == "charging_station":
-            return {"ok": False, "error": "OPS_ONLY_POI", "detail": "充电桩仅限运维控制，不对客导览"}
-
+        with self._nav_lock:
+            generation = self._stop_generation
+            safety_epoch = self.state.safety_epoch
+            if expected_revision is not None and expected_revision != self.motion_revision:
+                return self._stale_request()
+            if self._guest_wait is not None:
+                return self._wait_denied_locked(self._guest_wait)
+        leg = self._guest_leg(poi_id, lang, dining_id, auto_return)
+        if isinstance(leg, dict):
+            return leg
         poi = self._pois[poi_id]
         target_poi = str(poi.get("colocated_with") or poi_id)
-        dining = None
+        dining = leg.dining
         directions = {}
-        if dining_id is not None:
-            if self._knowledge is None:
-                self._knowledge = HotelKnowledge(Settings().load_knowledge_text(), {})
-            dining = self._knowledge.dining.get(dining_id) if isinstance(dining_id, str) else None
-            if (poi_id != "elevator" or target_poi != "elevator" or poi.get("floor") != "1F"
-                    or not dining or dining_route_poi(dining) != poi_id):
-                return {"ok": False, "error": "INVALID_DINING_ROUTE", "detail": "无法确认餐饮指引目的地"}
+        if dining:
             directions = {"dining_id": dining.key, "dining_name": dining.name, "dining_floor": dining.floor}
 
         # Short-circuit: already arrived at the same (or colocated) POI during DWELLING / WAITING_CONVERSATION,
@@ -898,13 +1696,22 @@ class RobotService:
                 self.note_chat_activity(is_farewell=False)
                 mcap_path = ARRIVAL_GESTURE_BY_POI.get(poi_id) if self.arrival_gesture_enabled else None
                 with self._nav_lock:
-                    gesture_busy = self._arrival_gesture_active
-                if mcap_path and not gesture_busy:
+                    route = self._nav_stop_event
+                    replay = (mcap_path and not self._arrival_gesture_active and self._arrival_inflight is None
+                              and route is not None and not route.is_set() and self._nav_submitting is None
+                              and self._nav_owner_id == active_now.get("owner_id") and not self._nav_in_motion)
+                    if replay:
+                        self._arrival_inflight = route
+                if replay:
                     def _replay_pointing(path: str = mcap_path) -> None:
-                        res_g = self.play_arrival_mcap(path)
-                        if res_g.get("ok"):
-                            with self._nav_lock:
-                                self._arrival_gesture_active = True
+                        try:
+                            res_g = self.play_arrival_mcap(path, stop_event=route)
+                            if res_g.get("ok"):
+                                with self._nav_lock:
+                                    if self._nav_stop_event is route:
+                                        self._arrival_gesture_active = True
+                        finally:
+                            self._retire_arrival(route)
 
                     threading.Thread(
                         target=_replay_pointing,
@@ -934,7 +1741,7 @@ class RobotService:
                 }
 
         try:
-            self._check_motion_interlocks(require_clearance_m=None)
+            self._check_departure()
         except SafetyDenied as exc:
             logger.warning("goto_denied poi=%s code=%s msg=%s", poi_id, exc.code, exc.message)
             if exc.code == "CLEARANCE_BLOCKED":
@@ -951,6 +1758,9 @@ class RobotService:
             return {"ok": False, "error": exc.code, "detail": exc.detail}
 
         nav_owner = owner_id or f"nav:{poi_id}:{uuid4().hex[:8]}"
+        if (self.state.safety_epoch != safety_epoch or generation != self._stop_generation
+                or (expected_revision is not None and expected_revision != self.motion_revision)):
+            return self._stale_request()
         task_kind = "vip_welcome" if int(priority) == int(TaskPriority.PMS_VIP) else "nav"
         pending_task = {
             "kind": task_kind,
@@ -968,75 +1778,12 @@ class RobotService:
             on_preempt=lambda reason: self._preempt_nav(nav_owner, reason),
             reason=f"preempted_by_goto_{poi_id}",
             allow_same_priority_if=self._is_yieldable_nav_task,
+            expected_revision=expected_revision,
         )
         if not acquired:
             return self._busy_response(blocking)
 
-        try:
-            goal = self._navigation_goal(poi_id, target_poi)
-            res = self._navigate_with_reconcile(target_poi, goal, reason=f"pre_nav_{target_poi}")
-        except RobotBackendError as exc:
-            self.state.release_task(nav_owner)
-            logger.error("goto_failed poi=%s code=%s detail=%s", poi_id, exc.code, exc.detail)
-            return {"ok": False, "error": exc.code, "detail": exc.detail}
-
-        task_id = res.get("task_id")
-        initial_phase = "RETURNING_ORIGIN" if poi_id == "welcome_origin" else "NAVIGATING"
-        stop_event = threading.Event()
-        pause_event = threading.Event()
-        wake_event = threading.Event()
-        chat_event = threading.Event()
-        with self._nav_lock:
-            self._nav_owner_id = nav_owner
-            self._nav_task_id = int(task_id) if isinstance(task_id, int) else None
-            self._uncancelled_nav_task_id = None
-            self._nav_target_poi = target_poi
-            self._nav_in_motion = False
-            self._nav_stop_event = stop_event
-            self._return_pause_event = pause_event
-            self._leg_wake_event = wake_event
-            self._chat_activity_event = chat_event
-            self._chat_farewell_hint = False
-
-        self.state.update_active_task(
-            nav_owner,
-            {"task_id": task_id, "phase": initial_phase},
-            emit_event=True,
-        )
-        with self._nav_lock:
-            if self._nav_owner_id == nav_owner and not stop_event.is_set() and not pause_event.is_set():
-                self._nav_in_motion = True
-        if not pause_event.is_set():
-            self._safe_head_screen(
-                "hotel_expr_guiding",
-                layer=HeadScreenPriority.WORKFLOW,
-                source="nav",
-            )
-
-        eff_auto_return = self.auto_return_origin if auto_return is None else bool(auto_return)
-        if self.auto_monitor and isinstance(task_id, int):
-            monitor = threading.Thread(
-                target=self._monitor_nav_worker,
-                args=(nav_owner, task_id, poi_id, lang, eff_auto_return, stop_event, dining),
-                name=f"hotel-nav-{task_id}",
-                daemon=True,
-            )
-            with self._nav_lock:
-                self._nav_monitor_thread = monitor
-            monitor.start()
-
-        return {
-            "ok": True,
-            "kind": task_kind,
-            "owner_id": nav_owner,
-            "priority": int(priority),
-            "task_id": task_id,
-            "poi_id": poi_id,
-            "target_poi": target_poi,
-            "lang": lang,
-            "phase": initial_phase,
-            **directions,
-        }
+        return self._start_route(nav_owner, leg, generation=generation, safety_epoch=safety_epoch)
 
     def start_lobby_tour(
         self,
@@ -1046,8 +1793,14 @@ class RobotService:
         priority: TaskPriority | int = TaskPriority.NAV,
         owner_id: str | None = None,
         auto_return: bool | None = None,
+        expected_revision: str | None = None,
     ) -> dict[str, Any]:
         """Execute a sequential multi-point 1F lobby tour with per-stop arrival & safety gates."""
+        with self._nav_lock:
+            generation = self._stop_generation
+            safety_epoch = self.state.safety_epoch
+            if expected_revision is not None and expected_revision != self.motion_revision:
+                return self._stale_request()
         if not isinstance(poi_ids, (list, tuple)) or not poi_ids:
             return {"ok": False, "error": "INVALID_TOUR", "detail": "导览点位列表不能为空"}
 
@@ -1067,8 +1820,8 @@ class RobotService:
         for pid in raw_ids:
             target = str(self._pois[pid].get("colocated_with") or pid)
             if target == last_target:
-                # Both requests share the entrance. Keep the restaurant's floor directions.
-                if pid == "restaurant":
+                # Keep the onward directions when two requests share a stop.
+                if pid in ("restaurant", "niandai"):
                     stops[-1] = pid
                 continue
             stops.append(pid)
@@ -1081,10 +1834,11 @@ class RobotService:
                 priority=priority,
                 owner_id=owner_id,
                 auto_return=auto_return,
+                expected_revision=expected_revision,
             )
 
         try:
-            self._check_motion_interlocks(require_clearance_m=None)
+            self._check_departure()
         except SafetyDenied as exc:
             logger.warning("tour_denied pois=%s code=%s msg=%s", stops, exc.code, exc.message)
             if exc.code == "CLEARANCE_BLOCKED":
@@ -1101,6 +1855,9 @@ class RobotService:
             return {"ok": False, "error": exc.code, "detail": exc.detail}
 
         first_poi = stops[0]
+        if (self.state.safety_epoch != safety_epoch or generation != self._stop_generation
+                or (expected_revision is not None and expected_revision != self.motion_revision)):
+            return self._stale_request()
         first_target = str(self._pois[first_poi].get("colocated_with") or first_poi)
         tour_owner = owner_id or f"tour:{first_poi}:{uuid4().hex[:8]}"
         pending_task = {
@@ -1122,123 +1879,243 @@ class RobotService:
             on_preempt=lambda reason: self._preempt_nav(tour_owner, reason),
             reason=f"preempted_by_tour_{first_poi}",
             allow_same_priority_if=self._is_yieldable_nav_task,
+            expected_revision=expected_revision,
         )
         if not acquired:
             return self._busy_response(blocking)
 
+        leg = _RouteLeg(first_poi, lang, self.auto_return_origin if auto_return is None else bool(auto_return),
+                        stops=tuple(stops))
+        return self._start_route(tour_owner, leg, generation=generation, safety_epoch=safety_epoch)
+
+    def _start_route(
+        self, owner: str, leg: _RouteLeg, *, resume: _GuestWait | None = None, generation: int | None = None,
+        safety_epoch: int | None = None,
+    ) -> dict[str, Any]:
+        stop = threading.Event()
         try:
-            goal = self._navigation_goal(first_poi, first_target)
-            res = self._navigate_with_reconcile(first_target, goal, reason=f"pre_tour_{first_target}")
+            tid = self._send_leg(owner, leg, stop, first=True, resume=resume, generation=generation,
+                                 safety_epoch=safety_epoch)
         except RobotBackendError as exc:
-            self.state.release_task(tour_owner)
-            logger.error("tour_start_failed poi=%s code=%s detail=%s", first_poi, exc.code, exc.detail)
-            return {"ok": False, "error": exc.code, "detail": exc.detail}
-
-        raw_tid = res.get("task_id")
-        first_task_id = int(raw_tid) if isinstance(raw_tid, int) else None
-        stop_event = threading.Event()
-        pause_event = threading.Event()
-        wake_event = threading.Event()
-        chat_event = threading.Event()
-        with self._nav_lock:
-            self._nav_owner_id = tour_owner
-            self._nav_task_id = first_task_id
-            self._uncancelled_nav_task_id = None
-            self._nav_target_poi = first_target
-            self._nav_in_motion = True
-            self._nav_stop_event = stop_event
-            self._return_pause_event = pause_event
-            self._leg_wake_event = wake_event
-            self._chat_activity_event = chat_event
-            self._chat_farewell_hint = False
-
-        self.state.update_active_task(
-            tour_owner,
-            {"task_id": raw_tid, "phase": "NAVIGATING"},
-            emit_event=True,
-        )
-        self._safe_head_screen(
-            "hotel_expr_guiding",
-            layer=HeadScreenPriority.WORKFLOW,
-            source="nav",
-        )
-
-        eff_auto_return = self.auto_return_origin if auto_return is None else bool(auto_return)
-        if self.auto_monitor and first_task_id is not None:
-            monitor = threading.Thread(
-                target=self._monitor_tour_worker,
-                args=(tour_owner, first_task_id, tuple(stops), lang, eff_auto_return, stop_event),
-                name=f"hotel-tour-{first_task_id}",
-                daemon=True,
-            )
+            logger.warning("nav_start_failed poi=%s code=%s detail=%s", leg.poi_id, exc.code, exc.detail)
+            result = {"ok": False, "error": exc.code, "detail": exc.detail}
+            if resume:
+                with self._nav_lock:
+                    wait = self._guest_wait
+                    if wait is not None and wait.owner == owner:
+                        result.update(route_retained=True, phase=wait.phase, **self._authority_locked(wait))
+                        if wait.phase == "STOP_UNCONFIRMED":
+                            result.update(resume_stage="unconfirmed", stop_unconfirmed=True)
+                        elif wait is resume:
+                            result.update(resume_stage="rejected")
+                        else:
+                            result.update(resume_stage="taken_over" if wait.takeover else "changed")
+                    else:
+                        result.update(route_retained=False, resume_stage="ended")
+            elif not stop.is_set():
+                self.state.release_task(owner, unless_stopped=stop)
+            return result
+        active = self.state.get_active_task() or {}
+        if active.get("owner_id") != owner or stop.is_set():
+            return {"ok": False, "error": "NAV_CHANGED", "detail": "带路已中断",
+                    **({"resume_stage": "changed" if active.get("owner_id") == owner else "ended"} if resume else {})}
+        if self.auto_monitor:
+            if leg.stops:
+                target = self._monitor_tour_worker
+                args = (owner, tid, leg.stops, leg.lang, leg.auto_return, stop, leg.index)
+            else:
+                target = self._monitor_nav_worker
+                args = (owner, tid, leg.poi_id, leg.lang, leg.auto_return, stop, leg.dining)
+            monitor = threading.Thread(target=target, args=args, name=f"hotel-nav-{tid}", daemon=True)
             with self._nav_lock:
-                self._nav_monitor_thread = monitor
+                if self._nav_stop_event is stop:
+                    self._nav_monitor_thread = monitor
             monitor.start()
+        if resume:
+            event = "guest_redirected" if leg is not resume.leg else "guest_resumed"
+            self.state.publish_event("nav", event, {"task_id": tid, "poi_id": leg.poi_id,
+                                                    "dining_name": leg.dining.name if leg.dining else None})
+        result = {k: active[k] for k in ("owner_id", "kind", "priority", "mode", "poi_id", "target_poi", "lang",
+                                          "phase", "dining_id", "dining_name", "dining_floor") if k in active}
+        if leg.stops:
+            result["poi_ids"] = list(leg.stops)
+        return {"ok": True, "task_id": tid, **result}
 
-        return {
-            "ok": True,
-            "kind": "nav",
-            "mode": "tour",
-            "owner_id": tour_owner,
-            "priority": int(priority),
-            "task_id": raw_tid,
-            "poi_ids": list(stops),
-            "poi_id": first_poi,
-            "target_poi": first_target,
-            "lang": lang,
-            "phase": "NAVIGATING",
-        }
+    def _send_leg(
+        self, owner: str, leg: _RouteLeg, stop: threading.Event, *, first: bool = False,
+        resume: _GuestWait | None = None, generation: int | None = None,
+        safety_epoch: int | None = None,
+    ) -> int:
+        """Register before I/O. All outbound, tour and return submissions share this cancellation fence."""
+        target = str(self._pois[leg.poi_id].get("colocated_with") or leg.poi_id)
+        changed = RobotBackendError("NAV_CHANGED", "原带路已停止或被替换")
+        if not self.state.can_run_under_owner(owner) or stop.is_set():
+            raise changed
+        with self._nav_lock:
+            if ((generation is not None and generation != self._stop_generation)
+                    or (safety_epoch is not None and safety_epoch != self.state.safety_epoch)):
+                raise changed
+            if (self._idle_braking or self._chat_braking is not None or self._nav_submitting is not None
+                    or self._arrival_inflight is not None):
+                raise RobotBackendError("CHANNEL_BUSY", "上一段导航仍在确认中")
+            if stop.is_set() or (not first and self._nav_stop_event is not stop):
+                raise changed
+            if self._guest_wait is not resume or (resume and resume.phase != "GUEST_RESUMING"):
+                raise changed
+            self._expired_voice_session = None
+            self._nav_owner_id = owner
+            self._nav_leg = leg
+            self._nav_submitting = self._nav_stop_event = stop
+            self._submission_tid = None
+            self._nav_target_poi = target
+            self._nav_task_id = None
+            self._nav_in_motion = False
+            self._return_pause_event = threading.Event()
+            self._return_continue.clear()
+            self._leg_wake_event = threading.Event()
+            self._chat_activity_event = threading.Event()
+            self._chat_farewell_hint = False
+            if resume and leg is not resume.leg:
+                self.state.update_active_task(owner, self._destination_patch(leg), unless_stopped=stop)
+        patch = {"poi_id": leg.poi_id, "target_poi": target, "task_id": None,
+                 "phase": "GUEST_RESUMING" if resume else "STARTING"}
+        if leg.stops:
+            patch["tour_index"] = leg.index
+        if leg.returning:
+            patch.update(dining_id=None, dining_name=None, dining_floor=None)
+        tid = None
+        try:
+            if not self.state.update_active_task(owner, patch, unless_stopped=stop):
+                raise changed
+            goal = self._navigation_goal(leg.poi_id, target)
+            res = self._navigate_with_reconcile(target, goal, reason=f"pre_nav_{target}", stop=stop, owner=owner,
+                                                resume=resume)
+            if type(res.get("task_id")) is int:
+                tid = res["task_id"]
+            if res.get("accepted") is False and res.get("error") == "UPSTREAM_REJECTED":
+                raise RobotBackendError("UPSTREAM_REJECTED", "底盘拒绝了导航请求")
+            if tid is None or tid <= 0 or res.get("ok") is not True or res.get("accepted") is not True:
+                raise RobotBackendError("NAV_UNCONFIRMED", "未收到有效的导航回执")
+        except Exception as exc:
+            rejected = isinstance(exc, RobotBackendError) and exc.code in (
+                "CHANNEL_BUSY", "NAV_CHANGED", "INVALID_BINDING", "POI_UNBOUND", "VOICE_EXPIRED",
+                "UPSTREAM_REJECTED", "MOTION_NOT_AUTHORIZED", "ESTOP_LATCHED", "FLOOR_UNCONFIRMED",
+                "LEASE_REQUIRED", "LEASE_EXPIRED",
+            )
+            self._retire_submission(owner, stop, tid, resume=resume, rejected=rejected)
+            if not isinstance(exc, RobotBackendError):
+                logger.exception("nav_submit_unexpected_error poi=%s", leg.poi_id)
+                raise RobotBackendError("NAV_UNCONFIRMED", "导航回执异常，已启动停车核查") from exc
+            raise
+        runnable = self.state.can_run_under_owner(owner) and not self.state.motion_paused
+        with self._nav_lock:
+            accepted = runnable and not stop.is_set() and self._nav_stop_event is stop and self._guest_wait is resume
+            if accepted:
+                self._forget_wait_locked()
+                if self._latest_stop is not None and not (
+                        self._latest_stop.return_origin and self._latest_stop.generation == generation and leg.returning):
+                    self._latest_stop = None
+                self._nav_task_id = tid
+                self._nav_in_motion = True
+                self._nav_submitting = None
+                self._submission_tid = None
+        if not accepted:
+            self._retire_submission(owner, stop, tid)
+            raise changed
+        phase = "RETURNING_ORIGIN" if leg.returning else "NAVIGATING"
+        if not self.state.update_active_task(owner, {"task_id": tid, "phase": phase, "hold_id": None,
+                                                     "pause_reason": None, "paused_returning": False,
+                                                     "resume_authority": None, "voice_remaining_sec": 0,
+                                                     "ending_route": False}, unless_stopped=stop):
+            if not stop.is_set():
+                self._best_effort_cancel_runaway(tid, "owner_changed")
+            raise changed
+        if not stop.is_set():
+            self._safe_head_screen("hotel_expr_guiding", layer=HeadScreenPriority.WORKFLOW, source="nav")
+            # Never republish the phase from before a pause that overtook the screen RPC.
+            self.state.update_active_task(owner, {}, emit_event=True, unless_stopped=stop)
+        return tid
+
+    def _retire_submission(self, owner: str, stop: threading.Event, tid: int | None, *,
+                           resume: _GuestWait | None = None, rejected: bool = False) -> None:
+        """A reserved ID is still actionable after the sending HTTP client has timed out."""
+        with self._nav_lock:
+            current = self._nav_stop_event is stop and self.state.can_run_under_owner(owner)
+            wait = self._guest_wait if current else None
+            if self._nav_submitting is stop:
+                tid = self._submission_tid or tid
+            if current:
+                tid = self._nav_task_id or tid
+                if wait is resume and resume is not None and rejected:
+                    # Authoritative refusal, no ambiguous delivery. Keep the route and the original expiry.
+                    self._nav_submitting = self._nav_task_id = None
+                    stop.set()
+                    resume.phase = "WAITING_GUEST"
+                    restore = self._destination_patch(resume.leg) if self._nav_leg is not resume.leg else {}
+                    self._nav_leg = resume.leg
+                    self._nav_target_poi = self._pois[resume.leg.poi_id].get("colocated_with") or resume.leg.poi_id
+                    self.state.update_active_task(owner, {"phase": resume.phase, **restore, **self._authority_locked(resume)})
+                elif (wait is None or wait is resume) and not rejected and self._nav_leg is not None:
+                    # Unknown delivery requires a stop, never another dispatch. A recovered
+                    # resume gets a new dashboard-only hold even after confirmed cancellation.
+                    self._forget_wait_locked()
+                    stop.set()
+                    parent = self._latest_stop
+                    wait = self._guest_wait = self._latest_stop = _GuestWait(
+                        owner, self._nav_leg, None, "receipt_unknown", end_route=resume is None, takeover=True,
+                    )
+                    if (parent and parent.owner == owner and parent.return_origin and self._nav_leg.returning
+                            and not parent.completion.done()):
+                        # Unknown receipt for a cancellation-triggered return: the
+                        # original speaker must hear the result of the second brake.
+                        wait.token, wait.completion = parent.token, parent.completion
+                    self.state.update_active_task(owner, {"phase": wait.phase, "hold_id": wait.token,
+                                                         "pause_reason": wait.reason, **self._authority_locked(wait)})
+                if wait is not None or rejected:
+                    # There is no longer a sender for a later brake to wait on.
+                    # Publish this under the same lock that chose the settling owner.
+                    self._nav_submitting = None
+                    self._submission_tid = None
+        if current and wait is resume and resume is not None and rejected:
+            self.refresh_wait_status(expected=resume)
+            self.state.update_active_task(owner, {}, emit_event=True, unless_stopped=resume.obsolete)
+            return
+        try:
+            if wait is not None:
+                if tid is None and not rejected:
+                    # A backend without pre-reservation may still show the just-issued job.
+                    try:
+                        active = self._stop_rpc("health", time.monotonic() + self.nav_stop_timeout_sec)
+                        if type(active.get("active_pnc_task_id")) is int:
+                            tid = active["active_pnc_task_id"]
+                    except RobotBackendError:
+                        logger.exception("nav_uncertain_health_failed")
+                self._finish_guest_stop(wait, tid)
+            elif tid is not None and not rejected:
+                try:
+                    self._cancel_and_confirm(tid)
+                except RobotBackendError:
+                    logger.exception("late_navigation_stop_unconfirmed task_id=%s", tid)
+                    self.state.set_motion_paused(True, "迟到的导航回执未能确认取消，请现场核实")
+                    self.db.record_alert("CRITICAL", "NAV_STOP_UNCONFIRMED", "迟到导航未确认停稳")
+        finally:
+            with self._nav_lock:
+                if self._nav_submitting is stop:
+                    self._nav_submitting = None
+                    self._submission_tid = None
+                if self._nav_stop_event is stop and self._guest_wait is None:
+                    self._nav_leg = None
+                    self._nav_owner_id = None
+                    self._nav_stop_event = None
 
     def _best_effort_cancel_runaway(self, task_id: int, reason: str) -> bool:
         """Ensure the physical robot never keeps moving unsupervised after abnormal leg exit."""
-        retry_delay = 0.01 if self.state.mock else 0.15
-        last_exc: RobotBackendError | None = None
-        for attempt in range(3):
-            try:
-                self.backend.cancel_nav(task_id)
-                return True
-            except RobotBackendError as exc:
-                last_exc = exc
-                if attempt < 2:
-                    time.sleep(retry_delay)
         try:
-            probe = self.backend.pnc_state(task_id)
-            state_str = str(probe.get("state") or "").upper()
-            if state_str.startswith("PNCSERVICESTATE_"):
-                state_str = "SUCCEEDED" if state_str == "PNCSERVICESTATE_SUCCESS" else state_str[len("PNCSERVICESTATE_"):]
-            if state_str in (
-                "SUCCEEDED",
-                "COMPLETED",
-                "ARRIVED",
-                "CANCELLED",
-                "CANCELED",
-                "FAILED",
-                "ABORTED",
-                "UNDEFINED",
-                "IDLE",
-            ):
-                logger.info(
-                    "nav_runaway_already_terminal task_id=%s reason=%s state=%s",
-                    task_id,
-                    reason,
-                    state_str,
-                )
-                return True
-        except RobotBackendError as probe_exc:
-            logger.debug(
-                "nav_runaway_state_probe_failed task_id=%s reason=%s code=%s detail=%s",
-                task_id,
-                reason,
-                probe_exc.code,
-                probe_exc.detail,
-            )
-        logger.error(
-            "nav_runaway_cancel_failed task_id=%s reason=%s detail=%s",
-            task_id,
-            reason,
-            last_exc.detail if last_exc else "",
-        )
-        return False
+            self._cancel_and_confirm(task_id)
+            return True
+        except RobotBackendError as exc:
+            logger.error("nav_runaway_cancel_failed task_id=%s reason=%s detail=%s", task_id, reason, exc.detail)
+            return False
 
     def _reconcile_orphaned_pnc_task(self, *, reason: str = "orphan_reconcile") -> tuple[int | None, bool]:
         """Reconcile any stale active_pnc_task_id lingering on hdu_bridge after abnormal exits."""
@@ -1246,16 +2123,15 @@ class RobotService:
             health = self.backend.health()
         except RobotBackendError as exc:
             logger.warning("orphan_pnc_health_failed reason=%s code=%s detail=%s", reason, exc.code, exc.detail)
+            return None, False
+        if (not isinstance(health, dict) or health.get("ok") is not True or health.get("cached")
+                or "active_pnc_task_id" not in health or health.get("pnc_pending") is not False):
+            return None, False
+        orphan_tid = health["active_pnc_task_id"]
+        if orphan_tid is None:
             return None, True
-        raw_tid = health.get("active_pnc_task_id") if isinstance(health, dict) else None
-        if raw_tid is None or isinstance(raw_tid, bool):
-            return None, True
-        try:
-            orphan_tid = int(raw_tid)
-        except (TypeError, ValueError):
-            return None, True
-        if orphan_tid <= 0:
-            return None, True
+        if type(orphan_tid) is not int or orphan_tid <= 0:
+            return None, False
         logger.warning("reconciling_orphaned_pnc_task task_id=%s reason=%s", orphan_tid, reason)
         ok = self._best_effort_cancel_runaway(orphan_tid, reason)
         logger.info("reconciled_orphaned_pnc_task task_id=%s reason=%s ok=%s", orphan_tid, reason, ok)
@@ -1267,18 +2143,36 @@ class RobotService:
         goal: dict[str, Any] | None,
         *,
         reason: str,
+        stop: threading.Event,
+        owner: str,
+        resume: _GuestWait | None = None,
     ) -> dict[str, Any]:
-        """Reconcile any orphaned bridge PNC task after acquiring AppState, then navigate (retrying once on CHANNEL_BUSY)."""
-        self._reconcile_orphaned_pnc_task(reason=reason)
-        try:
-            return self.backend.navigate(target_poi, goal)
-        except RobotBackendError as exc:
-            if exc.code != "CHANNEL_BUSY":
-                raise
-            orphan_tid, _ = self._reconcile_orphaned_pnc_task(reason=f"{reason}_channel_busy")
-            if orphan_tid is None:
-                time.sleep(0.01 if self.state.mock else 0.15)
-            return self.backend.navigate(target_poi, goal)
+        def authorize() -> None:
+            with self._nav_lock:
+                if (stop.is_set() or self.state.motion_paused or not self.state.can_run_under_owner(owner)
+                        or self._nav_stop_event is not stop or self._guest_wait is not resume):
+                    raise RobotBackendError("NAV_CHANGED", "带路任务已停止")
+                if resume and resume.resumed_by_voice and not self._voice_remaining_locked(resume):
+                    raise RobotBackendError("VOICE_EXPIRED", "语音续带权限已过期")
+
+        def reserved(tid: int) -> None:
+            with self._nav_lock:
+                if self._nav_submitting is stop:
+                    self._submission_tid = tid
+                    if self._nav_stop_event is stop:
+                        self._nav_task_id = tid
+
+        authorize()
+        if not resume and not self._reconcile_orphaned_pnc_task(reason=reason)[1]:
+            raise RobotBackendError("STOP_UNCONFIRMED", "上一个导航任务尚未确认结束")
+        authorize()
+        # A busy or ambiguous response is never permission to send a second goal.
+        submit = getattr(self.backend, "navigate_interruptible", None)
+        if callable(submit):
+            if isinstance(self.backend, HduHttpBackend):
+                return submit(target_poi, goal, stop=stop, reserved=reserved, authorize=authorize)
+            return submit(target_poi, goal, stop=stop, reserved=reserved)
+        return self.backend.navigate(target_poi, goal)
 
     def _best_effort_stop_tts(self, trace_id: str) -> None:
         stop_fn = getattr(self.backend, "stop_tts", None)
@@ -1461,7 +2355,6 @@ class RobotService:
         progress_at: float = now
         last_stall_warn_at: float | None = None
         pnc_paused_since: float | None = None
-        pnc_resume_attempted: bool = False
         last_paused_warn_at: float | None = None
         seen_active_pnc_state: bool = False
         idle_poll_count: int = 0
@@ -1595,19 +2488,7 @@ class RobotService:
                     )
                     return "STALLED"
                 if paused_sec >= self.nav_stall_warn_sec:
-                    if not pnc_resume_attempted:
-                        pnc_resume_attempted = True
-                        try:
-                            self.backend.pnc_control(task_id, "resume")
-                            logger.info("nav_pnc_resume_requested task_id=%s poi=%s", task_id, poi_id)
-                        except RobotBackendError as exc:
-                            logger.warning(
-                                "nav_pnc_resume_failed task_id=%s poi=%s code=%s detail=%s",
-                                task_id,
-                                poi_id,
-                                exc.code,
-                                exc.detail,
-                            )
+                    # A controller pause of unknown origin is not permission to move.
                     if last_paused_warn_at is None or (now - last_paused_warn_at) >= self.nav_stall_warn_cooldown_sec:
                         last_paused_warn_at = now
                         self.state.publish_event(
@@ -1632,7 +2513,6 @@ class RobotService:
 
             if pnc_paused_since is not None:
                 pnc_paused_since = None
-                pnc_resume_attempted = False
                 if last_paused_warn_at is not None:
                     last_paused_warn_at = None
                     self._safe_clear_head_screen("nav_stall")
@@ -1667,10 +2547,13 @@ class RobotService:
         poi_id: str,
         lang: str,
         outcome: str,
+        stop_event: threading.Event,
     ) -> None:
-        """Cancel runaway robot motion, emit alerts/events/apology, and release active_task."""
-        if outcome not in ("SUCCEEDED", "CANCELLED"):
-            self._best_effort_cancel_runaway(task_id, outcome)
+        """An abnormal poll result is not physical evidence of a stop."""
+        self._request_stop(session_id=None, reason="leg_exit", owner_id=owner_id, end=True,
+                           expected_leg=stop_event, terminal_reason=outcome)
+
+    def _report_abnormal_leg(self, task_id: int | None, poi_id: str, lang: str, outcome: str) -> None:
         if outcome == "STALLED":
             self.db.record_alert(
                 "WARN",
@@ -1700,8 +2583,6 @@ class RobotService:
                 "ended",
                 {"task_id": task_id, "poi_id": poi_id, "status": outcome},
             )
-        self._safe_clear_head_screen("nav", "nav_stall")
-        self.state.release_task(owner_id)
 
     def _wait_return_paused_chat(self, owner_id: str, stop_event: threading.Event) -> bool:
         """Hold in RETURN_PAUSED while guest chats; returns True when ready to resume returning."""
@@ -1710,6 +2591,8 @@ class RobotService:
         poll_step = 0.05 if self.state.mock else 0.15
 
         while not stop_event.is_set() and not self.state.motion_paused:
+            if self._return_continue.is_set():
+                return True
             if not self.state.can_run_under_owner(owner_id):
                 return False
             now = time.monotonic()
@@ -1735,13 +2618,11 @@ class RobotService:
                 rem_idle = max(0.005, target_idle - (now - anchor))
                 rem_max = max(0.005, max_deadline - now)
                 wait_sec = min(poll_step, rem_idle, rem_max)
-                if stop_event.wait(wait_sec):
-                    return False
+                self._return_continue.wait(wait_sec)
                 continue
 
             rem_max = max(0.005, max_deadline - now)
-            if stop_event.wait(min(poll_step, rem_max)):
-                return False
+            self._return_continue.wait(min(poll_step, rem_max))
         return False
 
     def _run_return_to_origin_loop(
@@ -1762,123 +2643,41 @@ class RobotService:
                 return
 
             if current_task_id is None:
-                self._stop_arrival_gesture("nav_returning_origin")
-                with self._nav_lock:
-                    uncancelled_tid = self._uncancelled_nav_task_id if self._nav_owner_id == owner_id else None
-                if uncancelled_tid is not None:
-                    try:
-                        self.backend.cancel_nav(uncancelled_tid)
-                        with self._nav_lock:
-                            if self._uncancelled_nav_task_id == uncancelled_tid:
-                                self._uncancelled_nav_task_id = None
-                    except RobotBackendError as exc:
-                        logger.warning(
-                            "return_resume_cancel_uncancelled_failed task_id=%s detail=%s",
-                            uncancelled_tid,
-                            exc.detail,
-                        )
                 try:
-                    self._check_motion_interlocks(require_clearance_m=None)
-                    if stop_event.is_set() or not self.state.can_run_under_owner(owner_id) or self.state.motion_paused:
-                        return
-                    origin_goal = self._bindings.get("welcome_origin")
-                    ret = self._navigate_with_reconcile("welcome_origin", origin_goal, reason="return_origin_resume")
+                    if not self._stop_arrival_gesture("nav_returning_origin", route=stop_event):
+                        raise SafetyDenied("STOP_UNCONFIRMED", "到点动作停止未确认")
+                    self._check_restart()
+                    current_task_id = self._send_leg(owner_id, _RouteLeg("welcome_origin", lang, False), stop_event)
                 except (SafetyDenied, RobotBackendError) as exc:
-                    logger.warning("auto_return_origin_skipped err=%s", exc)
-                    self._safe_clear_head_screen("nav", "nav_stall")
-                    self.state.release_task(owner_id)
+                    if not stop_event.is_set():
+                        logger.warning("auto_return_origin_skipped err=%s", exc)
+                        self.state.publish_event("nav", "return_denied", {"code": exc.code, "lang": lang})
+                        self.db.record_alert("WARN", "NAV_RETURN_DENIED", "返航复检或下发未通过，请现场核实")
+                        if self._return_continue.is_set() and not stop_event.is_set():
+                            self.play_tts({
+                                "zh": "这次未能返航，请联系现场工作人员核实。",
+                                "en": "I couldn’t return. Please ask staff to check.",
+                                "ja": "戻れませんでした。係員にご確認ください。",
+                                "ko": "복귀하지 못했습니다. 직원에게 확인을 요청해 주세요.",
+                            }.get(lang, "未能返航，请联系工作人员。"), lang=lang, is_interrupted=False)
+                        self._safe_clear_head_screen("nav", "nav_stall")
+                        self.state.release_task(owner_id, unless_stopped=stop_event)
                     return
-
-                with self._nav_lock:
-                    if self._nav_owner_id == owner_id:
-                        self._uncancelled_nav_task_id = None
-
-                raw_tid = ret.get("task_id")
-                current_task_id = int(raw_tid) if isinstance(raw_tid, int) else None
-                if current_task_id is None:
-                    self._safe_clear_head_screen("nav", "nav_stall")
-                    self.state.release_task(owner_id)
-                    return
-
-                pause_event = threading.Event()
-                wake_event = threading.Event()
-                chat_event = threading.Event()
-                cancel_tid: int | None = None
-                with self._nav_lock:
-                    if self._nav_owner_id != owner_id or stop_event.is_set():
-                        cancel_tid = current_task_id
-                    else:
-                        self._nav_task_id = current_task_id
-                        self._nav_target_poi = "welcome_origin"
-                        self._return_pause_event = pause_event
-                        self._leg_wake_event = wake_event
-                        self._chat_activity_event = chat_event
-                        self._chat_farewell_hint = False
-                if cancel_tid is not None:
-                    self._best_effort_cancel_runaway(cancel_tid, "owner_changed")
-                    return
-
-                # Update active_task BEFORE exposing _nav_in_motion = True (and outside _nav_lock
-                # to preserve state._lock -> _nav_lock ordering and avoid ABBA deadlocks).
-                if not self.state.update_active_task(
-                    owner_id,
-                    {
-                        "task_id": current_task_id,
-                        "poi_id": "welcome_origin",
-                        "target_poi": "welcome_origin",
-                        "phase": "RETURNING_ORIGIN",
-                    },
-                    emit_event=False,
-                ):
-                    self._best_effort_cancel_runaway(current_task_id, "owner_changed")
-                    return
-
-                with self._nav_lock:
-                    if self._nav_owner_id != owner_id or stop_event.is_set():
-                        cancel_tid = current_task_id
-                    elif not pause_event.is_set():
-                        self._nav_in_motion = True
-                if cancel_tid is not None:
-                    self._best_effort_cancel_runaway(cancel_tid, "owner_changed")
-                    return
-
-                if not pause_event.is_set():
-                    # The return can be paused while the display is switching.
-                    # Publish the current phase, never a stale pre-pause snapshot.
-                    self._safe_head_screen(
-                        "hotel_expr_guiding",
-                        layer=HeadScreenPriority.WORKFLOW,
-                        source="nav",
-                    )
-                if not pause_event.is_set() and not stop_event.is_set():
-                    if not self.state.update_active_task(owner_id, {}, emit_event=True):
-                        self._best_effort_cancel_runaway(current_task_id, "owner_changed")
-                        return
-                    ev_payload: dict[str, Any] = {"task_id": current_task_id, "lang": lang}
+                if not stop_event.is_set() and self.navigation_mode() == "returning":
+                    payload = {"task_id": current_task_id, "lang": lang}
                     if from_poi and first_leg:
-                        ev_payload["from_poi"] = from_poi
-                    self.state.publish_event(
-                        "nav",
-                        "returning_origin" if first_leg else "return_resumed",
-                        ev_payload,
-                    )
-            else:
-                with self._nav_lock:
-                    if self._nav_owner_id != owner_id:
-                        return
-                    if self._return_pause_event is None:
-                        self._return_pause_event = threading.Event()
-                    if self._leg_wake_event is None:
-                        self._leg_wake_event = threading.Event()
-                    if self._chat_activity_event is None:
-                        self._chat_activity_event = threading.Event()
-                    pause_event = self._return_pause_event
-                    wake_event = self._leg_wake_event
+                        payload["from_poi"] = from_poi
+                    self.state.publish_event("nav", "returning_origin" if first_leg else "return_resumed", payload)
+            with self._nav_lock:
+                if self._nav_stop_event is not stop_event or stop_event.is_set():
+                    return
+                pause_event = self._return_pause_event
+                wake_event = self._leg_wake_event
 
             first_leg = False
             if current_task_id is None:
                 self._safe_clear_head_screen("nav", "nav_stall")
-                self.state.release_task(owner_id)
+                self.state.release_task(owner_id, unless_stopped=stop_event)
                 return
 
             ret_outcome = self._poll_leg_until_terminal(
@@ -1890,16 +2689,24 @@ class RobotService:
                 wake_event=wake_event,
             )
             with self._nav_lock:
-                if self._nav_owner_id == owner_id:
+                if pause_event is not None and pause_event.is_set():
+                    # The pause may arrive after the poll returned success but before
+                    # we commit arrival. The braking owner now decides the outcome.
+                    ret_outcome = "CHAT_PAUSED"
+                if self._nav_stop_event is stop_event and not stop_event.is_set() and ret_outcome == "SUCCEEDED":
                     self._nav_in_motion = False
+                    self._nav_leg = None
 
             if stop_event.is_set() or not self.state.can_run_under_owner(owner_id):
-                if ret_outcome not in ("SUCCEEDED", "CANCELLED", "CHAT_PAUSED"):
+                if not stop_event.is_set() and ret_outcome not in ("SUCCEEDED", "CANCELLED", "CHAT_PAUSED"):
                     self._best_effort_cancel_runaway(current_task_id, ret_outcome)
                 return
 
             if ret_outcome == "CHAT_PAUSED":
-                # Already braked synchronously in pause_return_for_chat(); hold until chat completes.
+                # The poll can see the pause request while the cancel receipt is still pending.
+                while not stop_event.is_set() and not wake_event.wait(0.05):
+                    if not self.state.can_run_under_owner(owner_id):
+                        return
                 should_resume = self._wait_return_paused_chat(owner_id, stop_event)
                 if not should_resume or stop_event.is_set() or self.state.motion_paused:
                     return
@@ -1915,11 +2722,22 @@ class RobotService:
                     {"task_id": current_task_id, "poi_id": "welcome_origin", "status": ret_outcome, "lang": lang},
                 )
                 self._safe_clear_head_screen("nav", "nav_stall")
-                self.state.release_task(owner_id)
+                self.state.release_task(owner_id, unless_stopped=stop_event)
                 return
 
-            self._handle_abnormal_leg_exit(owner_id, current_task_id, "welcome_origin", lang, ret_outcome)
+            self._handle_abnormal_leg_exit(owner_id, current_task_id, "welcome_origin", lang, ret_outcome, stop_event)
             return
+
+    def _retire_arrival(self, stop_event: threading.Event) -> None:
+        with self._nav_lock:
+            if self._arrival_inflight is not stop_event:
+                return
+            self._arrival_inflight = None
+            wait = self._guest_wait if self._nav_stop_event is stop_event else None
+        if wait is not None:
+            stopped = self._stop_arrival_gesture("guest_wait", route=stop_event)
+            self._finish_guest_stop(wait, None, None if stopped else
+                                    RobotBackendError("STOP_UNCONFIRMED", "到点动作停止未确认，请现场核实"))
 
     def _perform_stop_arrival(
         self,
@@ -1934,7 +2752,8 @@ class RobotService:
         dining: DiningVenue | None = None,
     ) -> bool:
         """Execute arrival screen, voice yield, parallel TTS + 0.5m .mcap, and dual-wait."""
-        self.state.update_active_task(owner_id, {"phase": "ARRIVED"}, emit_event=True)
+        if not self.state.update_active_task(owner_id, {"phase": "ARRIVED"}, emit_event=True, unless_stopped=stop_event):
+            return False
         arrived_payload: dict[str, Any] = {"task_id": task_id, "poi_id": poi_id, "lang": lang}
         if dining:
             arrived_payload.update(dining_id=dining.key, dining_name=dining.name, dining_floor=dining.floor)
@@ -1968,7 +2787,8 @@ class RobotService:
         gesture_holder: dict[str, Any] = {}
 
         def _launch_tts() -> None:
-            tts_holder["res"] = self.play_tts(prompt, lang=lang, is_interrupted=True)
+            if not stop_event.is_set():
+                tts_holder["res"] = self.play_tts(prompt, lang=lang, is_interrupted=True)
 
         def _launch_mcap() -> None:
             if not mcap_path or stop_event.is_set():
@@ -1977,7 +2797,7 @@ class RobotService:
             gesture_holder["res"] = g_res
             if g_res.get("ok"):
                 with self._nav_lock:
-                    if self._nav_owner_id == owner_id:
+                    if self._nav_stop_event is stop_event:
                         self._arrival_gesture_active = True
 
         if mcap_path and not stop_event.is_set():
@@ -2011,7 +2831,8 @@ class RobotService:
 
         if need_tts_wait or need_gesture_wait:
             if need_tts_wait:
-                self.state.update_active_task(owner_id, {"phase": "SPEAKING_ARRIVAL"}, emit_event=True)
+                self.state.update_active_task(owner_id, {"phase": "SPEAKING_ARRIVAL"},
+                                              emit_event=True, unless_stopped=stop_event)
             waiters: list[threading.Thread] = []
             if need_tts_wait:
                 waiters.append(
@@ -2041,7 +2862,7 @@ class RobotService:
             self._fire_tts_done_observer()
 
         if stop_event.is_set() or not self.state.can_run_under_owner(owner_id):
-            self._stop_arrival_gesture("tts_wait_cancelled")
+            self._stop_arrival_gesture("tts_wait_cancelled", route=stop_event)
             return False
         return True
 
@@ -2056,13 +2877,14 @@ class RobotService:
         """Dwell cancellably and yield to active LinkSoul speech. Returns True if still active to continue."""
         dwell_started = time.monotonic()
         dwell_cap = dwell_started + max(dwell_sec, self.return_chat_max_hold_sec)
-        self.state.update_active_task(
+        if not self.state.update_active_task(
             owner_id,
             {"phase": "DWELLING", "dwell_sec": dwell_sec},
-            emit_event=True,
-        )
+            emit_event=True, unless_stopped=stop_event,
+        ):
+            return False
         if self._wait_cancellable_with_lease(stop_event, dwell_sec):
-            self._stop_arrival_gesture("dwell_cancelled")
+            self._stop_arrival_gesture("dwell_cancelled", route=stop_event)
             return False
 
         if extend_with_chat and dwell_sec > 0:
@@ -2078,29 +2900,29 @@ class RobotService:
                 if rem_after_chat <= 0:
                     break
                 if self._wait_cancellable_with_lease(stop_event, min(rem_after_chat, dwell_cap - now)):
-                    self._stop_arrival_gesture("dwell_cancelled")
+                    self._stop_arrival_gesture("dwell_cancelled", route=stop_event)
                     return False
 
         if stop_event.is_set() or self.state.motion_paused or not self.state.can_run_under_owner(owner_id):
-            self._stop_arrival_gesture("dwell_interrupted")
+            self._stop_arrival_gesture("dwell_interrupted", route=stop_event)
             return False
 
         if self._is_voice_busy() and self.return_voice_defer_max_sec > 0:
             self.state.update_active_task(
                 owner_id,
                 {"phase": "WAITING_CONVERSATION"},
-                emit_event=True,
+                emit_event=True, unless_stopped=stop_event,
             )
             defer_deadline = time.monotonic() + self.return_voice_defer_max_sec
             idle_ok = self._wait_voice_idle(stop_event, self.return_voice_defer_max_sec)
             if stop_event.is_set() or self.state.motion_paused or not self.state.can_run_under_owner(owner_id):
-                self._stop_arrival_gesture("conversation_defer_interrupted")
+                self._stop_arrival_gesture("conversation_defer_interrupted", route=stop_event)
                 return False
             if idle_ok:
                 grace = min(1.0, max(0.0, defer_deadline - time.monotonic()))
                 if grace > 0.05 and not self.state.mock:
                     if self._wait_cancellable_with_lease(stop_event, grace):
-                        self._stop_arrival_gesture("conversation_grace_cancelled")
+                        self._stop_arrival_gesture("conversation_grace_cancelled", route=stop_event)
                         return False
                     if self._is_voice_busy():
                         rem = max(0.0, defer_deadline - time.monotonic())
@@ -2108,7 +2930,7 @@ class RobotService:
                             self._wait_voice_idle(stop_event, rem)
 
         if stop_event.is_set() or self.state.motion_paused or not self.state.can_run_under_owner(owner_id):
-            self._stop_arrival_gesture("return_interrupted")
+            self._stop_arrival_gesture("return_interrupted", route=stop_event)
             return False
         return True
 
@@ -2120,29 +2942,34 @@ class RobotService:
         lang: str,
         auto_return: bool,
         stop_event: threading.Event,
+        start_index: int = 0,
     ) -> None:
         """Execute a sequential multi-point 1F lobby tour across stops, then optionally auto-return."""
         try:
             current_task_id: int | None = first_task_id
             total_stops = len(stops)
 
-            for idx, stop_poi in enumerate(stops):
-                if idx > 0:
+            for idx in range(start_index, total_stops):
+                stop_poi = stops[idx]
+                if idx > start_index:
                     if stop_event.is_set() or self.state.motion_paused or not self.state.can_run_under_owner(owner_id):
-                        self._stop_arrival_gesture("tour_interrupted")
+                        self._stop_arrival_gesture("tour_interrupted", route=stop_event)
                         if self.state.motion_paused and self.state.can_run_under_owner(owner_id):
                             self._safe_clear_head_screen("nav", "nav_stall")
-                            self.state.release_task(owner_id)
+                            self.state.release_task(owner_id, unless_stopped=stop_event)
                         return
 
                     with self._nav_lock:
-                        if self._nav_owner_id != owner_id:
+                        if self._nav_stop_event is not stop_event or stop_event.is_set():
                             return
 
-                    self._stop_arrival_gesture("tour_next_leg")
                     try:
-                        self._check_motion_interlocks(require_clearance_m=None)
+                        if not self._stop_arrival_gesture("tour_next_leg", route=stop_event):
+                            raise SafetyDenied("STOP_UNCONFIRMED", "到点动作停止未确认")
+                        self._check_restart()
                     except SafetyDenied as exc:
+                        if stop_event.is_set():
+                            return
                         logger.warning("tour_leg_denied idx=%d poi=%s code=%s msg=%s", idx, stop_poi, exc.code, exc.message)
                         if exc.code == "CLEARANCE_BLOCKED":
                             self._safe_head_screen(
@@ -2163,53 +2990,26 @@ class RobotService:
                         )
                         self.play_tts(tour_safety_apology_text(exc.message, lang), lang=lang, is_interrupted=True)
                         self._safe_clear_head_screen("nav", "nav_stall")
-                        self.state.release_task(owner_id)
+                        self.state.release_task(owner_id, unless_stopped=stop_event)
                         return
                     except RobotBackendError as exc:
+                        if stop_event.is_set():
+                            return
                         logger.error("tour_leg_telemetry_failed idx=%d poi=%s code=%s detail=%s", idx, stop_poi, exc.code, exc.detail)
                         self._safe_clear_head_screen("nav", "nav_stall")
-                        self.state.release_task(owner_id)
+                        self.state.release_task(owner_id, unless_stopped=stop_event)
                         return
 
-                    target_poi = str(self._pois[stop_poi].get("colocated_with") or stop_poi)
                     try:
-                        goal = self._navigation_goal(stop_poi, target_poi)
-                        res = self.backend.navigate(target_poi, goal)
+                        leg = _RouteLeg(stop_poi, lang, auto_return, stops=stops, index=idx)
+                        new_tid = self._send_leg(owner_id, leg, stop_event)
                     except RobotBackendError as exc:
-                        logger.error("tour_leg_navigate_failed idx=%d poi=%s code=%s detail=%s", idx, stop_poi, exc.code, exc.detail)
-                        self._safe_clear_head_screen("nav", "nav_stall")
-                        self.state.release_task(owner_id)
+                        if not stop_event.is_set():
+                            logger.error("tour_leg_navigate_failed idx=%d poi=%s code=%s detail=%s",
+                                         idx, stop_poi, exc.code, exc.detail)
+                            self._safe_clear_head_screen("nav", "nav_stall")
+                            self.state.release_task(owner_id, unless_stopped=stop_event)
                         return
-
-                    raw_tid = res.get("task_id")
-                    new_tid = int(raw_tid) if isinstance(raw_tid, int) else None
-                    wake_event = threading.Event()
-                    with self._nav_lock:
-                        if self._nav_owner_id != owner_id or stop_event.is_set():
-                            if new_tid is not None:
-                                self._best_effort_cancel_runaway(new_tid, "preempted_mid_tour")
-                            return
-                        self._nav_task_id = new_tid
-                        self._nav_target_poi = target_poi
-                        self._nav_in_motion = True
-                        self._leg_wake_event = wake_event
-
-                    self.state.update_active_task(
-                        owner_id,
-                        {
-                            "task_id": raw_tid,
-                            "poi_id": stop_poi,
-                            "target_poi": target_poi,
-                            "tour_index": idx,
-                            "phase": "NAVIGATING",
-                        },
-                        emit_event=True,
-                    )
-                    self._safe_head_screen(
-                        "hotel_expr_guiding",
-                        layer=HeadScreenPriority.WORKFLOW,
-                        source="nav",
-                    )
                     if not stop_event.is_set() and self.state.can_run_under_owner(owner_id):
                         self.play_tts(
                             tour_transition_prompt_text(stop_poi, lang, self._pois),
@@ -2220,7 +3020,7 @@ class RobotService:
 
                 if current_task_id is None:
                     self._safe_clear_head_screen("nav", "nav_stall")
-                    self.state.release_task(owner_id)
+                    self.state.release_task(owner_id, unless_stopped=stop_event)
                     return
 
                 with self._nav_lock:
@@ -2233,34 +3033,39 @@ class RobotService:
                     wake_event=wake_ev,
                 )
                 with self._nav_lock:
-                    if self._nav_owner_id == owner_id:
+                    if self._nav_stop_event is stop_event and not stop_event.is_set() and outcome == "SUCCEEDED":
                         self._nav_in_motion = False
+                        self._nav_leg = None
+                        self._arrival_inflight = stop_event
+                        if idx + 1 < total_stops:
+                            # The station has been reached. A stop during its announcement or
+                            # pointing gesture retains the next unvisited station.
+                            self._nav_leg = _RouteLeg(stops[idx + 1], lang, auto_return, stops=stops, index=idx + 1)
 
-                if stop_event.is_set() or not self.state.can_run_under_owner(owner_id):
-                    if outcome not in ("SUCCEEDED", "CANCELLED"):
-                        self._best_effort_cancel_runaway(current_task_id, outcome)
+                try:
+                    if stop_event.is_set() or not self.state.can_run_under_owner(owner_id):
+                        if not stop_event.is_set() and outcome not in ("SUCCEEDED", "CANCELLED"):
+                            self._best_effort_cancel_runaway(current_task_id, outcome)
+                        return
+
+                    if outcome != "SUCCEEDED":
+                        self._handle_abnormal_leg_exit(owner_id, current_task_id, stop_poi, lang, outcome, stop_event)
+                        return
+
+                    if not self._perform_stop_arrival(
+                        owner_id, current_task_id, stop_poi, lang, stop_event, tour_index=idx, total_stops=total_stops,
+                    ):
+                        return
+                finally:
+                    self._retire_arrival(stop_event)
+
+                if stop_event.is_set():
                     return
-
-                if outcome != "SUCCEEDED":
-                    self._handle_abnormal_leg_exit(owner_id, current_task_id, stop_poi, lang, outcome)
-                    return
-
-                if not self._perform_stop_arrival(
-                    owner_id,
-                    current_task_id,
-                    stop_poi,
-                    lang,
-                    stop_event,
-                    tour_index=idx,
-                    total_stops=total_stops,
-                ):
-                    return
-
                 if idx < total_stops - 1:
                     if self.state.motion_paused:
                         self._stop_arrival_gesture("dwell_interrupted")
                         self._safe_clear_head_screen("nav", "nav_stall")
-                        self.state.release_task(owner_id)
+                        self.state.release_task(owner_id, unless_stopped=stop_event)
                         return
                     if not self._dwell_and_defer_voice(
                         owner_id,
@@ -2270,7 +3075,7 @@ class RobotService:
                     ):
                         if self.state.motion_paused and self.state.can_run_under_owner(owner_id):
                             self._safe_clear_head_screen("nav", "nav_stall")
-                            self.state.release_task(owner_id)
+                            self.state.release_task(owner_id, unless_stopped=stop_event)
                         return
 
             self.state.publish_event(
@@ -2286,7 +3091,7 @@ class RobotService:
                     source="nav",
                     ttl_sec=self.arrival_screen_hold_sec,
                 )
-                self.state.release_task(owner_id)
+                self.state.release_task(owner_id, unless_stopped=stop_event)
                 return
 
             if not self._dwell_and_defer_voice(
@@ -2297,7 +3102,7 @@ class RobotService:
             ):
                 if self.state.motion_paused and self.state.can_run_under_owner(owner_id):
                     self._safe_clear_head_screen("nav", "nav_stall")
-                    self.state.release_task(owner_id)
+                    self.state.release_task(owner_id, unless_stopped=stop_event)
                 return
 
             self._run_return_to_origin_loop(
@@ -2310,16 +3115,21 @@ class RobotService:
         except Exception:
             logger.exception("tour_monitor_failed owner=%s stops=%s", owner_id, stops)
             with self._nav_lock:
+                if self._nav_stop_event is not stop_event or stop_event.is_set():
+                    return
                 active_tid = self._nav_task_id if self._nav_owner_id == owner_id else None
                 was_moving = self._nav_in_motion if self._nav_owner_id == owner_id else False
             if active_tid is not None and was_moving:
-                self._best_effort_cancel_runaway(active_tid, "tour_monitor_error")
+                self._handle_abnormal_leg_exit(owner_id, active_tid, stop_poi, lang, "MONITOR_ERROR", stop_event)
+                return
             self._stop_arrival_gesture("tour_monitor_error")
             self._safe_clear_head_screen("nav", "nav_stall")
-            self.state.release_task(owner_id)
+            self.state.release_task(owner_id, unless_stopped=stop_event)
         finally:
+            ended = not self.state.can_run_under_owner(owner_id)
             with self._nav_lock:
-                if self._nav_owner_id == owner_id and not self.state.can_run_under_owner(owner_id):
+                if ended and self._nav_stop_event is stop_event:
+                    self._nav_leg = None
                     self._nav_owner_id = None
                     self._nav_task_id = None
                     self._nav_target_poi = None
@@ -2355,20 +3165,21 @@ class RobotService:
                 wake_event=wake_ev,
             )
             with self._nav_lock:
-                if self._nav_owner_id == owner_id:
+                if self._nav_stop_event is stop_event and not stop_event.is_set() and outcome == "SUCCEEDED":
                     self._nav_in_motion = False
+                    self._nav_leg = None
+                    self._arrival_inflight = stop_event
 
-            if stop_event.is_set() or not self.state.can_run_under_owner(owner_id):
-                if outcome not in ("SUCCEEDED", "CANCELLED"):
-                    self._best_effort_cancel_runaway(task_id, outcome)
-                return
-
-            if outcome != "SUCCEEDED":
-                self._handle_abnormal_leg_exit(owner_id, task_id, poi_id, lang, outcome)
-                return
-
-            if not self._perform_stop_arrival(owner_id, task_id, poi_id, lang, stop_event, dining=dining):
-                return
+            try:
+                if stop_event.is_set() or not self.state.can_run_under_owner(owner_id):
+                    return
+                if outcome != "SUCCEEDED":
+                    self._handle_abnormal_leg_exit(owner_id, task_id, poi_id, lang, outcome, stop_event)
+                    return
+                if not self._perform_stop_arrival(owner_id, task_id, poi_id, lang, stop_event, dining=dining):
+                    return
+            finally:
+                self._retire_arrival(stop_event)
 
             if not auto_return or self.state.motion_paused:
                 self._safe_head_screen(
@@ -2377,7 +3188,7 @@ class RobotService:
                     source="nav",
                     ttl_sec=self.arrival_screen_hold_sec,
                 )
-                self.state.release_task(owner_id)
+                self.state.release_task(owner_id, unless_stopped=stop_event)
                 return
 
             if not self._dwell_and_defer_voice(
@@ -2398,16 +3209,21 @@ class RobotService:
         except Exception:
             logger.exception("nav_arrival_monitor_failed owner=%s poi=%s", owner_id, poi_id)
             with self._nav_lock:
+                if self._nav_stop_event is not stop_event or stop_event.is_set():
+                    return
                 active_tid = self._nav_task_id if self._nav_owner_id == owner_id else None
                 was_moving = self._nav_in_motion if self._nav_owner_id == owner_id else False
             if active_tid is not None and was_moving:
-                self._best_effort_cancel_runaway(active_tid, "monitor_error")
+                self._handle_abnormal_leg_exit(owner_id, active_tid, poi_id, lang, "MONITOR_ERROR", stop_event)
+                return
             self._stop_arrival_gesture("monitor_error")
             self._safe_clear_head_screen("nav", "nav_stall")
-            self.state.release_task(owner_id)
+            self.state.release_task(owner_id, unless_stopped=stop_event)
         finally:
+            ended = not self.state.can_run_under_owner(owner_id)
             with self._nav_lock:
-                if self._nav_owner_id == owner_id and not self.state.can_run_under_owner(owner_id):
+                if ended and self._nav_stop_event is stop_event:
+                    self._nav_leg = None
                     self._nav_owner_id = None
                     self._nav_task_id = None
                     self._nav_target_poi = None
@@ -2417,109 +3233,39 @@ class RobotService:
                     self._leg_wake_event = None
                     self._chat_activity_event = None
 
-    def cancel_nav(self, *, return_origin: bool = True, lang: str = "zh") -> dict[str, Any]:
-        """Cancel active navigation or arrival dwell. Never moves to origin when already idle."""
-        active = self.state.get_active_task()
+    def cancel_nav(
+        self, *, return_origin: bool = True, lang: str = "zh", owner_id: str | None = None,
+        session_id: str | None = None, hold_id: str | None = None, emergency: bool = False,
+        asynchronous: bool = False, expected_revision: str | None = None,
+    ) -> dict[str, Any]:
+        """End a route. Only an explicit, uninterrupted outbound cancellation may return."""
+        result = self._request_stop(session_id=session_id, owner_id=owner_id, hold_id=hold_id,
+                                    reason="emergency" if emergency else "cancel", end=True,
+                                    return_origin=return_origin, emergency=emergency, asynchronous=asynchronous,
+                                    expected_revision=expected_revision)
+        if result.get("error") != "NO_ACTIVE_LEG":
+            return result
+        return self._check_idle_stop()
+
+    def _check_idle_stop(self) -> dict[str, Any]:
+        # A stop during departure preflight invalidated its generation above. Never
+        # reconcile against a new route that arrived while this request was waiting.
         with self._nav_lock:
-            owner_id = self._nav_owner_id
-            stop_ev = self._nav_stop_event
-            wake_ev = self._leg_wake_event
-            chat_ev = self._chat_activity_event
-            tracked_task_id = self._nav_task_id
-            in_motion = self._nav_in_motion
-            uncancelled_tid = self._uncancelled_nav_task_id
-            self._nav_owner_id = None
-            self._nav_task_id = None
-            self._uncancelled_nav_task_id = None
-            self._nav_target_poi = None
-            self._nav_in_motion = False
-            self._nav_stop_event = None
-            self._return_pause_event = None
-            self._leg_wake_event = None
-            self._chat_activity_event = None
-
-        active_kind = active.get("kind") if active else None
-        is_nav_task = active_kind in ("nav", "vip_welcome")
-
-        if owner_id is None and not is_nav_task:
-            if stop_ev is not None:
-                stop_ev.set()
-            self._tts_wake_event.set()
-            if wake_ev is not None:
-                wake_ev.set()
-            if chat_ev is not None:
-                chat_ev.set()
-            self._stop_arrival_gesture("idle_cancel")
-            if uncancelled_tid is not None:
-                try:
-                    self.backend.cancel_nav(uncancelled_tid)
-                except RobotBackendError as exc:
-                    logger.error("idle_cancel_uncancelled_failed task_id=%s detail=%s", uncancelled_tid, exc.detail)
-            orphan_tid, reconciled_ok = self._reconcile_orphaned_pnc_task(reason="idle_cancel_reconcile")
-            idle_res: dict[str, Any] = {
-                "ok": reconciled_ok,
-                "was_idle": True,
-                "cancelled_task_id": orphan_tid,
-                "returning_origin": False,
-                "detail": "" if reconciled_ok else f"取消残留导航任务 {orphan_tid} 失败",
-            }
-            if not reconciled_ok:
-                idle_res["error"] = "NAV_CANCEL_FAILED"
-            return idle_res
-
-        if stop_ev is not None:
-            stop_ev.set()
-        self._tts_wake_event.set()
-        if wake_ev is not None:
-            wake_ev.set()
-        if chat_ev is not None:
-            chat_ev.set()
-        self._stop_arrival_gesture("nav_cancelled")
-
-        task_id = tracked_task_id if tracked_task_id is not None else (
-            active.get("task_id") if active and is_nav_task else None
-        )
-        was_at_origin = bool(active and active.get("poi_id") == "welcome_origin")
-
-        cancelled = True
-        detail = ""
-        error_code = ""
-        to_cancel: list[int] = []
-        if task_id is not None and (in_motion or tracked_task_id is None or task_id == uncancelled_tid):
-            to_cancel.append(task_id)
-        if uncancelled_tid is not None and uncancelled_tid not in to_cancel:
-            to_cancel.append(uncancelled_tid)
+            if (self._nav_owner_id or self._nav_submitting is not None or self._nav_preflights
+                    or self._idle_braking or self.state.get_active_task()):
+                return self._stale_request()
+            self._idle_braking = True
         try:
-            for tid in to_cancel:
-                self.backend.cancel_nav(tid)
-        except RobotBackendError as exc:
-            cancelled = False
-            error_code = exc.code
-            detail = exc.detail
-            logger.error("cancel_nav_failed task_id=%s detail=%s", task_id, exc.detail)
-            self.db.record_alert("WARN", "NAV_CANCEL_FAILED", f"取消导航任务 {task_id} 失败: {exc.detail}")
+            orphan, ok = self._reconcile_orphaned_pnc_task(reason="idle_cancel_reconcile")
+            if not ok:
+                self.state.latch_emergency_pause("未确认残留导航已结束，请立即现场核实")
+                self.db.record_alert("CRITICAL", "NAV_CANCEL_FAILED", "残留导航停车未确认，请立即现场核实")
         finally:
-            if owner_id is not None:
-                self.state.release_task(owner_id)
-            elif is_nav_task:
-                self.state.release_task(kind=str(active_kind))
-
-        returned = False
-        if return_origin and cancelled and not self.state.motion_paused and not was_at_origin:
-            ret = self.goto_poi("welcome_origin", lang=lang, auto_return=False)
-            returned = bool(ret.get("ok"))
-        if not returned:
-            self._safe_clear_head_screen("nav", "nav_stall")
-        out: dict[str, Any] = {
-            "ok": cancelled,
-            "was_idle": False,
-            "cancelled_task_id": task_id,
-            "returning_origin": returned,
-            "detail": detail,
-        }
-        if not cancelled:
-            out["error"] = error_code or "NAV_CANCEL_FAILED"
-        return out
+            with self._nav_lock:
+                self._idle_braking = False
+        return {"ok": ok, "was_idle": True, "cancelled_task_id": orphan, "returning_origin": False,
+                "detail": "" if ok else f"取消残留导航任务 {orphan} 失败",
+                **({} if ok else {"error": "NAV_CANCEL_FAILED"})}
 
     def perform_gesture(
         self,
@@ -2529,7 +3275,13 @@ class RobotService:
         priority: TaskPriority | int = TaskPriority.NAV,
         owner_id: str | None = None,
         cancel_event: threading.Event | None = None,
+        expected_revision: str | None = None,
     ) -> dict[str, Any]:
+        if expected_revision is not None and self.motion_revision != expected_revision:
+            return self._stale_request()
+        with self._nav_lock:
+            generation = self._stop_generation
+            safety_epoch = self.state.safety_epoch
         spec = GESTURE_RESOURCES.get(gesture_id)
         if spec is None:
             return {"ok": False, "error": "UNKNOWN_GESTURE", "detail": f"未知动作: {gesture_id}"}
@@ -2586,6 +3338,7 @@ class RobotService:
                 owner_id=temp_owner,
                 on_preempt=lambda reason: self.abort_actions(reason, include_tts=False),
                 reason=f"preempted_by_gesture_{gesture_id}",
+                expected_revision=expected_revision,
             )
             if not acquired:
                 return self._busy_response(blocking)
@@ -2596,9 +3349,10 @@ class RobotService:
             # request the reduced radius. A manual pointing cue needs 2 m.
             clearance_tier = "standard"
             duration_ms = ARRIVAL_GESTURE_META.get(resource_id, (gesture_id, 8000))[1] if is_mcap else None
-            if (cancel_event and cancel_event.is_set()) or self.state.motion_paused or (
-                program and owner_id and not self.state.can_run_under_owner(owner_id)
-            ):
+            if ((cancel_event and cancel_event.is_set()) or self.state.motion_paused
+                    or not self.state.can_run_under_owner(temp_owner or effective_owner)
+                    or generation != self._stop_generation or safety_epoch != self.state.safety_epoch
+                    or (reused_owner and expected_revision is not None and self.motion_revision != expected_revision)):
                 return {"ok": False, "error": "CANCELLED", "detail": "动作下发前已取消"}
             res = self.backend.play_action(
                 kind,
@@ -2635,6 +3389,8 @@ class RobotService:
                 return {"ok": False, "skipped": True, "error": "CANCELLED", "detail": "cancelled before arrival mcap"}
             try:
                 self._check_motion_interlocks(require_clearance_m=ARRIVAL_GESTURE_CLEARANCE_M)
+                if stop_event is not None and stop_event.is_set():
+                    return {"ok": False, "skipped": True, "error": "CANCELLED", "detail": "cancelled before arrival mcap"}
                 res = self.backend.play_mcap(
                     path,
                     clearance_m=ARRIVAL_GESTURE_CLEARANCE_M,
@@ -2690,6 +3446,7 @@ class RobotService:
             res = self.backend.play_tts(text, lang=lang, is_interrupted=is_interrupted)
             return {"ok": True, **res}
         except RobotBackendError as exc:
+            self._fire_tts_done_observer()
             logger.error("tts_failed code=%s detail=%s", exc.code, exc.detail)
             return {"ok": False, "error": exc.code, "detail": exc.detail}
 
@@ -2775,7 +3532,10 @@ class RobotService:
                 ttl_sec=None,
             )
 
-    def clear_estop(self, reason: str = "dashboard_unlock") -> dict[str, Any]:
+    def clear_estop(self, reason: str = "dashboard_unlock", *, expected_revision: str | None = None) -> dict[str, Any]:
+        revision = self.motion_revision if expected_revision is None else expected_revision
+        if revision != self.motion_revision:
+            return self._stale_request()
         try:
             res = self.backend.clear_estop(reason)
         except RobotBackendError as exc:
@@ -2783,7 +3543,8 @@ class RobotService:
             return {"ok": False, "error": exc.code, "detail": exc.detail}
         if res.get("ok") is not True or res.get("error") or res.get("estop") is True or res.get("estop_latched") is not False:
             return {**res, "ok": False, "detail": "机器人未确认解除急停，请现场核实"}
-        self.state.set_motion_paused(False, "")
+        if self.state.set_motion_paused(False, "", expected_revision=revision) is None:
+            return {"ok": False, "error": "NAV_CHANGED", "detail": "安全状态已变化，未解除全局移动锁，请现场核实"}
         self._safe_clear_head_screen("safety_estop")
         self.state.publish_event("safety", "estop_cleared", {"reason": reason})
         return {"ok": True, "reason": reason, **res}
@@ -2794,6 +3555,10 @@ class RobotService:
             wake_ev = self._leg_wake_event
             chat_ev = self._chat_activity_event
             thread = self._nav_monitor_thread
+            workers = list(self._stop_workers | self._wait_timers)
+            self._latest_stop = None
+            self._forget_wait_locked()
+            self._nav_leg = None
             self._nav_stop_event = None
             self._return_pause_event = None
             self._leg_wake_event = None
@@ -2808,6 +3573,9 @@ class RobotService:
             chat_ev.set()
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
+        for worker in workers:
+            if worker is not threading.current_thread() and worker.is_alive():
+                worker.join(timeout=self.nav_stop_timeout_sec + 0.1)
         self._head_screen.shutdown()
         close_fn = getattr(self.backend, "close", None)
         if callable(close_fn):

@@ -41,6 +41,9 @@ const {
   robotTelemetry,
   batteryPct,
   motionPaused,
+  canReleaseLock,
+  motionRevision,
+  invalidateMotion,
   motionPauseReason,
   voiceMuted,
   estopActive,
@@ -157,16 +160,18 @@ async function handleResolveAlert(payload: { alertId: number; resolutionCode: Re
 }
 
 async function toggleMotionPause() {
-  if (pauseLoading.value) return
+  if (pauseLoading.value || (motionPaused.value && !canReleaseLock.value)) return
   pauseLoading.value = true
   const next = !motionPaused.value
   try {
-    await api.setMotionPause(next, next ? '运维菜单暂停移动' : '')
-    showToast(next ? '已暂停机器人移动（语音播报与取消仍可用）' : '已恢复机器人移动使能', next ? 'warn' : 'info')
-    await refreshAll(true)
+    const res = await api.setMotionPause(next, next ? '运维菜单暂停移动' : '', motionRevision.value)
+    if (!res.ok) throw new Error(res.detail || '移动锁状态待核实')
+    showToast(next ? '已开启全局暂停，请现场核实停稳' : '已解除全局暂停，不会自动恢复带路', next ? 'warn' : 'info')
   } catch (err) {
     showToast(formatApiError(err), 'error')
   } finally {
+    invalidateMotion()
+    await refreshAll(true)
     pauseLoading.value = false
   }
 }
@@ -211,28 +216,30 @@ async function confirmEstop(reason: string) {
     } else {
       showToast(`急停返回异常：${res.detail || res.error || '请现场核实'}`, 'error')
     }
-    await refreshAll(true)
   } catch (err) {
     showToast(formatApiError(err), 'error')
   } finally {
+    invalidateMotion()
+    await refreshAll(true)
     estopLoading.value = false
   }
 }
 
 async function handleUnlock() {
-  if (unlockLoading.value) return
+  if (unlockLoading.value || !canReleaseLock.value) return
   unlockLoading.value = true
   try {
-    const res = await api.unlock('看板手动解除急停')
+    const res = await api.unlock(motionRevision.value, '看板手动解除急停')
     if (res.ok) {
       showToast('已解除急停与安全暂停锁定', 'info')
     } else {
       showToast(`解除急停失败：${res.detail || res.error || '请核实现场急停开关'}`, 'error')
     }
-    await refreshAll(true)
   } catch (err) {
     showToast(formatApiError(err), 'error')
   } finally {
+    invalidateMotion()
+    await refreshAll(true)
     unlockLoading.value = false
   }
 }
@@ -409,7 +416,7 @@ onBeforeUnmount(() => {
           <button
             v-if="estopActive"
             type="button"
-            :disabled="unlockLoading"
+            :disabled="unlockLoading || !canReleaseLock"
             aria-label="解除急停"
             class="inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-lg bg-emerald-700 px-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-800 disabled:opacity-60 sm:gap-1.5 sm:px-3"
             @click="handleUnlock"
@@ -473,7 +480,7 @@ onBeforeUnmount(() => {
                     type="button"
                     role="menuitem"
                     data-testid="toggle-motion-pause"
-                    :disabled="pauseLoading"
+                    :disabled="pauseLoading || (motionPaused && !canReleaseLock)"
                     class="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-medium transition hover:bg-nanhu-mist disabled:opacity-50"
                     :class="motionPaused ? 'bg-nanhu-gold-wash/70 text-nanhu-gold-dark' : 'text-nanhu-ink'"
                     @click="toggleMotionPause"
@@ -557,15 +564,15 @@ onBeforeUnmount(() => {
           <span>
             {{
               estopActive
-                ? '当前处于安全急停锁定状态，所有移动与演出已停止，请现场确认停稳后再解除。'
-                : `当前已开启「暂停运动」${motionPauseReason ? `（${motionPauseReason}）` : ''}，带路与肢体动作已暂停，语音问候保持可用。`
+                ? '当前处于安全急停锁定状态，请现场确认停稳、排除风险后再解除。'
+                : `当前已开启「暂停运动」${motionPauseReason ? `（${motionPauseReason}）` : ''}，请现场确认停稳。解除后不会自动恢复带路。`
             }}
           </span>
         </p>
         <button
           v-if="estopActive"
           type="button"
-          :disabled="unlockLoading"
+          :disabled="unlockLoading || !canReleaseLock"
           class="shrink-0 rounded-lg border border-nanhu-cinnabar/40 bg-white px-3 py-1 text-xs font-semibold text-nanhu-cinnabar shadow-sm transition hover:bg-red-50 disabled:opacity-50"
           @click="handleUnlock"
         >
@@ -574,7 +581,7 @@ onBeforeUnmount(() => {
         <button
           v-else
           type="button"
-          :disabled="pauseLoading"
+          :disabled="pauseLoading || !canReleaseLock"
           class="shrink-0 rounded-lg border border-nanhu-gold/50 bg-white px-3 py-1 text-xs font-semibold text-nanhu-gold-dark shadow-sm transition hover:bg-amber-50 disabled:opacity-50"
           @click="toggleMotionPause"
         >

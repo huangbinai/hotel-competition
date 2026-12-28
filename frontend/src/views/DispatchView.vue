@@ -19,14 +19,24 @@ import {
 } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
 import { useBotState } from '@/composables/useBotState'
-import { formatHeadScreenName, formatPoiName, POI_META_MAP } from '@/data/hotelCatalog'
-import { api, formatApiError, type CheckinSession, type HeadScreenAsset, type PoiItem } from '@/services/api'
+import { formatHeadScreenName, formatPoiName, formatRobotMode, POI_META_MAP } from '@/data/hotelCatalog'
+import { api, formatApiError, type ActionResponse, type CheckinSession, type HeadScreenAsset, type PoiItem } from '@/services/api'
 
 const {
   robotTelemetry,
   batteryPct,
   activeTask,
   motionPaused,
+  motionPending,
+  motionKnown,
+  motionRevision,
+  canReleaseLock,
+  sendingMotion,
+  sendingBrake,
+  voiceRemaining,
+  invalidateMotion,
+  refreshNavigation,
+  snapshot,
   estopActive,
   robotOnline,
   showToast,
@@ -52,6 +62,7 @@ const loadError = ref('')
 const dispatchingPoiId = ref<string | null>(null)
 const dispatchingTour = ref(false)
 const cancelling = ref(false)
+const changingGuide = ref<'resume' | 'stop' | null>(null)
 const togglingPause = ref(false)
 const playingAssetId = ref<string | null>(null)
 const checkinBusy = ref(false)
@@ -69,16 +80,58 @@ const CHECKIN_STEP_META: Array<{ key: string; label: string }> = [
   { key: 'completed', label: '5. 陪护完成' }
 ]
 
-const floor = computed(() => String(robotTelemetry.value.pose?.floor || '1F'))
-const activePoiId = computed(() => (activeTask.value?.kind === 'nav' ? String(activeTask.value.poi_id || '') : ''))
+const floor = computed(() => String(robotTelemetry.value.pose?.floor || '楼层未确认'))
+const activePoiId = computed(() => ['nav', 'vip_welcome'].includes(activeTask.value?.kind || '')
+  ? String(activeTask.value?.poi_id || activeTask.value?.target_poi || '') : '')
+const navPhase = computed(() => ['nav', 'vip_welcome'].includes(activeTask.value?.kind || '') ? activeTask.value?.phase || '' : '')
+const waitingGuest = computed(() => navPhase.value === 'WAITING_GUEST')
+const stopPending = computed(() => ['GUEST_STOPPING', 'STOP_UNCONFIRMED'].includes(navPhase.value))
+const returning = computed(() => activeTask.value?.paused_returning ||
+  ['RETURNING_ORIGIN', 'RETURN_PAUSED'].includes(navPhase.value))
+const canMove = computed(() => {
+  const tel = robotTelemetry.value
+  return motionKnown.value && !!motionRevision.value && !motionPending.value && !motionPaused.value
+    && tel.estop === false && tel.charging === false && tel.localization_ok === true && floor.value === '1F'
+    && !togglingPause.value
+})
+const canDispatch = computed(() => canMove.value && !activeTask.value)
+const canReturn = computed(() => canMove.value && !!activeTask.value?.owner_id && navPhase.value === 'NAVIGATING' && !returning.value)
+const guideControl = computed(() => ['STARTING', 'NAVIGATING', 'RETURNING_ORIGIN', 'RETURN_PAUSED', 'WAITING_GUEST',
+  'STOP_UNCONFIRMED', 'GUEST_RESUMING', 'ARRIVED', 'SPEAKING_ARRIVAL', 'DWELLING', 'WAITING_CONVERSATION'].includes(navPhase.value))
+const voiceWaitExpired = computed(() => activeTask.value?.resume_authority === 'expired' ||
+  (activeTask.value?.resume_authority === 'voice' && !voiceRemaining.value))
+const canChangeGuide = computed(() => waitingGuest.value
+  ? canMove.value && !!activeTask.value?.hold_id && !activeTask.value.ending_route && !voiceWaitExpired.value
+  : !sendingBrake.value && !!activeTask.value?.owner_id)
+const waitDestination = computed(() => {
+  const task = activeTask.value
+  const stop = formatPoiName(returning.value ? 'welcome_origin' : activePoiId.value)
+  return !returning.value && task?.dining_name ? `${stop}（${task.dining_name}指引）` : stop
+})
+const authorityLabel = computed(() => {
+  if (!motionKnown.value) return '续带权限待核实'
+  const task = activeTask.value
+  if (task?.resume_authority === 'staff_takeover') return '已由工作人员接管，仅可通过看板继续'
+  if (task?.resume_authority === 'dashboard' || task?.pause_reason === 'dashboard') return '本次由看板暂停，仅可通过看板继续'
+  if (voiceWaitExpired.value) return '语音续带已过期，正在核实原地结束状态，不会自动返航'
+  if (task?.resume_authority === 'voice') return `原会话语音续带剩余 ${voiceRemaining.value} 秒，超时原地结束，不返航`
+  return '续带权限待核实'
+})
+const guideLabel = computed(() => {
+  if (waitingGuest.value) return activeTask.value?.paused_returning ? '继续返航' : '继续带路'
+  if (navPhase.value === 'STOP_UNCONFIRMED') return '重试停车'
+  return returning.value ? '暂停返航' : '暂停带路'
+})
 const activeTourProgress = computed(() => {
   if (activeTask.value?.kind !== 'nav' || activeTask.value?.mode !== 'tour') return ''
   const phase = String(activeTask.value.phase || '').toUpperCase()
+  if (stopPending.value) return formatRobotMode(phase)
+  if (waitingGuest.value && activeTask.value.paused_returning) return '返航暂停 · 等待客人'
   if (phase === 'RETURNING_ORIGIN') return '导览结束 · 正在返回迎宾点'
   if (phase === 'RETURN_PAUSED') return '返航停候 · 优先响应对话'
   const idx = typeof activeTask.value.tour_index === 'number' ? activeTask.value.tour_index + 1 : 1
   const total = typeof activeTask.value.total_stops === 'number' ? activeTask.value.total_stops : 1
-  return `导览中 · 第 ${idx}/${total} 站`
+  return `${waitingGuest.value ? '等待客人' : '导览中'} · 第 ${idx}/${total} 站`
 })
 const tourCandidatePois = computed(() =>
   pois.value.filter((p) => p.poi_id !== 'charging_station' && p.poi_id !== 'welcome_origin')
@@ -180,32 +233,62 @@ async function loadAll() {
 }
 
 async function toggleMotionPauseLocal() {
-  if (togglingPause.value) return
+  if (togglingPause.value || (motionPaused.value && !canReleaseLock.value)) return
   togglingPause.value = true
   const next = !motionPaused.value
   try {
-    await api.setMotionPause(next, next ? '带路与安全页手动暂停移动' : '')
-    showToast(next ? '已暂停机器人移动（语音问候与取消仍可用）' : '已恢复机器人移动使能', next ? 'warn' : 'info')
-    await refreshAll(true)
+    const res = await api.setMotionPause(next, next ? '带路与安全页手动暂停移动' : '', motionRevision.value)
+    if (!res.ok) throw new Error(res.detail || '移动锁状态待核实')
+    showToast(next ? '已开启全局暂停，请现场核实停稳' : '已解除全局暂停，不会自动恢复带路', next ? 'warn' : 'info')
   } catch (err) {
     showToast(formatApiError(err), 'error')
   } finally {
+    invalidateMotion()
+    await refreshNavigation()
     togglingPause.value = false
   }
 }
 
+// Keep stop available during a slow dispatch/resume. The backend also consumes
+// the page revision, including when the reply is lost or another tab races us.
+let commandSequence = 0
+async function runCommand(brake: boolean, send: (revision: string) => Promise<ActionResponse>,
+  describe: (result: ActionResponse) => string) {
+  const busy = brake ? sendingBrake : sendingMotion
+  if (busy.value || (!brake && !canMove.value)) return
+  busy.value = true
+  const sequence = ++commandSequence
+  const revision = motionRevision.value
+  try {
+    const res = await send(revision)
+    if (sequence !== commandSequence) return
+    if (res.ok) showToast(describe(res), 'info')
+    else {
+      const notes: Record<string, string> = {
+        preflight: '安全预检未通过，未发车，原路线已保留',
+        rejected: '底盘未接受请求，原路线已保留',
+        taken_over: '回执未确认，已停车并由工作人员接管',
+        unconfirmed: '停车未确认，请立即现场核实，必要时使用硬件急停',
+        changed: '原任务已变更，请核对当前任务',
+        ended: '原路线已结束，需要重新发起带路'
+      }
+      showToast([notes[res.resume_stage || ''], res.detail || res.error].filter(Boolean).join('。') || '未获确认，请现场核实',
+        res.stop_unconfirmed ? 'error' : 'warn')
+    }
+  } catch (err) {
+    if (sequence === commandSequence) showToast(`操作未确认，请现场核实。${formatApiError(err)}`, 'error')
+  } finally {
+    invalidateMotion()
+    await refreshNavigation()
+    busy.value = false
+  }
+}
+
 async function gotoPoi(poi: PoiItem) {
-  if (dispatchingPoiId.value) return
+  if (!canDispatch.value || dispatchingPoiId.value) return
   dispatchingPoiId.value = poi.poi_id
   try {
-    const res = await api.gotoPoi(poi.poi_id)
-    showToast(
-      res.ok ? `已派发机器人前往「${poi.name_zh}」` : `安全拦截：${res.detail || '当前暂不可派发'}`,
-      res.ok ? 'info' : 'warn'
-    )
-    await refreshAll(true)
-  } catch (err) {
-    showToast(`派发失败：${formatApiError(err)}`, 'error')
+    await runCommand(false, revision => api.gotoPoi(poi.poi_id, revision), () => `已派发机器人前往「${poi.name_zh}」`)
   } finally {
     dispatchingPoiId.value = null
   }
@@ -225,43 +308,43 @@ function toggleTourPoi(poiId: string) {
 }
 
 async function launchTour(stops: string[]) {
-  if (dispatchingTour.value || !stops.length) {
+  if (!canDispatch.value || dispatchingTour.value || !stops.length) {
     if (!stops.length) showToast('请至少选择 1 个大堂导览点位', 'warn')
     return
   }
   dispatchingTour.value = true
   try {
-    const res = await api.startTour(stops, 'zh')
-    if (res.ok) {
-      const names = stops.map((id) => formatPoiName(id)).join(' → ')
-      showToast(`已启动大堂多点位联动导览：${names}`, 'info')
-    } else {
-      showToast(`导览拦截：${res.detail || '当前暂不可启动'}`, 'warn')
-    }
-    await refreshAll(true)
-  } catch (err) {
-    showToast(`启动多点位导览失败：${formatApiError(err)}`, 'error')
+    const names = stops.map((id) => formatPoiName(id)).join(' → ')
+    await runCommand(false, revision => api.startTour(stops, revision), () => `已启动大堂多点位联动导览：${names}`)
   } finally {
     dispatchingTour.value = false
   }
 }
 
+async function changeGuide() {
+  const task = activeTask.value
+  const resume = waitingGuest.value
+  const id = resume ? task?.hold_id : task?.owner_id
+  if (!id || !canChangeGuide.value) return
+  const operation = resume ? 'resume' : 'stop'
+  changingGuide.value = operation
+  try {
+    await runCommand(!resume, revision => resume ? api.resumeNav(id, revision) : api.pauseNav(id, task?.hold_id),
+      res => resume ? (task?.paused_returning ? '已继续返航' : '已继续原路线') :
+        res.phase === 'ENDED' || task?.ending_route ? '已停稳，原路线已结束' : '已停稳，等待客人')
+  } finally {
+    if (changingGuide.value === operation) changingGuide.value = null
+  }
+}
+
 async function cancelNav(returnOrigin: boolean) {
-  if (cancelling.value) return
+  const task = activeTask.value
+  const owner = task?.owner_id
+  if (!owner || (returnOrigin ? !canReturn.value : sendingBrake.value)) return
   cancelling.value = true
   try {
-    const res = await api.cancelNav(returnOrigin)
-    if (res.ok) {
-      showToast(
-        returnOrigin ? (res.returning_origin ? '已取消带路并返航迎宾原点' : '已取消当前带路') : '已安全原地停稳',
-        'info'
-      )
-    } else {
-      showToast(`取消未确认：${res.detail || '请现场核实'}`, 'warn')
-    }
-    await refreshAll(true)
-  } catch (err) {
-    showToast(`取消带路失败：${formatApiError(err)}`, 'error')
+    await runCommand(!returnOrigin, revision => api.cancelNav(owner, returnOrigin, revision, task.hold_id),
+      res => res.returning_origin ? '已结束带路，正在返回迎宾点' : '已结束带路，未启动返航')
   } finally {
     cancelling.value = false
   }
@@ -455,8 +538,9 @@ onMounted(() => void loadAll())
                   class="h-2 w-2 rounded-full"
                   :class="estopActive ? 'bg-nanhu-cinnabar' : motionPaused ? 'bg-amber-500' : robotOnline ? 'bg-emerald-500' : 'bg-nanhu-cinnabar'"
                 />
-                {{ estopActive ? '安全急停锁定' : motionPaused ? '移动已暂停' : robotOnline ? '大堂待命可派发' : '机器人暂未连接' }}
+                {{ estopActive ? '安全急停锁定' : stopPending ? formatRobotMode(navPhase) : motionPaused ? '全局暂停移动' : !robotOnline ? '机器人暂未连接' : !motionKnown ? '正在核实导航状态' : navPhase ? formatRobotMode(navPhase) : canDispatch ? '大堂待命可派发' : '暂不可派发' }}
               </span>
+              <span v-if="activePoiId" data-testid="nav-target">· {{ activeTask?.kind === 'vip_welcome' ? '贵宾迎宾' : returning ? '返航' : '目标' }} · {{ waitDestination }}</span>
               <span>· {{ floor }}</span>
               <span class="inline-flex items-center gap-1 tabular-nums">
                 <BatteryCharging class="h-3.5 w-3.5 text-emerald-600" />
@@ -467,8 +551,20 @@ onMounted(() => void loadAll())
 
           <div class="flex flex-wrap items-center gap-1.5">
             <button
+              v-if="guideControl"
               type="button"
-              :disabled="togglingPause"
+              data-testid="guide-wait-toggle"
+              :disabled="!canChangeGuide"
+              class="inline-flex items-center gap-1 rounded-lg bg-nanhu-jade px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-nanhu-jade-mid disabled:opacity-50"
+              @click="changeGuide"
+            >
+              <PlayCircle v-if="waitingGuest" class="h-3.5 w-3.5" />
+              <PauseCircle v-else class="h-3.5 w-3.5" />
+              {{ changingGuide === (waitingGuest ? 'resume' : 'stop') ? '确认中…' : guideLabel }}
+            </button>
+            <button
+              type="button"
+              :disabled="togglingPause || (motionPaused && !canReleaseLock)"
               class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition disabled:opacity-50"
               :class="
                 motionPaused
@@ -483,7 +579,8 @@ onMounted(() => void loadAll())
             </button>
             <button
               type="button"
-              :disabled="cancelling"
+              data-testid="nav-return"
+              :disabled="cancelling || !canReturn"
               class="inline-flex items-center gap-1 rounded-lg border border-nanhu-gold/45 bg-nanhu-gold-wash/60 px-2.5 py-1.5 text-xs font-semibold text-nanhu-gold-dark transition hover:bg-nanhu-gold-wash disabled:opacity-50"
               @click="cancelNav(true)"
             >
@@ -492,16 +589,34 @@ onMounted(() => void loadAll())
             </button>
             <button
               type="button"
-              :disabled="cancelling"
+              data-testid="nav-end"
+              :disabled="sendingBrake || !activeTask?.owner_id || !navPhase || !!activeTask.ending_route"
               class="inline-flex items-center gap-1 rounded-lg border border-nanhu-border bg-white px-2.5 py-1.5 text-xs font-semibold text-nanhu-ink-muted transition hover:border-nanhu-cinnabar/40 hover:bg-nanhu-cinnabar-wash hover:text-nanhu-cinnabar disabled:opacity-50"
               @click="cancelNav(false)"
             >
               <XCircle class="h-3.5 w-3.5" />
-              仅原地停稳
+              结束带路不返航
             </button>
           </div>
         </div>
 
+        <div v-if="!motionKnown || snapshot.dashboard_motion_pending" role="status"
+          class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-900">
+          <span>{{ !motionKnown ? '状态待核实，已暂停派发与续带。' : '后台仍在处理移动请求，请勿重复操作。' }}停车和急停仍可用。</span>
+          <button data-testid="nav-refresh" type="button" class="font-semibold underline" @click="refreshNavigation()">核实状态</button>
+        </div>
+        <div v-if="waitingGuest || stopPending || ['GUEST_RESUMING', 'RETURN_PAUSED'].includes(navPhase)" role="status" class="mt-3 rounded-xl px-3 py-2 text-xs"
+          :class="stopPending ? 'bg-nanhu-cinnabar-wash text-nanhu-cinnabar' : 'bg-nanhu-mist text-nanhu-jade'">
+          <template v-if="navPhase === 'GUEST_STOPPING'">{{ returning ? '返航中' : '带路中' }}正在确认停车，请保持距离。若机器人仍在移动，请立即现场核实，必要时使用硬件急停。</template>
+          <template v-else-if="stopPending">停车尚未确认，请立即现场核实，必要时使用硬件急停。{{ activeTask?.ending_route ? '重试停稳后将原地结束。' : '看板重试停稳后将由工作人员接管。' }}</template>
+          <template v-else-if="navPhase === 'GUEST_RESUMING'">正在复检并确认{{ returning ? '返航' : '续带' }}，请勿重复派发。仍可随时停车。</template>
+          <template v-else-if="navPhase === 'RETURN_PAUSED'">返航途中停候对话。对话结束后将复检并尝试返航。如需持续等待，请暂停返航。</template>
+          <template v-else>
+            <strong>{{ returning ? '返航暂停' : '去程暂停' }} · 等待客人</strong>
+            <template v-if="!voiceWaitExpired">已保留前往{{ waitDestination }}的路线。等待期间不会自动出发。请确认客人已跟上、通道安全后再继续。</template>
+            <span data-testid="nav-authority" class="mt-1 block font-semibold tabular-nums">{{ authorityLabel }}</span>
+          </template>
+        </div>
         <div
           v-if="estopActive || motionPaused"
           class="mt-3 flex items-center gap-2 rounded-xl border px-3 py-2 text-xs"
@@ -515,8 +630,8 @@ onMounted(() => void loadAll())
           <span>
             {{
               estopActive
-                ? '安全急停锁定中：底盘带路派发已被安全门控拦截，解除急停后恢复。'
-                : '移动已暂停：带路派发已拦截，取消指令与语音问候仍可正常执行。'
+                ? '安全急停锁定中，请现场核实，解除后不会自动恢复带路。'
+                : '全局暂停移动，已拦截带路派发。解除后不会自动恢复带路。'
             }}
           </span>
         </div>
@@ -542,7 +657,7 @@ onMounted(() => void loadAll())
                 <button
                   type="button"
                   data-testid="tour-preset-btn"
-                  :disabled="dispatchingTour"
+                  :disabled="dispatchingTour || !canDispatch"
                   class="inline-flex items-center gap-1 rounded-lg border border-nanhu-gold/50 bg-white px-2.5 py-1 text-[11px] font-semibold text-nanhu-gold-dark transition hover:bg-nanhu-gold-wash disabled:opacity-50"
                   @click="launchTour([...STANDARD_LOBBY_TOUR_POIS])"
                 >
@@ -552,7 +667,7 @@ onMounted(() => void loadAll())
                 <button
                   type="button"
                   data-testid="tour-start-btn"
-                  :disabled="dispatchingTour || selectedTourPois.length === 0"
+                  :disabled="dispatchingTour || !canDispatch || selectedTourPois.length === 0"
                   class="inline-flex items-center gap-1 rounded-lg bg-nanhu-jade px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-nanhu-jade-mid disabled:opacity-45"
                   @click="launchTour(selectedTourPois)"
                 >
@@ -623,7 +738,8 @@ onMounted(() => void loadAll())
 
                 <button
                   type="button"
-                  :disabled="dispatchingPoiId !== null"
+                  :data-testid="`goto-${poi.poi_id}`"
+                  :disabled="dispatchingPoiId !== null || !canDispatch"
                   class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-nanhu-jade px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-nanhu-jade-mid disabled:opacity-45"
                   @click="gotoPoi(poi)"
                 >

@@ -48,6 +48,8 @@ class _FakeResponse:
 
 
 class _FakeSession:
+    final_confirmed = True
+
     def __init__(self, script_text: str) -> None:
         self.script_text = script_text
         self.total_bytes = 0
@@ -262,7 +264,8 @@ def test_acceptance_http_tour_and_charging_interlock_denial(tmp_path: Path) -> N
 
         resp = client.post(
             "/api/robot/tour",
-            json={"poi_ids": ["front_desk", "self_checkin"], "lang": "zh"},
+            json={"poi_ids": ["front_desk", "self_checkin"], "lang": "zh",
+                  "motion_revision": client.get("/api/state").json()["motion_revision"]},
         )
         assert resp.status_code == 200
         body = resp.json()
@@ -290,7 +293,8 @@ def test_acceptance_http_tour_and_charging_interlock_denial(tmp_path: Path) -> N
 
         denied_http = client.post(
             "/api/robot/tour",
-            json={"poi_ids": ["front_desk", "self_checkin"], "lang": "zh"},
+            json={"poi_ids": ["front_desk", "self_checkin"], "lang": "zh",
+                  "motion_revision": client.get("/api/state").json()["motion_revision"]},
         )
         assert denied_http.status_code == 200
         denied_body = denied_http.json()

@@ -47,7 +47,21 @@ export const POI_META_MAP: Record<string, PoiMeta> = {
     name_zh: '四季国际宴会厅',
     floor: '1F',
     zone: '餐饮会宴与设施',
-    note: '只引领至四季国际宴会厅，其他厅须分别确认点位'
+    note: '仅用于明确指定四季国际宴会厅的带路'
+  },
+  niandai: {
+    poi_id: 'niandai',
+    name_zh: '年代厅（步行指引）',
+    floor: '1F',
+    zone: '餐饮会宴与设施',
+    note: '与洗手间共用停靠点，向前指引宾客直走至道路尽头后右转'
+  },
+  hecheng: {
+    poi_id: 'hecheng',
+    name_zh: '禾城会客厅（步行指引）',
+    floor: '1F',
+    zone: '餐饮会宴与设施',
+    note: '停在走廊入口，向左指引宾客从左前方进入走廊，右转直走至尽头左侧'
   },
   restroom: {
     poi_id: 'restroom',
@@ -213,6 +227,26 @@ export function formatRobotMode(mode: string | null | undefined): string {
       return '大堂待命'
     case 'NAVIGATING':
       return '带路引导中'
+    case 'STARTING':
+      return '正在准备带路'
+    case 'RETURNING_ORIGIN':
+      return '正在返回迎宾点'
+    case 'ARRIVED':
+    case 'SPEAKING_ARRIVAL':
+      return '正在到站指引'
+    case 'DWELLING':
+    case 'WAITING_CONVERSATION':
+      return '到站停候'
+    case 'GUEST_STOPPING':
+      return '正在确认停车'
+    case 'GUEST_RESUMING':
+      return '正在复检并确认续带'
+    case 'STOP_UNCONFIRMED':
+      return '停车未确认'
+    case 'WAITING_GUEST':
+      return '已停稳，等待客人'
+    case 'RETURN_PAUSED':
+      return '返航途中停候对话'
     case 'PROGRAM_PERFORMING':
     case 'PERFORMING':
       return '盛典演出中'
@@ -263,6 +297,7 @@ export function formatAlertCode(code: string | null | undefined): string {
     WHITELIST_BLOCKED: '楼层乘梯权限拦截',
     LOW_BATTERY: '机器人电量提醒',
     NAV_FAILED: '大堂带路遇阻',
+    NAV_STOP_UNCONFIRMED: '导航停车未确认，请立即现场核实',
     ROBOT_OFFLINE: '设备连接中断',
     GUEST_ASSIST_NEEDED: '宾客请求人工协助'
   }
@@ -428,6 +463,26 @@ export function formatHumanEvent(ev: {
       title = '已返回迎宾原点'
       summary = '归位就绪，等待宾客'
       setStatus('completed')
+    } else if (name === 'waiting_guest') {
+      title = '带路已暂停'
+      summary = `已停稳，保留前往${formatPoiName(p.poi_id)}的路线`
+      setStatus('stopped')
+    } else if (name === 'guest_wait_expired') {
+      title = '等待超时，已原地结束'
+      summary = `已结束前往${formatPoiName(p.poi_id)}的路线，未启动返航`
+      setStatus('stopped')
+    } else if (name === 'guest_redirected') {
+      title = '已更改带路目的地'
+      summary = `前往${p.dining_name || formatPoiName(p.poi_id)}`
+      setStatus('started')
+    } else if (name === 'guest_resumed') {
+      title = '继续原路线'
+      summary = `前往${formatPoiName(p.poi_id)}`
+      setStatus('started')
+    } else if (name === 'stop_unconfirmed') {
+      title = '停车未确认'
+      summary = '请立即现场核实，必要时使用硬件急停'
+      setStatus('failed')
     } else if (name === 'return_paused') {
       title = '返航途中停候对话'
       summary = '已平稳停候，优先响应宾客咨询'
