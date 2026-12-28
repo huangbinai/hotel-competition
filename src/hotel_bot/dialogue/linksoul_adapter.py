@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from ..config import Settings
 from .engine import DialogueEngine
+from .privacy import private_text
 
 
 logger = logging.getLogger(__name__)
@@ -397,8 +398,12 @@ class LinkSoulAdapter:
                 has_active_nav=has_active_nav,
             )
 
-            # 2. Safety rule: stop/cancel commands ALWAYS bypass mute, echo guard, and moving guard.
-            if not is_interrupt:
+            # Urgent help must not be dropped as ordinary chatter during an escort.
+            # Keep the echo check so the robot never answers its own emergency instructions.
+            urgent = self.engine.fast_channel.is_emergency(cleaned)
+            if urgent and (self.is_speaking_or_echo_guard() or captured_during_tts) and self._looks_like_echo(cleaned):
+                return "ignored_echo"
+            if not is_interrupt and not urgent:
                 if self.engine.state.proactive_muted:
                     logger.info("voice_request_muted event_id=%s", event_id)
                     return "ignored_muted"
@@ -448,9 +453,10 @@ class LinkSoulAdapter:
                 self._last_reply_was_nav_cue = False
             try:
                 response.on_interrupt(event_id, "chat", None)
-                if is_stop_speech:
+                if is_stop_speech and not urgent:
                     # Stop speech immediately without triggering a new long utterance.
                     now = self._clock()
+                    self.engine.fast_channel.pop_pending_guide(agent_id, now=now)
                     with self._state_lock:
                         self.tts_state = "interrupted"
                         self.tts_state_updated_at = now
@@ -702,7 +708,7 @@ class LinkSoulAdapter:
         if self.engine.fast_channel.is_noise_text(raw_text):
             logger.info("voice_audio_noise_rejected_before_asr_final event_id=%s", event_id)
             return "ignored_noise"
-        normalized = self.engine.asr_corrector.normalize(raw_text)
+        normalized = self.engine.asr_corrector.normalize(private_text(raw_text))
         if self.engine.fast_channel.is_noise_text(normalized):
             logger.info("voice_audio_noise_rejected_after_norm event_id=%s", event_id)
             return "ignored_noise"

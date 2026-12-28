@@ -27,7 +27,15 @@ let timer: number | undefined
 const levels = ['ALL', 'INFO', 'WARNING', 'ERROR']
 const presets = [
   '带我去前台',
-  '带我去全日餐厅',
+  '带我去嘉咖啡西餐厅',
+  '带我去云禾中餐厅',
+  '带我去禾小馆',
+  '带我去曜大堂吧',
+  '带我去中餐包厢',
+  '带我去云顶包厢',
+  '带我去12号包厢',
+  '一楼会议室在哪里',
+  '12楼餐厅怎么走',
   '早餐几点',
   '不要带我去前台',
   '带我去南湖厅',
@@ -158,6 +166,9 @@ onUnmounted(() => {
             channel: {{ result.channel }}
           </span>
           <span class="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px]">intent: {{ result.intent }}</span>
+          <span v-if="result.faq_id" class="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px]">
+            {{ result.faq_id === 'breakfast_hours' ? 'FAQ 055' : result.faq_id.replace(/^faq_/, 'FAQ ') }}
+          </span>
           <span class="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] uppercase">lang: {{ result.lang }}</span>
           <span class="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] tabular-nums">
             elapsed: {{ result.elapsed_ms }}ms

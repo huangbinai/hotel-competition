@@ -110,6 +110,117 @@ def test_arrival_and_followup_use_same_entrance_without_another_move(guide):
     assert sum(c["cmd"] == "navigate" for c in backend.commands) == 1
 
 
+@pytest.mark.parametrize("query,key,level,name,spoken_level,landmark", [
+    ("带我去云禾中餐厅", "yunhe", 12, "云禾中餐厅", "十二楼", "告示牌"),
+    ("带我去禾小馆", "hexiaoguan", 12, "禾小馆平价海鲜餐厅", "十二楼", "告示牌"),
+    ("带我去中餐包厢", "chinese_private", 12, "中餐包厢", "十二楼", "告示牌"),
+    ("带我去云顶包厢", "yunding", 13, "云顶包厢", "十三楼", "告示牌"),
+    ("请带我去十二号包间", "vip_12", 13, "由拳", "十三楼", "告示牌"),
+    ("Take me to the Chinese restaurant", "yunhe", 12, "Yunhe", "twelfth", "notice board"),
+    ("海鮮レストランに案内してください", "hexiaoguan", 12, "海鮮レストラン", "12階", "掲示板"),
+    ("윈딩 별실로 안내해 주세요", "yunding", 13, "윈딩", "13층", "안내판"),
+])
+def test_dining_destination_survives_the_trip(guide, query, key, level, name, spoken_level, landmark):
+    engine, robot, backend = guide
+    result = engine.handle_text("guest", query)
+    assert result.intent == "guide" and result.channel == "fast"
+    assert name in result.reply and spoken_level in result.reply and landmark not in result.reply
+    assert result.tool_calls == [{"name": "guide_to", "arguments": {"poi_id": "elevator", "dining_id": key}}]
+    task = robot.state.get_active_task()
+    assert task["target_poi"] == "elevator" and task["dining_id"] == key and task["dining_floor"] == level
+    nav, = [c for c in backend.commands if c["cmd"] == "navigate"]
+    assert nav["poi_id"] == "elevator" and nav["goal"] == robot._bindings["elevator"]
+    assert not any(c["cmd"] == "play_tts" for c in backend.commands)
+    backend.complete_nav(nav["task_id"])
+    wait_for(lambda: robot.navigation_mode() == "dwelling")
+    spoken, = [c["text"] for c in backend.commands if c["cmd"] == "play_tts"]
+    assert name in spoken and spoken_level in spoken and landmark in spoken
+    assert "嘉咖啡" not in spoken and "Jia Café" not in spoken
+    assert any(c["cmd"] == "play_mcap" and c["action_id"] == "point_front" for c in backend.commands)
+    # The next party can ask for different directions at the very same entrance.
+    repeat = engine.handle_text("another", "带我去嘉咖啡")
+    assert repeat.tool_results[0]["already_here"] and "十三楼" in repeat.reply and "嘉咖啡" in repeat.reply
+    changed = engine.handle_text("other", "带我去禾小馆")
+    assert changed.tool_results[0]["already_here"] and "十二楼" in changed.reply and "禾小馆" in changed.reply
+    assert sum(c["cmd"] == "navigate" for c in backend.commands) == 1
+
+
+@pytest.mark.parametrize("query,lang,name,left,forbidden", [
+    ("请带我去曜大堂吧", "zh", "曜大堂吧", "左手边", ("电梯", "右转", "告示牌", "乘梯", "上楼")),
+    ("Take me to the lobby bar", "en", "Yao Lobby Bar", "on your left", ("elevator", "right", "notice board")),
+    ("ロビーバーに案内してください", "ja", "ヤオ・ロビーバー", "左手", ("エレベーター", "右", "掲示板")),
+    ("로비 바로 안내해 주세요", "ko", "야오 로비 바", "왼쪽", ("엘리베이터", "오른쪽", "안내판")),
+])
+def test_lobby_bar_points_forward_and_gives_walking_directions_only_on_arrival(guide, query, lang, name, left, forbidden):
+    engine, robot, backend = guide
+    result = engine.handle_text("bar", query)
+    assert result.channel == "fast" and result.intent == "guide" and result.lang == lang
+    assert name in result.reply and left not in result.reply
+    assert result.tool_calls == [{"name": "guide_to", "arguments": {"poi_id": "elevator", "dining_id": "lobby_bar"}}]
+    task = robot.state.get_active_task()
+    assert task["dining_id"] == "lobby_bar" and task["dining_floor"] == 1 and task["target_poi"] == "elevator"
+    nav, = [c for c in backend.commands if c["cmd"] == "navigate"]
+    assert nav["poi_id"] == "elevator" and nav["goal"] == robot._bindings["elevator"]
+    assert not any(c["cmd"] in ("play_tts", "play_mcap") for c in backend.commands)
+    backend.complete_nav(nav["task_id"])
+    wait_for(lambda: robot.navigation_mode() == "dwelling")
+    gesture, = [c for c in backend.commands if c["cmd"] == "play_mcap"]
+    assert (gesture["action_id"], gesture["duration_ms"]) == ("point_front", 7480)
+    spoken, = [c["text"] for c in backend.commands if c["cmd"] == "play_tts"]
+    assert name in spoken and left in spoken
+    assert all(word not in (result.reply + spoken).lower() for word in forbidden)
+    if lang == "zh":
+        assert spoken == "您好，请沿着我正前方的通道往前走，左手边就是曜大堂吧啦。祝您度过愉快的时光！"
+    assert engine.fast_channel.already_here_reply("elevator", lang, "lobby_bar") == spoken
+
+
+def test_shared_entrance_switches_between_walking_and_elevator_without_moving_again(guide):
+    engine, robot, backend = guide
+    start = engine.handle_text("guest", "带我去云禾中餐厅")
+    backend.complete_nav(start.tool_results[0]["task_id"])
+    wait_for(lambda: robot.navigation_mode() == "dwelling")
+    bar = engine.handle_text("guest", "带我去大堂吧")
+    assert bar.tool_results[0]["already_here"] and "左手边" in bar.reply and "电梯" not in bar.reply
+    elevator = engine.handle_text("guest", "带我去电梯")
+    assert "右转" in elevator.reply and "左手边" not in elevator.reply and "大堂吧" not in elevator.reply
+    cafe = engine.handle_text("guest", "带我去嘉咖啡")
+    assert "十三楼" in cafe.reply and "右转" in cafe.reply and "大堂吧" not in cafe.reply
+    assert sum(c["cmd"] == "navigate" for c in backend.commands) == 1
+
+
+def test_lobby_bar_keeps_speech_but_blocks_pointing_below_arrival_clearance(guide):
+    engine, robot, backend = guide
+    start = engine.handle_text("guest", "带我去曜大堂吧")
+    backend.mock_min_obstacle_m = 0.49
+    backend.complete_nav(start.tool_results[0]["task_id"])
+    wait_for(lambda: robot.navigation_mode() == "dwelling")
+    assert not any(c["cmd"] == "play_mcap" for c in backend.commands)
+    assert any(c["cmd"] == "play_tts" and "左手边" in c["text"] for c in backend.commands)
+
+
+@pytest.mark.parametrize("query", ["请带我去云禾中餐厅", "带我去曜大堂吧"])
+def test_transfer_uses_only_the_registered_entrance_and_its_interlocks(guide, query):
+    engine, robot, backend = guide
+    assert robot.goto_poi("lobby_bar")["error"] == "UNKNOWN_POI"
+    for poi, key in (("front_desk", "yunhe"), ("front_desk", "lobby_bar"), ("restaurant", "lobby_bar"),
+                     ("elevator", "restaurant"), ("elevator", "vip_4"), ("elevator", "unknown"), ("restaurant", "yunhe")):
+        assert robot.goto_poi(poi, dining_id=key)["error"] == "INVALID_DINING_ROUTE"
+    robot.state.set_motion_paused(True, "本地测试")
+    assert engine.handle_text("guest", query).tool_results[0]["error"] == "MOTION_PAUSED"
+    robot.state.set_motion_paused(False)
+    for status, expected in (({"pose": {"floor": "2F"}}, "NON_1F_FLOOR"),
+                             ({"pose": {"floor": None}}, "FLOOR_UNCONFIRMED"),
+                             ({"estop": True}, "ESTOP_ACTIVE"), ({"charging": True}, "ROBOT_CHARGING")):
+        saved = backend.mock_telemetry.copy()
+        backend.mock_telemetry.update(status)
+        result = engine.handle_text("guest", query)
+        assert result.tool_results[0]["error"] == expected and "请随我来" not in result.reply
+        backend.mock_telemetry = saved
+    robot._bindings["elevator"]["target"]["source"] = "unconfirmed"
+    assert engine.handle_text("guest", query).tool_results[0]["error"] == "INVALID_BINDING"
+    assert not any(c["cmd"] == "navigate" for c in backend.commands)
+
+
 def test_tour_uses_one_stop_and_keeps_dining_directions(guide):
     engine, robot, backend = guide
     res = engine.handle_text("guest", "先去电梯再去嘉咖啡")

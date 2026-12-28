@@ -4,6 +4,8 @@
 
 **大堂活动与婚宴主持** · [比赛演示与现场操作手册](docs/P2-OPERATIONS.md) · [功能验收报告与待真机核对项](docs/P2-ACCEPTANCE.md)
 
+**酒店问答** · [比赛原件、知识生成与本地回归](docs/HOTEL-KNOWLEDGE.md) · [原文冲突与待核实事项](docs/KNOWLEDGE-CONFLICTS.md)
+
 V2 将原来的 4 个模块、7 个进程与双 SSH 隧道彻底合并为：
 
 - **1 个跨平台单进程（`src/hotel_bot/`）**：集成配置、日志、WAL SQLite、安全互锁、双通道语音 AI、原生 PMS（30 间房 + 13 种耗材 3 天预测）、节目单、入住陪护与 FastAPI Web/WS。

@@ -12,7 +12,10 @@ import math
 import re
 from typing import Any
 
+from .config import Settings
 from .db import Database
+from .dialogue.fast_channel import FastChannel
+from .dialogue.routing import protected_answer
 from .pms.adapter import EmbeddedPmsAdapter
 from .robot.service import RobotService, _extract_battery_min_pct
 from .state import AppState
@@ -408,46 +411,46 @@ _DEMO_BOOKINGS: tuple[dict[str, Any], ...] = (
     {"booking_ref": "NH261205", "guest_label": "赵先生", "room_no": "1408", "status": "checked_out", "vip": False},
 )
 
-# 36 realistic 4-lang (22 zh / 7 en / 4 ja / 3 ko) hotel lobby dialogue turns with natural latencies.
+# Synthetic dashboard history only. Empty fast replies are rendered by the real offline matcher.
 _DEMO_DIALOGUE_TURNS: tuple[tuple[str, str, str, str, list[dict[str, Any]], str, float, int], ...] = (
     # (lang, channel, user_text, intent, tool_calls, reply_text, elapsed_ms, hour_slot)
-    ("zh", "fast", "带我去前台", "guide", [{"name": "guide_to", "arguments": {"poi_id": "front_desk"}}], "好的，我带您前往前台，请随我来。", 28.4, 7),
-    ("zh", "fast", "早餐几点开始", "faq", [], "自助早餐在13楼嘉咖啡西餐厅，平日7点至10点，周末及节假日7点至10点30分。", 19.2, 7),
-    ("en", "fast", "What are the breakfast hours?", "faq", [], "Buffet breakfast is served at Jia Cafe on the 13th floor from 7:00 to 10:00 on weekdays.", 24.5, 7),
-    ("zh", "fast", "带我去全日餐厅", "guide", [{"name": "guide_to", "arguments": {"poi_id": "restaurant"}}], "嘉咖啡西餐厅在十三楼。我先带您到电梯通道口，请随我来。", 31.0, 8),
-    ("ja", "fast", "朝食は何時からですか", "faq", [], "朝食ビュッフェは13階ジア・カフェで平日は7時から10時まで営業しています。", 26.8, 8),
-    ("zh", "slow", "嘉咖啡自助早餐儿童怎么收费？", "llm", [], "1.2米以下儿童免费，1.2至1.5米半价，1.5米以上按成人价收费。", 840.5, 8),
-    ("zh", "fast", "带我去洗手间", "guide", [{"name": "guide_to", "arguments": {"poi_id": "restroom"}}], "好的，我带您前往洗手间，请随我来。", 22.1, 8),
-    ("ko", "fast", "화장실 안내해 주세요", "guide", [{"name": "guide_to", "arguments": {"poi_id": "restroom"}}], "알겠습니다. 화장실(으)로 안내해 드리겠습니다. 따라오세요.", 29.7, 9),
-    ("zh", "slow", "去南湖景区怎么走，大概要多久？", "llm", [], "南湖景区距酒店约6.5公里，车程约20分钟，可串联红船旧址与南湖天地游玩。", 910.2, 9),
-    ("en", "slow", "How far is Jiaxing South Station from here?", "llm", [], "Jiaxing South Station is about 7.5 km away, roughly a 20-minute drive depending on traffic.", 1120.4, 9),
-    ("zh", "fast", "几点退房", "faq", [], "正常退房时间为次日中午12点，前台24小时在岗。", 18.6, 9),
-    ("zh", "fast", "带我去自助入住机", "guide", [{"name": "guide_to", "arguments": {"poi_id": "self_checkin"}}], "好的，我带您前往自助入住机，请随我来。", 25.3, 10),
-    ("zh", "slow", "地下停车场免费吗？有新能源充电桩吗？", "llm", [], "住店期间在前台领券可免费不限次进出地下停车场；地下配有新能源充电位，具体电费请向前台确认。", 965.0, 10),
-    ("en", "fast", "Please guide me to the elevator", "guide", [{"name": "guide_to", "arguments": {"poi_id": "elevator"}}], "I’ll take you to the hallway that leads to the elevators. Please follow me.", 30.2, 10),
-    ("zh", "fast", "健身房几点开", "faq", [], "健身房位于13楼，每天6点至22点对住店客人免费开放，无需预约。", 20.8, 10),
-    ("ja", "slow", "近くに散歩できる公園はありますか？", "llm", [], "ズイリ湖中央公園がホテルから約1.9キロ、車で約8分で無料で散策いただけます。", 1190.6, 11),
-    ("zh", "fast", "带我去行李寄存处", "guide", [{"name": "guide_to", "arguments": {"poi_id": "luggage"}}], "行李寄存在一楼前台办理，我带您过去，请随我来。", 27.4, 11),
-    ("zh", "slow", "12楼云禾中餐厅中午几点营业？", "llm", [], "12楼云禾中餐厅午餐营业时间为11点至14点，晚餐为17点至21点，主打嘉兴本帮与杭帮粤菜。", 880.3, 11),
-    ("zh", "fast", "带我去四季国际宴会厅", "guide", [{"name": "guide_to", "arguments": {"poi_id": "ballroom"}}], "好的，我带您前往四季国际宴会厅，请随我来。", 24.9, 12),
+    ("zh", "fast", "带我去前台", "guide", [{"name": "guide_to", "arguments": {"poi_id": "front_desk"}}], "", 28.4, 7),
+    ("zh", "fast", "早餐几点开始", "faq", [], "", 19.2, 7),
+    ("en", "fast", "What are the breakfast hours?", "faq", [], "", 24.5, 7),
+    ("zh", "fast", "带我去全日餐厅", "guide", [{"name": "guide_to", "arguments": {"poi_id": "restaurant"}}], "", 31.0, 8),
+    ("ja", "fast", "朝食は何時からですか", "faq", [], "", 26.8, 8),
+    ("zh", "slow", "嘉咖啡自助早餐儿童怎么收费？", "llm", [], "@faq:24", 840.5, 8),
+    ("zh", "fast", "带我去洗手间", "guide", [{"name": "guide_to", "arguments": {"poi_id": "restroom"}}], "", 22.1, 8),
+    ("ko", "fast", "화장실 안내해 주세요", "guide", [{"name": "guide_to", "arguments": {"poi_id": "restroom"}}], "", 29.7, 9),
+    ("zh", "slow", "去南湖景区怎么走，大概要多久？", "llm", [], "您打算自驾还是乘坐公共交通？", 910.2, 9),
+    ("en", "slow", "How far is Jiaxing South Station from here?", "llm", [], "Do you need a driving estimate or a route by public transport?", 1120.4, 9),
+    ("zh", "fast", "几点退房", "faq", [], "", 18.6, 9),
+    ("zh", "fast", "带我去自助入住机", "guide", [{"name": "guide_to", "arguments": {"poi_id": "self_checkin"}}], "", 25.3, 10),
+    ("zh", "slow", "地下停车场免费吗？有新能源充电桩吗？", "llm", [], "充电费用及空位情况请向前台确认。", 965.0, 10),
+    ("en", "fast", "Please guide me to the elevator", "guide", [{"name": "guide_to", "arguments": {"poi_id": "elevator"}}], "", 30.2, 10),
+    ("zh", "fast", "健身房几点开", "faq", [], "", 20.8, 10),
+    ("ja", "slow", "近くに散歩できる公園はありますか？", "llm", [], "どれくらいお時間がありますか。", 1190.6, 11),
+    ("zh", "fast", "带我去行李寄存处", "guide", [{"name": "guide_to", "arguments": {"poi_id": "luggage"}}], "", 27.4, 11),
+    ("zh", "slow", "12楼云禾中餐厅中午几点营业？", "llm", [], "@faq:56", 880.3, 11),
+    ("zh", "fast", "带我去四季国际宴会厅", "guide", [{"name": "guide_to", "arguments": {"poi_id": "ballroom"}}], "", 24.9, 12),
     ("zh", "slow", "你们大堂服务真贴心，体验非常棒！", "trigger_ota", [{"name": "trigger_ota", "arguments": {"reason": "guest_praise"}}], "非常感谢您的认可！欢迎离店后在原预订平台分享您的真实入住体验。", 790.4, 12),
     ("en", "slow", "Thank you, the staff and robot service here are wonderful!", "trigger_ota", [{"name": "trigger_ota", "arguments": {"reason": "guest_praise"}}], "Thank you so much for your kind words! You are welcome to share your stay experience on your booking platform.", 1040.0, 12),
-    ("zh", "fast", "洗衣房在哪", "faq", [], "自助洗衣房位于18楼，每天8点至22点开放，配有洗烘熨烫设备。", 19.5, 13),
-    ("ko", "slow", "체크아웃 후 짐 보관이 가능한가요?", "llm", [], "네, 1층 24시간 프런트에서 투숙객 수하물 보관을 무료로 도와드리고 있습니다.", 1260.0, 13),
-    ("zh", "slow", "退房后想顺便去月河历史街区逛逛，推荐吗？", "llm", [], "月河历史街区距酒店约8公里、车程约20分钟，全天免费开放，可品尝嘉兴粽子与文虎酱鸭。", 930.8, 13),
-    ("zh", "fast", "比心", "gesture", [{"name": "perform_gesture", "arguments": {"gesture_id": "hand_heart"}}], "给您比个心，欢迎光临嘉兴南湖雷迪森酒店。", 33.2, 14),
-    ("zh", "slow", "下午茶几点开始？需要预约吗？", "llm", [], "1楼曜大堂吧下午茶时段为14点至16点，需提前一天预约；咖啡甜品到店即可点单。", 870.1, 14),
-    ("en", "fast", "Where is the gym?", "faq", [], "The gym is on the 13th floor and opens daily from 6:00 to 22:00, free for in-house guests.", 23.4, 14),
+    ("zh", "fast", "洗衣房在哪", "faq", [], "", 19.5, 13),
+    ("ko", "slow", "체크아웃 후 짐 보관이 가능한가요?", "llm", [], "수하물 보관 조건과 요금은 프런트에 문의해 주세요.", 1260.0, 13),
+    ("zh", "slow", "退房后想顺便去月河历史街区逛逛，推荐吗？", "llm", [], "您有多少时间？需要预留赶车时间吗？", 930.8, 13),
+    ("zh", "fast", "比心", "gesture", [{"name": "perform_gesture", "arguments": {"gesture_id": "hand_heart"}}], "", 33.2, 14),
+    ("zh", "slow", "下午茶几点开始？需要预约吗？", "llm", [], "@faq:60", 870.1, 14),
+    ("en", "fast", "Where is the Chinese restaurant?", "faq", [], "", 23.4, 14),
     ("ja", "slow", "とても親切な案内をありがとうございます！", "trigger_ota", [{"name": "trigger_ota", "arguments": {"reason": "guest_praise"}}], "温かいお言葉をありがとうございます。チェックアウト後にご予約サイトでご感想をお寄せいただけますと幸いです。", 1140.5, 15),
-    ("zh", "slow", "酒店有室内泳池吗？小朋友想玩水", "llm", [], "室内恒温泳池信息暂未收录请向前台确认；1楼另设有夏季限定户外儿童嬉水池。", 1015.0, 15),
-    ("zh", "fast", "哪里可以抽烟", "faq", [], "酒店全域无烟，客房及大堂吧等所有室内区域均禁止吸烟，室外请咨询前台。", 21.6, 15),
+    ("zh", "slow", "酒店有室内泳池吗？小朋友想玩水", "llm", [], "室内泳池信息暂未收录，请向前台确认。", 1015.0, 15),
+    ("zh", "fast", "哪里可以抽烟", "faq", [], "", 21.6, 15),
     ("zh", "slow", "入住体验很满意，服务特别周到", "trigger_ota", [{"name": "trigger_ota", "arguments": {"reason": "guest_praise"}}], "非常感谢您的好评与认可！欢迎离店后在原预订平台分享真实入住体验。", 760.2, 16),
-    ("en", "slow", "We need help arranging a corporate banquet room on 2F.", "escalate_staff", [{"name": "escalate_staff", "arguments": {"reason": "banquet_sales_inquiry"}}], "I have notified our first-floor front desk to connect you with a dedicated banquet sales manager.", 1350.0, 16),
-    ("zh", "fast", "挥挥手", "gesture", [{"name": "perform_gesture", "arguments": {"gesture_id": "wave_hands"}}], "您好，向您挥挥手，祝您今天愉快。", 26.0, 17),
+    ("en", "slow", "We need help arranging a corporate banquet room on 2F.", "escalate_staff", [{"name": "escalate_staff", "arguments": {"reason": "banquet_sales_inquiry"}}], "Your request has been logged. Please contact reception for immediate assistance.", 1350.0, 16),
+    ("zh", "fast", "挥挥手", "gesture", [{"name": "perform_gesture", "arguments": {"gesture_id": "wave_hands"}}], "", 26.0, 17),
     ("ko", "slow", "친절한 서비스 정말 감사합니다!", "trigger_ota", [{"name": "trigger_ota", "arguments": {"reason": "guest_praise"}}], "따뜻한 칭찬 감사드립니다. 체크아웃 후 예약 플랫폼에 소중한 후기를 남겨 주시면 감사하겠습니다.", 1290.0, 17),
-    ("zh", "slow", "外宾持护照入住可以在自助机办理吗？今天服务很棒", "trigger_ota", [{"name": "trigger_ota", "arguments": {"reason": "guest_praise"}}], "外宾持有效护照请前往1楼24小时前台人工办理入住，感谢您的肯定！", 1480.0, 18),
-    ("en", "slow", "Is underground parking free for hotel guests? Great hotel!", "trigger_ota", [{"name": "trigger_ota", "arguments": {"reason": "guest_praise"}}], "Yes, underground parking is free for staying guests with a voucher from the front desk. Thank you!", 1620.0, 19),
-    ("ja", "fast", "フロントまで案内してください", "guide", [{"name": "guide_to", "arguments": {"poi_id": "front_desk"}}], "承知いたしました。フロントまでご案内いたします。どうぞお越しください。", 30.5, 19),
+    ("zh", "slow", "外宾持护照入住可以在自助机办理吗？今天服务很棒", "trigger_ota", [{"name": "trigger_ota", "arguments": {"reason": "guest_praise"}}], "自助机是否支持护照请向前台确认，感谢您的肯定！", 1480.0, 18),
+    ("en", "slow", "Is underground parking free for hotel guests? Great hotel!", "trigger_ota", [{"name": "trigger_ota", "arguments": {"reason": "guest_praise"}}], "Please check with reception for help with parking. Thank you!", 1620.0, 19),
+    ("ja", "fast", "フロントまで案内してください", "guide", [{"name": "guide_to", "arguments": {"poi_id": "front_desk"}}], "", 30.5, 19),
 )
 
 _DEMO_NAV_ARRIVALS: tuple[tuple[str, str], ...] = (
@@ -470,6 +473,7 @@ def seed_mock_showcase(
     state: AppState,
     *,
     force_reset: bool = False,
+    fast: FastChannel | None = None,
     now: datetime | None = None,
 ) -> bool:
     """Populate realistic Jiaxing Nanhu Landison showcase data in --mock mode ONLY.
@@ -494,6 +498,9 @@ def seed_mock_showcase(
     # Spread 37 dialogue turns chronologically across the past ~10 hours ending 3 minutes ago,
     # guaranteeing every timestamp is strictly <= current (splitting naturally across
     # yesterday_total + today_total in early-morning hours, and never populating future hours).
+    if fast is None:
+        settings = Settings()
+        fast = FastChannel.from_files(settings.fast_intents_path, settings.pois_path)
     total_demo = len(_DEMO_DIALOGUE_TURNS)
     span_minutes = min(600, max(120, current.hour * 45 + 180)) if current.hour >= 8 else 600
 
@@ -522,6 +529,14 @@ def seed_mock_showcase(
         for idx, (lang, channel, user_text, intent, tool_calls, reply_text, elapsed_ms, _hour_slot) in enumerate(
             _DEMO_DIALOGUE_TURNS
         ):
+            if channel == "fast" and not reply_text:
+                result = fast.match(user_text, session_id="__demo_only__")
+                if not result:
+                    raise ValueError(f"快答演示第 {idx + 1} 条未匹配，请复核示例问法")
+                reply_text = result.reply
+            elif reply_text.startswith("@faq:"):
+                row = int(reply_text.removeprefix("@faq:"))
+                reply_text = protected_answer(row, fast.knowledge.answers[row])
             if idx >= total_demo - 4:
                 mins_ago = 3 + (total_demo - 1 - idx) * 6
             else:

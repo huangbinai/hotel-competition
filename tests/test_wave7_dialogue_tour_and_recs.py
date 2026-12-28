@@ -54,8 +54,8 @@ def test_config_knowledge_prompts_and_slow_tools_include_guide_tour() -> None:
     settings = Settings.load()
     knowledge = settings.load_knowledge_text()
     prompts = settings.load_prompts()
-    assert "迎宾原点" in knowledge and "迎宾点" in knowledge
-    assert "多点位" in knowledge
+    assert "迎宾原点" not in knowledge and "多点位" not in knowledge
+    assert "迎宾原点" in prompts["system_prompt"] and "多点位" in prompts["system_prompt"]
     assert "guide_tour" in str(prompts.get("system_prompt") or "")
     assert "90" in str(prompts.get("system_prompt") or "")
 

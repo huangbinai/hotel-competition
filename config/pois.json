@@ -1,13 +1,19 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "嘉兴南湖雷迪森酒店统一 POI 点位注册表",
-  "version": "1.2.0",
-  "description": "A(SLAM标定与goto)、C(看板统计)、D(语义意图识别)三端唯一事实来源。共9个逻辑点位（其中luggage与front_desk合法共位、restaurant与elevator合法共位，物理标定仅需7点）。",
+  "version": "1.4.0",
+  "description": "仅登记机器人执行目标及禁导别名，不作为酒店场所或服务目录。共9个逻辑点位（其中luggage与front_desk合法共位、restaurant与elevator合法共位，物理标定仅需7点）。",
+  "dining_aliases": {
+    "yunhe": ["云禾", "云禾餐厅", "中餐厅", "Chinese restaurant", "Yunhe", "Yunhe Chinese Restaurant", "Yunhe Restaurant", "中華レストラン", "中華料理店", "ユンハー", "ユンハー中華レストラン", "중식당", "중식 레스토랑", "중국식 레스토랑", "중국 요리 식당", "윤허", "윤허 중식당"],
+    "hexiaoguan": ["禾小馆", "禾小馆餐厅", "禾小馆海鲜餐厅", "海鲜餐厅", "平价海鲜餐厅", "He Xiaoguan", "Hexiaoguan", "He Xiaoguan Seafood Restaurant", "seafood restaurant", "ホーシャオグアン", "海鮮レストラン", "ホーシャオグアン海鮮レストラン", "허샤오관", "해산물 식당", "허샤오관 해산물 식당"],
+    "chinese_private": ["中餐包间", "中餐厅包厢", "中餐厅的包厢", "云禾包厢", "云禾的包厢", "云禾中餐厅包厢", "云禾中餐厅的包厢", "Chinese private dining room", "Chinese restaurant private room", "Yunhe private dining room", "中華レストランの個室", "中華料理の個室", "중식당 별실", "중식당 룸"],
+    "yunding": ["云顶包间", "云顶的包厢", "Yunding private room", "Yunding private dining room", "Yunding private dining rooms", "ユンディンの個室", "ユンディン個室", "윈딩 별실", "윈딩 룸"],
+    "lobby_bar": ["大堂吧", "Yao Lobby Bar", "lobby bar", "ロビーバー", "ヤオ・ロビーバー", "로비 바", "야오 로비 바"]
+  },
   "information_only": [
-    {"aliases": ["南湖厅"], "floor": 13},
-    {"aliases": ["云禾", "云禾中餐厅", "中餐厅", "禾小馆", "禾小馆平价海鲜餐厅"], "floor": 12},
-    {"aliases": ["户外草坪", "草坪", "儿童嬉水池", "户外儿童嬉水池", "嬉水池", "年代厅", "禾城会客厅", "曜大堂吧", "大堂吧"], "floor": 1},
-    {"aliases": ["中兴厅", "科创厅", "集贤厅", "科圣厅", "智慧厅", "菱舟厅", "菱舟会客厅", "二楼会议区", "二楼会议室", "2楼会议室"], "floor": 2}
+    {"aliases": ["南湖厅", "Nanhu Hall", "ナンフホール", "난후홀"]},
+    {"aliases": ["草坪", "嬉水池", "年代厅", "禾城会客厅", "Niandai Hall", "Nian Dai Hall", "Hecheng Hall", "Hecheng Reception Room", "Hecheng Lounge", "年代ホール", "ニエンダイ", "禾城応接室", "ホーチョン", "녠다이", "허청"]},
+    {"aliases": ["中兴厅", "科创厅", "集贤厅", "科圣厅", "智慧厅", "菱舟厅", "菱舟会客厅", "会议区", "包厢", "包间", "健身房", "儿童乐园", "洗衣房", "中華料理", "중식", "중국식", "중국 요리"]}
   ],
   "pois": [
     {
@@ -71,10 +77,10 @@
     },
     {
       "poi_id": "luggage",
-      "name_zh": "行李寄存处",
-      "guide_name_zh": "前台行李寄存处",
-      "guide_name_en": "Front Desk (luggage storage is handled there)",
-      "name_en": "Luggage Storage (Front Desk)",
+      "name_zh": "行李寄存咨询",
+      "guide_name_zh": "前台行李寄存咨询点",
+      "guide_name_en": "front desk for luggage inquiries",
+      "name_en": "Luggage inquiries (Front Desk)",
       "floor": "1F",
       "category": "service",
       "is_origin": false,
@@ -85,30 +91,30 @@
     },
     {
       "poi_id": "restaurant",
-      "name_zh": "全日餐厅",
+      "name_zh": "嘉·咖啡西餐厅",
       "guide_name_zh": "通往嘉咖啡的电梯通道口",
       "guide_name_en": "entrance to the elevator corridor for Jia Café",
       "guide_name_ja": "ジア・カフェ行きのエレベーターへ続く通路の入口",
       "guide_name_ko": "자 카페로 가는 엘리베이터 통로 입구",
-      "name_en": "Jia Cafe All-Day Dining (13F)",
-      "floor": "1F → 13F",
+      "name_en": "Jia Cafe All-Day Dining",
+      "floor": "1F",
       "category": "dining",
       "is_origin": false,
       "colocated_with": "elevator",
       "next_workflow": null,
-      "voice_triggers": ["全日餐厅", "早餐厅", "嘉咖啡", "嘉·咖啡西餐厅", "西餐厅", "餐厅", "restaurant", "jia cafe", "all-day dining", "レストラン", "레스토랑"],
-      "guide_targets": ["全日餐厅", "早餐厅", "嘉咖啡", "嘉·咖啡西餐厅", "西餐厅", "餐厅", "restaurant", "jia cafe", "all-day dining", "レストラン", "레스토랑"]
+      "voice_triggers": ["全日餐厅", "全日制西餐厅", "早餐厅", "嘉咖啡", "嘉·咖啡", "西餐厅", "jia cafe", "jia café", "jia cafe restaurant", "jia café restaurant", "all-day dining", "western restaurant", "ジア・カフェ", "ジアカフェ", "ジア・カフェレストラン", "朝食会場", "자 카페", "지아 카페", "자 카페 레스토랑", "지아 카페 레스토랑", "조식당"],
+      "guide_targets": ["全日餐厅", "全日制西餐厅", "早餐厅", "嘉咖啡", "嘉·咖啡", "西餐厅", "jia cafe", "jia café", "jia cafe restaurant", "jia café restaurant", "all-day dining", "western restaurant", "ジア・カフェ", "ジアカフェ", "ジア・カフェレストラン", "朝食会場", "자 카페", "지아 카페", "자 카페 레스토랑", "지아 카페 레스토랑", "조식당"]
     },
     {
       "poi_id": "ballroom",
       "name_zh": "四季国际宴会厅",
-      "name_en": "Four Seasons Ballroom / Meeting Room",
+      "name_en": "Four Seasons Ballroom",
       "floor": "1F",
       "category": "event",
       "is_origin": false,
       "next_workflow": null,
-      "voice_triggers": ["四季国际宴会厅", "宴会厅", "四季宴会厅", "四季厅", "四季A厅", "四季B厅", "四季C厅", "会议室", "four seasons ballroom", "ballroom", "meeting room", "宴会場", "会議室", "연회장", "회의실"],
-      "guide_targets": ["四季国际宴会厅", "宴会厅", "四季宴会厅", "四季厅", "四季A厅", "四季B厅", "四季C厅", "会议室", "four seasons ballroom", "ballroom", "meeting room", "宴会場", "会議室", "연회장", "회의실"]
+      "voice_triggers": ["四季国际宴会厅", "四季宴会厅", "四季厅", "four seasons ballroom", "four seasons international ballroom", "four seasons banquet hall", "four seasons international banquet hall", "フォーシーズンズ宴会場", "フォーシーズンズ国際宴会場", "フォーシーズンズ・ボールルーム", "四季国際宴会場", "포시즌스 연회장", "포시즌스 국제 연회장", "포시즌스 볼룸"],
+      "guide_targets": ["四季国际宴会厅", "四季宴会厅", "四季厅", "four seasons ballroom", "four seasons international ballroom", "four seasons banquet hall", "four seasons international banquet hall", "フォーシーズンズ宴会場", "フォーシーズンズ国際宴会場", "フォーシーズンズ・ボールルーム", "四季国際宴会場", "포시즌스 연회장", "포시즌스 국제 연회장", "포시즌스 볼룸"]
     },
     {
       "poi_id": "charging_station",

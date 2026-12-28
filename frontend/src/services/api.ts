@@ -42,6 +42,8 @@ export interface ActiveTask {
   task_id?: string
   poi_id?: string
   target_poi?: string
+  dining_name?: string
+  dining_floor?: number
   program_id?: string
   name?: string
   step_index?: number
@@ -203,6 +205,7 @@ export interface LogEntry {
 export interface DialogueTurnResult {
   channel: string
   intent: string
+  faq_id?: string | null
   lang: string
   user_text: string
   normalized_text: string

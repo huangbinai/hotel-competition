@@ -26,35 +26,35 @@ export const POI_META_MAP: Record<string, PoiMeta> = {
     name_zh: '自助入住机',
     floor: '1F',
     zone: '礼宾接待',
-    note: '忆客智能自助机，支持刷证、核验与快速制卡'
+    note: '按现场设备提示操作，异常时联系前台'
   },
   luggage: {
     poi_id: 'luggage',
-    name_zh: '行李寄存处',
+    name_zh: '行李寄存咨询',
     floor: '1F',
     zone: '礼宾接待',
-    note: '与前台礼宾部合设，提供入住前后免费寄存服务'
+    note: '引领至前台咨询寄存条件及费用'
   },
   restaurant: {
     poi_id: 'restaurant',
-    name_zh: '全日餐厅（乘梯指引）',
-    floor: '1F → 13F',
+    name_zh: '嘉·咖啡西餐厅（乘梯指引）',
+    floor: '1F',
     zone: '餐饮会宴与设施',
-    note: '引领至一楼电梯通道口，指引宾客自行乘梯至 13F 嘉·咖啡西餐厅'
+    note: '仅到一楼电梯通道口，宾客自行乘梯前往嘉·咖啡西餐厅'
   },
   ballroom: {
     poi_id: 'ballroom',
     name_zh: '四季国际宴会厅',
     floor: '1F',
     zone: '餐饮会宴与设施',
-    note: '婚宴庆典、大型会议与年会盛典主场地'
+    note: '只引领至四季国际宴会厅，其他厅须分别确认点位'
   },
   restroom: {
     poi_id: 'restroom',
     name_zh: '大堂洗手间',
     floor: '1F',
     zone: '餐饮会宴与设施',
-    note: '一楼公共洗手间与无障碍卫生间方向'
+    note: '引领至大堂洗手间指引点'
   },
   elevator: {
     poi_id: 'elevator',
@@ -399,6 +399,11 @@ export function formatHumanEvent(ev: {
     if (name === 'arrived') {
       title = '大堂带路到达'
       summary = formatPoiName(p.poi_id || p.target_poi)
+      if (p.poi_id === 'elevator' && typeof p.dining_name === 'string' && typeof p.dining_floor === 'number') {
+        summary += p.dining_floor === 1
+          ? ` · 同层步行指引至${p.dining_name}`
+          : ` · 指引乘梯至${p.dining_floor}楼${p.dining_name}`
+      }
       setStatus('arrived')
     } else if (name === 'tour_stop_arrived') {
       const idx = typeof p.tour_index === 'number' ? p.tour_index + 1 : 1

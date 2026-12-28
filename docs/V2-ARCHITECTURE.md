@@ -10,7 +10,8 @@ flowchart LR
     Guest["Guest Voice / Dashboard / Tablet"] --> App["hotel_bot (Single Process :8080)"]
     subgraph App
         SPA["Zero-Login Vue 3 Dashboard (frontend/dist)"]
-        Fast["Fast Channel (YAML + POIs)"]
+        Knowledge["Generated hotel_knowledge.md"] --> Fast["Fast Channel (FAQ index + routing rules)"]
+        Knowledge --> Slow
         Slow["Slow Channel (Ark LLM + Prefix Cache + Tools)"]
         Safety["RobotService Safety Interlocks + motion_paused"]
         PMS["Native PMS (30 Rooms + 13 Consumables Forecast)"]
@@ -27,14 +28,11 @@ flowchart LR
 
 ## 2. Dual-Channel Voice AI
 
-1. **ASR Correction**: `config/asr_corrections.json` normalizes hotel/local proper nouns before routing.
-2. **Fast Channel** (`config/fast_intents.yaml` + `config/pois.json`):
-   - Noise ignore, stop/cancel (`cancel_return` / `stop_hold` / `stop_speech`), explicit 1F guide (colocated `restaurant` / `luggage`), 20s confirmation, short explicit gestures, and deterministic FAQs in **< 50 ms**.
-   - Guardrails (`negation`, `quote`, `multi_stop`, non-1F `information_only` aliases, and compound multi-clause gesture sentences) fall straight through to the Slow Channel.
-3. **Slow Channel** (`config/prompts.yaml` + `config/hotel_knowledge.md`):
-   - Single-pass LLM (Volcengine Ark `deepseek-v4-1-flash-261214`, `thinking.type="disabled"`).
-   - Byte-identical system prompt + `<hotel_knowledge>` for 95–99% Ark Prefix Cache hits.
-   - 5 native in-process OpenAI tools: `guide_to`, `cancel_guide`, `perform_gesture`, `trigger_ota`, `escalate_staff`.
+1. The [knowledge build](HOTEL-KNOWLEDGE.md) reads the competition workbook and two Word documents in `reference/`. Both channels use the same generated `config/hotel_knowledge.md`. Source discrepancies are recorded separately.
+2. The voice path masks explicit identifiers and normalizes local names using `config/asr_corrections.json`. Emergency instructions take precedence over ordinary FAQs and pending guide offers.
+3. The fast channel checks whole questions and reviewed variants against the 85 FAQ rows. It clarifies generic venues, respects stated floors, and permits single-use guide confirmations for 20 seconds. `config/pois.json` describes operational stops. Only confirmed 1F guest targets are eligible.
+4. The slow channel uses a stable system prefix with the complete corpus for compound questions, recommendations and follow-ups. History expires after more than 90 seconds of inactivity. The engine validates tool plans before dispatch. The six native tools are `guide_to`, `guide_tour`, `cancel_guide`, `perform_gesture`, `trigger_ota` and `escalate_staff`.
+5. Dining guidance keeps the guest's destination separate from the physical stop. The fast channel resolves the venue against the generated corpus. `RobotService` stops at the existing 1F elevator corridor entrance and points forward. For upstairs venues, the arrival message gives the turn and elevator floor. For `lobby_bar`, it directs guests to walk down the corridor and look to their left. This on-site instruction applies only while FAQ 063 places the bar on 1F. No new pose is required.
 
 ## 3. Always-On Safety Invariants
 
@@ -48,7 +46,8 @@ Every physical motion checks in strict order:
 ## 4. Directory Layout
 
 - `src/hotel_bot/` — Unified Python package (config, logging, SQLite, state, robot service, dual-channel dialogue + `volc_asr.py`, native PMS, workflows, FastAPI web/WS).
-- `config/` — Single source of truth (`pois.json`, `fast_intents.yaml`, `prompts.yaml`, `hotel_knowledge.md`, `asr_corrections.json`).
+- `reference/` — Original competition materials used by `tools/build_hotel_knowledge.py` at build time.
+- `config/` — Runtime configuration and generated corpus (`pois.json`, `fast_intents.yaml`, `prompts.yaml`, `hotel_knowledge.md`, `asr_corrections.json`).
 - `frontend/` — Single zero-login Vue 3 + Tailwind Vite app (5 views: Dashboard, Dispatch/Check-in/Head-Screen/Whitelist, Programs/Dances/Gestures, Native PMS, Dialogue Lab & Live Logs).
 - `hdu_bridge/` — ARM64 HDU bridge, `ros_rpc.py`, `hfa_face.py`, `resource_map.json`, `map_manager.py`, `package_bridge.py`, and `deploy_hdu.py`.
 - `tests/` — Offline tests plus an explicit, real-clock, loopback rehearsal in `acceptance_p2_wedding.py`.

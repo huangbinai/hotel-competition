@@ -1,12 +1,8 @@
-"""Declarative Fast Channel backed by config/fast_intents.yaml and config/pois.json.
-
-Handles high-confidence deterministic intents in <50ms without invoking the LLM.
-Strict guardrails ensure negated, quoted, multi-stop, compound, or non-1F queries
-always fall through safely to the Slow Channel LLM.
-"""
+"""Source-backed FAQ answers, local emergency guidance and narrowly scoped lobby commands."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
@@ -16,9 +12,15 @@ from typing import Any
 
 import yaml
 
-from ..robot.service import arrival_prompt_text, localized_poi_name
+from ..knowledge import HotelKnowledge, question_key, spoken_floor
+from ..robot.service import GESTURE_RESOURCES, arrival_prompt_text, dining_route_poi, localized_poi_name
 from .asr_corrector import compile_patterns, is_spurious_asr_fragment, resolve_phonetic_poi_alias
-from .models import FastMatchResult, detect_language
+from .dining import DiningGuide
+from .models import FastMatchResult, ToolCall, detect_language
+from .routing import (
+    clarify, complex_request, emergency, floors_in, navigation_question, protected_answer,
+    simple_venue_lookup, venue_category,
+)
 
 
 _MULTI_QUESTION_RE = re.compile(r"[?？].*[?？]")
@@ -83,10 +85,10 @@ _SHORT_WISH_BAD_PREFIX_RE = re.compile(r"^(?:不|没|过|了|着|完|哪|怎么|
 
 _ALREADY_HERE_REPLIES: dict[str, dict[str, str]] = {
     "luggage": {
-        "zh": "我们已经在前台这里了，行李寄存可直接请前台工作人员为您办理。",
-        "en": "We are already at the front desk—our staff here will be happy to store your luggage.",
-        "ja": "すでにフロントに到着しております。お荷物のお預かりはこちらのスタッフにお申し付けください。",
-        "ko": "이미 프런트에 도착해 있습니다. 수하물 보관은 이곳 직원에게 바로 요청하시면 됩니다.",
+        "zh": "我们已经在前台这里了，请向工作人员咨询行李寄存。",
+        "en": "We are at reception. Please ask the staff about luggage storage.",
+        "ja": "フロントに到着しました。お荷物のお預かりについてご相談ください。",
+        "ko": "프런트에 도착했습니다. 수하물 보관은 직원에게 문의해 주세요.",
     },
     "default": {
         "zh": "我们已经在{name}这里了，您可以直接办理或使用，有需要随时叫我。",
@@ -108,15 +110,29 @@ def _matches_alias(text_lower: str, alias: str) -> bool:
     return token in text_lower
 
 
+@dataclass(frozen=True)
+class _PendingGuide:
+    poi_id: str
+    expires_at: float
+    dining_id: str | None = None
+
+
 class FastChannel:
     """High-confidence rule matcher with 20s pending guide confirmation memory."""
 
-    def __init__(self, intents: dict[str, Any], poi_catalog: dict[str, Any]) -> None:
+    def __init__(self, intents: dict[str, Any], poi_catalog: dict[str, Any], knowledge: HotelKnowledge) -> None:
         self._intents = intents
+        self.knowledge = knowledge
         self._pois = [p for p in poi_catalog.get("pois", []) if isinstance(p, dict)]
         self._pois_by_id = {str(p["poi_id"]): p for p in self._pois if p.get("poi_id")}
+        self._guidable = {
+            pid for pid, poi in self._pois_by_id.items()
+            if pid != "charging_station" and poi.get("floor") == "1F" and poi.get("guide_targets")
+        }
+        if knowledge.floor(64) != 1:
+            raise ValueError("四季国际宴会厅的资料楼层与导航标定不一致，请先复核点位")
         self._pending_ttl = float(intents.get("pending_confirm_ttl_sec", 20.0))
-        self._pending_guides: dict[str, tuple[str, float]] = {}
+        self._pending_guides: dict[str, _PendingGuide] = {}
         self._lock = threading.Lock()
 
         self._noise_res = compile_patterns(intents.get("noise_patterns", []))
@@ -124,7 +140,6 @@ class FastChannel:
         self._negation_res = compile_patterns(guardrails.get("negation_patterns", []))
         self._quote_res = compile_patterns(guardrails.get("quote_patterns", []))
         self._multi_stop_res = compile_patterns(guardrails.get("multi_stop_patterns", []))
-        self._faq_exclude_res = compile_patterns(intents.get("faq_exclude_patterns", []))
 
         nav_cancel = intents.get("nav_cancel") or {}
         self._nav_cancel_rules: list[tuple[str, list[re.Pattern[str]], dict[str, str]]] = []
@@ -140,6 +155,7 @@ class FastChannel:
                 self._stop_speech_res = pats
 
         guide_cfg = intents.get("guide") or {}
+        self.dining = DiningGuide(knowledge, poi_catalog, guide_cfg)
         self._guide_action_res = compile_patterns((guide_cfg.get("action_patterns") or {}).values())
         self._guide_wish_res = compile_patterns((guide_cfg.get("wish_patterns") or {}).values())
         self._guide_short_wish_res = compile_patterns((guide_cfg.get("short_wish_patterns") or {}).values())
@@ -152,6 +168,9 @@ class FastChannel:
         self._location_offer_replies: dict[str, dict[str, str]] = {
             str(k): dict(v) for k, v in (guide_cfg.get("location_offer_replies") or {}).items()
         }
+        for messages in (self._departure_replies, self._location_offer_replies):
+            for lang, template in messages.get("ballroom", {}).items():
+                messages["ballroom"][lang] = template.format(floor=spoken_floor(knowledge.floor(64), lang))
         self._return_origin_confirm_replies: dict[str, str] = dict(
             guide_cfg.get("return_origin_confirm_replies") or {}
         )
@@ -163,12 +182,12 @@ class FastChannel:
             for p in (tour_cfg.get("default_stops") or [])
             if isinstance(p, str) and p.strip()
         ]
-        self._guide_tour_stops: tuple[str, ...] = tuple(
-            p for p in raw_tour_stops if p in self._pois_by_id and p != "charging_station"
-        ) or ("front_desk", "self_checkin", "ballroom", "elevator", "restroom")
+        if not 2 <= len(raw_tour_stops) <= 6 or not set(raw_tour_stops) <= self._guidable:
+            raise ValueError("默认大堂导览仅允许 2–6 个已登记的 1F 服务点")
+        self._guide_tour_stops = tuple(raw_tour_stops)
         self._guide_tour_replies: dict[str, str] = dict(tour_cfg.get("replies") or {})
 
-        self._info_only_aliases: list[str] = []
+        self._info_only_aliases = sorted(self.dining.exclusions)
         for item in poi_catalog.get("information_only", []):
             if isinstance(item, dict):
                 for alias in item.get("aliases", []):
@@ -178,7 +197,7 @@ class FastChannel:
         self._guide_aliases: list[tuple[str, str]] = []
         for poi in self._pois:
             pid = str(poi.get("poi_id") or "")
-            if not pid or pid == "charging_station":
+            if pid not in self._guidable:
                 continue
             candidates = list(poi.get("guide_targets") or [])
             if pid == "welcome_origin":
@@ -200,48 +219,46 @@ class FastChannel:
             for g in self._gestures
             if isinstance(g, dict) and g.get("id")
         }
-        self._faqs = list(intents.get("faqs") or [])
+        self._faqs = {
+            question_key(trigger): faq for faq in intents.get("faqs", [])
+            for trigger in faq["triggers"]
+        }
 
     @classmethod
     def from_files(cls, intents_path: Path | str, pois_path: Path | str) -> "FastChannel":
         intents = yaml.safe_load(Path(intents_path).read_text(encoding="utf-8")) or {}
         pois = json.loads(Path(pois_path).read_text(encoding="utf-8"))
-        return cls(intents, pois)
+        corpus = Path(intents_path).with_name("hotel_knowledge.md").read_text(encoding="utf-8")
+        return cls(intents, pois, HotelKnowledge(corpus, intents.get("faq_patterns", {})))
 
-    def set_pending_guide(self, session_id: str, poi_id: str, *, now: float | None = None) -> None:
+    def set_pending_guide(self, session_id: str, poi_id: str, *, now: float | None = None,
+                          dining_id: str | None = None) -> None:
+        if poi_id not in self._guidable:
+            raise ValueError("不能为未登记的带路目标设置确认")
+        if dining_id is not None:
+            venue = self.knowledge.dining.get(dining_id)
+            if poi_id != "elevator" or not venue or dining_route_poi(venue) != poi_id:
+                raise ValueError("不能为该目标设置餐饮指引")
         ts = time.monotonic() if now is None else now
         with self._lock:
-            self._pending_guides[session_id] = (poi_id, ts + self._pending_ttl)
+            self._pending_guides[session_id] = _PendingGuide(poi_id, ts + self._pending_ttl, dining_id)
+
+    def _take_pending_guide(self, session_id: str, now: float | None) -> _PendingGuide | None:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            entry = self._pending_guides.pop(session_id, None)
+        return entry if entry and ts <= entry.expires_at else None
 
     def pop_pending_guide(self, session_id: str, *, now: float | None = None) -> str | None:
-        ts = time.monotonic() if now is None else now
-        with self._lock:
-            entry = self._pending_guides.get(session_id)
-            if not entry:
-                return None
-            poi_id, expires_at = entry
-            if ts > expires_at:
-                self._pending_guides.pop(session_id, None)
-                return None
-            self._pending_guides.pop(session_id, None)
-            return poi_id
-
-    def _peek_pending_guide(self, session_id: str, *, now: float | None = None) -> str | None:
-        ts = time.monotonic() if now is None else now
-        with self._lock:
-            entry = self._pending_guides.get(session_id)
-            if not entry:
-                return None
-            poi_id, expires_at = entry
-            if ts > expires_at:
-                self._pending_guides.pop(session_id, None)
-                return None
-            return poi_id
+        entry = self._take_pending_guide(session_id, now)
+        return entry.poi_id if entry else None
 
     def _localized_poi_name(self, poi_id: str, lang: str) -> str:
         return localized_poi_name(self._pois_by_id.get(poi_id), poi_id, lang)
 
     def guide_reply(self, poi_id: str, lang: str) -> str:
+        if poi_id == "restaurant":
+            return self.dining.response(poi_id, lang, offer=False).reply
         specific = self._departure_replies.get(poi_id)
         if specific and specific.get(lang):
             return specific[lang]
@@ -291,6 +308,8 @@ class FastChannel:
         return not probe
 
     def location_offer_reply(self, poi_id: str, lang: str) -> str:
+        if poi_id == "restaurant":
+            return self.dining.response(poi_id, lang, offer=True).reply
         specific = self._location_offer_replies.get(poi_id)
         if specific and specific.get(lang):
             return specific[lang]
@@ -333,6 +352,10 @@ class FastChannel:
     def is_noise_text(self, text: str) -> bool:
         """Non-consuming check: True if input is empty, non-4-lang noise, or configured noise filler."""
         return is_spurious_asr_fragment(text, self._noise_res)
+
+    @staticmethod
+    def is_emergency(text: str) -> bool:
+        return emergency(text, detect_language(text)) is not None
 
     def is_interrupt_command(self, text: str) -> bool:
         """Non-consuming check: True if text is a stop/cancel command that must bypass echo/moving guards."""
@@ -428,12 +451,8 @@ class FastChannel:
                 triggers = gesture.get("triggers") or []
                 if gid and any(_matches_alias(text_lower, str(t)) for t in triggers):
                     return True
-        if self._is_faq_eligible(cleaned):
-            for faq in self._faqs:
-                fid = str(faq.get("id") or "")
-                triggers = faq.get("triggers") or []
-                if fid and any(_matches_alias(text_lower, str(t)) for t in triggers):
-                    return True
+        if self.knowledge.lookup(cleaned) or self._project_faq(cleaned, detect_language(cleaned)):
+            return True
 
         # 3. Explicit greeting / call-out.
         if _GREETING_CALLOUT_RE.search(cleaned):
@@ -466,11 +485,12 @@ class FastChannel:
             return False
         return True
 
-    def already_here_reply(self, poi_id: str, lang: str) -> str:
+    def already_here_reply(self, poi_id: str, lang: str, dining_id: str | None = None) -> str:
         """Natural 4-language reply when robot is already dwelling at the requested (or colocated) POI."""
         norm_lang = lang if lang in ("zh", "en", "ja", "ko") else "zh"
         if poi_id in ("elevator", "restaurant", "restroom"):
-            return arrival_prompt_text(poi_id, norm_lang, self._pois_by_id)
+            return arrival_prompt_text(poi_id, norm_lang, self._pois_by_id,
+                                       dining=self.knowledge.dining.get(dining_id or poi_id))
         specific = _ALREADY_HERE_REPLIES.get(poi_id)
         if specific and specific.get(norm_lang):
             return specific[norm_lang]
@@ -544,6 +564,7 @@ class FastChannel:
                 self._guide_aliases,
                 info_only_aliases=self._info_only_aliases,
             )
+            matched.difference_update(("ballroom", "restaurant"))
         else:
             matched = set()
         return self._disambiguate_pois(matched, remainder_lower)
@@ -562,16 +583,122 @@ class FastChannel:
                 self._guide_aliases,
                 info_only_aliases=self._info_only_aliases,
             )
+            matched.difference_update(("ballroom", "restaurant"))
         return self._disambiguate_pois(matched, text_lower)
 
-    def _is_faq_eligible(self, cleaned: str) -> bool:
-        if len(cleaned) > 30:
+    def _project_faq(self, text: str, lang: str) -> FastMatchResult | None:
+        key = question_key(text)
+        faq = self._faqs.get(re.sub(r"(?:是多少|是什么|有哪些)$", "", key))
+        if faq and lang in faq["replies"]:
+            return FastMatchResult("faq", faq["replies"][lang], lang, faq_id=faq["id"])
+        if quick := self.knowledge.quick_extract(text, lang):
+            return FastMatchResult("faq", quick[1], lang, faq_id=quick[0])
+        return None
+
+    def checkout_reply(self, lang: str) -> str:
+        return self._faqs[question_key("退房时间")]["replies"][lang]
+
+    def _named_targets(self, text: str) -> set[str]:
+        lower = text.lower()
+        return {pid for alias, pid in self._guide_aliases if _matches_alias(lower, alias)}
+
+    def _floor_allowed(self, text: str, targets: set[str]) -> bool:
+        floors = floors_in(text)
+        if not floors:
+            return True
+        if targets == {"restaurant"}:
+            return floors == {self.knowledge.cafe_floor}
+        return floors == {1} and "restaurant" not in targets
+
+    def _ambiguous_venue(self, text: str) -> str | None:
+        # Remove explicit names first. A remaining generic word can belong to a second request.
+        remainder = text.lower()
+        for alias, pid in self._guide_aliases:
+            if pid in ("ballroom", "restaurant"):
+                remainder = remainder.replace(alias.lower(), "")
+        return venue_category(remainder)
+
+    def conflicting_followup(self, previous: str, text: str, lang: str) -> FastMatchResult | None:
+        """A new name alone must not silently override the floor just used for clarification."""
+        requested = self._named_targets(text) & {"restaurant", "ballroom"}
+        if (not requested or floors_in(text) or navigation_question(text)
+                or any(p.search(text) for p in self._negation_res + self._quote_res)):
+            return None
+        kind = self._ambiguous_venue(previous)
+        floors = floors_in(previous)
+        expected = {"meeting": "ballroom", "dining": "restaurant"}.get(kind)
+        if (kind and expected in requested and len(floors) == 1 and simple_venue_lookup(previous)
+                and not complex_request(previous) and not self._floor_allowed(previous, requested)):
+            return clarify(kind, lang, floors, self.knowledge.venues[kind])
+        return None
+
+    def allows_other_motion(self, text: str, call: ToolCall) -> bool:
+        if call.name == "cancel_guide":
+            # Clear stop/return commands already take the fast path. Never let a model initiate
+            # an autonomous return in response to a question or turn a hold into a return.
+            if call.arguments.get("mode") == "return_origin":
+                return any(p.search(text) for p in self._return_origin_res)
+            return call.arguments.get("mode") == "stop_hold" and bool(re.search(
+                r"停下|等一等|暂停|停在|不要动|别走|停止|\b(?:stop|wait|hold)\b|止ま|待って|멈|기다", text, re.I,
+            ))
+        if call.name != "perform_gesture":
+            return True
+        gid = call.arguments.get("gesture_id")
+        if not isinstance(gid, str) or gid not in GESTURE_RESOURCES:
             return False
-        if _MULTI_QUESTION_RE.search(cleaned):
+        if any(p.search(text) for p in self._negation_res + self._quote_res):
             return False
-        if any(pat.search(cleaned) for pat in self._faq_exclude_res):
+        return bool(re.search(
+            r"挥手|挥挥手|招手|比.{0,2}心|爱心|鞠躬|行礼|致意|手势|打.{0,2}招呼|跳.{0,3}舞|舞蹈|太极|表演|摆.{0,3}姿势|"
+            r"合影|握手|指.{0,3}边|摊手|观望|\b(?:wave|bow|heart|dance|gesture|pose|point|perform|greet)\b|"
+            r"ハート|お辞儀|おじぎ|手を振|ポーズ|踊|ダンス|하트|춤|손.{0,3}흔들|인사|포즈", text, re.I,
+        ))
+
+    def allows_navigation(self, text: str, call: ToolCall) -> bool:
+        """Validate the actual plan, even when a model ignores the tool schema or adds a stop."""
+        if call.name == "guide_to":
+            stops = [call.arguments.get("poi_id")]
+        else:
+            stops = call.arguments.get("poi_ids")
+            if not isinstance(stops, list) or not 2 <= len(stops) <= 6:
+                return False
+        if any(not isinstance(p, str) or p not in self._guidable for p in stops):
             return False
-        return True
+        lower = text.lower()
+        if (navigation_question(text) or "想知道" in text or any(p.search(text) for p in self._negation_res + self._quote_res)
+                or any(_matches_alias(lower, a) for a in self._info_only_aliases)
+                or self._hits_phonetic_info_only(text) or self._ambiguous_venue(text)
+                or not self._floor_allowed(text, set(stops))):
+            return False
+        if tuple(stops) == self._guide_tour_stops and any(p.search(text) for p in self._guide_tour_res):
+            return True
+        if not (any(p.search(text) for p in self._guide_action_res + self._guide_wish_res + self._guide_short_wish_res)
+                or re.search(r"先去|领我|带我|陪我|escort me|一緒に行|案内して|같이 가|안내해", lower)):
+            return False
+        named = self._named_targets(text)
+        if re.search(r"柜台|レセプション|안내 데스크", text):
+            named.add("front_desk")
+        if len(stops) == 1:
+            if stops[0] == "restaurant":
+                route = self.dining.match(text, detect_language(text))
+                return bool(route and route.intent == "guide" and route.poi_id == "restaurant")
+            return set(stops) == self._disambiguate_pois(named, lower)
+        if set(stops) != named or len(set(stops)) != len(stops):
+            return False
+        # A model cannot rearrange a requested sequence or turn it into repeated trips.
+        positions = {}
+        for alias, pid in self._guide_aliases + [("柜台", "front_desk"), ("レセプション", "front_desk"),
+                                                 ("안내 데스크", "front_desk")]:
+            if pid in named and _matches_alias(lower, alias):
+                positions[pid] = min(positions.get(pid, len(lower)), lower.index(alias.lower()))
+        return stops == sorted(named, key=positions.__getitem__)
+
+    def needs_navigation_review(self, text: str) -> bool:
+        """Delay speech on sensitive turns until any proposed tool plan has been checked."""
+        return bool(venue_category(text) or floors_in(text) or self._named_targets(text)
+                    or self._hit_guardrails(text, text.lower()) or re.search(
+                        r"领我|带我|陪我|柜台|一緒に行|안내|같이 가|guide me|take me|escort me", text, re.I,
+                    ))
 
     def match(
         self,
@@ -581,6 +708,7 @@ class FastChannel:
         now: float | None = None,
         is_navigating: bool = False,
         has_active_nav: bool | None = None,
+        previous: str = "",
     ) -> FastMatchResult | None:
         return self._match_impl(
             text,
@@ -589,6 +717,7 @@ class FastChannel:
             is_navigating=is_navigating,
             has_active_nav=has_active_nav,
             mutate=True,
+            previous=previous,
         )
 
     def _match_impl(
@@ -600,6 +729,7 @@ class FastChannel:
         is_navigating: bool,
         has_active_nav: bool | None,
         mutate: bool,
+        previous: str = "",
     ) -> FastMatchResult | None:
         cleaned = (text or "").strip()
         lang = detect_language(cleaned)
@@ -607,6 +737,10 @@ class FastChannel:
             return FastMatchResult(intent="noise", reply="", lang=lang)
 
         active_nav = is_navigating if has_active_nav is None else bool(has_active_nav)
+        if urgent := emergency(cleaned, lang):
+            if mutate:
+                self.pop_pending_guide(session_id, now=now)
+            return urgent
 
         # 1. Stop / cancel always runs before guardrails so guests can interrupt safely.
         for action, patterns, replies in self._nav_cancel_rules:
@@ -632,22 +766,66 @@ class FastChannel:
                 return FastMatchResult(intent=action, reply=reply, lang=lang)
 
         # 2. Pending 20s confirmation for a single offered 1F destination (or welcome_origin return).
-        pending_poi = self._peek_pending_guide(session_id, now=now) if mutate else None
-        if pending_poi and any(pat.search(cleaned) for pat in self._confirm_res):
-            self.pop_pending_guide(session_id, now=now)
+        # Atomically consume an offer on the next substantive utterance, including a topic change.
+        pending = self._take_pending_guide(session_id, now) if mutate else None
+        if pending and any(pat.search(cleaned) for pat in self._confirm_res):
+            if pending.dining_id:
+                return self.dining.response(pending.dining_id, lang, offer=False)
             return FastMatchResult(
                 intent="guide",
-                poi_id=pending_poi,
-                reply=self._guide_reply(pending_poi, lang),
+                poi_id=pending.poi_id,
+                reply=self._guide_reply(pending.poi_id, lang),
                 lang=lang,
             )
 
         text_lower = cleaned.lower()
+        # Full-source questions can contain two clauses or words such as "拒绝".
+        # An unrelated clause cannot match a partial question or suppress an emergency.
+        row = self.knowledge.lookup(cleaned) if lang == "zh" else None
+        if row in (50, 52):
+            return emergency(cleaned, lang, row)
+        if lang != "zh" and (translated := self.knowledge.translated_lookup(cleaned, lang)):
+            row, reply = translated
+            return FastMatchResult("faq", reply, lang, faq_id=f"faq_{row:03}")
+        if row:
+            fid = "breakfast_hours" if row == 55 else f"faq_{row:03}"
+            if row == 64:
+                if mutate:
+                    self.set_pending_guide(session_id, "ballroom", now=now)
+                return FastMatchResult("guide_offer", self.location_offer_reply("ballroom", lang),
+                                       lang, poi_id="ballroom", faq_id=fid)
+            return FastMatchResult("faq", protected_answer(row, self.knowledge.answers[row]), lang, faq_id=fid)
+        if faq := self._project_faq(cleaned, lang):
+            return faq
 
         # 3. Strict safety guardrails: let Slow Channel handle complex/negated/non-1F text.
+        if any(p.search(cleaned) for p in self._negation_res + self._quote_res):
+            return None
+        if dining := self.dining.match(cleaned, lang, previous):
+            if dining.poi_id and dining.poi_id not in self._guidable:
+                return None
+            if mutate and dining.intent == "guide_offer" and dining.poi_id:
+                self.set_pending_guide(session_id, dining.poi_id, now=now, dining_id=dining.dining_id)
+            return dining
+        # An unmatched restaurant phrase can name an entirely different venue.
+        # Do not retry it as a substring match on “西餐厅” or “嘉咖啡”.
+        if "restaurant" in self._named_targets(cleaned):
+            return None
+        if complex_request(cleaned):
+            return None
+        floors = floors_in(cleaned)
+        if lang == "zh" and any(p.search(cleaned) for p in self._guide_action_res + self._guide_wish_res + self._guide_short_wish_res):
+            for name, level in self.knowledge.meeting_floors.items():
+                if name in ("年代厅", "禾城会客厅") and name in cleaned and (not floors or floors == {level}):
+                    return FastMatchResult("information_only", f"{name}在{level}楼。我暂时不能带路到该厅，请向前台咨询路线。", lang)
         if self._hit_guardrails(cleaned, text_lower):
-            if mutate and pending_poi and any(pat.search(cleaned) for pat in self._negation_res):
-                self.pop_pending_guide(session_id, now=now)
+            return None
+        if kind := self._ambiguous_venue(cleaned):
+            if (len(floors) > 1 or -1 in floors or self._named_targets(cleaned) - {"welcome_origin"}
+                    or not simple_venue_lookup(cleaned)):
+                return None
+            return clarify(kind, lang, floors, self.knowledge.venues[kind])
+        if "想知道" in cleaned or not self._floor_allowed(cleaned, self._named_targets(cleaned)):
             return None
 
         # 3b. Return-to-origin command ("回迎宾原点", "归位", "return to welcome origin", etc.).
@@ -742,15 +920,5 @@ class FastChannel:
                     replies = gesture.get("replies") or {}
                     reply = replies.get(lang) or replies.get("zh") or ""
                     return FastMatchResult(intent="gesture", gesture_id=gid, reply=reply, lang=lang)
-
-        # 6. High-confidence deterministic FAQs (guarded against compound/unanswered-aspect queries).
-        if self._is_faq_eligible(cleaned):
-            for faq in self._faqs:
-                fid = str(faq.get("id") or "")
-                triggers = faq.get("triggers") or []
-                if fid and any(_matches_alias(text_lower, str(t)) for t in triggers):
-                    replies = faq.get("replies") or {}
-                    reply = replies.get(lang) or replies.get("zh") or ""
-                    return FastMatchResult(intent="faq", faq_id=fid, reply=reply, lang=lang)
 
         return None

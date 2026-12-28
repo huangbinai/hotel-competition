@@ -439,6 +439,29 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     wrapper.unmount()
   })
 
+  it('shows a same-floor walk for the lobby bar at the shared corridor entrance', async () => {
+    const task = {
+      kind: 'nav', poi_id: 'elevator', target_poi: 'elevator',
+      dining_id: 'lobby_bar', dining_name: '曜大堂吧', dining_floor: 1
+    }
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/state': () => ({ active_task: task, robot_telemetry: {}, recent_events: [] }),
+      '/api/catalog': () => ({
+        pois: [{ poi_id: 'elevator', name_zh: '电梯通道口', floor: '1F', category: 'transit' }],
+        head_screen: []
+      })
+    }))
+    const router = makeRouter()
+    await router.push('/dispatch')
+    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('同层步行指引 · 曜大堂吧')
+    expect(wrapper.text()).not.toContain('乘梯指引 · 1楼')
+    const arrival = formatHumanEvent({ category: 'nav', name: 'arrived', payload: task })
+    expect(arrival?.summary).toBe('电梯通道口 · 同层步行指引至曜大堂吧')
+    wrapper.unmount()
+  })
+
   it('formats nav tour events and launches multi-point lobby tour from DispatchView', async () => {
     const tourSpy = vi.fn((_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body || '{}'))
@@ -465,6 +488,11 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     )
 
     expect(formatHumanEvent({ id: 1, ts: '2026-12-27T10:00:00+08:00', category: 'nav', name: 'arrived', payload: { poi_id: 'front_desk' } })?.title).toBe('大堂带路到达')
+    const dining = formatHumanEvent({ category: 'nav', name: 'arrived', payload: {
+      poi_id: 'elevator', dining_name: '云禾中餐厅', dining_floor: 12
+    } })
+    expect(dining?.summary).toContain('电梯通道口')
+    expect(dining?.summary).toContain('指引乘梯至12楼云禾中餐厅')
     expect(formatHumanEvent({ id: 2, ts: '2026-12-27T10:01:00+08:00', category: 'nav', name: 'tour_stop_arrived', payload: { poi_id: 'self_checkin', tour_index: 1, total_stops: 5 } })?.summary).toContain('第 2/5 站')
     expect(formatHumanEvent({ id: 3, ts: '2026-12-27T10:02:00+08:00', category: 'nav', name: 'tour_completed', payload: { poi_ids: ['front_desk', 'restroom'] } })?.summary).toBe('大堂前台 → 大堂洗手间')
     expect(formatHumanEvent({ id: 4, ts: '2026-12-27T10:03:00+08:00', category: 'nav', name: 'returning_origin', payload: {} })?.title).toBe('自动返回迎宾位')

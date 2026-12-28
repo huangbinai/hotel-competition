@@ -8,6 +8,7 @@
 
 # Runtime databases, passwords, and logs
 /knowledge/
+/reference/~$*
 runtime/
 .local/
 *.sqlite

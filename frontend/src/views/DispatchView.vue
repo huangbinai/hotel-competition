@@ -131,6 +131,11 @@ const staffFloorTags = computed(() =>
 const activeCheckin = computed(() => checkinSessions.value.find((s) => s.status === 'active') ?? null)
 
 function poiNote(poi: PoiItem): string {
+  const task = activeTask.value
+  if (poi.poi_id === 'elevator' && task?.target_poi === 'elevator' && task.dining_name && task.dining_floor) {
+    if (task.dining_floor === 1) return `同层步行指引 · ${task.dining_name}`
+    return `乘梯指引 · ${task.dining_floor}楼${task.dining_name}`
+  }
   return POI_META_MAP[poi.poi_id]?.note || poi.guide_name_zh || '一楼大堂礼宾导览点位'
 }
 

@@ -13,6 +13,8 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from ..db import Database
+from ..config import Settings
+from ..knowledge import DiningVenue, HotelKnowledge, spoken_floor
 from ..state import AppState, TaskPriority, priority_label
 from .backend import MCAP_ACTION_META, RobotBackend, RobotBackendError
 from .head_screen import HeadScreenCoordinator, HeadScreenPriority
@@ -61,6 +63,14 @@ ARRIVAL_GESTURE_BY_POI: dict[str, str] = {
 }
 ARRIVAL_GESTURE_META: dict[str, tuple[str, int]] = dict(MCAP_ACTION_META)
 
+# On-site directions from the existing corridor entrance. The bar has no robot POI.
+LOBBY_BAR_ARRIVAL_PROMPTS = {
+    "zh": "您好，请沿着我正前方的通道往前走，左手边就是{name}啦。祝您度过愉快的时光！",
+    "en": "Please follow the hallway straight ahead of me. You’ll find {name} on your left. Enjoy your visit!",
+    "ja": "正面の通路をまっすぐお進みください。左手に{name}がございます。どうぞごゆっくりお過ごしください。",
+    "ko": "정면의 통로를 따라 쭉 가시면 왼쪽에 {name}가 있습니다. 즐거운 시간 보내세요!",
+}
+
 # Directions refer to the robot's final pose. Only speak them after arrival.
 ARRIVAL_PROMPTS: dict[str, dict[str, str]] = {
     "restroom": {
@@ -76,10 +86,10 @@ ARRIVAL_PROMPTS: dict[str, dict[str, str]] = {
         "ko": "여기가 프런트입니다. 여기서 체크인과 체크아웃을 하실 수 있습니다.",
     },
     "luggage": {
-        "zh": "这边就是前台，您可以请工作人员帮您寄存行李。",
-        "en": "Here’s the front desk. The staff can store your luggage for you.",
-        "ja": "こちらがフロントです。お荷物のお預かりはスタッフにお申し付けください。",
-        "ko": "여기가 프런트입니다. 직원에게 짐을 맡겨 주세요.",
+        "zh": "这边就是前台，请向工作人员咨询行李寄存。",
+        "en": "Here’s the front desk. Please ask the staff about luggage storage.",
+        "ja": "こちらがフロントです。お荷物のお預かりについてご相談ください。",
+        "ko": "여기가 프런트입니다. 수하물 보관은 직원에게 문의해 주세요.",
     },
     "self_checkin": {
         "zh": "已到达自助入住机，请在屏幕点击“有预订入住”并按提示刷身份证办理，祝您办理顺利。",
@@ -94,10 +104,10 @@ ARRIVAL_PROMPTS: dict[str, dict[str, str]] = {
         "ko": "정면의 통로를 따라 쭉 가세요. 안내판에서 오른쪽으로 도시면 엘리베이터가 보입니다.",
     },
     "restaurant": {
-        "zh": "请沿着我正前方的通道直走，在告示牌处右转。乘电梯到十三楼，就是嘉咖啡西餐厅。祝您用餐愉快！",
-        "en": "Go straight down the hallway ahead of me and turn right at the notice board. Take the elevator to the thirteenth floor for Jia Café. Enjoy your meal!",
-        "ja": "正面の通路をまっすぐ進み、掲示板のところを右にお曲がりください。エレベーターで13階に上がると、ジア・カフェがございます。どうぞお食事をお楽しみください。",
-        "ko": "정면의 통로를 따라 쭉 가다가 안내판에서 오른쪽으로 도세요. 엘리베이터를 타고 13층으로 올라가시면 자 카페가 있습니다. 맛있게 드세요!",
+        "zh": "请沿着我正前方的通道直走，在告示牌处右转。前往{name}，请乘电梯到{floor}楼。祝您用餐愉快！",
+        "en": "Go straight down the hallway ahead of me and turn right at the notice board. Take the elevator to the {floor} floor for {name}. Enjoy your meal!",
+        "ja": "正面の通路をまっすぐ進み、掲示板のところを右にお曲がりください。{name}へはエレベーターで{floor}階にお上がりください。",
+        "ko": "정면의 통로를 따라 쭉 가다가 안내판에서 오른쪽으로 도세요. {name}에 가시려면 엘리베이터를 타고 {floor}층으로 올라가세요. 맛있게 드세요!",
     },
     "ballroom": {
         "zh": "已到达四季国际宴会厅，请向前进入会议与宴会区域，祝您参会愉快，有需要随时叫我。",
@@ -268,9 +278,28 @@ def tour_transition_prompt_text(
     return TOUR_TRANSITION_PROMPTS[norm].format(name=name)
 
 
-def arrival_prompt_text(poi_id: str, lang: str, pois_by_id: dict[str, dict[str, Any]] | None = None) -> str:
+def dining_route_poi(venue: DiningVenue) -> str | None:
+    """Apply the same stop policy to requests, confirmations and motion dispatch."""
+    if venue.key == "lobby_bar":
+        # The on-site walking directions apply only while FAQ 063 places the bar on 1F.
+        return "elevator" if venue.floor == 1 else None
+    if venue.floor <= 1:
+        return None
+    return "restaurant" if venue.key == "restaurant" else "elevator"
+
+
+def arrival_prompt_text(poi_id: str, lang: str, pois_by_id: dict[str, dict[str, Any]] | None = None,
+                        *, dining: DiningVenue | None = None) -> str:
     norm_lang = lang if lang in ("zh", "en", "ja", "ko") else "zh"
     prompts = ARRIVAL_PROMPTS.get(poi_id)
+    if poi_id == "restaurant" and dining is None:
+        dining = HotelKnowledge(Settings().load_knowledge_text(), {}).dining["restaurant"]
+    if dining and poi_id in ("restaurant", "elevator"):
+        if dining.key == "lobby_bar":
+            return LOBBY_BAR_ARRIVAL_PROMPTS[norm_lang].format(name=dining.spoken_name(norm_lang))
+        return ARRIVAL_PROMPTS["restaurant"][norm_lang].format(
+            name=dining.spoken_name(norm_lang), floor=spoken_floor(dining.floor, norm_lang),
+        )
     if prompts:
         return prompts[norm_lang]
     name = localized_poi_name((pois_by_id or {}).get(poi_id), poi_id, norm_lang)
@@ -303,6 +332,7 @@ class RobotService:
         db: Database,
         *,
         pois: list[dict[str, Any]],
+        knowledge: HotelKnowledge | None = None,
         bindings_path: str = "",
         auto_return_origin: bool = True,
         return_dwell_sec: float = 3.0,
@@ -332,6 +362,7 @@ class RobotService:
         self.state = state
         self.db = db
         self._pois = {str(p["poi_id"]): p for p in pois if p.get("poi_id")}
+        self._knowledge = knowledge
         self._bindings = self._load_bindings(bindings_path)
         self.last_head_screen = "hotel_expr_neutral"
         self.auto_return_origin = bool(auto_return_origin)
@@ -837,6 +868,7 @@ class RobotService:
         priority: TaskPriority | int = TaskPriority.NAV,
         owner_id: str | None = None,
         auto_return: bool | None = None,
+        dining_id: str | None = None,
     ) -> dict[str, Any]:
         if poi_id not in self._pois:
             return {"ok": False, "error": "UNKNOWN_POI", "detail": f"未知点位: {poi_id}"}
@@ -845,6 +877,16 @@ class RobotService:
 
         poi = self._pois[poi_id]
         target_poi = str(poi.get("colocated_with") or poi_id)
+        dining = None
+        directions = {}
+        if dining_id is not None:
+            if self._knowledge is None:
+                self._knowledge = HotelKnowledge(Settings().load_knowledge_text(), {})
+            dining = self._knowledge.dining.get(dining_id) if isinstance(dining_id, str) else None
+            if (poi_id != "elevator" or target_poi != "elevator" or poi.get("floor") != "1F"
+                    or not dining or dining_route_poi(dining) != poi_id):
+                return {"ok": False, "error": "INVALID_DINING_ROUTE", "detail": "无法确认餐饮指引目的地"}
+            directions = {"dining_id": dining.key, "dining_name": dining.name, "dining_floor": dining.floor}
 
         # Short-circuit: already arrived at the same (or colocated) POI during DWELLING / WAITING_CONVERSATION,
         # or already actively returning to welcome_origin.
@@ -874,6 +916,7 @@ class RobotService:
                     "already_here": True,
                     "poi_id": poi_id,
                     "target_poi": target_poi,
+                    **directions,
                     "lang": lang,
                     "phase": active_phase,
                 }
@@ -916,6 +959,7 @@ class RobotService:
             "target_poi": target_poi,
             "lang": lang,
             "phase": "STARTING",
+            **directions,
         }
         acquired, blocking = self.state.acquire_task(
             pending_task,
@@ -973,7 +1017,7 @@ class RobotService:
         if self.auto_monitor and isinstance(task_id, int):
             monitor = threading.Thread(
                 target=self._monitor_nav_worker,
-                args=(nav_owner, task_id, poi_id, lang, eff_auto_return, stop_event),
+                args=(nav_owner, task_id, poi_id, lang, eff_auto_return, stop_event, dining),
                 name=f"hotel-nav-{task_id}",
                 daemon=True,
             )
@@ -991,6 +1035,7 @@ class RobotService:
             "target_poi": target_poi,
             "lang": lang,
             "phase": initial_phase,
+            **directions,
         }
 
     def start_lobby_tour(
@@ -1886,10 +1931,13 @@ class RobotService:
         *,
         tour_index: int | None = None,
         total_stops: int | None = None,
+        dining: DiningVenue | None = None,
     ) -> bool:
         """Execute arrival screen, voice yield, parallel TTS + 0.5m .mcap, and dual-wait."""
         self.state.update_active_task(owner_id, {"phase": "ARRIVED"}, emit_event=True)
         arrived_payload: dict[str, Any] = {"task_id": task_id, "poi_id": poi_id, "lang": lang}
+        if dining:
+            arrived_payload.update(dining_id=dining.key, dining_name=dining.name, dining_floor=dining.floor)
         if tour_index is not None and total_stops is not None:
             arrived_payload["tour_index"] = tour_index
             arrived_payload["total_stops"] = total_stops
@@ -1911,7 +1959,9 @@ class RobotService:
             self._safe_clear_head_screen("nav", "nav_stall")
             return False
 
-        prompt = arrival_prompt_text(poi_id, lang, self._pois)
+        if poi_id == "restaurant" and self._knowledge:
+            dining = self._knowledge.dining["restaurant"]
+        prompt = arrival_prompt_text(poi_id, lang, self._pois, dining=dining)
         mcap_path = ARRIVAL_GESTURE_BY_POI.get(poi_id) if self.arrival_gesture_enabled else None
 
         tts_holder: dict[str, Any] = {}
@@ -2287,6 +2337,7 @@ class RobotService:
         lang: str,
         auto_return: bool,
         stop_event: threading.Event,
+        dining: DiningVenue | None = None,
     ) -> None:
         """Non-blocking V1 M13.5 arrival lifecycle + Wave 6 pause-for-chat & seamless handoff."""
         try:
@@ -2316,7 +2367,7 @@ class RobotService:
                 self._handle_abnormal_leg_exit(owner_id, task_id, poi_id, lang, outcome)
                 return
 
-            if not self._perform_stop_arrival(owner_id, task_id, poi_id, lang, stop_event):
+            if not self._perform_stop_arrival(owner_id, task_id, poi_id, lang, stop_event, dining=dining):
                 return
 
             if not auto_return or self.state.motion_paused:

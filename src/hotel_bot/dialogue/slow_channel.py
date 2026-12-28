@@ -103,7 +103,7 @@ def build_tools(guidable_pois: list[str]) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "guide_to",
-                "description": "当客人明确要求带路前往1楼可导览点位时调用。elevator 和 restaurant 都停在电梯通道入口指路，restaurant 专用于十三楼嘉咖啡，luggage 带至前台。调用时只返回工具调用，不先输出承诺文本。",
+                "description": "仅在客人明确要求带路到已标定点位时调用。ballroom 仅用于四季国际宴会厅，restaurant 仅用于嘉咖啡西餐厅。其他餐饮指引（含曜大堂吧）由本地按具体名称匹配，不得替换成 restaurant 或 elevator。泛称先澄清，未标定场所不可替代。elevator 和 restaurant 只到一楼电梯通道入口，luggage 到前台咨询。仅输出工具调用。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -265,6 +265,7 @@ class SlowChannel:
             str(p["poi_id"])
             for p in pois_data.get("pois", [])
             if isinstance(p, dict) and p.get("poi_id") and p.get("poi_id") != "charging_station"
+            and p.get("guide_targets") and p.get("floor") == "1F"
         ]
         return cls(
             system_prompt=str(prompts.get("system_prompt") or ""),

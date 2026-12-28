@@ -75,10 +75,10 @@ def test_gestures_and_faqs(fast: FastChannel) -> None:
         "“带我去前台”是什么意思",
         "先去前台再去洗手间",
         "带我去南湖厅",
-        "带我去云禾中餐厅",
-        "带我去二楼会议室",
+        "带我去云禾中餐厅附近的商店",
+        "带我去二楼四季国际宴会厅",
         "带我去户外草坪",
-        "带我去曜大堂吧",
+        "带我去曜大堂吧和前台",
         "带我去前台或者洗手间",
     ],
 )
@@ -113,11 +113,16 @@ def test_4lang_nav_cancel_and_welcome_origin_return(fast: FastChannel) -> None:
 
 
 def test_colocated_restaurant_luggage_and_localized_ja_ko_replies(fast: FastChannel) -> None:
-    assert fast.match("带我去餐厅").poi_id == "restaurant"  # type: ignore[union-attr]
-    assert fast.match("Please take me to the restaurant").poi_id == "restaurant"  # type: ignore[union-attr]
+    for text in ("带我去餐厅", "Please take me to the restaurant", "带我去二楼会议室"):
+        result = fast.match(text)
+        assert result and result.intent == "clarify" and result.poi_id is None
     assert fast.match("Take me to Jia Cafe").poi_id == "restaurant"  # type: ignore[union-attr]
     assert fast.match("带我去寄放行李").poi_id == "luggage"  # type: ignore[union-attr]
-    assert fast.match("带我去中餐厅") is None  # 12F info-only guardrail preserved
+    yunhe = fast.match("带我去中餐厅")
+    assert yunhe and yunhe.poi_id == "elevator" and yunhe.dining_id == "yunhe"
+    bar = fast.match("带我去曜大堂吧")
+    assert bar and bar.intent == "guide" and bar.poi_id == "elevator" and bar.dining_id == "lobby_bar"
+    assert bar.reply == "好的，我带您去曜大堂吧，请随我来。"
 
     ja_m = fast.match("トイレに案内してください")
     assert ja_m is not None and ja_m.poi_id == "restroom" and "洗手间" not in ja_m.reply
@@ -127,7 +132,8 @@ def test_colocated_restaurant_luggage_and_localized_ja_ko_replies(fast: FastChan
 
 def test_faq_false_positive_guards_and_negation_clears_pending(fast: FastChannel) -> None:
     assert fast.match("明天早餐时间是几点？另外退房后还能免费停车吗？") is None
-    assert fast.match("早餐时间能打包带走吗") is None
+    packing = fast.match("早餐时间能打包带走吗")
+    assert packing and packing.faq_id == "faq_026" and "不支持整体打包" in packing.reply
     assert fast.match("自助洗衣收费吗") is None
 
     fast.set_pending_guide("s9", "front_desk", now=100.0)

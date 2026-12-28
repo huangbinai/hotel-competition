@@ -33,13 +33,14 @@ def detect_language(text: str) -> str:
 class FastMatchResult:
     """Result from the deterministic Fast Channel."""
 
-    intent: str  # noise | cancel_return | stop_hold | stop_speech | guide | guide_offer | guide_tour | gesture | faq
+    intent: str  # Also includes emergency, clarify and information_only, which never start a guide.
     reply: str
     lang: str
     poi_id: str | None = None
     poi_ids: tuple[str, ...] = ()
     gesture_id: str | None = None
     faq_id: str | None = None
+    dining_id: str | None = None  # Source-backed onward directions. Never a physical POI.
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ class DialogueReply:
     tool_results: list[dict[str, Any]] = field(default_factory=list)
     elapsed_ms: float = 0.0
     cached_tokens: int | None = None
+    faq_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -77,4 +79,5 @@ class DialogueReply:
             "tool_results": self.tool_results,
             "elapsed_ms": round(self.elapsed_ms, 2),
             "cached_tokens": self.cached_tokens,
+            "faq_id": self.faq_id,
         }

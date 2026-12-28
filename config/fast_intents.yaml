@@ -1,6 +1,6 @@
 # Declarative Fast Channel configuration for Hotel Bot V2.
 # High-confidence deterministic rules run in <50ms without calling the LLM.
-# Any query hitting `guardrails` or non-1F `information_only` falls through cleanly to Slow Channel.
+# FAQ row numbers index the generated corpus. Operational rules and answers stay separate.
 
 pending_confirm_ttl_sec: 20
 
@@ -12,8 +12,8 @@ noise_patterns:
 
 guardrails:
   negation_patterns:
-    - "不要|不用|别带|别去|不需要|不想|不用带|不去|取消|算了|先不|暂时不"
-    - "\\b(?:don't|do not|no need|not now|never mind|skip)\\b"
+    - "不要|不用|别(?:再)?(?:带|去|送|领|陪|引|导)|没(?:有)?说.{0,5}去|不需要|不想|不用带|不去|不带我|不是去|不是要去|取消|算了|先不|暂时不"
+    - "\\b(?:don['’]t|do not|no need|not now|never mind|skip|not to|instead of)\\b"
     - "行かない|案内しないで|不要|いらない|大丈夫"
     - "가지\\s*마|안내하지\\s*마|필요\\s*없"
   quote_patterns:
@@ -90,12 +90,12 @@ guide:
       ja: "{name}は1階ロビーにございます。ご案内いたしましょうか。"
       ko: "{name}은(는) 1층 로비에 있습니다. 안내해 드릴까요?"
     front_desk:
-      zh: "前台就在一楼大堂，24小时为您服务。需要我带您过去吗？"
-      en: "The front desk is right here in the first-floor lobby, open 24/7. Would you like me to guide you there?"
-      ja: "フロントは1階ロビーにあり、24時間対応しております。ご案内いたしましょうか。"
-      ko: "프런트는 1층 로비에 있으며 24시간 운영합니다. 안내해 드릴까요?"
+      zh: "前台就在一楼大堂。需要我带您过去吗？"
+      en: "The front desk is right here in the first-floor lobby. Would you like me to guide you there?"
+      ja: "フロントは1階ロビーにございます。ご案内いたしましょうか。"
+      ko: "프런트는 1층 로비에 있습니다. 안내해 드릴까요?"
     self_checkin:
-      zh: "自助入住机位于一楼大堂，可自助刷身份证办理入住。需要我带您过去吗？"
+      zh: "自助入住机位于一楼大堂。需要我带您过去吗？"
       en: "The self check-in kiosk is in the first-floor lobby. Would you like me to guide you there?"
       ja: "セルフチェックイン機は1階ロビーにございます。ご案内いたしましょうか。"
       ko: "셀프 체크인 기기는 1층 로비에 있습니다. 안내해 드릴까요?"
@@ -110,20 +110,25 @@ guide:
       ja: "お手洗いは1階ロビーにございます。ご案内いたしましょうか。"
       ko: "화장실은 1층 로비에 있습니다. 안내해 드릴까요?"
     luggage:
-      zh: "行李寄存在一楼前台办理，需要我带您过去吗？"
-      en: "Luggage storage is handled at the first-floor front desk. Would you like me to guide you there?"
-      ja: "お荷物のお預かりは1階フロントで承ります。ご案内いたしましょうか。"
-      ko: "수하물 보관은 1층 프런트에서 도와드립니다. 안내해 드릴까요?"
+      zh: "需要我带您到前台咨询行李寄存吗？"
+      en: "Would you like me to take you to the front desk to ask about luggage storage?"
+      ja: "お荷物のお預かりについてフロントでご相談ください。ご案内いたしましょうか。"
+      ko: "수하물 보관 문의를 위해 프런트로 안내해 드릴까요?"
     restaurant:
-      zh: "嘉咖啡西餐厅在十三楼。需要我带您到一楼的电梯通道口吗？"
-      en: "Jia Café is on the thirteenth floor. Would you like me to take you to the entrance to the elevator corridor?"
-      ja: "ジア・カフェは13階です。エレベーターへ続く通路の入口までご案内しましょうか。"
-      ko: "자 카페는 13층에 있습니다. 엘리베이터로 가는 통로 입구까지 안내해 드릴까요?"
+      zh: "{name}在{floor}楼。需要我带您到一楼的电梯通道口吗？"
+      en: "You’ll find {name} on the {floor} floor. Would you like me to take you to the entrance to the elevator corridor?"
+      ja: "{name}は{floor}階です。エレベーターへ続く通路の入口までご案内しましょうか。"
+      ko: "{name} 위치는 {floor}층입니다. 엘리베이터로 가는 통로 입구까지 안내해 드릴까요?"
+    lobby_bar:
+      zh: "{name}在{floor}楼。需要我带您到通道口，再给您指路吗？"
+      en: "{name} is on the {floor} floor. Shall I take you to the hallway entrance and show you the way?"
+      ja: "{name}は{floor}階にございます。通路の入口までご案内しましょうか。"
+      ko: "{name}는 {floor}층에 있습니다. 통로 입구까지 모셔다드리고 길을 안내해 드릴까요?"
     ballroom:
-      zh: "四季国际宴会厅位于一楼，需要我带您过去吗？"
-      en: "The Four Seasons Ballroom is on the first floor. Would you like me to guide you there?"
-      ja: "フォーシーズンズ宴会場は1階にございます。ご案内いたしましょうか。"
-      ko: "포시즌스 연회장은 1층에 있습니다. 안내해 드릴까요?"
+      zh: "四季国际宴会厅位于{floor}楼，需要我带您过去吗？"
+      en: "The Four Seasons Ballroom is on the {floor} floor. Would you like me to guide you there?"
+      ja: "フォーシーズンズ宴会場は{floor}階にございます。ご案内いたしましょうか。"
+      ko: "포시즌스 연회장은 {floor}층에 있습니다. 안내해 드릴까요?"
   return_origin_confirm_replies:
     zh: "需要我返回迎宾原点吗？确认请说好的。"
     en: "Would you like me to return to the welcome origin? Please say okay to confirm."
@@ -136,6 +141,7 @@ guide:
     - "ウェルカム原点に?戻(?:って|る|り)"
     - "웰컴\\s*원점으로\\s*돌아가"
   confirm_positive_patterns:
+    - "^\\s*(?:请|麻烦你?)?(?:带路|带我去|带我过去|领我去)(?:吧|好吧)?\\s*[!！.。~～]*\\s*$"
     - "^\\s*(?:好[的呀啊啦]?|行[的啊]?|可以|确认|嗯+|走吧|出发|麻烦你了?|辛苦了?|请带路|是[的啊]?|没问题|ok|okay|yes|sure|please|go\\s+ahead|let'?s\\s+go)\\s*[!！.。~～]*\\s*$"
     - "^\\s*(?:はい|お願い(?:します)?|いいですよ|了解|進めてください|案内してください)\\s*[!！.。]*\\s*$"
     - "^\\s*(?:네|좋아요|알겠습니다|부탁합니다|안내해\\s*주세요|가요)\\s*[!！.。]*\\s*$"
@@ -156,15 +162,20 @@ guide:
       ja: "エレベーターへ続く通路の入口までご案内します。どうぞこちらへ。"
       ko: "엘리베이터로 가는 통로 입구까지 안내해 드릴게요. 저를 따라오세요."
     restaurant:
-      zh: "嘉咖啡西餐厅在十三楼。我先带您到电梯通道口，请随我来。"
-      en: "Jia Café is on the thirteenth floor. Please follow me to the hallway that leads to the elevators."
-      ja: "ジア・カフェは13階です。エレベーターへ続く通路の入口までご案内します。どうぞこちらへ。"
-      ko: "자 카페는 13층에 있습니다. 엘리베이터로 가는 통로 입구까지 안내해 드릴게요. 저를 따라오세요."
+      zh: "{name}在{floor}楼。我先带您到电梯通道口，请随我来。"
+      en: "You’ll find {name} on the {floor} floor. Please follow me to the hallway that leads to the elevators."
+      ja: "{name}は{floor}階です。エレベーターへ続く通路の入口までご案内します。どうぞこちらへ。"
+      ko: "{name} 위치는 {floor}층입니다. 엘리베이터로 가는 통로 입구까지 안내해 드릴게요. 저를 따라오세요."
+    lobby_bar:
+      zh: "好的，我带您去{name}，请随我来。"
+      en: "I’ll show you the way to {name}. Please follow me."
+      ja: "{name}へご案内いたします。どうぞこちらへ。"
+      ko: "{name}로 안내해 드릴게요. 저를 따라오세요."
     luggage:
-      zh: "行李寄存在一楼前台办理，我带您过去，请随我来。"
-      en: "Luggage storage is handled at the front desk. Please follow me."
-      ja: "お荷物のお預かりは1階フロントで承ります。ご案内いたします。"
-      ko: "수하물 보관은 1층 프런트에서 도와드립니다. 따라오세요."
+      zh: "我带您到前台咨询行李寄存，请随我来。"
+      en: "Please follow me to the front desk to ask about luggage storage."
+      ja: "お荷物のお預かりについてフロントでご相談ください。ご案内いたします。"
+      ko: "수하물 보관 문의를 위해 프런트로 안내하겠습니다. 따라오세요."
 
 guide_tour:
   default_stops: ["front_desk", "self_checkin", "ballroom", "elevator", "restroom"]
@@ -177,9 +188,9 @@ guide_tour:
     - "로비\\s*(?:투어|안내|구경)"
   replies:
     zh: "好的，我带您逛逛一楼大堂。我们依次去前台、自助入住机、四季国际宴会厅、电梯通道口和洗手间，请随我来。"
-    en: "On this lobby tour, we’ll visit the front desk, self check-in kiosk, ballroom, entrance to the elevator corridor, and restroom. Please follow me."
-    ja: "1階ロビーのフロント、セルフチェックイン機、宴会場、エレベーターへ続く通路の入口、お手洗いの順にご案内します。どうぞこちらへ。"
-    ko: "1층 로비의 프런트, 셀프 체크인 기기, 연회장, 엘리베이터 통로 입구, 화장실 순서로 안내해 드리겠습니다. 저를 따라오세요."
+    en: "On this lobby tour, we’ll visit the front desk, self check-in kiosk, Four Seasons Ballroom, entrance to the elevator corridor, and restroom. Please follow me."
+    ja: "1階ロビーのフロント、セルフチェックイン機、フォーシーズンズ宴会場、エレベーターへ続く通路の入口、お手洗いの順にご案内します。どうぞこちらへ。"
+    ko: "1층 로비의 프런트, 셀프 체크인 기기, 포시즌스 연회장, 엘리베이터 통로 입구, 화장실 순서로 안내해 드리겠습니다. 저를 따라오세요."
 
 gestures:
   - id: hand_heart
@@ -223,87 +234,97 @@ gestures:
       ja: "こんにちは、お会いできて嬉しいです。"
       ko: "안녕하세요, 만나서 반갑습니다."
 
-faq_exclude_patterns:
-  - "另外|还有|顺便|顺带|而且|同时|或者|以及"
-  - "打包|外带|收费|多少钱|免费吗|要钱吗|菜单|过敏|素食|忌口|干洗|怎么用|怎么操作|延迟退房|加床|提前入住|雪茄|电子烟|为什么"
-  - "带孩子|带娃|小朋友|亲子|老人|晚上|夜游|半天|一天|高铁|来得及|免费|下雨|室内|历史|古镇|怎么去|打车|地铁"
-  - "\\b(?:also|and\\s+what|and\\s+where|price|cost|charge|fee|free|menu|allergy|vegan|vegetarian|takeaway|pack|late\\s+check|dry\\s+clean|cigar|vape|why|kids|child|family|elderly|night|evening|half\\s+day|full\\s+day|train|rain|indoor|history|ancient\\s+town|taxi|subway)\\b"
+# Sheet1 原始行号 → 口语问法。仅匹配完整句子，答案始终来自生成的资料。
+# 63–87 行的场所名、别名、VIP 号和地点问法由 Excel 问题自动展开。
+faq_patterns:
+  3: '(?:我是(?:一名)?)?(?:未成年(?:人)?|(?:未|没(?:有)?)满(?:18|十八)岁|小孩(?:子)?)(?:能不能|能|可以)?(?:一个人|自己|独自|单独)(?:住酒店|入住|开房|住)吗?'
+  4: '(?:一|1)张身份证(?:能不能|能|可以)?(?:开|订)(?:两|二|2)(?:间房|个房间)吗?'
+  5: '(?:预订的?|订单上的?)?入住人(?:的)?(?:名字|姓名|信息)?(?:能不能|可以|能)?(?:更改|改|修改|换)(?:吗|人吗)?|订房后能改名字吗|(?:能|能不能|可以)(?:改|修改|换)入住人(?:的)?(?:名字|姓名)?吗'
+  6: '(?:网上|线上)?订房(?:时)?忘(?:记|了)(?:填|写)?(?:特殊)?备注(?:到店|现在)?(?:还能补吗|怎么办|还能安排吗)'
+  7: '(?:外宾|外国人)?(?:能不能|能|可以)?(?:用|拿|持)?(?:护照|港澳通行证|台湾通行证|回乡证)(?:能不能|能|可以)?(?:办(?:理)?)?(?:入住|住酒店|住店)吗?'
+  8: '(?:办(?:理)?)?(?:入住|住店)(?:必须|要|需要)(?:刷脸|人脸识别)吗|(?:两|2|多)个人(?:住|同住)(?:能|可以)?只(?:登记|拍)一个人吗'
+  9: '凌晨(?:[零一二两三四五0-5]点(?:钟|半)?)?(?:才)?(?:到店|入住|到|来)(?:是)?算(?:哪天|哪一天|哪晚|几号|当天还是前一天)(?:的|入住|的订单|的房费)?'
+  10: '退房(?:以后|后|了)(?:还能|可以|能不能|能)(?:在)?大(?:堂|厅)(?:坐坐|等人|等一会|休息(?:一会儿?)?|坐一会儿?)吗?'
+  11: '(?:能不能|支持|可以|能)无接触(?:办理|办)?(?:入住|退房|入住退房)吗?'
+  12: '(?:我想)?续住(?:一晚)?(?:怎么收费|怎么算钱|价格怎么算|要重新刷押金吗|还(?:要|需要)再?交押金吗|押金怎么办)'
+  13: '(?:客房|房间|酒店)?(?:里)?(?:有|提供)(?:免费)?(?:一次性)?(?:洗漱用品|牙刷|牙具|拖鞋|剃须套装)吗'
+  14: '(?:房间|客房|酒店)?(?:的)?热水(?:是)?(?:全天|24小时|二十四小时)(?:都有|有|供应|提供)吗|(?:房间|客房)?有(?:24小时|二十四小时)?热水吗'
+  15: '(?:房间|客房)?的?窗户(?:能不能|能|可以)(?:打开|开)(?:通风|透气|吗|多大)?吗?'
+  16: '(?:客房|房间)?(?:有遮光窗帘吗|窗帘(?:遮光吗|遮光效果怎么样|能遮光吗))'
+  17: '(?:客房|房间|酒店)(?:里)?有保险(?:柜|箱)吗|贵重物品(?:能寄存吗|放在哪儿?|怎么存放|可以寄存吗)'
+  18: '(?:房间|酒店|客房)(?:有消杀吗|有蚊子吗|蚊虫多吗|有蚊子怎么办|会定期消杀吗)'
+  19: '(?:高楼层|房间|客房)(?:会不会|会|能)(?:有电梯噪音|听到电梯声|被电梯吵到|很吵)吗?'
+  20: '(?:前台|酒店)?(?:可以|能不能|能|有)(?:临时)?(?:借用?|提供)?(?:手机)?(?:充电器|数据线|轮椅)(?:借用|借)?吗?'
+  21: '(?:房间|客房)?(?:的)?(?:电视(?:机)?)(?:可以|能|支持|能不能)(?:手机)?(?:投屏|看会员影视|看会员电影)吗?|手机(?:能|可以)投屏到电视上?吗?'
+  22: '(?:有(?:没有)?|能安排|可以安排)(?:一间)?(?:安静点的房间|安静房型?|安静的房间|远离电梯的房间)吗?'
+  23: '(?:酒店|前台)?(?:有(?:没有)?|提供|能提供|能借|能给|可以提供)(?:儿童牙刷|儿童拖鞋|婴儿床|床围|宝宝床|小孩的牙刷)吗?'
+  24: '(?:儿童|小孩(?:子)?|孩子|小朋友)(?:吃)?(?:自助)?早(?:餐|饭)(?:怎么收费|怎么收钱|怎么算钱|要钱吗|多高免费|身高多少免费|收费标准是什么)|早餐(?:小孩|儿童)怎么收费'
+  25: '(?:儿童|小孩|孩子|小朋友)(?:吃)?自助餐(?:怎么收费|多高免费|收费标准是什么)|自助餐(?:儿童|小孩)(?:怎么收费|多高免费)'
+  26: '(?:自助)?早(?:餐|饭)(?:时间)?(?:能不能|可不可以|可以|能)(?:打包(?:带走)?|带走|外带)吗?'
+  27: '(?:我)?(?:有忌口|食物过敏|海鲜过敏|不吃辣|不吃牛羊肉)(?:怎么办|可以单独备餐吗|能单独做吗|能安排吗)'
+  28: '(?:包厢|吃饭|包厢吃饭)(?:可以|能|能不能)(?:自己带|自带|带)(?:酒水?|食材)吗?|包厢(?:收|有)开瓶费吗'
+  29: '(?:自助)?早(?:餐|饭)(?:时间|时段)?(?:能不能|能|可以|可不可以)(?:换(?:个?时[间段])?|晚点吃|延迟吃|推迟|改时间|延后)吗?'
+  30: '(?:酒店|餐厅)?(?:有(?:没有)?|能做|可以提供|提供)(?:素食(?:餐)?|减脂餐|纯素餐)吗?'
+  31: '(?:酒店|地下)?停车(?:场)?(?:可以|能不能|能)(?:多次|反复|重复|不限次数)(?:出入|进出)吗?|(?:住店|住宿|入住期间)(?:停车免费吗|怎么免费停车)|停车券(?:在哪领|能用几次)|酒店有(?:免费)?停车场吗'
+  32: '外地(?:的)?(?:车牌|牌照|车)(?:可以|能不能|能|影响)(?:正常)?(?:停车|停吗|入住|停进来)吗?'
+  33: '(?:酒店)?(?:附近|周边|门口)有(?:没有)?(?:共享单车|公交站|公交车站)吗?'
+  34: '(?:酒店|前台|这里)?(?:可以|能不能|能)(?:帮忙)?(?:打印|复印)(?:资料|文件|东西)?吗?'
+  35: '(?:酒店|前台)?(?:能不能|可以|能)(?:帮我|帮忙)?(?:代收|收一下|帮收|收)(?:快递|外卖|包裹)吗?'
+  36: '(?:外卖(?:能不能|能|可以)|(?:能不能|能|可以)把外卖)(?:直接)?(?:送到房间|送上楼|送到客房|送上来)吗?'
+  37: '(?:酒店)?(?:有(?:没有)?(?:自助)?洗衣房吗?|(?:自助)?洗衣房在?(?:哪儿?|哪里|几楼)|在哪(?:里|儿)?洗衣服|想?洗衣服去几楼)'
+  38: '(?:酒店)?(?:可以|能不能|能)(?:熨衣服|借(?:用)?熨斗)吗?|(?:哪儿?|哪里)可以熨衣服'
+  39: '(?:酒店|前台|下雨天)?(?:能不能|可以|能|有)(?:借用?|提供)?(?:雨)?伞(?:借用|借)?吗?|借雨伞(?:免费吗|要押金吗)'
+  40: '会议[室厅](?:能不能|可以|能|支持)(?:短租|按小时租|小时租|租半天|只租半天|按天租)吗?'
+  41: '(?:开会|会议|会议室)(?:有|提供|可以提供)(?:茶歇|茶水|纸笔|饮用水)吗'
+  42: '(?:办)?婚宴(?:能不能|可以|能)(?:自带|自己找)(?:婚庆(?:团队|公司)?|摄影团队|布置团队)吗?'
+  43: '(?:企业|公司)?团建(?:有套餐吗|有没有套餐|可以定制套餐吗|有一站式套餐吗)'
+  44: '(?:酒店|房间|客房|酒店房间)?(?:每天|每日)(?:都会|会|都)?(?:打扫|清洁)(?:房间|客房)?吗'
+  45: '(?:客房|房间)?(?:能不能|可以|能)(?:不打扫|免打扫|拒绝打扫|加扫|临时打扫|再打扫一次)吗?'
+  46: '(?:酒店|这里)?(?:晚上|夜间)(?:有安保吗|安全吗|有保安吗)|酒店消防安全吗'
+  47: '(?:房间|客房|大堂|酒店|楼道|公共区域|大堂吧)?(?:里)?(?:可以|能不能|能)(?:吸烟|抽烟)(?:吗|不)?|哪里可以抽烟'
+  48: '(?:酒店|前台)?(?:能不能|能|可以)开(?:增值税)?(?:发票|专用发票|专票|普票)吗?|发票(?:能开什么项目|可以开什么项目)'
+  49: '(?:网上|线上|平台|携程|美团)(?:订房|订的房|付款|订单)(?:酒店|到店|前台)?(?:能|可以)(?:开票|开发票|补开发票)吗'
+  50: '(?:我)?(?:身体不舒服|突然不舒服|突发不适)(?:怎么办|能帮忙吗|酒店能帮忙吗)'
+  51: '(?:深夜|半夜|凌晨|很晚)(?:到店|来|到了?酒店)?(?:能|还能|可以|有人|有工作人员)(?:办(?:理)?)?(?:入住|接待)吗'
+  52: '(?:有)?陌生人(?:在)?敲(?:我)?(?:的)?(?:房)?门(?:怎么办)?|遇到骚扰怎么办'
+  53: '(?:酒店)?(?:有(?:没有)?钟点房吗?|钟点房(?:什么时间能订|怎么收费|有时间限制吗))'
+  54: '(?:酒店)?(?:各楼层|每层楼|每一层|各层)(?:都有|有)什么|酒店楼层分布(?:是怎样的)?'
+  55: '(?:酒店)?(?:自助)?早(?:餐|饭)(?:餐厅)?(?:时间|营业时间|在(?:几楼|哪儿?|哪里)(?:吃)?|是?(?:从|最晚|到)?几点(?:钟|开始(?:供应)?|结束|开餐|供应|到几点|能吃|开|吃)?|什么时候(?:开始|结束|吃|有)|时间是几点)|几点钟?(?:可以|开始|能)?吃早(?:饭|餐)|(?:周末|节假日)早餐(?:几点结束|到几点|延长吗)'
+  56: '(?:云禾)?中餐厅(?:营业时间|(?:中午|晚上)?几点(?:开门|营业|关门)|午餐几点开始|晚餐几点开始)'
+  57: '(?:曜)?大堂吧(?:营业时间|几点(?:开门|营业|关门|开|打烊|到几点))'
+  58: '健身房(?:在?(?:哪儿?|哪里|几楼)|到?几点(?:开门|开|开放|关门|到几点)?|开放时间|营业时间|要预约吗|住客免费吗)'
+  59: '前台(?:是)?(?:24小时|二十四小时|全天)(?:有人|在岗|营业|开放|服务|的)?吗|前台半夜有人吗'
+  60: '(?:大堂吧)?下午茶(?:时间|几点(?:开始|结束|到几点)?|需要预约吗|要预约吗|(?:得|要)提前(?:预约|订)吗)'
+  61: '(?:酒店)?(?:客房送餐|送餐服务)(?:到?几点(?:开始|结束|到几点)?|时间|营业时间|有服务费吗)|深夜(?:能|可以)送餐吗'
+  62: '(?:环球美食)?自助晚餐(?:几点(?:开始|结束|到几点)?|时间|什么时候有|在(?:哪儿?|哪里|几楼)(?:吃)?)'
 
+# 独立的机器人能力和缺失资料提示，仅整句匹配。
 faqs:
-  - id: checkin_checkout_time
-    triggers: ["几点退房", "退房时间", "最晚几点退房", "什么时候退房", "check-out time", "checkout time"]
-    replies:
-      zh: "正常退房时间为次日中午12点。前台24小时在岗，凌晨0点至6点到店按前一天订单入住，退房后可免费在大堂休息等候。"
-      en: "Standard check-out time is 12:00 noon the next day. Our front desk is open 24/7, and you are welcome to relax in the lobby after check-out."
-      ja: "チェックアウトは翌日正午12時です。フロントは24時間対応しており、チェックアウト後もロビーでお休みいただけます。"
-      ko: "체크아웃은 다음 날 낮 12시입니다. 프런트는 24시간 운영하며 체크아웃 후에도 로비에서 편히 대기하실 수 있습니다."
-  - id: breakfast_hours
-    triggers: ["早餐几点", "几点吃早饭", "早饭时间", "早餐时间", "breakfast hours", "breakfast time"]
-    replies:
-      zh: "自助早餐在13楼嘉咖啡西餐厅。周一至周五7点至10点，周末及节假日7点至10点30分；1点2米以下儿童免费，1点2至1点5米半价。"
-      en: "Buffet breakfast is served at Jia Cafe on the 13th floor, from 7:00 to 10:00 on weekdays and 7:00 to 10:30 on weekends and holidays."
-      ja: "朝食ビュッフェは13階ジア・カフェです。平日は7時から10時、土日祝は7時から10時30分まで営業しています。"
-      ko: "조식 뷔페는 13층 자 카페에서 제공됩니다. 평일은 7시부터 10시, 주말 및 공휴일은 7시부터 10시 30분까지입니다."
-  - id: unrecorded_wifi
-    triggers: ["wifi密码", "wi-fi密码", "无线网密码", "wifi password", "wi-fi password"]
-    replies:
-      zh: "Wi-Fi密码暂未收录在我的资料中。请向1楼24小时前台确认获取。"
-      en: "I do not have the Wi-Fi password on file. Please check with our 24-hour front desk on the first floor."
-      ja: "Wi-Fiパスワードは私の資料に未登録です。1階の24時間フロントへご確認ください。"
-      ko: "Wi-Fi 비밀번호는 자료에 등록되어 있지 않습니다. 1층 24시간 프런트에 문의해 주세요."
-  - id: unrecorded_room_rate
-    triggers: ["多少钱一晚", "今天房价", "今日房价", "还有空房吗", "room rate", "how much per night"]
-    replies:
-      zh: "实时房价和当日空房暂未收录在我的资料中。请前往1楼24小时前台或通过预订平台查询。"
-      en: "Real-time room rates and availability are not on file. Please check with our 24-hour front desk on the first floor or your booking platform."
-      ja: "リアルタイムの宿泊料金と空室状況は未登録です。1階の24時間フロントまたは予約サイトでご確認ください。"
-      ko: "실시간 객실 요금과 잔여 객실은 등록되어 있지 않습니다. 1층 24시간 프런트나 예약 플랫폼에서 확인해 주세요."
-  - id: gym_hours
-    triggers: ["健身房几点", "健身房在哪", "健身房时间", "gym hours", "where is the gym"]
-    replies:
-      zh: "健身房位于13楼，每天6点至22点开放。住店客人免费使用，无需预约，全年无休。"
-      en: "The gym is on the 13th floor and opens daily from 6:00 to 22:00. It is free for in-house guests with no reservation needed."
-      ja: "ジムは13階にあり、毎日6時から22時までご利用いただけます。ご宿泊のお客様は予約不要で無料です。"
-      ko: "피트니스 센터는 13층에 있으며 매일 6시부터 22시까지 운영합니다. 투숙객은 예약 없이 무료로 이용하실 수 있습니다."
-  - id: laundry_hours
-    triggers: ["洗衣房在哪", "洗衣房几点", "自助洗衣", "laundry room"]
-    replies:
-      zh: "自助洗衣房位于18楼，每天8点至22点开放。配有洗衣机、烘干机、熨烫机和洗涤用品。"
-      en: "The self-service laundry room is on the 18th floor, open daily from 8:00 to 22:00, with washers, dryers, irons, and detergent."
-      ja: "セルフランドリーは18階にあり、毎日8時から22時までご利用いただけます。洗濯機・乾燥機・アイロンを備えています。"
-      ko: "셀프 세탁실은 18층에 있으며 매일 8시부터 22시까지 운영합니다. 세탁기, 건조기, 다리미와 세제가 구비되어 있습니다."
-  - id: smoke_free_policy
-    triggers: ["哪里可以抽烟", "能抽烟吗", "吸烟区", "where can i smoke", "smoking area"]
-    replies:
-      zh: "酒店全域无烟，客房、大堂及大堂吧等所有室内公共区域均禁止吸烟。室外指定吸烟区信息暂未收录，如需确认请咨询1楼前台。"
-      en: "The entire hotel is smoke-free, including all rooms, the lobby, and the lobby bar. Please check with the first-floor front desk for any designated outdoor guidance."
-      ja: "ホテルは全館禁煙で、客室・ロビー・ロビーバーなど室内共用部はすべて禁煙です。屋外の喫煙場所については1階フロントへご確認ください。"
-      ko: "호텔은 전 구역 금연으로 객실, 로비, 로비 바 등 모든 실내 공용 공간에서 흡연할 수 없습니다. 실외 흡연 안내가 필요하시면 1층 프런트에 문의해 주세요."
   - id: robot_capabilities
     triggers: ["你能做什么", "你会做什么", "你可以做什么", "你有什么功能", "what can you do"]
     replies:
-      zh: "我是嘉兴南湖雷迪森酒店一楼大堂迎宾助手Luka。我可以为您解答酒店设施、餐饮营业时间与嘉兴周边景点推荐，也能带您前往一楼大堂各点位或进行多点位大堂导览。"
+      zh: "我是嘉兴南湖雷迪森酒店一楼大堂迎宾助手Luka。我可以为您解答酒店设施、餐饮营业时间与嘉兴周边景点推荐，也能带您前往一楼大堂已标定点位或进行多点位大堂导览。"
       en: "I am Luka, the lobby welcome assistant at Landison Hotel Jiaxing Nanhu. I can answer hotel and dining questions, recommend nearby attractions, and guide you to first-floor lobby locations or give a lobby tour."
       ja: "ジャシン・ナンフ・レディソンホテルの1階ロビー案内アシスタント、ルカです。館内施設や朝食時間、周辺観光のご案内、1階各スポットへの道案内やロビーツアーができます。"
       ko: "저는 자싱 난후 랜디슨 호텔 1층 로비 안내 도우미 루카입니다. 호텔 시설, 조식 시간, 주변 관광지 추천은 물론 1층 주요 지점 안내와 로비 투어를 도와드릴 수 있습니다."
-  - id: hotel_address
-    triggers: ["酒店在哪里", "酒店地址", "酒店位置", "hotel address", "where is the hotel"]
+  - id: checkout_unspecified
+    triggers: ["几点退房", "最晚几点退房", "退房时间", "什么时候退房", "check-out time", "checkout time", "what time is checkout", "チェックアウトは何時ですか", "체크아웃은 몇 시예요"]
     replies:
-      zh: "嘉兴南湖雷迪森酒店位于嘉兴市南湖区亚太路906号，嘉兴科技城核心板块，距嘉兴南站车程约20分钟。"
-      en: "Landison Hotel Jiaxing Nanhu is located at 906 Yatai Road, Nanhu District, Jiaxing, about 20 minutes by car from Jiaxing South Station."
-      ja: "ジャシン・ナンフ・レディソンホテルはジャシン市ナンフ区ヤタイル906号にあり、ジャシン南駅から車で約20分です。"
-      ko: "자싱 난후 랜디슨 호텔은 자싱시 난후구 야타이루 906호에 있으며, 자싱남역에서 차로 약 20분 거리입니다."
-  - id: nearby_attractions
-    triggers: ["推荐几个附近的旅游景点", "推荐附近的旅游景点", "附近有什么景点", "附近有什么好玩的", "周边景点推荐", "周边有什么景点", "nearby attractions"]
+      zh: "资料只单列了凌晨到店的规则。您的退房时间请以订单为准，或向前台核实。"
+      en: "I only have a rule for overnight arrivals. Please check your booking or ask reception for your check-out time."
+      ja: "早朝到着時の規定のみ記載されています。チェックアウト時刻はご予約内容またはフロントでご確認ください。"
+      ko: "새벽 도착에 관한 규정만 확인됩니다. 체크아웃 시간은 예약 내역이나 프런트에서 확인해 주세요."
+  - id: unrecorded_wifi
+    triggers: ["wifi密码", "wi-fi密码", "无线网密码", "wifi password", "wi-fi password"]
     replies:
-      zh: "附近推荐去槜李湖中央公园散步，车程约8分钟免费开放；也推荐南湖景区、月河历史街区和子城遗址公园，车程均约20分钟。如需亲子、夜游或赶车路线，欢迎告诉我。"
-      en: "Nearby highlights include Zuili Lake Central Park just 8 minutes away by car, plus Nanhu Scenic Area, Yuehe Historic Street, and Zicheng Ruins Park within 20 minutes. Ask me if you want family or evening routes."
-      ja: "近くでは車で約8分のズイリ湖中央公園や、約20分のナンフ景勝地、ゲツガ歴史街区がおすすめです。お子様連れや夜景コースもお気軽にお尋ねください。"
-      ko: "가까운 곳으로는 차로 약 8분 거리의 쭈이리후 중앙공원과 약 20분 거리의 난후 호수, 웨허 역사거리를 추천합니다. 가족이나 야간 코스도 말씀해 주세요."
-  - id: local_food
-    triggers: ["附近有什么好吃的", "嘉兴特产", "本地小吃", "local food", "jiaxing specialties"]
+      zh: "Wi-Fi密码暂未收录在我的资料中。请向前台确认获取。"
+      en: "I do not have the Wi-Fi password on file. Please check with reception."
+      ja: "Wi-Fiパスワードは私の資料に未登録です。フロントへご確認ください。"
+      ko: "Wi-Fi 비밀번호는 자료에 등록되어 있지 않습니다. 프런트에 문의해 주세요."
+  - id: unrecorded_room_rate
+    triggers: ["多少钱一晚", "今天房价", "今日房价", "还有空房吗", "room rate", "how much per night"]
     replies:
-      zh: "想品尝地道小吃推荐去月河历史街区，有嘉兴粽子、文虎酱鸭和海棠糕；酒店12楼云禾中餐厅也提供嘉兴本地菜与新派杭帮菜，11点至14点、17点至21点营业。"
-      en: "For local snacks such as Jiaxing zongzi, Wenhu braised duck, and crabapple cake, visit Yuehe Historic Street. You can also try local dishes at Yunhe Chinese Restaurant on the 12th floor."
-      ja: "名物のジャシンちまきやウェンフ醤油ダック、ハイタンケーキはゲツガ歴史街区で味わえます。12階のユンハー中華レストランでも地元料理をご提供しています。"
-      ko: "자싱 쭝쯔, 원후 장야, 해당과 등 현지 먹거리는 웨허 역사거리에서 즐기실 수 있으며, 호텔 12층 윤허 중식당에서도 현지 요리를 제공합니다."
+      zh: "实时房价和当日空房暂未收录在我的资料中。请前往前台或通过预订平台查询。"
+      en: "Real-time room rates and availability are not on file. Please check with reception or your booking platform."
+      ja: "リアルタイムの宿泊料金と空室状況は未登録です。フロントまたは予約サイトでご確認ください。"
+      ko: "실시간 객실 요금과 잔여 객실은 등록되어 있지 않습니다. 프런트나 예약 플랫폼에서 확인해 주세요."

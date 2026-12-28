@@ -217,8 +217,9 @@ def create_app(
             )
             logger.info("robot_backend_ready mode=real bridge_url=%s", cfg.bridge_url)
 
-        robot = RobotService(backend, state, db, pois=pois, bindings_path=cfg.bindings_path)
         fast = FastChannel.from_files(cfg.fast_intents_path, cfg.pois_path)
+        robot = RobotService(backend, state, db, pois=pois, bindings_path=cfg.bindings_path,
+                             knowledge=fast.knowledge)
         slow = SlowChannel.from_settings(cfg, llm_caller=llm_caller)
         corrector = AsrCorrector.from_file(cfg.asr_corrections_path)
         dialogue = DialogueEngine(
@@ -235,7 +236,7 @@ def create_app(
 
         # HARD INVARIANT: Auto-seed realistic hotel showcase data ONLY in --mock mode on empty DB.
         if use_mock:
-            seed_mock_showcase(db, state, force_reset=False)
+            seed_mock_showcase(db, state, force_reset=False, fast=fast)
 
         if not use_mock and cfg.llm_api_key and cfg.llm_warmup and llm_caller is None:
             slow.warmup_async()
@@ -363,7 +364,7 @@ def create_app(
             raise HTTPException(status_code=403, detail="DEMO_RESET_FORBIDDEN_IN_REAL_MODE")
         app.state.workflows.stop_program()
         app.state.robot.cancel_nav(return_origin=False)
-        seed_mock_showcase(app.state.db, app.state.state, force_reset=True)
+        seed_mock_showcase(app.state.db, app.state.state, force_reset=True, fast=app.state.dialogue.fast_channel)
         summary = build_dashboard_summary(
             app.state.db,
             app.state.robot,
