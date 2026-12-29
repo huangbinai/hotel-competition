@@ -4,6 +4,8 @@
 
 **大堂活动与婚宴主持** · [比赛演示与现场操作手册](docs/P2-OPERATIONS.md) · [功能验收报告与待真机核对项](docs/P2-ACCEPTANCE.md)
 
+**带路与安全** · [带路暂停、继续与现场验收手册](docs/NAVIGATION-WAIT.md)
+
 **酒店问答** · [比赛原件、知识生成与本地回归](docs/HOTEL-KNOWLEDGE.md) · [原文冲突与待核实事项](docs/KNOWLEDGE-CONFLICTS.md)
 
 **房态与耗材** · [全店演示、预订与库存操作](docs/PMS.md)
