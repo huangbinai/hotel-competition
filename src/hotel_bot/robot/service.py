@@ -17,6 +17,7 @@ from uuid import uuid4
 from ..db import Database
 from ..config import Settings
 from ..knowledge import DiningVenue, HotelKnowledge, spoken_floor
+from ..dialogue.privacy import private_text
 from ..state import AppState, TaskPriority, priority_label
 from .backend import HduHttpBackend, MCAP_ACTION_META, RobotBackend, RobotBackendError
 from .head_screen import HeadScreenCoordinator, HeadScreenPriority
@@ -504,6 +505,7 @@ class RobotService:
         self._chat_farewell_hint: bool = False
         self._tts_observer: Callable[[str, str], None] | None = None
         self._tts_done_observer: Callable[[], None] | None = None
+        self._manual_tts_trace_id: str = ""
         self._voice_busy_checker: Callable[[], bool] | None = None
         self._nav_cue_checker: Callable[[], bool] | None = None
         self._tts_wake_event = threading.Event()
@@ -3447,6 +3449,61 @@ class RobotService:
             self._fire_tts_done_observer()
             logger.error("tts_failed code=%s detail=%s", exc.code, exc.detail)
             return {"ok": False, "error": exc.code, "detail": exc.detail}
+
+    def broadcast_tts(self, text: str, *, lang: str = "zh", asset_id: str | None = None) -> dict[str, Any]:
+        """Manual dashboard TTS broadcast with privacy, length, language, and busy-task guards."""
+        clean = str(text or "").strip()
+        if not 1 <= len(clean) <= 300:
+            return {"ok": False, "error": "INVALID_TEXT", "detail": "请输入 1 到 300 字的播报内容"}
+        if lang not in ("zh", "en", "ja", "ko"):
+            return {"ok": False, "error": "INVALID_LANG", "detail": "仅支持中/英/日/韩四种语种"}
+        if private_text(clean) != clean:
+            return {"ok": False, "error": "PRIVACY_BLOCKED", "detail": "播报内容疑似包含手机号、证件号或个人隐私信息，请改用通用称谓"}
+        if self.state.get_active_task():
+            return {"ok": False, "error": "TASK_BUSY", "detail": "机器人正在执行演出、导览或陪护任务，请空闲后再播报"}
+        clean_asset = str(asset_id or "").strip()
+        screen_ok: bool | None = None
+        if clean_asset:
+            if clean_asset not in HEAD_SCREEN_MAP:
+                return {"ok": False, "error": "UNKNOWN_ASSET", "detail": f"未知头屏素材: {clean_asset}"}
+            scr = self.play_head_screen(clean_asset, source="manual", ttl_sec=12.0)
+            screen_ok = bool(scr.get("ok"))
+        res = self.play_tts(clean, lang=lang, is_interrupted=False)
+        if res.get("ok"):
+            trace_id = str(res.get("trace_id") or "")
+            with self._nav_lock:
+                self._manual_tts_trace_id = trace_id
+            self.state.publish_event(
+                "robot",
+                "manual_tts",
+                {"lang": lang, "length": len(clean), "asset_id": clean_asset},
+            )
+        return {**res, "lang": lang, "asset_id": clean_asset, "screen_ok": screen_ok}
+
+    def stop_manual_tts(self) -> dict[str, Any]:
+        """Stop the most recent manual TTS broadcast (never interrupts active navigation/program)."""
+        with self._nav_lock:
+            trace_id = self._manual_tts_trace_id
+            self._manual_tts_trace_id = ""
+        if trace_id:
+            try:
+                self.backend.stop_tts(trace_id)
+            except RobotBackendError as exc:
+                logger.warning("manual_tts_stop_failed code=%s detail=%s", exc.code, exc.detail)
+                self._fire_tts_done_observer()
+                return {"ok": False, "error": exc.code, "detail": exc.detail}
+            self._fire_tts_done_observer()
+            return {"ok": True, "stopped": True, "trace_id": trace_id}
+        if not self.state.get_active_task():
+            try:
+                self.backend.stop_aimdk("manual_tts_stop", include_tts=True)
+            except RobotBackendError as exc:
+                logger.warning("manual_tts_stop_aimdk_failed code=%s detail=%s", exc.code, exc.detail)
+                self._fire_tts_done_observer()
+                return {"ok": False, "error": exc.code, "detail": exc.detail}
+            self._fire_tts_done_observer()
+            return {"ok": True, "stopped": True, "trace_id": ""}
+        return {"ok": True, "stopped": False, "trace_id": "", "detail": "当前无手动播报，任务执行中未打断"}
 
     def play_head_screen(
         self,

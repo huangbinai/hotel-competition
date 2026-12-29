@@ -9,6 +9,7 @@ import re
 import threading
 from typing import Any
 
+from ..dialogue.privacy import private_text
 from ..dialogue.slow_channel import SlowChannel
 from ..robot.backend import RobotBackendError
 from ..robot.service import DANCE_CATALOG, GESTURE_CATALOG, HEAD_SCREEN_CATALOG, PHOTO_CLIPS, RobotService
@@ -29,6 +30,84 @@ FIELDS = {
     "wait": set(),
 }
 THEMES = {"wedding", "banquet", "festival", "lobby_activity", "custom"}
+MOTION_MODES = {"static", "gesture", "dance"}
+LANG_NAMES = {"zh": "中文", "en": "英文", "ja": "日文", "ko": "韩文"}
+
+
+def build_structured_brief(brief: str, options: dict[str, Any] | None) -> tuple[str, int | None, str | None]:
+    """Append validated commercial studio options to the prompt brief without breaking plain text calls."""
+    if not options:
+        return brief, None, None
+    if not isinstance(options, dict):
+        raise ValueError("编排参数格式无效")
+    parts: list[str] = []
+    preset = options.get("scene_preset")
+    if isinstance(preset, str) and preset.strip():
+        parts.append(f"商业场景：{safe_text(preset, '商业场景', 40)}")
+    duration = options.get("target_duration_sec")
+    if duration is not None and duration != "":
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not 15 <= duration <= 300:
+            raise ValueError("目标时长需在 15 到 300 秒之间")
+        parts.append(f"目标总时长约 {int(duration)} 秒")
+    langs = options.get("langs")
+    if isinstance(langs, list) and langs:
+        valid_langs = [LANG_NAMES[k] for k in langs if isinstance(k, str) and k in LANG_NAMES]
+        if valid_langs:
+            parts.append(f"使用语种：{'、'.join(dict.fromkeys(valid_langs))}")
+    tone = options.get("tone")
+    if isinstance(tone, str) and tone.strip():
+        parts.append(f"主持风格：{safe_text(tone, '主持风格', 30)}")
+    motion_mode = options.get("motion_mode")
+    if motion_mode is not None and motion_mode != "":
+        if not isinstance(motion_mode, str) or motion_mode not in MOTION_MODES:
+            raise ValueError("动作模式无效")
+        if motion_mode == "static":
+            parts.append("纯静态无动作：禁止任何肢体动作和舞蹈")
+        elif motion_mode == "gesture":
+            parts.append("仅允许礼仪手势，不要安排舞蹈")
+        else:
+            parts.append("可包含一支迎宾舞蹈与礼仪手势")
+    else:
+        motion_mode = None
+    if options.get("include_photo") is True:
+        parts.append("包含倒计时合影互动环节")
+    if options.get("include_wait") is True:
+        parts.append("关键处加入司仪/摄影师人工确认等待环节")
+    if options.get("include_clearance_notice") is True:
+        parts.append("演出涉及动作时提醒现场来宾保持两米安全净空")
+    step_count: int | None = None
+    raw_steps = options.get("step_count")
+    if raw_steps is not None and raw_steps != "":
+        if isinstance(raw_steps, bool) or not isinstance(raw_steps, int) or not 1 <= raw_steps <= 20:
+            raise ValueError("AI 每次可编排 1 到 20 步，请分段生成")
+        step_count = raw_steps
+    if not parts:
+        return brief, step_count, motion_mode
+    return f"{brief}\n\n【结构化编导参数】\n" + "；".join(parts) + "。", step_count, motion_mode
+
+
+def _draft_payload_for_refine(plan: dict[str, Any]) -> dict[str, Any]:
+    """Strip internal estimate fields before sending the current draft back to the LLM."""
+    strip_keys = {"speech_sec", "motion_sec", "estimated_sec", "prompt_sec"}
+
+    def clean_item(item: dict[str, Any]) -> dict[str, Any]:
+        if item.get("type") == "parallel" and isinstance(item.get("layers"), list):
+            # Flatten parallel into a single scene if possible or keep first layer summary.
+            merged: dict[str, Any] = {"type": "scene", "label": item.get("label", "并行环节")}
+            for layer in item["layers"]:
+                if isinstance(layer, dict):
+                    for k, v in layer.items():
+                        if k not in strip_keys and k not in ("type", "label") and k not in merged:
+                            merged[k] = v
+            return merged
+        return {k: v for k, v in item.items() if k not in strip_keys}
+
+    return {
+        "name": plan.get("name", ""),
+        "theme": plan.get("theme", "custom"),
+        "description": plan.get("description", ""),
+        "items": [clean_item(it) for it in plan.get("items", []) if isinstance(it, dict)],
+    }
 
 
 @dataclass(frozen=True)
@@ -170,13 +249,36 @@ class ProgramComposer:
         self.robot = robot
         self._slot = threading.BoundedSemaphore(1)
 
-    def generate(self, brief: str) -> dict[str, Any]:
+    def available_resources(self) -> dict[str, Any]:
+        """Return currently usable gestures/dances/screens for UI hints (graceful when offline)."""
+        try:
+            catalog = Resources.for_robot(self.robot).prompt_catalog()
+            return {"ok": True, "resources": catalog}
+        except RobotBackendError:
+            logger.warning("program_composer_inventory_offline")
+            return {
+                "ok": False,
+                "error": "BRIDGE_OFFLINE",
+                "detail": "暂未连接机器人桥接，生成时将自动核对可用素材",
+                "resources": {"gestures": {}, "dances": {}, "screens": {}, "expressions": {}, "countdown_seconds": []},
+            }
+
+    def generate(self, brief: str, *, options: dict[str, Any] | None = None) -> dict[str, Any]:
         clean = safe_text(brief, "演出需求", 600, required=True)
-        count = requested_steps(clean)
+        if private_text(clean) != clean:
+            raise ValueError("需求中疑似包含手机号、证件号或宾客隐私信息，请改为通用称谓")
+        enriched, option_steps, motion_mode = build_structured_brief(clean, options)
+        count = option_steps if option_steps is not None else requested_steps(clean)
         voice_only = re.search(r"(?:纯|仅(?:用|有|使用)?|只(?:用|有|使用))语音|(?:speech|voice) only", clean, re.I)
         with_expression = bool(re.search(r"(?:语音|播报)\s*(?:和|与|加|配合?|及|、|[+＋])\s*(?:面部)?表情", clean))
-        static = voice_only or re.search(
-            r"无(?:肢体)?动作|静态|不(?:要|用|含|做|执行|安排)?(?:任何)?(?:肢体)?动作|no (?:motion|movement)", clean, re.I
+        static = (
+            motion_mode == "static"
+            or voice_only
+            or re.search(
+                r"无(?:肢体)?动作|静态|不(?:要|用|含|做|执行|安排)?(?:任何)?(?:肢体)?动作|no (?:motion|movement)",
+                clean,
+                re.I,
+            )
         )
         if not self._slot.acquire(blocking=False):
             raise ValueError("正在生成另一份节目单，请稍后再试")
@@ -192,12 +294,16 @@ class ProgramComposer:
                 ))
             elif static:
                 resources = Resources(frozenset(), resources.screens)
-            prompt = messages(clean, resources)
+            elif motion_mode == "gesture":
+                resources = Resources(resources.actions - DANCES, resources.screens)
+            prompt = messages(enriched, resources)
             if voice_only:
                 prompt[0]["content"] += (
                     "\n本场仅允许语音、面部表情和人工确认，禁止任何动作、主题屏和倒计时画面。"
                     if with_expression else "\n本场只允许语音和人工确认，禁止任何动作或画面。"
                 )
+            elif motion_mode == "gesture":
+                prompt[0]["content"] += "\n本场仅允许礼仪手势，禁止使用舞蹈。"
             if count:
                 prompt[0]["content"] += f"\n本次 items 必须恰好有 {count} 个对象。"
             try:
@@ -213,6 +319,56 @@ class ProgramComposer:
                 raise ValueError("草稿与无动作要求不符，已拦截，请重新生成")
             if count and len(plan["items"]) != count:
                 raise ValueError(f"模型没有按要求编排 {count} 步，请重新生成")
+            return plan
+        finally:
+            self._slot.release()
+
+    def refine(
+        self,
+        current_plan: dict[str, Any],
+        instruction: str,
+        *,
+        motion_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a constrained natural-language refinement to an existing pending draft."""
+        clean = safe_text(instruction, "微调指令", 400, required=True)
+        if private_text(clean) != clean:
+            raise ValueError("微调指令中疑似包含手机号、证件号或宾客隐私信息，请改为通用称谓")
+        if motion_mode is not None and motion_mode != "" and motion_mode not in MOTION_MODES:
+            raise ValueError("动作模式无效")
+        static = motion_mode == "static" or bool(
+            re.search(r"纯语音|静态|无(?:肢体)?动作|(?:去掉|删除|不要|移除)(?:所有)?(?:肢体)?动作|no (?:motion|movement)", clean, re.I)
+        )
+        if not self._slot.acquire(blocking=False):
+            raise ValueError("正在生成另一份节目单，请稍后再试")
+        try:
+            try:
+                resources = Resources.for_robot(self.robot)
+            except RobotBackendError as exc:
+                logger.exception("program_resource_inventory_failed")
+                raise ValueError("无法读取机器人素材目录，请检查桥接连接后再微调") from exc
+            if static:
+                resources = Resources(frozenset(), resources.screens)
+            elif motion_mode == "gesture":
+                resources = Resources(resources.actions - DANCES, resources.screens)
+            draft_json = json.dumps(_draft_payload_for_refine(current_plan), ensure_ascii=False)
+            user_prompt = (
+                f"以下是当前待确认的节目草稿 JSON：\n{draft_json}\n\n"
+                f"请严格依据以下微调指令修改上述草稿，并输出完整的合法 JSON 对象（保留符合要求的部分）：\n{clean}"
+            )
+            prompt = messages(user_prompt, resources)
+            if static:
+                prompt[0]["content"] += "\n本次微调要求纯静态无动作，禁止包含任何动作或舞蹈。"
+            try:
+                raw = self.slow.draft_program_json(prompt)
+            except ValueError:
+                raise
+            except Exception as exc:
+                logger.exception("program_refine_model_failed")
+                raise ValueError("大模型暂时无法微调节目，请检查模型服务或稍后重试") from exc
+            plan = parse_draft(raw, resources)
+            if plan["has_motion"] and static:
+                raise ValueError("微调后的草稿仍包含动作，与无动作要求不符，请重试")
             return plan
         finally:
             self._slot.release()

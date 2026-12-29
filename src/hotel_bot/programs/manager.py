@@ -37,6 +37,7 @@ class ProgramManager:
         self._closing = False
         self._supervision: dict[str, tuple[str, int]] = {}
         self._reviews: dict[str, tuple[str, int, float]] = {}
+        self._deferred_schedules: dict[str, str] = {}
 
     @staticmethod
     def _display(record: dict[str, Any]) -> dict[str, Any]:
@@ -61,6 +62,17 @@ class ProgramManager:
         with self._lock:
             record = self._save(f"prog_{uuid4().hex[:12]}", plan, review_state="pending")
         self.state.publish_event("program", "program_generated", {"program_id": record["program_id"]})
+        return record
+
+    def update_generated_draft(self, program_id: str, *, revision: int, plan: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            current = self.db.get_program(program_id)
+            if not current:
+                raise ValueError("找不到该节目草稿")
+            if current["revision"] != revision or current["review_state"] != "pending":
+                raise ValueError("草稿已变更或已确认，请刷新后重试")
+            record = self._save(program_id, plan, is_template=False, review_state="pending")
+        self.state.publish_event("program", "program_refined", {"program_id": program_id, "revision": record["revision"]})
         return record
 
     def _copies_unreviewed(self, plan: dict[str, Any]) -> bool:
@@ -200,6 +212,7 @@ class ProgramManager:
     def start_program(
         self, program_id: str, *, supervised: bool = False, revision: int | None = None,
         schedule_id: str | None = None, static_mode: bool = False,
+        auto_static_on_clearance: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             plan = self._playable(program_id)
@@ -216,7 +229,7 @@ class ProgramManager:
             if schedule_id and self.state.get_active_task():
                 return denied("TASK_BUSY", "机器人正在服务其他宾客，已跳过本场排期")
             run = ProgramRun(self.robot, plan, mock_limit=self._mock_max_step_sec, schedule_id=schedule_id,
-                             static_mode=static_mode)
+                             static_mode=static_mode, auto_static_on_clearance=auto_static_on_clearance)
             result = run.start()
             if result["ok"]:
                 self._run = run
@@ -262,9 +275,11 @@ class ProgramManager:
     def schedule_program(
         self, *, program_id: str, run_at: str | None = None, delay_sec: float | None = None,
         cron_expr: str | None = None, now: datetime | None = None, require_future: bool = False,
-        revision: int | None = None,
+        revision: int | None = None, fallback_static: bool = False, busy_wait_sec: int = 120,
     ) -> dict[str, Any]:
         current = hotel_time(now)
+        if not 0 <= int(busy_wait_sec) <= 300:
+            return denied("INVALID_BUSY_WAIT", "忙碌顺延时间需在 0 到 300 秒之间")
         if sum((bool(run_at), delay_sec is not None, bool(cron_expr))) != 1:
             return denied("INVALID_SCHEDULE", "请只指定一种演出时间")
         spec: dict[str, Any] = {"schedule_type": "cron" if cron_expr else "once", "run_at": None, "cron_expr": None}
@@ -301,9 +316,65 @@ class ProgramManager:
                     return denied("SCHEDULE_CONFLICT", f"与《{existing['program_name']}》的演出时段重叠，请调整时间")
             record = self.db.upsert_program_schedule(
                 schedule_id=f"sched_{uuid4().hex[:12]}", program_id=program_id, **spec, next_run_at=stamp(due),
+                fallback_static=bool(fallback_static), busy_wait_sec=int(busy_wait_sec),
             )
         self.state.publish_event("program", "schedule_created", {"schedule_id": record["schedule_id"]})
         return {"ok": True, "schedule": record}
+
+    def update_schedule(
+        self,
+        schedule_id: str,
+        *,
+        enabled: bool | None = None,
+        fallback_static: bool | None = None,
+        busy_wait_sec: int | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        if busy_wait_sec is not None and not 0 <= int(busy_wait_sec) <= 300:
+            return denied("INVALID_BUSY_WAIT", "忙碌顺延时间需在 0 到 300 秒之间")
+        current = hotel_time(now)
+        with self._lock:
+            rows = self.list_schedules()
+            row = next((s for s in rows if s["schedule_id"] == schedule_id), None)
+            if not row:
+                return denied("SCHEDULE_NOT_FOUND", "排期不存在")
+            next_due: str | None = None
+            update_next = False
+            if enabled is True and not row["enabled"]:
+                plan = self._playable(row["program_id"])
+                if "error" in plan:
+                    return plan
+                if row["schedule_type"] == "once":
+                    if not row.get("run_at"):
+                        return denied("INVALID_SCHEDULE", "单次排期缺少开场时间")
+                    due = _parse_iso_dt(row["run_at"])
+                    if due <= current:
+                        return denied("PAST_SCHEDULE", "该单次排期已过期，请重新安排")
+                else:
+                    due = next_time(row, current.replace(second=0, microsecond=0) + timedelta(minutes=1))
+                    if due is None:
+                        return denied("INVALID_CRON", "排期没有有效日期")
+                candidate = {**row, "duration_sec": plan["duration_sec"]}
+                for other in rows:
+                    if other["schedule_id"] != schedule_id and other["enabled"] and overlaps(candidate, other, current):
+                        return denied("SCHEDULE_CONFLICT", f"与《{other['program_name']}》的演出时段重叠，请调整时间")
+                next_due = stamp(due)
+                update_next = True
+            if enabled is False:
+                self._supervision.pop(schedule_id, None)
+                self._deferred_schedules.pop(schedule_id, None)
+            updated = self.db.update_program_schedule_settings(
+                schedule_id,
+                enabled=enabled,
+                next_run_at=next_due,
+                update_next_run=update_next,
+                fallback_static=fallback_static,
+                busy_wait_sec=busy_wait_sec,
+            )
+            if not updated:
+                return denied("SCHEDULE_NOT_FOUND", "排期不存在")
+        self.state.publish_event("program", "schedule_updated", {"schedule_id": schedule_id})
+        return {"ok": True, "schedule": updated}
 
     def _due(self, row: dict[str, Any]) -> datetime:
         if row.get("next_run_at"):
@@ -333,8 +404,10 @@ class ProgramManager:
                 row.update(
                     program_name=plan.get("name", "已删除节目"), duration_sec=plan.get("duration_sec", 0),
                     has_wait=plan.get("has_wait", False), revision=plan.get("revision"),
+                    has_motion=bool(plan.get("has_motion", False)),
                     needs_supervision=bool(not self.state.mock and plan.get("has_motion")),
                     supervised=self._supervision.get(row["schedule_id"]) == (row["next_run_at"], plan.get("revision")),
+                    waiting_for_idle=row["schedule_id"] in self._deferred_schedules,
                 )
             return rows
 
@@ -353,6 +426,7 @@ class ProgramManager:
     def delete_schedule(self, schedule_id: str) -> dict[str, Any]:
         with self._lock:
             self._supervision.pop(schedule_id, None)
+            self._deferred_schedules.pop(schedule_id, None)
             if not self.db.delete_program_schedule(schedule_id):
                 return denied("SCHEDULE_NOT_FOUND", "排期不存在")
         self.state.publish_event("program", "schedule_deleted", {"schedule_id": schedule_id})
@@ -387,23 +461,49 @@ class ProgramManager:
         due = self._due(row)
         if current < due:
             return None
+        elapsed = (current - due).total_seconds()
+        busy_wait = max(0, min(300, int(row.get("busy_wait_sec") or 0)))
+        robot_busy = bool(self.state.get_active_task() is not None or (self._run and self._run.thread.is_alive()))
+        if robot_busy:
+            if 0 <= elapsed < busy_wait:
+                if self._deferred_schedules.get(sid) != stamp(due):
+                    self._deferred_schedules[sid] = stamp(due)
+                    self.state.publish_event("program", "schedule_deferred", {
+                        "schedule_id": sid, "program_id": pid, "busy_wait_sec": busy_wait,
+                    })
+                return None
+        was_deferred = self._deferred_schedules.pop(sid, None) == stamp(due)
         following = None if once else next_time(row, current.replace(second=0, microsecond=0) + timedelta(minutes=1))
         future = stamp(following) if following else None
         # Persist the claim before a side effect. A crash must never replay a performance.
         self.db.mark_schedule_fired(sid, stamp(due), disable=not following, next_run_at=future, status="claimed")
         armed = self._supervision.pop(sid, None)
         plan = self._playable(pid)
-        if (current - due).total_seconds() >= GRACE_SEC:
+        effective_grace = (busy_wait + 15) if was_deferred else GRACE_SEC
+        use_static_fallback = False
+        if robot_busy:
+            res = denied("TASK_BUSY", "机器人持续忙碌超过顺延窗口，已跳过本场排期")
+        elif elapsed >= effective_grace:
             res = denied("SCHEDULE_EXPIRED", "已错过开场时间，为避免扰客不自动补播")
         elif "error" in plan:
             res = plan
         else:
-            res = self.start_program(
-                pid, supervised=armed == (stamp(due), plan["revision"]),
-                revision=plan["revision"], schedule_id=sid,
+            is_supervised = armed == (stamp(due), plan["revision"])
+            use_static_fallback = bool(
+                row.get("fallback_static") and not self.state.mock and plan["has_motion"] and not is_supervised
             )
-        status = "started" if res["ok"] else "missed"
-        detail = res.get("detail", "")
+            res = self.start_program(
+                pid, supervised=is_supervised,
+                revision=plan["revision"], schedule_id=sid,
+                static_mode=use_static_fallback,
+                auto_static_on_clearance=bool(row.get("fallback_static")),
+            )
+        if res["ok"] and use_static_fallback:
+            status = "started_static"
+            detail = "未确认现场监护，已按排期策略自动降级为静态演出（仅语音与头屏）"
+        else:
+            status = "started" if res["ok"] else "missed"
+            detail = res.get("detail", "")
         self.db.mark_schedule_fired(sid, stamp(due), disable=not following, next_run_at=future, status=status, detail=detail)
         if not res["ok"]:
             title = plan.get("name", "排期节目")

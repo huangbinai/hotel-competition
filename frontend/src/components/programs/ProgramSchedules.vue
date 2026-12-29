@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { AlarmClock, CalendarDays, Check, Clock3, Plus, Trash2, X } from 'lucide-vue-next'
+import { AlarmClock, CalendarDays, Check, Clock3, Pause, Play, Plus, Trash2, X } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useBotState } from '@/composables/useBotState'
-import { api, formatApiError, type ProgramRecord, type ProgramSchedule } from '@/services/api'
+import { api, formatApiError, type ProgramRecord, type ProgramSchedule, type SchedulerStatus } from '@/services/api'
 
 const props = defineProps<{ programs: ProgramRecord[] }>()
 const { programEvent, showToast, health } = useBotState()
 const rows = ref<ProgramSchedule[]>([])
+const scheduler = ref<SchedulerStatus | null>(null)
 const busy = ref(false)
 const loading = ref(true)
 const failure = ref('')
@@ -15,22 +16,41 @@ const selected = ref('')
 const revision = ref<number>()
 const frequency = ref<'once' | 'daily' | 'weekly'>('once')
 const weekdays = ref([6])
+const fallbackStatic = ref(true)
+const busyWaitSec = ref(120)
 const days = ['日', '一', '二', '三', '四', '五', '六']
 const dayOrder = [1, 2, 3, 4, 5, 6, 0]
 const expanded = ref(false)
 const date = ref('')
 const time = ref('')
 const now = ref(Date.now())
-let timer: number
+let clockTimer: number
+let pollTimer: number
 let epoch = 0
 
 const available = computed(() => props.programs.filter(p => !p.is_template && !p.invalid && p.review_state !== 'pending'))
 const selectedProgram = computed(() => available.value.find(p => p.program_id === selected.value))
 const outdated = computed(() => selectedProgram.value && selectedProgram.value.revision !== revision.value)
 const upcoming = computed(() => rows.value.filter(s => s.enabled).sort((a, b) => String(a.next_run_at).localeCompare(String(b.next_run_at))))
+const pausedRows = computed(() => rows.value.filter(s => !s.enabled && s.last_status !== 'missed' && !(s.run_at && s.last_fired_at)))
 const missed = computed(() => rows.value.filter(s => s.last_status === 'missed'))
+const nextSchedule = computed(() => upcoming.value.find(s => Date.parse(s.next_run_at || '') > now.value) || null)
+const imminentSchedule = computed(() => {
+  const row = nextSchedule.value
+  if (!row || !row.next_run_at) return null
+  const remainingMs = Date.parse(row.next_run_at) - now.value
+  if (remainingMs > 0 && remainingMs <= 600_000) return { row, remainingMs }
+  return null
+})
 const beijing = (ms: number) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 16)
 const format = (iso?: string | null) => iso && Number.isFinite(Date.parse(iso)) ? beijing(Date.parse(iso)).replace('T', ' ') : '待核对'
+const formatCountdown = (ms: number) => {
+  const sec = Math.max(0, Math.floor(ms / 1000))
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  const s = sec % 60
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
 const canArm = (row: ProgramSchedule) => {
   const diff = Date.parse(row.next_run_at || '') - now.value
   return diff > 0 && diff <= 600_000
@@ -52,6 +72,7 @@ async function load() {
     const data = await api.getSchedules()
     if (request === epoch) {
       rows.value = data.schedules || []
+      scheduler.value = data.scheduler || null
       loadError.value = ''
     }
   } catch (err) {
@@ -66,6 +87,8 @@ function open(id = '') {
   failure.value = ''
   selected.value = id || available.value[0]?.program_id || ''
   revision.value = selectedProgram.value?.revision
+  fallbackStatic.value = true
+  busyWaitSec.value = 120
   const [d, t] = beijing(Date.now() + 15 * 60000).split('T')
   date.value = d
   time.value = t
@@ -91,12 +114,29 @@ async function submit() {
     await api.scheduleProgram({
       program_id: selected.value,
       revision: revision.value,
+      fallback_static: fallbackStatic.value,
+      busy_wait_sec: busyWaitSec.value,
       ...(frequency.value === 'once'
         ? { run_at: `${date.value}T${time.value}:00+08:00` }
         : { cron_expr: `${minute} ${hour} * * ${repeat}` })
     })
     expanded.value = false
     showToast('已保存演出排期')
+    await load()
+  } catch (err) {
+    failure.value = formatApiError(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function toggleEnabled(row: ProgramSchedule) {
+  busy.value = true
+  failure.value = ''
+  try {
+    const res = await api.updateSchedule(row.schedule_id, { enabled: !row.enabled })
+    if (!res.ok) throw new Error(res.schedule ? '操作未完成' : '更新失败')
+    showToast(row.enabled ? '排期已暂停' : '排期已恢复启用')
     await load()
   } catch (err) {
     failure.value = formatApiError(err)
@@ -127,18 +167,40 @@ async function change(row: ProgramSchedule, action: 'cancel' | 'arm') {
 watch(programEvent, e => { if (e?.name.startsWith('schedule_')) void load() })
 onMounted(() => {
   void load()
-  timer = window.setInterval(() => { now.value = Date.now(); void load() }, 15000)
+  clockTimer = window.setInterval(() => { now.value = Date.now() }, 1000)
+  pollTimer = window.setInterval(() => { void load() }, 15000)
 })
-onBeforeUnmount(() => { epoch++; window.clearInterval(timer) })
-defineExpose({ open, load, count: computed(() => upcoming.value.length), missed: computed(() => missed.value.length) })
+onBeforeUnmount(() => { epoch++; window.clearInterval(clockTimer); window.clearInterval(pollTimer) })
+defineExpose({
+  open,
+  load,
+  armSchedule: (row: ProgramSchedule) => change(row, 'arm'),
+  imminentSchedule,
+  count: computed(() => upcoming.value.length),
+  missed: computed(() => missed.value.length)
+})
 </script>
 
 <template>
   <section class="nanhu-card space-y-4 p-4 sm:p-5">
     <header class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 class="panel-heading flex items-center gap-2"><CalendarDays class="h-5 w-5 text-nanhu-jade" />演出日程</h2>
-        <p class="mt-1 text-xs text-nanhu-ink-muted">按北京时间执行 · 错过开场不补播 · 含人工确认的节目需现场操作</p>
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="panel-heading flex items-center gap-2"><CalendarDays class="h-5 w-5 text-nanhu-jade" />演出日程</h2>
+          <span
+            v-if="scheduler"
+            data-testid="scheduler-status-badge"
+            class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+            :class="scheduler.running ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-rose-50 text-rose-800 border border-rose-200'"
+          >
+            <i class="h-1.5 w-1.5 rounded-full bg-current" />
+            {{ scheduler.running ? '调度器运行中' : '调度器未启动' }}
+          </span>
+          <span v-if="nextSchedule?.next_run_at" class="rounded-full bg-nanhu-gold-wash px-2.5 py-0.5 text-[11px] font-semibold tabular-nums text-nanhu-gold-dark">
+            下一场倒计时 {{ formatCountdown(Date.parse(nextSchedule.next_run_at) - now) }}
+          </span>
+        </div>
+        <p class="mt-1 text-xs text-nanhu-ink-muted">按北京时间每秒巡检 · 错过开场不补播 · 可选未监护自动降级静态与忙碌顺延</p>
       </div>
       <button v-if="!expanded" class="p2-btn primary" :disabled="!available.length" @click="open()"><Plus />新增排期</button>
     </header>
@@ -170,8 +232,21 @@ defineExpose({ open, load, count: computed(() => upcoming.value.length), missed:
           <input v-model="weekdays" class="mr-1 accent-nanhu-jade" type="checkbox" :value="i" />周{{ days[i] }}
         </label>
       </fieldset>
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <label class="flex cursor-pointer items-start gap-2 rounded-lg border border-nanhu-border bg-white px-3 py-2 text-xs text-nanhu-ink">
+          <input v-model="fallbackStatic" type="checkbox" class="mt-0.5 accent-nanhu-jade" />
+          <span>未确认监护或净空受阻时，自动降级为静态演出（仅语音 + 头屏，零动作）</span>
+        </label>
+        <label class="p2-field">机器人忙碌时
+          <select v-model.number="busyWaitSec">
+            <option :value="120">顺延等待 2 分钟（推荐）</option>
+            <option :value="60">顺延等待 1 分钟</option>
+            <option :value="0">忙碌即跳过</option>
+          </select>
+        </label>
+      </div>
       <p v-if="selectedProgram?.has_motion && !health?.mock" class="text-xs leading-5 text-amber-900">
-        本节目含动作。每次开场前 10 分钟内须现场确认监护，重启服务后需再次确认。未确认将跳过该场。
+        本节目含动作。每次开场前 10 分钟内须现场确认监护，重启服务后需再次确认。{{ fallbackStatic ? '若未确认将自动降级为静态演出。' : '未确认将跳过该场。' }}
       </p>
       <div v-if="outdated" role="alert" class="flex flex-wrap items-center gap-2 text-sm text-amber-900">
         节目已被修改，请核对新版内容和时长。
@@ -198,7 +273,13 @@ defineExpose({ open, load, count: computed(() => upcoming.value.length), missed:
       <li v-for="row in upcoming" :key="row.schedule_id" class="flex flex-wrap items-center justify-between gap-3 py-3">
         <div class="flex min-w-0 items-center gap-3">
           <Clock3 class="h-5 w-5 shrink-0 text-nanhu-gold-dark" />
-          <div class="min-w-0"><h3 class="break-words text-sm font-semibold">{{ row.program_name }}</h3>
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <h3 class="break-words text-sm font-semibold">{{ row.program_name }}</h3>
+              <span v-if="row.fallback_static" class="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">静态降级</span>
+              <span v-if="row.busy_wait_sec" class="rounded-full bg-nanhu-mist px-2 py-0.5 text-[10px] font-medium text-nanhu-jade">顺延 {{ Math.round((row.busy_wait_sec || 0) / 60) || row.busy_wait_sec }} {{ (row.busy_wait_sec || 0) >= 60 ? '分' : '秒' }}</span>
+              <span v-if="row.waiting_for_idle" class="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">等待空闲中…</span>
+            </div>
             <p class="mt-1 text-xs text-nanhu-ink-muted">{{ recurrence(row) }} · 下次 {{ format(row.next_run_at) }}{{ row.has_wait ? ' · 需要司仪确认' : '' }}</p>
           </div>
         </div>
@@ -206,9 +287,22 @@ defineExpose({ open, load, count: computed(() => upcoming.value.length), missed:
           <button v-if="row.needs_supervision" class="p2-btn" :disabled="busy || row.supervised || !canArm(row)" @click="change(row, 'arm')">
             {{ row.supervised ? '本场已确认监护' : canArm(row) ? '确认本场监护' : '开场前 10 分钟内确认监护' }}
           </button>
+          <button class="p2-btn" :disabled="busy" @click="toggleEnabled(row)"><Pause />暂停</button>
           <button class="p2-btn danger" :disabled="busy" @click="change(row, 'cancel')"><Trash2 />取消排期</button>
         </div>
       </li>
     </ul>
+    <div v-if="pausedRows.length" class="space-y-2 border-t border-nanhu-border pt-3">
+      <p class="text-xs font-semibold text-nanhu-ink-muted">已暂停排期（{{ pausedRows.length }}）</p>
+      <ul class="divide-y divide-nanhu-border/70">
+        <li v-for="row in pausedRows" :key="row.schedule_id" class="flex flex-wrap items-center justify-between gap-3 py-2 text-xs">
+          <span class="text-nanhu-ink-muted"><b class="text-nanhu-ink">{{ row.program_name }}</b> · {{ recurrence(row) }} · 已暂停</span>
+          <div class="flex items-center gap-2">
+            <button class="p2-btn !min-h-8 !py-1" :disabled="busy" @click="toggleEnabled(row)"><Play />恢复启用</button>
+            <button class="p2-btn danger !min-h-8 !py-1" :disabled="busy" @click="change(row, 'cancel')"><Trash2 />移除</button>
+          </div>
+        </li>
+      </ul>
+    </div>
   </section>
 </template>

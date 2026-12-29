@@ -8,6 +8,7 @@ import re
 from typing import Any, Protocol, runtime_checkable
 
 from ..db import CN_TZ, Database, now_iso
+from ..dialogue.privacy import private_text
 from ..guest_labels import sanitize_guest_label, sanitize_optional_guest_label
 from .bom import MAX_GUEST_COUNT, arrival_guests, describe_bom_catalog, valid_guest_count
 from .catalog import COLUMNS, apply_import, describe_items, preview_import, record_move
@@ -15,8 +16,12 @@ from .errors import PmsValidationError, conflict
 from .forecast import forecast_with_scenarios
 from .supply import inventory_for_day, list_purchases, purchase_view, record_usage, seal_usage
 from .tasks import (
+    VALID_DEPARTMENTS,
+    VALID_PRIORITIES,
+    VALID_TASK_TYPES,
     apply_checkout_deduction,
     enrich_rooms_operational_status,
+    normalize_ops_rules,
     reconcile_tasks,
     settle_pending_issues,
     sync_cleaning_cycles,
@@ -100,7 +105,18 @@ class PurchaseAdapter(Protocol):
 class StaffTaskAdapter(Protocol):
     """Optional capability for plugins that provide employee work orders."""
 
-    def list_tasks(self, *, status: str | None = None, limit: int = 100, offset: int = 0) -> list[dict]: ...
+    def list_tasks(
+        self,
+        *,
+        status: str | None = None,
+        priority: str | None = None,
+        assignee_type: str | None = None,
+        task_type: str | None = None,
+        origin: str | None = None,
+        q: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict]: ...
     def start_task(self, task_id: int) -> dict: ...
     def complete_task(self, task_id: int, *, complete_cleaning: bool = False) -> dict: ...
     def reconcile_tasks(self, today: date | None = None, *, now: datetime | None = None) -> list[dict]: ...
@@ -379,8 +395,130 @@ class BasePmsAdapter:
         with self.db.transaction():
             return self._forecast(*self._snapshot(), effective_today, self._validate_horizon(horizon_days))[0]
 
-    def list_tasks(self, *, status: str | None = None, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
-        return self.db.list_pms_tasks(self.mode, status=status, limit=limit, offset=offset)
+    def get_ops_rules(self) -> dict[str, Any]:
+        saved = self.db.get_pms_ops_rules(self.mode)
+        return normalize_ops_rules(saved, default_cutoff_hour=self.checkout_cutoff_hour)
+
+    def update_ops_rules(self, raw: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise PmsValidationError("INVALID_RULES", "规则配置格式无效")
+        rules = normalize_ops_rules(raw, default_cutoff_hour=self.checkout_cutoff_hour)
+        with self.db.transaction(immediate=True):
+            self.db.save_pms_ops_rules(self.mode, rules)
+            self.reconcile_tasks()
+        self._event("ops_rules_updated", checkout_cutoff_hour=rules["checkout_cutoff_hour"])
+        return rules
+
+    def create_manual_task(
+        self,
+        *,
+        title: str,
+        detail: str = "",
+        room_no: str = "",
+        priority: str = "normal",
+        assignee_type: str = "housekeeping",
+        task_type: str = "custom",
+        is_exception: bool = False,
+    ) -> dict[str, Any]:
+        clean_title = str(title or "").strip()
+        if not 1 <= len(clean_title) <= 80:
+            raise PmsValidationError("INVALID_TITLE", "任务标题需在 1 到 80 字之间")
+        clean_detail = str(detail or "").strip()[:300]
+        if private_text(clean_title) != clean_title or private_text(clean_detail) != clean_detail:
+            raise PmsValidationError("PRIVACY_BLOCKED", "任务内容疑似包含手机号、证件号或个人隐私信息，请改为通用称谓")
+        if priority not in VALID_PRIORITIES:
+            raise PmsValidationError("INVALID_PRIORITY", "优先级无效")
+        if assignee_type not in VALID_DEPARTMENTS:
+            raise PmsValidationError("INVALID_DEPARTMENT", "负责部门无效")
+        if task_type not in VALID_TASK_TYPES:
+            raise PmsValidationError("INVALID_TASK_TYPE", "任务类型无效")
+        clean_room = str(room_no or "").strip()
+        if clean_room:
+            rooms, _ = self._snapshot()
+            if not any(r["room_no"] == clean_room for r in rooms):
+                raise PmsValidationError("UNKNOWN_ROOM", f"找不到房号 {clean_room}")
+        task = self.db.create_manual_pms_task(
+            self.mode,
+            title=clean_title,
+            detail=clean_detail,
+            room_no=clean_room,
+            priority=priority,
+            assignee_type=assignee_type,
+            task_type=task_type,
+            is_exception=bool(is_exception),
+        )
+        self._event("task_created", task_id=task["id"], task_type=task["task_type"], room_no=clean_room, origin="manual")
+        return task
+
+    def batch_update_tasks(
+        self,
+        task_ids: list[int],
+        action: str,
+        *,
+        complete_cleaning: bool = False,
+    ) -> dict[str, Any]:
+        if action not in ("start", "complete"):
+            raise PmsValidationError("INVALID_ACTION", "批量操作仅支持 start 或 complete")
+        updated_ids: list[int] = []
+        skipped: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for raw_id in task_ids[:100]:
+            if type(raw_id) is not int or raw_id <= 0 or raw_id in seen:
+                continue
+            seen.add(raw_id)
+            try:
+                if action == "start":
+                    self.start_task(raw_id)
+                else:
+                    self.complete_task(raw_id, complete_cleaning=complete_cleaning)
+                updated_ids.append(raw_id)
+            except PmsValidationError as exc:
+                skipped.append({"id": raw_id, "error": exc.code, "detail": str(exc)})
+        return {"ok": True, "action": action, "updated_ids": updated_ids, "skipped": skipped}
+
+    def list_tasks(
+        self,
+        *,
+        status: str | None = None,
+        priority: str | None = None,
+        assignee_type: str | None = None,
+        task_type: str | None = None,
+        origin: str | None = None,
+        q: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        return self.db.list_pms_tasks(
+            self.mode,
+            status=status,
+            priority=priority,
+            assignee_type=assignee_type,
+            task_type=task_type,
+            origin=origin,
+            q=q,
+            limit=limit,
+            offset=offset,
+        )
+
+    def count_tasks(
+        self,
+        *,
+        status: str | None = None,
+        priority: str | None = None,
+        assignee_type: str | None = None,
+        task_type: str | None = None,
+        origin: str | None = None,
+        q: str | None = None,
+    ) -> int:
+        return self.db.count_pms_tasks(
+            self.mode,
+            status=status,
+            priority=priority,
+            assignee_type=assignee_type,
+            task_type=task_type,
+            origin=origin,
+            q=q,
+        )
 
     def start_task(self, task_id: int) -> dict[str, Any]:
         with self.db.transaction(immediate=True) as conn:
@@ -445,8 +583,9 @@ class BasePmsAdapter:
         sync_cleaning_cycles(self.db, self.mode, rooms, today.isoformat())
         seal_usage(self.db, self.mode, today)
         rows, _, _ = self._forecast(rooms, bookings, today, self.default_horizon_days)
+        rules = self.get_ops_rules()
         return reconcile_tasks(self.db, self.mode, rooms, bookings, rows, today, now_cn=now,
-                               cutoff_hour=self.checkout_cutoff_hour)
+                               cutoff_hour=self.checkout_cutoff_hour, rules=rules)
 
     def summary(self) -> dict:
         return self.overview()["stats"]
@@ -482,12 +621,19 @@ class BasePmsAdapter:
             r["active_booking_ids"] = ids
             r["needs_review"] = len(ids) != int(r["status"] == "occupied")
 
+        rules = self.get_ops_rules()
+        manual_exceptions = [
+            t for t in self.db.list_pms_tasks(self.mode, status="open", origin="manual", limit=100)
+            if t.get("is_exception")
+        ]
         rooms, exceptions, stats_extra = enrich_rooms_operational_status(
             rooms,
             bookings,
             effective_today,
             now_cn=now,
             cutoff_hour=self.checkout_cutoff_hour,
+            rules=rules,
+            manual_exceptions=manual_exceptions,
         )
 
         replenishment_orders = [
@@ -525,6 +671,7 @@ class BasePmsAdapter:
             "horizon_days": horizon,
             "business_date": effective_today.isoformat(),
             "exceptions": exceptions,
+            "ops_rules": rules,
             "tasks": tasks,
             "replenishment_orders": replenishment_orders,
             "bom_catalog": describe_bom_catalog(rows),

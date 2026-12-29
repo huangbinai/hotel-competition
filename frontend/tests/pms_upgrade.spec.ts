@@ -479,6 +479,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     expect(wrapper.get('.tile').text()).toContain('1509')
     expect(wrapper.get('[data-testid="floor-22"]').attributes('disabled')).toBeDefined()
     await wrapper.get('[aria-label="搜索房号或房型"]').setValue('2201')
+    await wrapper.get('[data-testid="toggle-exceptions-detail"]').trigger('click')
     const inspect = wrapper.get('[data-testid="exception-overdue_checkout-1502"]').findAll('button').find(b => b.text() === '查看房态')
     await inspect!.trigger('click')
     expect(wrapper.get('[data-testid="room-actions"]').text()).toContain('1502')
@@ -575,8 +576,9 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     const banner = wrapper.get('[data-testid="pms-exceptions-banner"]')
     expect(banner.text()).toContain('高优先级运营异常（2）')
     expect(banner.text()).toContain('超时未退')
-    expect(banner.text()).toContain('1502')
     expect(banner.text()).toContain('抢房风险')
+    await banner.get('[data-testid="toggle-exceptions-detail"]').trigger('click')
+    expect(banner.text()).toContain('1502')
     expect(banner.text()).toContain('1509')
 
     // 4 core room status KPIs
@@ -597,7 +599,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     await wrapper.findAll('.filter').find(b => b.text().includes('预离'))!.trigger('click')
     expect(wrapper.findAll('.tile').map(t => t.attributes('data-testid'))).toEqual(['room-1502'])
 
-    // Quick action: 立即退房 on overdue 1502
+    // Quick action: click 立即退房 on overdue 1502 (banner already expanded above)
     const overdueCard = wrapper.get('[data-testid="exception-overdue_checkout-1502"]')
     await overdueCard.findAll('button').find(b => b.text().trim() === '立即退房')!.trigger('click')
     await flushPromises()
@@ -653,6 +655,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
 
     const panel = wrapper.get('[data-testid="pms-tasks-panel"]')
     expect(panel.text()).toContain('1509 室加急抢房清理')
+    await panel.get('[data-testid="expand-task-21"]').trigger('click')
     expect(panel.text()).toContain('饮用水(瓶) ×2')
     expect(panel.text()).toContain('牙具(套) ×2')
 

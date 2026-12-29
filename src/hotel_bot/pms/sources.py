@@ -431,7 +431,10 @@ class _PmsSession:
         """Catch up after midnight, the daily checkout cutoff, restart or a missed timer."""
         current = (now or datetime.now(CN_TZ)).astimezone(CN_TZ)
         with self._lock:
-            period = (self._revision, current.date(), current.hour >= self._cfg.pms_checkout_cutoff_hour)
+            cutoff = self._cfg.pms_checkout_cutoff_hour
+            if isinstance(self._active, BasePmsAdapter):
+                cutoff = int(self._active.get_ops_rules().get("checkout_cutoff_hour", cutoff))
+            period = (self._revision, current.date(), cutoff, current.hour >= cutoff)
             if not force and period == self._last_period:
                 return False
             if isinstance(self._active, StaffTaskAdapter):
@@ -498,12 +501,50 @@ class _PmsSession:
                 raw = self._active.overview(today)
             return self._describe(raw)
 
-    def task_page(self, *, status: str | None = None, limit: int = 100, offset: int = 0) -> dict:
+    def task_page(
+        self,
+        *,
+        status: str | None = None,
+        priority: str | None = None,
+        assignee_type: str | None = None,
+        task_type: str | None = None,
+        origin: str | None = None,
+        q: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict:
         with self._lock:
             if not isinstance(self._active, StaffTaskAdapter):
                 raise PmsValidationError("TASKS_UNSUPPORTED", "当前数据源不支持员工工单", http_status=409)
-            tasks = self._active.list_tasks(status=status, limit=limit, offset=offset)
-            return {"source_revision": self._revision, "count": len(tasks), "tasks": tasks}
+            if isinstance(self._active, BasePmsAdapter):
+                tasks = self._active.list_tasks(
+                    status=status,
+                    priority=priority,
+                    assignee_type=assignee_type,
+                    task_type=task_type,
+                    origin=origin,
+                    q=q,
+                    limit=limit,
+                    offset=offset,
+                )
+                total = self._active.count_tasks(
+                    status=status,
+                    priority=priority,
+                    assignee_type=assignee_type,
+                    task_type=task_type,
+                    origin=origin,
+                    q=q,
+                )
+            else:
+                tasks = self._active.list_tasks(status=status, limit=limit, offset=offset)
+                total = len(tasks)
+            return {"source_revision": self._revision, "count": len(tasks), "total": total, "tasks": tasks}
+
+    def get_ops_rules(self) -> dict:
+        with self._lock:
+            if not isinstance(self._active, BasePmsAdapter):
+                raise PmsValidationError("RULES_UNSUPPORTED", "当前数据源不支持规则设置", http_status=409)
+            return {"source_revision": self._revision, "rules": self._active.get_ops_rules()}
 
     def list_tasks(self, *, status: str | None = None, limit: int = 100, offset: int = 0) -> list[dict]:
         return self.task_page(status=status, limit=limit, offset=offset)["tasks"]

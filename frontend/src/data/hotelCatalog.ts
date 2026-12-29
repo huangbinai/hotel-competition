@@ -206,7 +206,17 @@ export const PMS_TASK_TYPE_LABELS: Record<string, string> = {
   pre_arrival_prep: '预抵客房准备',
   rush_turnover: '抢房加急翻房',
   overdue_followup: '超时未退跟进',
-  consumables_replenish: '耗材补货备货'
+  consumables_replenish: '耗材补货备货',
+  maintenance_check: '维修房巡检',
+  custom: '人工运维'
+}
+
+export const PMS_DEPARTMENT_LABELS: Record<string, string> = {
+  housekeeping: '客房部',
+  front_desk: '前台',
+  purchasing: '采购部',
+  engineering: '工程部',
+  concierge: '礼宾部'
 }
 
 export const LANG_LABELS: Record<string, string> = {

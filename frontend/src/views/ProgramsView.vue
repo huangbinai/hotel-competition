@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { AlertTriangle, CalendarClock, ClipboardCheck, Copy, Hand, History, MonitorPlay, Music2, Pencil, Play, Plus, ShieldAlert, Sparkles, Trash2, X } from 'lucide-vue-next'
+import { AlertTriangle, CalendarClock, ClipboardCheck, Copy, Hand, History, Monitor, MonitorPlay, Music2, Pencil, Play, Plus, RotateCcw, ShieldAlert, Sparkles, Square, Trash2, Volume2, X } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import ProgramDirector from '@/components/programs/ProgramDirector.vue'
@@ -33,7 +33,117 @@ const startingId = ref<string | null>(null)
 const director = ref<InstanceType<typeof ProgramDirector>>()
 const calendar = ref<InstanceType<typeof ProgramSchedules>>()
 const screens = ref<HeadScreenAsset[]>([])
+const screenGroup = ref('酒店表情')
+const screenGroups = computed(() => {
+  const unique = [...new Set(screens.value.map(s => s.group))]
+  return unique
+})
+const filteredScreens = computed(() => {
+  if (screenGroup.value === 'ALL') return screens.value
+  const matches = screens.value.filter(s => s.group === screenGroup.value)
+  return matches.length ? matches : screens.value
+})
+const expressionAssets = computed(() => screens.value.filter(s => s.group === '酒店表情'))
 const playingAsset = ref('')
+
+// Manual TTS broadcast state
+const ttsLang = ref<'zh' | 'en' | 'ja' | 'ko'>('zh')
+const ttsText = ref('')
+const ttsAssetId = ref('')
+const ttsBusy = ref(false)
+const ttsStopping = ref(false)
+const ttsError = ref('')
+const TTS_LANGS = [
+  { key: 'zh' as const, label: '中文' },
+  { key: 'en' as const, label: 'English' },
+  { key: 'ja' as const, label: '日本語' },
+  { key: 'ko' as const, label: '한국어' }
+]
+const TTS_PRESETS: Record<'zh' | 'en' | 'ja' | 'ko', Array<{ label: string; text: string }>> = {
+  zh: [
+    { label: '大堂迎宾', text: '各位来宾您好，欢迎光临嘉兴南湖雷迪森酒店，祝您下榻愉快！' },
+    { label: '活动开场提醒', text: '各位来宾请注意，本场大堂互动活动即将在五分钟后开始，请移步舞台附近观赏。' },
+    { label: '安全净空提示', text: '机器人即将开始礼仪展示，请各位来宾配合保持两米以上安全距离，谢谢！' },
+    { label: '餐厅指引', text: '温馨提示：自助餐厅位于一楼电梯右侧，如需带路请轻唤我前往。' },
+    { label: '礼貌送别', text: '感谢您的光临，祝您旅途平安顺遂，期待再次与您在南湖相聚！' }
+  ],
+  en: [
+    { label: 'Welcome', text: 'Welcome to Landison Hotel Jiaxing Nanhu. We wish you a pleasant stay!' },
+    { label: 'Event Soon', text: 'Dear guests, our lobby presentation will begin in five minutes. Please feel free to gather around.' },
+    { label: 'Clearance', text: 'The robot is about to perform. Please kindly keep a safety distance of two meters. Thank you!' },
+    { label: 'Dining', text: 'Our dining area is located near the first-floor lobby. Please let me know if you need guidance.' },
+    { label: 'Farewell', text: 'Thank you for visiting us. Have a safe and wonderful journey ahead!' }
+  ],
+  ja: [
+    { label: 'ようこそ', text: '嘉興南湖レディソンホテルへようこそ。ごゆっくりお過ごしください。' },
+    { label: '開演案内', text: 'まもなくロビーイベントが始まります。ぜひお近くでご覧ください。' },
+    { label: '安全距離', text: 'ロボットのパフォーマンスを行います。安全のため2メートル以上離れてご覧ください。' },
+    { label: 'お見送り', text: '本日はご利用いただき誠にありがとうございました。お気をつけてお帰りください。' }
+  ],
+  ko: [
+    { label: '환영 인사', text: '가흥 남호 래디슨 호텔에 오신 것을 환영합니다. 편안한 투숙 되세요!' },
+    { label: '공연 안내', text: '잠시 후 로비 이벤트가 시작됩니다. 많은 관심 부탁드립니다.' },
+    { label: '안전 거리', text: '로봇 공연이 시작됩니다. 안전을 위해 2미터 이상 거리를 유지해 주세요.' },
+    { label: '배웅 인사', text: '방문해 주셔서 감사합니다. 안전하고 즐거운 여정 되시길 바랍니다.' }
+  ]
+}
+const ttsBlockedReason = computed(() => {
+  if (health.value && !health.value.robot_online) return '机器人离线，暂无法下发语音播报'
+  if (activeTask.value) return '机器人正在执行演出、导览或陪护任务，请空闲后再播报'
+  return ''
+})
+const currentTtsPresets = computed(() => TTS_PRESETS[ttsLang.value] || TTS_PRESETS.zh)
+
+async function sendTts() {
+  const clean = ttsText.value.trim()
+  if (!clean || ttsBusy.value || ttsBlockedReason.value) return
+  ttsBusy.value = true
+  ttsError.value = ''
+  try {
+    const res = await api.broadcastTts({
+      text: clean,
+      lang: ttsLang.value,
+      ...(ttsAssetId.value ? { asset_id: ttsAssetId.value } : {})
+    })
+    if (!res.ok) {
+      ttsError.value = res.detail || res.error || '播报下发失败'
+      showToast(ttsError.value, 'warn')
+    } else {
+      showToast('已下发即时语音播报' + (ttsAssetId.value && res.screen_ok ? '（已联动头屏）' : ''))
+    }
+  } catch (err) {
+    ttsError.value = formatApiError(err)
+    showToast(ttsError.value, 'error')
+  } finally {
+    ttsBusy.value = false
+  }
+}
+
+async function stopTts() {
+  if (ttsStopping.value) return
+  ttsStopping.value = true
+  try {
+    const res = await api.stopTts()
+    if (res.ok) showToast(res.stopped ? '已停止当前语音播报' : (res.detail || '当前无手动播报'))
+    else showToast(res.detail || '停止播报未确认', 'warn')
+  } catch (err) {
+    showToast(formatApiError(err), 'error')
+  } finally {
+    ttsStopping.value = false
+  }
+}
+
+async function resetHeadScreen() {
+  if (playingAsset.value || startBlocked.value || activeTask.value) return
+  playingAsset.value = 'hotel_expr_neutral'
+  try {
+    const result = await api.playHeadScreen('hotel_expr_neutral')
+    if (result.ok) showToast('机器人头屏已恢复待机守候')
+    else showToast(result.detail || '头屏未确认恢复', 'error')
+  } catch (err) { showToast(formatApiError(err), 'error') }
+  finally { playingAsset.value = '' }
+}
+
 async function playExpression(asset: HeadScreenAsset) {
   if (playingAsset.value || startBlocked.value || activeTask.value) return
   playingAsset.value = asset.asset_id
@@ -43,6 +153,14 @@ async function playExpression(asset: HeadScreenAsset) {
     else showToast(result.detail || '头屏未确认播放', 'error')
   } catch (err) { showToast(formatApiError(err), 'error') }
   finally { playingAsset.value = '' }
+}
+
+const imminentSchedule = computed(() => calendar.value?.imminentSchedule ?? null)
+function formatCountdown(ms: number) {
+  const sec = Math.max(0, Math.floor(ms / 1000))
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 const studio = ref<InstanceType<typeof ProgramStudio>>()
 const editing = ref<ProgramRecord | null>()
@@ -362,6 +480,40 @@ onBeforeUnmount(() => { loadEpoch++; runsEpoch++; window.clearTimeout(followUpTi
     </div>
 
     <ProgramDirector ref="director" @finished="loadRunsOnly" />
+    <section
+      v-if="imminentSchedule"
+      data-testid="preshow-reminder-banner"
+      role="status"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-nanhu-gold/50 bg-nanhu-gold-wash/75 px-4 py-3 text-xs text-nanhu-ink"
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <CalendarClock class="h-4 w-4 shrink-0 text-nanhu-gold-dark" />
+        <span class="font-semibold text-nanhu-jade">即将开演：《{{ imminentSchedule.row.program_name }}》</span>
+        <span class="rounded-full bg-white px-2 py-0.5 font-mono font-semibold tabular-nums text-nanhu-gold-dark">
+          倒计时 {{ formatCountdown(imminentSchedule.remainingMs) }}
+        </span>
+        <span v-if="imminentSchedule.row.fallback_static" class="rounded-full bg-emerald-50 px-2 py-0.5 font-medium text-emerald-800">
+          未监护自动降级静态
+        </span>
+        <span v-if="imminentSchedule.row.waiting_for_idle" class="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-900">
+          等待空闲顺延中
+        </span>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          v-if="imminentSchedule.row.needs_supervision && !imminentSchedule.row.supervised"
+          type="button"
+          class="p2-btn primary !min-h-8 !py-1"
+          @click="calendar?.armSchedule(imminentSchedule.row)"
+        >
+          确认本场监护
+        </button>
+        <span v-else-if="imminentSchedule.row.supervised" class="rounded-full bg-emerald-100 px-2.5 py-1 font-semibold text-emerald-800">
+          本场已确认监护
+        </span>
+        <button type="button" class="p2-btn !min-h-8 !py-1" @click="activeTab = 'schedules'">查看排期</button>
+      </div>
+    </section>
     <p v-if="health && !health.robot_online" role="alert" class="rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-900">
       机器人离线，已暂停开演和快捷动作。仍可编辑节目和模拟彩排。
     </p>
@@ -370,7 +522,7 @@ onBeforeUnmount(() => { loadEpoch++; runsEpoch++; window.clearTimeout(followUpTi
         :gestures="gestures" :dances="dances" :screens="screens" :start-blocked="startBlocked"
         @close="editing = undefined" @saved="saved" @template="templateSaved" />
       <ProgramRehearsal v-else-if="rehearsal" :plan="rehearsal" @close="rehearsal = undefined" />
-      <ProgramComposer v-else-if="composing" :available="aiAvailable" @close="composing = false; loadAll()" @generated="generated" />
+      <ProgramComposer v-else-if="composing" :available="aiAvailable" @close="composing = false; loadAll()" @generated="generated" @edit="composing = false; openEditor($event)" />
       <ProgramReview v-else-if="reviewing" :source="reviewing" @close="closeReview()" @edit="openEditor" @approved="closeReview" />
     </div>
     <section v-show="browsing" class="nanhu-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
@@ -398,7 +550,7 @@ onBeforeUnmount(() => { loadEpoch++; runsEpoch++; window.clearTimeout(followUpTi
             @click="activeTab = 'actions'"
           >
             <Music2 class="h-3.5 w-3.5" />
-            单舞与快捷动作
+            现场快捷操控
           </button>
           <button role="tab" data-testid="programs-tab-schedules" :aria-selected="activeTab === 'schedules'"
             class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold"
@@ -547,19 +699,177 @@ onBeforeUnmount(() => { loadEpoch++; runsEpoch++; window.clearTimeout(followUpTi
       </div>
     </section>
 
-    <!-- Tab 2: Quick 5 Dances + 11 Gestures -->
+    <!-- Tab 2: Unified Quick Control Console (TTS + Head Screen + 5 Dances + 11 Gestures) -->
     <div v-if="browsing && activeTab === 'actions'" class="grid grid-cols-1 gap-4 lg:grid-cols-12">
-      <details v-if="screens.length" class="nanhu-card p-4 text-xs lg:col-span-12">
-        <summary class="cursor-pointer font-semibold text-nanhu-jade">机器人头屏试播（{{ screens.length }}）</summary>
-        <p class="my-3 text-nanhu-ink-muted">点击后会立即切换机器人面部屏幕。请在机器人空闲时试播。</p>
-        <div v-for="group in new Set(screens.map(s => s.group))" :key="group" class="mt-3 flex flex-wrap items-center gap-2">
-          <span class="w-16 font-semibold text-nanhu-ink-muted">{{ group }}</span>
-          <button v-for="asset in screens.filter(s => s.group === group)" :key="asset.asset_id" type="button"
-            :disabled="!!playingAsset || startBlocked || !!activeTask" class="rounded-lg border border-nanhu-border px-3 py-2 hover:bg-nanhu-mist disabled:opacity-50" @click="playExpression(asset)">
-            {{ playingAsset === asset.asset_id ? '播放中…' : asset.label_zh }}
+      <!-- Card 1: Instant TTS Broadcast -->
+      <section data-testid="tts-broadcast-card" class="nanhu-card flex flex-col justify-between p-4 sm:p-5 lg:col-span-6">
+        <div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-nanhu-mist text-nanhu-jade">
+                <Volume2 class="h-4 w-4" />
+              </span>
+              <h2 class="panel-heading">即时语音播报（TTS）</h2>
+            </div>
+            <span class="rounded-full bg-nanhu-mist px-2.5 py-0.5 text-[11px] font-semibold text-nanhu-jade">
+              支持四语种
+            </span>
+          </div>
+
+          <div class="mt-3 flex flex-wrap items-center gap-1.5" role="group" aria-label="播报语种">
+            <button
+              v-for="l in TTS_LANGS"
+              :key="l.key"
+              type="button"
+              class="rounded-lg border px-2.5 py-1 text-xs font-medium transition"
+              :class="ttsLang === l.key ? 'border-nanhu-jade bg-nanhu-jade text-white' : 'border-nanhu-border bg-white text-nanhu-ink-muted hover:border-nanhu-jade/50 hover:text-nanhu-jade'"
+              @click="ttsLang = l.key"
+            >
+              {{ l.label }}
+            </button>
+            <span class="ml-auto text-[11px] tabular-nums text-nanhu-ink-muted">{{ ttsText.length }} / 300</span>
+          </div>
+
+          <div class="mt-2.5 flex flex-wrap gap-1.5">
+            <button
+              v-for="preset in currentTtsPresets"
+              :key="preset.label"
+              type="button"
+              class="rounded-lg border border-nanhu-border bg-nanhu-paper px-2.5 py-1 text-[11px] font-medium text-nanhu-jade transition hover:border-nanhu-gold hover:bg-nanhu-gold-wash/40"
+              @click="ttsText = preset.text; ttsError = ''"
+            >
+              {{ preset.label }}
+            </button>
+          </div>
+
+          <textarea
+            v-model="ttsText"
+            maxlength="300"
+            rows="3"
+            aria-label="播报内容"
+            placeholder="输入需要机器人播报的内容（请勿包含宾客姓名、手机号或身份证号）"
+            class="mt-2.5 w-full rounded-xl border border-nanhu-border bg-[#fbfcfc] px-3 py-2 text-xs leading-relaxed text-nanhu-ink focus:border-nanhu-jade focus:outline-none"
+          ></textarea>
+
+          <p v-if="ttsBlockedReason" class="mt-2 rounded-lg bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900">
+            {{ ttsBlockedReason }}
+          </p>
+          <p v-if="ttsError" role="alert" class="mt-2 rounded-lg bg-nanhu-cinnabar-wash px-3 py-1.5 text-[11px] text-nanhu-cinnabar">
+            {{ ttsError }}
+          </p>
+        </div>
+
+        <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-nanhu-border pt-3">
+          <label class="flex items-center gap-1.5 text-xs text-nanhu-ink-muted">
+            <span>联动表情</span>
+            <select
+              v-model="ttsAssetId"
+              aria-label="联动头屏表情"
+              class="h-8 rounded-lg border border-nanhu-border bg-white px-2 text-xs text-nanhu-ink focus:border-nanhu-jade"
+            >
+              <option value="">不切换头屏</option>
+              <option v-for="asset in expressionAssets" :key="asset.asset_id" :value="asset.asset_id">
+                {{ asset.label_zh }}
+              </option>
+            </select>
+          </label>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="tts-stop-btn"
+              :disabled="ttsStopping"
+              class="inline-flex items-center gap-1 rounded-xl border border-nanhu-border bg-white px-3 py-1.5 text-xs font-semibold text-nanhu-ink transition hover:border-nanhu-cinnabar/50 hover:text-nanhu-cinnabar disabled:opacity-50"
+              @click="stopTts"
+            >
+              <Square class="h-3 w-3" />
+              <span>停止播报</span>
+            </button>
+            <button
+              type="button"
+              data-testid="tts-send-btn"
+              :disabled="ttsBusy || !!ttsBlockedReason || !ttsText.trim()"
+              class="inline-flex items-center gap-1.5 rounded-xl bg-nanhu-jade px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-nanhu-jade-mid disabled:opacity-50"
+              @click="sendTts"
+            >
+              <Volume2 class="h-3.5 w-3.5" />
+              <span>{{ ttsBusy ? '播报中…' : '立即播报' }}</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Card 2: Unified Head Screen Preview -->
+      <section data-testid="head-screen-card" class="nanhu-card flex flex-col p-4 sm:p-5 lg:col-span-6">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-nanhu-gold-wash text-nanhu-gold-dark">
+              <Monitor class="h-4 w-4" />
+            </span>
+            <h2 class="panel-heading">机器人头屏试播</h2>
+          </div>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="head-screen-reset-btn"
+              :disabled="!!playingAsset || startBlocked || !!activeTask"
+              class="inline-flex items-center gap-1 rounded-lg border border-nanhu-border bg-white px-2.5 py-1 text-[11px] font-medium text-nanhu-jade transition hover:bg-nanhu-mist disabled:opacity-50"
+              @click="resetHeadScreen"
+            >
+              <RotateCcw class="h-3 w-3" />
+              <span>恢复待机屏</span>
+            </button>
+            <span class="rounded-full bg-nanhu-gold-wash px-2.5 py-0.5 text-[11px] font-semibold text-nanhu-gold-dark">
+              {{ screens.length }} 套
+            </span>
+          </div>
+        </div>
+
+        <p class="mt-2 text-xs text-nanhu-ink-muted">
+          点击后会立即切换机器人面部屏幕；请在机器人空闲时试播，安全警示保留更高优先级。
+        </p>
+
+        <div class="mt-3 flex flex-wrap gap-1 rounded-xl bg-nanhu-mist/80 p-1 text-[11px]" role="tablist" aria-label="头屏素材分组">
+          <button
+            v-for="grp in screenGroups"
+            :key="grp"
+            type="button"
+            role="tab"
+            :aria-selected="screenGroup === grp"
+            class="rounded-lg px-2.5 py-1 font-semibold transition"
+            :class="screenGroup === grp ? 'bg-white text-nanhu-jade shadow-xs' : 'text-[#526e68] hover:text-nanhu-jade'"
+            @click="screenGroup = grp"
+          >
+            {{ grp }} ({{ screens.filter(s => s.group === grp).length }})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="screenGroup === 'ALL'"
+            class="rounded-lg px-2.5 py-1 font-semibold transition"
+            :class="screenGroup === 'ALL' ? 'bg-white text-nanhu-jade shadow-xs' : 'text-[#526e68] hover:text-nanhu-jade'"
+            @click="screenGroup = 'ALL'"
+          >
+            全部
           </button>
         </div>
-      </details>
+
+        <div v-if="screens.length" class="mt-3 flex flex-wrap gap-2">
+          <button
+            v-for="asset in filteredScreens"
+            :key="asset.asset_id"
+            type="button"
+            :disabled="!!playingAsset || startBlocked || !!activeTask"
+            class="inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition disabled:opacity-50"
+            :class="playingAsset === asset.asset_id ? 'border-nanhu-jade bg-nanhu-jade text-white' : 'border-nanhu-border bg-[#fbfcfc] text-nanhu-ink hover:border-nanhu-jade/50 hover:bg-nanhu-mist/60 hover:text-nanhu-jade'"
+            @click="playExpression(asset)"
+          >
+            <span>{{ playingAsset === asset.asset_id ? '切换中…' : asset.label_zh }}</span>
+          </button>
+        </div>
+        <p v-else class="mt-4 rounded-xl border border-dashed border-nanhu-border py-6 text-center text-xs text-nanhu-ink-muted">
+          暂未加载头屏素材清单
+        </p>
+      </section>
       <section class="nanhu-card p-4 sm:p-5 lg:col-span-6">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">

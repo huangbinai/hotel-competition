@@ -5,15 +5,20 @@ import {
   BedDouble,
   CalendarDays,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardList,
   PackageCheck,
+  Plus,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   X
 } from 'lucide-vue-next'
 import { useBotState } from '@/composables/useBotState'
 import {
   CORE_ROOM_STATUS_LABELS as coreLabels,
+  PMS_DEPARTMENT_LABELS as departments,
   PMS_TASK_TYPE_LABELS as taskTypeLabels,
   ROOM_STATUS_LABELS as roomLabels
 } from '@/data/hotelCatalog'
@@ -27,6 +32,8 @@ import {
   type PmsTask
 } from '@/services/api'
 import InventoryPanel from '@/components/InventoryPanel.vue'
+import PmsOpsRulesModal from '@/components/PmsOpsRulesModal.vue'
+import PmsManualTaskModal from '@/components/PmsManualTaskModal.vue'
 
 const { showToast, refreshAll, pmsEvent, summary } = useBotState()
 const view = ref<PmsOverview | null>(null)
@@ -49,6 +56,15 @@ const showAllExceptions = ref(false)
 const cancelling = ref<number | null>(null)
 const horizonDays = ref<number | undefined>(undefined)
 const taskFilter = ref<'open' | 'all' | 'done'>('open')
+const taskSearch = ref('')
+const taskDepartment = ref('')
+const taskPriority = ref('')
+const taskOrigin = ref('')
+const taskPageSize = ref(50)
+const selectedTaskIds = ref<number[]>([])
+const expandedTaskIds = ref<number[]>([])
+const rulesModalOpen = ref(false)
+const manualTaskOpen = ref(false)
 const form = reactive({ booking_ref: '', guest_label: '', room_no: '', check_in: '', check_out: '', guest_count: '' as number | '' })
 const rooms = computed(() => view.value?.rooms ?? [])
 const bookings = computed(() => view.value?.bookings ?? [])
@@ -123,6 +139,8 @@ const rushRooms = computed(() => {
 
 const overdueCount = computed(() => view.value?.stats.overdue_checkout_count ?? exceptions.value.filter(e => e.type === 'overdue_checkout').length)
 const rushCount = computed(() => view.value?.stats.rush_room_count ?? exceptions.value.filter(e => e.type === 'rush_room').length)
+const maintExceptionCount = computed(() => exceptions.value.filter(e => e.type === 'maintenance_room').length)
+const manualExceptionCount = computed(() => exceptions.value.filter(e => e.type === 'manual_exception').length)
 const openTaskCount = computed(() => view.value?.stats.open_tasks_count ?? tasks.value.filter(t => !['completed', 'cancelled'].includes(t.status)).length)
 
 const filterButtons = computed(() => {
@@ -198,43 +216,108 @@ watch([bookingSearch, bookingFilter, bookingSize], () => { bookingPage.value = 1
 watch(bookingPages, pages => { bookingPage.value = Math.min(bookingPage.value, pages) })
 watch(bookingPage, () => { cancelling.value = null })
 
-const departments: Record<string, string> = { housekeeping: '客房部', purchasing: '采购部', front_desk: '前台' }
-const pageSize = 50
 const taskPage = ref(1)
 const pageTasks = ref<PmsTask[]>([])
+const pageTotal = ref<number | null>(null)
 const tasksLoading = ref(false)
 const taskError = ref('')
+const hasActiveTaskFilters = computed(() => Boolean(taskSearch.value.trim() || taskDepartment.value || taskPriority.value || taskOrigin.value))
 const taskCount = computed(() => view.value?.stats.task_count ?? tasks.value.length)
-const taskPages = computed(() => {
-  const count = { open: openTaskCount.value, all: taskCount.value, done: taskCount.value - openTaskCount.value }
-  return Math.max(1, Math.ceil(count[taskFilter.value] / pageSize))
+const effectiveTaskTotal = computed(() => {
+  if (pageTotal.value !== null && (hasActiveTaskFilters.value || taskCount.value > tasks.value.length)) {
+    return pageTotal.value
+  }
+  return { open: openTaskCount.value, all: taskCount.value, done: Math.max(0, taskCount.value - openTaskCount.value) }[taskFilter.value]
 })
-watch(taskFilter, () => { taskPage.value = 1 })
-watch([tab, taskFilter, taskPage, view], async (_, __, onCleanup) => {
+const taskPages = computed(() => Math.max(1, Math.ceil(effectiveTaskTotal.value / taskPageSize.value)))
+watch([taskFilter, taskSearch, taskDepartment, taskPriority, taskOrigin, taskPageSize], () => {
+  taskPage.value = 1
+  selectedTaskIds.value = []
+})
+watch([tab, taskFilter, taskPage, taskSearch, taskDepartment, taskPriority, taskOrigin, taskPageSize, view], async (_, __, onCleanup) => {
   const revision = view.value?.source_revision
   let current = true
   onCleanup(() => { current = false })
   tasksLoading.value = false
   taskError.value = ''
   pageTasks.value = []
-  if (tab.value !== 'tasks' || !revision || taskCount.value <= tasks.value.length) return
+  pageTotal.value = null
+  const needRemote = hasActiveTaskFilters.value || taskCount.value > tasks.value.length || taskPageSize.value < 50
+  if (tab.value !== 'tasks' || !revision || !needRemote) return
   if (taskPage.value > taskPages.value) { taskPage.value = taskPages.value; return }
   tasksLoading.value = true
   try {
-    const result = await api.getPmsTasks(taskFilter.value, (taskPage.value - 1) * pageSize, pageSize)
+    const result = await api.getPmsTasks(
+      taskFilter.value,
+      (taskPage.value - 1) * taskPageSize.value,
+      taskPageSize.value,
+      {
+        priority: taskPriority.value || undefined,
+        assignee_type: taskDepartment.value || undefined,
+        origin: taskOrigin.value || undefined,
+        q: taskSearch.value.trim() || undefined
+      }
+    )
     if (!current) return
     if (result.source_revision !== revision) { await load(); return }
     pageTasks.value = result.tasks
+    pageTotal.value = typeof result.total === 'number' ? result.total : null
   } catch (err) {
     if (current) taskError.value = formatApiError(err)
   } finally { if (current) tasksLoading.value = false }
 })
 const filteredTasks = computed(() => {
-  if (taskCount.value > tasks.value.length) return pageTasks.value
+  if (hasActiveTaskFilters.value || taskCount.value > tasks.value.length || taskPageSize.value < 50) return pageTasks.value
   if (taskFilter.value === 'open') return tasks.value.filter(t => !['completed', 'cancelled'].includes(t.status))
   if (taskFilter.value === 'done') return tasks.value.filter(t => ['completed', 'cancelled'].includes(t.status))
   return tasks.value
 })
+function toggleTaskExpanded(id: number) {
+  expandedTaskIds.value = expandedTaskIds.value.includes(id)
+    ? expandedTaskIds.value.filter(x => x !== id)
+    : [...expandedTaskIds.value, id]
+}
+function toggleTaskSelected(id: number) {
+  selectedTaskIds.value = selectedTaskIds.value.includes(id)
+    ? selectedTaskIds.value.filter(x => x !== id)
+    : [...selectedTaskIds.value, id]
+}
+const selectableOpenIds = computed(() => filteredTasks.value.filter(t => !['completed', 'cancelled'].includes(t.status)).map(t => t.id))
+const allVisibleSelected = computed(() => selectableOpenIds.value.length > 0 && selectableOpenIds.value.every(id => selectedTaskIds.value.includes(id)))
+function toggleSelectAll() {
+  selectedTaskIds.value = allVisibleSelected.value ? [] : [...selectableOpenIds.value]
+}
+async function runBatchTasks(action: 'start' | 'complete') {
+  if (!selectedTaskIds.value.length) return
+  await write(async rev => {
+    const res = await api.batchPmsTasks({ task_ids: [...selectedTaskIds.value], action }, rev)
+    selectedTaskIds.value = []
+    const okCount = res.updated_ids.length
+    const skipCount = res.skipped.length
+    const verb = action === 'start' ? '开始处理' : '标记完成'
+    return skipCount ? `已批量${verb} ${okCount} 项，跳过 ${skipCount} 项（如补货单需先登记到货）` : `已批量${verb} ${okCount} 项任务`
+  })
+}
+function clearTaskFilters() {
+  taskSearch.value = taskDepartment.value = taskPriority.value = taskOrigin.value = ''
+}
+function completeManualException(taskId: number) {
+  void write(async rev => {
+    await api.completePmsTask(taskId, rev, false)
+    return '异常任务已处理完成'
+  })
+}
+function onRulesSaved() {
+  showToast('规则已生效，异常与工单已重新同步')
+  void load()
+  void refreshAll(true)
+}
+function onManualTaskCreated() {
+  showToast('已创建人工运维任务')
+  tab.value = 'tasks'
+  void load()
+  void refreshAll(true)
+}
 
 const reserved = computed(() => new Set(bookings.value.filter(b => b.status === 'reserved').map(b => b.room_no)))
 const blocked = computed(() => new Set(bookings.value.filter(b => ['reserved', 'checked_in'].includes(b.status) &&
@@ -437,19 +520,24 @@ watch(() => summary.value?.pms_summary, stats => {
           <h1 class="panel-heading">房态与预订</h1>
           <span class="rounded-md bg-nanhu-mist px-2 py-1 text-xs font-semibold text-nanhu-jade">{{ view.stats.label }} · {{ view.stats.total_rooms }} 间</span>
         </div>
-        <button class="action sm:row-span-2" :disabled="loading || busy" @click="load">
-          <RefreshCw :class="{ 'animate-spin': loading }" />刷新
-        </button>
+        <div class="flex items-center gap-2 sm:row-span-2">
+          <button v-if="view.staff_tasks_supported !== false" type="button" data-testid="header-ops-rules" class="action" :disabled="invalid" @click="rulesModalOpen = true">
+            <SlidersHorizontal />规则设置
+          </button>
+          <button class="action" :disabled="loading || busy" @click="load">
+            <RefreshCw :class="{ 'animate-spin': loading }" />刷新
+          </button>
+        </div>
         <p class="col-span-2 text-xs leading-5 text-nanhu-ink-muted sm:col-span-1">客房位于 14–22 层。演示按每层 25 间排布，房号、房型分布和订单均为模拟。</p>
       </section>
 
-      <!-- High-Priority Operational Exception Banner -->
+      <!-- Compact High-Priority Operational Exception Banner (default collapsed) -->
       <section
         v-if="exceptions.length"
         data-testid="pms-exceptions-banner"
         role="region"
         aria-label="高优先级房态异常告警"
-        class="rounded-2xl border border-rose-200 bg-rose-50/80 p-3.5 text-xs"
+        class="rounded-2xl border border-rose-200 bg-rose-50/80 px-3.5 py-2.5 text-xs"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-2">
@@ -463,34 +551,54 @@ watch(() => summary.value?.pms_summary, stats => {
             <button v-if="rushCount" type="button" class="rounded-md bg-amber-100 px-2 py-0.5 font-semibold text-amber-800 hover:bg-amber-200" @click="filterExceptionRooms('rush_room')">
               抢房风险 {{ rushCount }} 间
             </button>
+            <span v-if="maintExceptionCount" class="rounded-md bg-orange-100 px-2 py-0.5 font-semibold text-orange-800">
+              维修告警 {{ maintExceptionCount }} 间
+            </span>
+            <span v-if="manualExceptionCount" class="rounded-md bg-purple-100 px-2 py-0.5 font-semibold text-purple-800">
+              人工异常 {{ manualExceptionCount }} 项
+            </span>
           </div>
-          <button v-if="view.staff_tasks_supported !== false" type="button" class="text-nanhu-jade hover:underline" @click="tab = 'tasks'">查看员工工单 ({{ openTaskCount }}) →</button>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="toggle-exceptions-detail"
+              class="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-white px-2.5 py-1 font-semibold text-nanhu-cinnabar hover:bg-rose-100/60"
+              :aria-expanded="showAllExceptions"
+              @click="showAllExceptions = !showAllExceptions"
+            >
+              <span>{{ showAllExceptions ? '收起明细' : '展开明细' }}</span>
+              <ChevronUp v-if="showAllExceptions" class="h-3.5 w-3.5" />
+              <ChevronDown v-else class="h-3.5 w-3.5" />
+            </button>
+            <button v-if="view.staff_tasks_supported !== false" type="button" class="text-nanhu-jade hover:underline" @click="tab = 'tasks'">查看员工工单 ({{ openTaskCount }}) →</button>
+          </div>
         </div>
-        <div class="mt-2.5 grid gap-2 md:grid-cols-2">
+        <div v-if="showAllExceptions" class="mt-2.5 grid gap-2 md:grid-cols-2">
           <div
-            v-for="ex in showAllExceptions ? exceptions : exceptions.slice(0, 2)"
+            v-for="ex in exceptions"
             :key="ex.id"
             class="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-white px-3 py-2"
-            :class="ex.type === 'overdue_checkout' ? 'border-rose-200' : 'border-amber-200'"
-            :data-testid="`exception-${ex.type}-${ex.room_no}`"
+            :class="ex.type === 'overdue_checkout' ? 'border-rose-200' : ex.type === 'manual_exception' ? 'border-purple-200' : 'border-amber-200'"
+            :data-testid="`exception-${ex.type}-${ex.room_no || ex.task_id || ex.id}`"
           >
             <div class="min-w-0 space-y-0.5">
               <div class="flex flex-wrap items-center gap-1.5">
                 <span
                   class="rounded px-1.5 py-0.5 text-[11px] font-semibold"
-                  :class="ex.type === 'overdue_checkout' ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-800'"
+                  :class="ex.type === 'overdue_checkout' ? 'bg-rose-100 text-rose-800' : ex.type === 'manual_exception' ? 'bg-purple-100 text-purple-800' : 'bg-amber-100 text-amber-800'"
                 >
                   {{ ex.label_zh }}
                 </span>
-                <b class="text-nanhu-ink">{{ ex.room_no }} 室</b>
+                <b v-if="ex.room_no" class="text-nanhu-ink">{{ ex.room_no }} 室</b>
+                <b v-else-if="ex.title" class="text-nanhu-ink">{{ ex.title }}</b>
                 <span v-if="ex.guest_label" class="text-nanhu-ink-muted">{{ ex.guest_label }}</span>
                 <span v-if="ex.booking_ref" class="font-mono text-[11px] text-nanhu-ink-muted">{{ ex.booking_ref }}</span>
               </div>
               <p class="text-nanhu-ink-muted">{{ ex.message }}</p>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
-              <button class="action" @click="inspectRoom(ex.room_no)">查看房态</button>
-              <button class="action" @click="showBookings(ex.room_no)">关联订单</button>
+              <button v-if="ex.room_no" class="action" @click="inspectRoom(ex.room_no)">查看房态</button>
+              <button v-if="ex.room_no && ex.booking_id" class="action" @click="showBookings(ex.room_no)">关联订单</button>
               <button
                 v-if="!view.stats.read_only && ex.type === 'overdue_checkout' && ex.booking_id"
                 class="action primary"
@@ -507,12 +615,17 @@ watch(() => summary.value?.pms_summary, stats => {
               >
                 确认已清洁
               </button>
+              <button
+                v-if="ex.type === 'manual_exception' && ex.task_id"
+                class="action primary"
+                :disabled="invalid"
+                @click="completeManualException(ex.task_id)"
+              >
+                标记完成
+              </button>
             </div>
           </div>
         </div>
-        <button v-if="exceptions.length > 2" class="mt-2 text-xs font-semibold text-nanhu-jade" :aria-expanded="showAllExceptions" @click="showAllExceptions = !showAllExceptions">
-          {{ showAllExceptions ? '收起异常明细' : `展开全部 ${exceptions.length} 条异常` }}
-        </button>
       </section>
 
       <!-- 4 Core Operational Room Statuses -->
@@ -672,103 +785,192 @@ watch(() => summary.value?.pms_summary, stats => {
           @open-tasks="taskFilter = 'open'; taskPage = 1; tab = 'tasks'"
         />
 
-        <!-- Operational Task Queue Panel -->
+        <!-- Compact High-Volume Operational Task Queue Panel -->
         <div v-else class="space-y-3 p-3 sm:p-5" data-testid="pms-tasks-panel">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex flex-wrap items-center gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
               <button class="filter" :aria-pressed="taskFilter === 'open'" @click="taskFilter = 'open'">待处理 ({{ openTaskCount }})</button>
               <button class="filter" :aria-pressed="taskFilter === 'all'" @click="taskFilter = 'all'">全部 ({{ taskCount }})</button>
-              <button class="filter" :aria-pressed="taskFilter === 'done'" @click="taskFilter = 'done'">已完结 ({{ taskCount - openTaskCount }})</button>
+              <button class="filter" :aria-pressed="taskFilter === 'done'" @click="taskFilter = 'done'">已完结 ({{ Math.max(0, taskCount - openTaskCount) }})</button>
             </div>
-            <span class="text-xs text-nanhu-ink-muted">客房部、前台和采购部按工单协作，同一事项只建一单</span>
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" data-testid="open-ops-rules" class="action" :disabled="invalid" @click="rulesModalOpen = true">
+                <SlidersHorizontal />规则设置
+              </button>
+              <button type="button" data-testid="open-manual-task" class="action primary" :disabled="invalid" @click="manualTaskOpen = true">
+                <Plus />新建任务
+              </button>
+            </div>
           </div>
-          <div v-if="taskPages > 1" class="flex items-center gap-3 text-xs">
-            <button class="action" :disabled="tasksLoading || taskPage === 1" @click="taskPage--">上一页</button>
-            <span>第 {{ taskPage }} / {{ taskPages }} 页</span>
-            <button class="action" :disabled="tasksLoading || taskPage === taskPages" @click="taskPage++">下一页</button>
+
+          <!-- Multi-dimensional Filter Bar -->
+          <div class="flex flex-wrap items-center gap-2 rounded-xl border border-nanhu-border bg-nanhu-paper/70 px-3 py-2 text-xs">
+            <label class="relative">
+              <Search class="absolute left-2 top-2.5 h-3.5 w-3.5 text-nanhu-ink-muted" />
+              <input v-model="taskSearch" aria-label="搜索任务" class="w-40 !pl-7" placeholder="房号、标题或耗材" />
+            </label>
+            <select v-model="taskDepartment" aria-label="负责部门">
+              <option value="">全部部门</option>
+              <option v-for="(label, key) in departments" :key="key" :value="key">{{ label }}</option>
+            </select>
+            <select v-model="taskPriority" aria-label="优先级">
+              <option value="">全部优先级</option>
+              <option value="urgent">加急</option>
+              <option value="high">优先</option>
+              <option value="normal">常规</option>
+            </select>
+            <select v-model="taskOrigin" aria-label="任务来源">
+              <option value="">全部来源</option>
+              <option value="auto">自动规则</option>
+              <option value="manual">人工创建</option>
+            </select>
+            <select v-model.number="taskPageSize" aria-label="每页任务数">
+              <option :value="10">每页 10 条</option>
+              <option :value="20">每页 20 条</option>
+              <option :value="50">每页 50 条</option>
+            </select>
+            <button v-if="hasActiveTaskFilters" type="button" class="action" @click="clearTaskFilters">清除筛选</button>
           </div>
+
+          <!-- Batch Action Bar -->
+          <div v-if="selectedTaskIds.length" data-testid="pms-batch-bar" class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-nanhu-jade/35 bg-nanhu-mist px-3 py-2 text-xs">
+            <span class="font-semibold text-nanhu-jade">已选中 {{ selectedTaskIds.length }} 项待处理任务</span>
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" class="action" :disabled="invalid" @click="runBatchTasks('start')">批量开始</button>
+              <button type="button" class="action primary" :disabled="invalid" @click="runBatchTasks('complete')">批量完成</button>
+              <button type="button" class="action" @click="selectedTaskIds = []">取消选择</button>
+            </div>
+          </div>
+
           <p v-if="taskError" role="alert" class="text-nanhu-cinnabar">{{ taskError }}</p>
           <p v-else-if="tasksLoading" class="chart-empty">正在读取工单…</p>
           <p v-else-if="!filteredTasks.length" class="chart-empty">暂无匹配的运维任务</p>
-          <div v-else class="space-y-2.5">
-            <div
-              v-for="t in filteredTasks"
-              :key="t.id"
-              :data-testid="`pms-task-${t.id}`"
-              class="flex flex-col justify-between gap-3 rounded-xl border border-nanhu-border bg-nanhu-paper p-3.5 sm:flex-row sm:items-center"
-            >
-              <div class="min-w-0 space-y-1">
-                <div class="flex flex-wrap items-center gap-1.5">
+          <div v-else class="overflow-hidden rounded-xl border border-nanhu-border bg-white">
+            <div v-if="selectableOpenIds.length" class="flex items-center justify-between border-b border-nanhu-border bg-nanhu-paper/80 px-3 py-2 text-[11px] text-nanhu-ink-muted">
+              <label class="inline-flex cursor-pointer items-center gap-2">
+                <input type="checkbox" class="accent-nanhu-jade" :checked="allVisibleSelected" @change="toggleSelectAll" />
+                <span>全选本页待处理（{{ selectableOpenIds.length }}）</span>
+              </label>
+              <span>点击单行「详情」查看耗材清单与更多操作</span>
+            </div>
+            <ul class="divide-y divide-nanhu-border">
+              <li v-for="t in filteredTasks" :key="t.id" :data-testid="`pms-task-${t.id}`" class="transition hover:bg-nanhu-paper/60">
+                <div class="flex flex-wrap items-center gap-2 px-3 py-2">
+                  <input
+                    v-if="!['completed', 'cancelled'].includes(t.status)"
+                    type="checkbox"
+                    class="accent-nanhu-jade"
+                    :checked="selectedTaskIds.includes(t.id)"
+                    :aria-label="`选择任务 ${t.title}`"
+                    @change="toggleTaskSelected(t.id)"
+                  />
+                  <span v-else class="inline-block w-3.5" aria-hidden="true"></span>
                   <span
-                    class="rounded px-1.5 py-0.5 text-[11px] font-semibold"
+                    class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
                     :class="t.priority === 'urgent' ? 'bg-rose-100 text-rose-800' : t.priority === 'high' ? 'bg-amber-100 text-amber-800' : 'bg-nanhu-mist text-nanhu-jade'"
                   >
                     {{ taskPriorityLabel(t.priority) }}
                   </span>
-                  <span class="rounded bg-white px-1.5 py-0.5 text-[11px] font-medium text-nanhu-ink-muted border border-nanhu-border">
+                  <span class="shrink-0 rounded border border-nanhu-border bg-nanhu-paper px-1.5 py-0.5 text-[10px] font-medium text-nanhu-ink-muted">
                     {{ taskTypeLabels[t.task_type] || t.task_type }}
                   </span>
-                  <span v-if="t.room_no" class="font-semibold text-nanhu-jade">{{ t.room_no }} 室</span>
-                  <b class="text-nanhu-ink">{{ t.title }}</b>
-                </div>
-                <p v-if="t.detail" class="text-xs text-nanhu-ink-muted">{{ t.detail }}</p>
-                <p v-if="t.payload?.pending && Object.keys(t.payload.pending).length" class="text-xs text-nanhu-cinnabar">
-                  仍有耗材待补发，请在库存页核对领用。
-                </p>
-                <div v-if="parseTaskBom(t).length" class="flex flex-wrap gap-1.5 pt-0.5">
-                  <span
-                    v-for="bom in parseTaskBom(t)"
-                    :key="bom.label"
-                    class="rounded border border-nanhu-border bg-white px-2 py-0.5 text-[11px] text-nanhu-ink-muted"
-                  >
-                    {{ bom.label }} ×{{ bom.qty }}
+                  <span v-if="t.origin === 'manual'" class="shrink-0 rounded bg-purple-100 px-1.5 py-0.5 text-[10px] font-semibold text-purple-800">
+                    人工
                   </span>
+                  <span v-if="t.room_no" class="shrink-0 font-semibold text-nanhu-jade">{{ t.room_no }} 室</span>
+                  <b class="min-w-[120px] flex-1 truncate text-nanhu-ink" :title="t.title">{{ t.title }}</b>
+                  <span class="shrink-0 text-[11px] text-nanhu-ink-muted">{{ departments[t.assignee_type ?? ''] ?? '值班员工' }}</span>
+                  <span class="shrink-0 rounded bg-nanhu-paper px-1.5 py-0.5 text-[11px] font-medium text-nanhu-ink">
+                    {{ taskStatusLabel(t.status) }}
+                  </span>
+                  <button
+                    type="button"
+                    :data-testid="`expand-task-${t.id}`"
+                    class="action !min-h-7 !px-2 !py-1 !text-[11px]"
+                    @click="toggleTaskExpanded(t.id)"
+                  >
+                    {{ expandedTaskIds.includes(t.id) ? '收起' : '详情' }}
+                  </button>
+                  <button
+                    v-if="['pending', 'dispatched'].includes(t.status)"
+                    class="action !min-h-7 !px-2 !py-1 !text-[11px]"
+                    :disabled="invalid"
+                    :data-testid="`start-task-${t.id}`"
+                    @click="startTask(t)"
+                  >开始处理</button>
+                  <button
+                    v-if="t.task_type === 'consumables_replenish' && !['completed', 'cancelled'].includes(t.status)"
+                    class="action primary !min-h-7 !px-2.5 !py-1 !text-[11px]"
+                    :disabled="invalid"
+                    :data-testid="`receive-task-${t.id}`"
+                    @click="receiveForTask(t)"
+                  >
+                    {{ t.payload?.in_transit_qty ? '核对在途' : '登记到货' }}
+                  </button>
+                  <button
+                    v-else-if="!['completed', 'cancelled'].includes(t.status)"
+                    class="action primary !min-h-7 !px-2.5 !py-1 !text-[11px]"
+                    :data-testid="`complete-task-${t.id}`"
+                    :disabled="invalid"
+                    @click="completeTask(t, false)"
+                  >
+                    <CheckCircle2 />完成任务
+                  </button>
                 </div>
-                <div class="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] text-nanhu-ink-muted">
-                  <span>任务状态：<b>{{ taskStatusLabel(t.status) }}</b></span>
-                  <span>·</span>
-                  <span>负责部门 {{ departments[t.assignee_type ?? ''] ?? '值班员工' }}</span>
+
+                <!-- Expanded detail drawer row -->
+                <div v-if="expandedTaskIds.includes(t.id)" class="space-y-2 border-t border-dashed border-nanhu-border bg-nanhu-paper/75 px-9 py-2.5 text-xs">
+                  <p v-if="t.detail" class="text-nanhu-ink-muted">{{ t.detail }}</p>
+                  <p v-if="t.payload?.pending && Object.keys(t.payload.pending).length" class="text-nanhu-cinnabar">
+                    仍有耗材待补发，请在库存页核对领用。
+                  </p>
+                  <div v-if="parseTaskBom(t).length" class="flex flex-wrap gap-1.5">
+                    <span
+                      v-for="bom in parseTaskBom(t)"
+                      :key="bom.label"
+                      class="rounded border border-nanhu-border bg-white px-2 py-0.5 text-[11px] text-nanhu-ink-muted"
+                    >
+                      {{ bom.label }} ×{{ bom.qty }}
+                    </span>
+                  </div>
+                  <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-nanhu-ink-muted">
+                    <span>来源：{{ t.origin === 'manual' ? '人工创建' : '系统规则自动派发' }}<template v-if="t.is_exception"> · 已置顶告警</template></span>
+                    <button
+                      v-if="!view.stats.read_only && !['completed', 'cancelled'].includes(t.status) && ['turnover_clean', 'rush_turnover'].includes(t.task_type) && rooms.some(r => r.room_no === t.room_no && r.status === 'dirty')"
+                      class="action"
+                      :disabled="invalid"
+                      @click="completeTask(t, true)"
+                    >
+                      完成并转空净
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <div class="flex shrink-0 flex-wrap items-center gap-2">
-                <button
-                  v-if="['pending', 'dispatched'].includes(t.status)"
-                  class="action"
-                  :disabled="invalid"
-                  :data-testid="`start-task-${t.id}`"
-                  @click="startTask(t)"
-                >开始处理</button>
-                <button
-                  v-if="t.task_type === 'consumables_replenish' && !['completed', 'cancelled'].includes(t.status)"
-                  class="action primary"
-                  :disabled="invalid"
-                  :data-testid="`receive-task-${t.id}`"
-                  @click="receiveForTask(t)"
-                >
-                  {{ t.payload?.in_transit_qty ? '核对在途' : '登记到货' }}
-                </button>
-                <button
-                  v-else-if="!['completed', 'cancelled'].includes(t.status)"
-                  class="action primary"
-                  :data-testid="`complete-task-${t.id}`"
-                  :disabled="invalid"
-                  @click="completeTask(t, false)"
-                >
-                  <CheckCircle2 />完成任务
-                </button>
-                <button
-                  v-if="!view.stats.read_only && !['completed', 'cancelled'].includes(t.status) && ['turnover_clean', 'rush_turnover'].includes(t.task_type) && rooms.some(r => r.room_no === t.room_no && r.status === 'dirty')"
-                  class="action"
-                  :disabled="invalid"
-                  @click="completeTask(t, true)"
-                >
-                  完成并转空净
-                </button>
-              </div>
-            </div>
+              </li>
+            </ul>
+          </div>
+
+          <div v-if="taskPages > 1" class="flex items-center justify-end gap-3 text-xs">
+            <button class="action" :disabled="tasksLoading || taskPage === 1" @click="taskPage--">上一页</button>
+            <span class="tabular-nums">第 {{ taskPage }} / {{ taskPages }} 页</span>
+            <button class="action" :disabled="tasksLoading || taskPage === taskPages" @click="taskPage++">下一页</button>
           </div>
         </div>
       </section>
+
+      <PmsOpsRulesModal
+        :open="rulesModalOpen"
+        :rules="view.ops_rules || null"
+        :revision="view.source_revision || ''"
+        @close="rulesModalOpen = false"
+        @saved="onRulesSaved"
+      />
+      <PmsManualTaskModal
+        :open="manualTaskOpen"
+        :rooms="rooms"
+        :revision="view.source_revision || ''"
+        @close="manualTaskOpen = false"
+        @created="onManualTaskCreated"
+      />
     </template>
   </div>
 </template>

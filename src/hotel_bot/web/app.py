@@ -23,7 +23,7 @@ from ..dialogue.linksoul_adapter import LinkSoulAdapter
 from ..dialogue.slow_channel import LlmCaller, SlowChannel
 from ..knowledge import DiningVenue
 from ..logging_setup import get_ring_buffer, setup_logging
-from ..pms.adapter import CatalogAdapter, PmsValidationError, PurchaseAdapter, StaffTaskAdapter
+from ..pms.adapter import BasePmsAdapter, CatalogAdapter, PmsValidationError, PurchaseAdapter, StaffTaskAdapter
 from ..pms.bom import MAX_GUEST_COUNT
 from ..pms.sources import FullHotelPms
 from ..programs.composer import ProgramComposer
@@ -90,6 +90,12 @@ class ActionBody(BaseModel):
     supervised: bool = Field(False, strict=True)
 
 
+class TtsBroadcastBody(BaseModel):
+    text: str = Field(..., min_length=1, max_length=300)
+    lang: str = "zh"
+    asset_id: str | None = None
+
+
 class HeadScreenPlayBody(BaseModel):
     asset_id: str
     repeat: int | None = None
@@ -128,6 +134,26 @@ class RoomStatusBody(BaseModel):
 
 class TaskCompleteBody(BaseModel):
     complete_cleaning: bool = Field(False, strict=True)
+
+
+class TaskCreateBody(BaseModel):
+    title: str = Field(..., min_length=1, max_length=80)
+    detail: str = Field("", max_length=300)
+    room_no: str = Field("", max_length=20)
+    priority: str = "normal"
+    assignee_type: str = "housekeeping"
+    task_type: str = "custom"
+    is_exception: bool = Field(False, strict=True)
+
+
+class TaskBatchBody(BaseModel):
+    task_ids: list[int] = Field(..., min_length=1, max_length=100)
+    action: str
+    complete_cleaning: bool = Field(False, strict=True)
+
+
+class OpsRulesUpdateBody(BaseModel):
+    rules: dict[str, Any]
 
 
 class CatalogImportBody(BaseModel):
@@ -185,6 +211,14 @@ class ProgramStartBody(BaseModel):
 
 class ProgramGenerateBody(BaseModel):
     brief: str = Field(..., min_length=1, max_length=600)
+    options: dict[str, Any] | None = None
+
+
+class ProgramRefineBody(BaseModel):
+    program_id: str = Field(..., min_length=1, max_length=80)
+    revision: int = Field(..., gt=0, strict=True)
+    instruction: str = Field(..., min_length=1, max_length=400)
+    motion_mode: str | None = None
 
 
 class ProgramReviewBody(BaseModel):
@@ -217,6 +251,14 @@ class ProgramScheduleBody(BaseModel):
     run_at: str | None = None
     delay_sec: float | None = None
     cron_expr: str | None = None
+    fallback_static: bool = Field(False, strict=True)
+    busy_wait_sec: int = Field(120, ge=0, le=300, strict=True)
+
+
+class ProgramSchedulePatchBody(BaseModel):
+    enabled: bool | None = None
+    fallback_static: bool | None = None
+    busy_wait_sec: int | None = Field(None, ge=0, le=300, strict=True)
 
 
 class CheckinStartBody(BaseModel):
@@ -572,6 +614,14 @@ def create_app(
             return {"ok": False, "error": "SUPERVISION_REQUIRED", "detail": "请先确认现场监护、2 米净空和硬件急停"}
         return app.state.robot.perform_gesture(body.gesture_id, lang=body.lang)
 
+    @app.post("/api/robot/tts")
+    def robot_tts_broadcast(body: TtsBroadcastBody) -> dict[str, Any]:
+        return app.state.robot.broadcast_tts(body.text, lang=body.lang, asset_id=body.asset_id)
+
+    @app.post("/api/robot/tts/stop")
+    def robot_tts_stop() -> dict[str, Any]:
+        return app.state.robot.stop_manual_tts()
+
     @app.get("/api/head-screen/assets")
     def list_head_screen() -> dict[str, Any]:
         return {"assets": HEAD_SCREEN_CATALOG, "last_asset_id": app.state.robot.last_head_screen}
@@ -613,11 +663,30 @@ def create_app(
         """The standalone rehearsal needs no operator data or device connection."""
         return {"templates": program_templates()}
 
+    @app.get("/api/programs/composer/resources")
+    def composer_resources() -> dict[str, Any]:
+        info = app.state.composer.available_resources()
+        return {**info, "ai_available": app.state.composer.slow.program_generation_available}
+
     @app.post("/api/programs/generate")
     def generate_program(body: ProgramGenerateBody) -> dict[str, Any]:
         try:
-            plan = app.state.composer.generate(body.brief)
+            plan = app.state.composer.generate(body.brief, options=body.options)
             record = app.state.workflows.store_generated(plan)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "program": record}
+
+    @app.post("/api/programs/refine")
+    def refine_program(body: ProgramRefineBody) -> dict[str, Any]:
+        current = app.state.db.get_program(body.program_id)
+        if not current:
+            raise HTTPException(status_code=404, detail="找不到该节目草稿")
+        if current["revision"] != body.revision or current["review_state"] != "pending":
+            raise HTTPException(status_code=409, detail="草稿已变更或已确认，请刷新后重试")
+        try:
+            plan = app.state.composer.refine(current, body.instruction, motion_mode=body.motion_mode)
+            record = app.state.workflows.update_generated_draft(body.program_id, revision=body.revision, plan=plan)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "program": record}
@@ -690,13 +759,24 @@ def create_app(
 
     @app.get("/api/programs/schedules")
     def list_program_schedules() -> dict[str, Any]:
-        return {"schedules": app.state.workflows.list_schedules()}
+        return {
+            "schedules": app.state.workflows.list_schedules(),
+            "scheduler": app.state.workflows.scheduler_status(),
+        }
 
     @app.post("/api/programs/schedules")
     def create_program_schedule(body: ProgramScheduleBody) -> dict[str, Any]:
         res = app.state.workflows.schedule_program(**body.model_dump(), require_future=True)
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=str(res.get("detail") or res.get("error")))
+        return res
+
+    @app.patch("/api/programs/schedules/{schedule_id}")
+    def patch_program_schedule(schedule_id: str, body: ProgramSchedulePatchBody) -> dict[str, Any]:
+        res = app.state.workflows.update_schedule(schedule_id, **body.model_dump())
+        if not res.get("ok"):
+            status = 404 if res.get("error") == "SCHEDULE_NOT_FOUND" else 400
+            raise HTTPException(status_code=status, detail=str(res.get("detail") or res.get("error")))
         return res
 
     @app.post("/api/programs/schedules/{schedule_id}/supervise")
@@ -738,13 +818,54 @@ def create_app(
     async def pms_error(_request: Request, exc: PmsValidationError) -> JSONResponse:
         return JSONResponse(status_code=exc.http_status, content={"error": exc.code, "detail": str(exc)})
 
+    @app.get("/api/pms/rules")
+    def pms_get_rules() -> dict[str, Any]:
+        return app.state.pms.get_ops_rules()
+
+    @app.put("/api/pms/rules")
+    def pms_update_rules(body: OpsRulesUpdateBody, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            if not isinstance(pms, BasePmsAdapter):
+                raise PmsValidationError("RULES_UNSUPPORTED", "当前数据源不支持规则设置", http_status=409)
+            rules = pms.update_ops_rules(body.rules)
+        return {"ok": True, "rules": rules}
+
     @app.get("/api/pms/tasks")
     def pms_list_tasks(
         status: str | None = Query(None),
+        priority: str | None = Query(None),
+        assignee_type: str | None = Query(None),
+        task_type: str | None = Query(None),
+        origin: str | None = Query(None),
+        q: str | None = Query(None),
         limit: int = Query(100, ge=1, le=500),
         offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
-        return app.state.pms.task_page(status=status, limit=limit, offset=offset)
+        return app.state.pms.task_page(
+            status=status,
+            priority=priority,
+            assignee_type=assignee_type,
+            task_type=task_type,
+            origin=origin,
+            q=q,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.post("/api/pms/tasks")
+    def pms_create_task(body: TaskCreateBody, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            if not isinstance(pms, BasePmsAdapter):
+                raise PmsValidationError("TASKS_UNSUPPORTED", "当前数据源不支持员工工单", http_status=409)
+            task = pms.create_manual_task(**body.model_dump())
+        return {"ok": True, "task": task}
+
+    @app.post("/api/pms/tasks/batch")
+    def pms_batch_tasks(body: TaskBatchBody, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            if not isinstance(pms, BasePmsAdapter):
+                raise PmsValidationError("TASKS_UNSUPPORTED", "当前数据源不支持员工工单", http_status=409)
+            return pms.batch_update_tasks(body.task_ids, body.action, complete_cleaning=body.complete_cleaning)
 
     @app.post("/api/pms/tasks/{task_id}/start")
     def pms_start_task(task_id: int, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:

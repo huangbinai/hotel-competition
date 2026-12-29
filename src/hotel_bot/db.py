@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 import threading
 from typing import Any, Iterator
+from uuid import uuid4
 
 from .guest_labels import sanitize_guest_label, sanitize_optional_guest_label
 
@@ -365,6 +366,12 @@ class Database:
                 last_fired_at TEXT,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS pms_ops_rules (
+                source_mode TEXT PRIMARY KEY,
+                config_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         ts = now_iso()
@@ -386,7 +393,11 @@ class Database:
                 "ewma_last_day": "TEXT",
             },
             "pms_inventory_moves": {"purchase_id": "INTEGER"},
-            "pms_tasks": {"active_key": "TEXT"},
+            "pms_tasks": {
+                "active_key": "TEXT",
+                "origin": "TEXT NOT NULL DEFAULT 'auto'",
+                "is_exception": "INTEGER NOT NULL DEFAULT 0",
+            },
             "pms_checkout_deductions": {"pending_json": "TEXT NOT NULL DEFAULT '{}'", "cleared_on": "TEXT"},
             "pms_bookings": {"arrived_on": "TEXT", "departed_on": "TEXT", "guest_count": "INTEGER"},
             "programs": {
@@ -403,6 +414,8 @@ class Database:
                 "next_run_at": "TEXT",
                 "last_status": "TEXT",
                 "last_detail": "TEXT",
+                "fallback_static": "INTEGER NOT NULL DEFAULT 0",
+                "busy_wait_sec": "INTEGER NOT NULL DEFAULT 120",
             },
         }.items():
             columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -921,11 +934,13 @@ class Database:
 
     @staticmethod
     def _pms_task_row(row: sqlite3.Row) -> dict[str, Any]:
-        data = dict(row)
+        raw = dict(row)
         # Whitelist public fields, including on databases from earlier deployments.
-        data = {k: data[k] for k in ("id", "source_mode", "idempotency_key", "task_type", "room_no", "booking_id",
+        data = {k: raw[k] for k in ("id", "source_mode", "idempotency_key", "task_type", "room_no", "booking_id",
                                    "item", "priority", "status", "assignee_type", "title", "detail", "created_at",
                                    "updated_at", "completed_at")}
+        data["origin"] = str(raw.get("origin") or "auto")
+        data["is_exception"] = bool(raw.get("is_exception") or 0)
         raw_payload = row["payload_json"]
         try:
             payload = json.loads(raw_payload)
@@ -934,14 +949,46 @@ class Database:
         data["payload"] = payload if isinstance(payload, dict) else {}
         return data
 
-    def list_pms_tasks(
-        self,
+    def get_pms_ops_rules(self, source_mode: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._require().execute(
+                "SELECT config_json FROM pms_ops_rules WHERE source_mode = ?",
+                (source_mode,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            parsed = json.loads(row["config_json"])
+        except (ValueError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def save_pms_ops_rules(self, source_mode: str, config: dict[str, Any]) -> dict[str, Any]:
+        ts = now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO pms_ops_rules (source_mode, config_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(source_mode) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    updated_at = excluded.updated_at
+                """,
+                (source_mode, json.dumps(config, ensure_ascii=False), ts),
+            )
+        return config
+
+    @staticmethod
+    def _pms_task_filter_sql(
         source_mode: str,
         *,
         status: str | None = None,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> list[dict[str, Any]]:
+        priority: str | None = None,
+        assignee_type: str | None = None,
+        task_type: str | None = None,
+        origin: str | None = None,
+        q: str | None = None,
+    ) -> tuple[str, list[Any]]:
         clauses = ["source_mode = ?"]
         params: list[Any] = [source_mode]
         if status == "open":
@@ -951,11 +998,51 @@ class Database:
         elif status and status != "all":
             clauses.append("status = ?")
             params.append(status)
+        if priority and priority != "all":
+            clauses.append("priority = ?")
+            params.append(priority)
+        if assignee_type and assignee_type != "all":
+            clauses.append("assignee_type = ?")
+            params.append(assignee_type)
+        if task_type and task_type != "all":
+            clauses.append("task_type = ?")
+            params.append(task_type)
+        if origin and origin != "all":
+            clauses.append("COALESCE(origin, 'auto') = ?")
+            params.append(origin)
+        clean_q = (q or "").strip()
+        if clean_q:
+            like = f"%{clean_q}%"
+            clauses.append("(room_no LIKE ? OR title LIKE ? OR detail LIKE ? OR item LIKE ?)")
+            params.extend((like, like, like, like))
+        return " AND ".join(clauses), params
+
+    def list_pms_tasks(
+        self,
+        source_mode: str,
+        *,
+        status: str | None = None,
+        priority: str | None = None,
+        assignee_type: str | None = None,
+        task_type: str | None = None,
+        origin: str | None = None,
+        q: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        where, params = self._pms_task_filter_sql(
+            source_mode,
+            status=status,
+            priority=priority,
+            assignee_type=assignee_type,
+            task_type=task_type,
+            origin=origin,
+            q=q,
+        )
         params.extend((max(1, min(limit, 500)), max(0, offset)))
         sql = (
-            "SELECT * FROM pms_tasks WHERE "
-            + " AND ".join(clauses)
-            + " ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'dispatched' THEN 1 WHEN 'in_progress' THEN 2 "
+            f"SELECT * FROM pms_tasks WHERE {where} "
+            "ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'dispatched' THEN 1 WHEN 'in_progress' THEN 2 "
             "WHEN 'completed' THEN 3 ELSE 4 END, "
             "CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, "
             "id DESC LIMIT ? OFFSET ?"
@@ -963,6 +1050,58 @@ class Database:
         with self._lock:
             rows = self._require().execute(sql, params).fetchall()
         return [self._pms_task_row(r) for r in rows]
+
+    def count_pms_tasks(
+        self,
+        source_mode: str,
+        *,
+        status: str | None = None,
+        priority: str | None = None,
+        assignee_type: str | None = None,
+        task_type: str | None = None,
+        origin: str | None = None,
+        q: str | None = None,
+    ) -> int:
+        where, params = self._pms_task_filter_sql(
+            source_mode,
+            status=status,
+            priority=priority,
+            assignee_type=assignee_type,
+            task_type=task_type,
+            origin=origin,
+            q=q,
+        )
+        with self._lock:
+            row = self._require().execute(f"SELECT count(*) FROM pms_tasks WHERE {where}", params).fetchone()
+        return int(row[0]) if row else 0
+
+    def create_manual_pms_task(
+        self,
+        source_mode: str,
+        *,
+        title: str,
+        detail: str = "",
+        room_no: str = "",
+        priority: str = "normal",
+        assignee_type: str = "housekeeping",
+        task_type: str = "custom",
+        is_exception: bool = False,
+    ) -> dict[str, Any]:
+        ts = now_iso()
+        uid = f"manual:{source_mode}:{uuid4().hex}"
+        with self.transaction(immediate=True) as conn:
+            cur = conn.execute(
+                "INSERT INTO pms_tasks (source_mode, idempotency_key, active_key, task_type, room_no, booking_id, "
+                "item, priority, status, assignee_type, title, detail, payload_json, origin, is_exception, "
+                "created_at, updated_at) VALUES (?, ?, NULL, ?, ?, NULL, '', ?, 'dispatched', ?, ?, ?, '{}', 'manual', ?, ?, ?)",
+                (
+                    source_mode, uid, task_type, room_no, priority, assignee_type,
+                    title, detail, int(bool(is_exception)), ts, ts,
+                ),
+            )
+            row = conn.execute("SELECT * FROM pms_tasks WHERE id = ?", (cur.lastrowid,)).fetchone()
+        assert row is not None
+        return self._pms_task_row(row)
 
     def get_pms_task(self, source_mode: str, task_id: int) -> dict[str, Any] | None:
         with self._lock:
@@ -1163,36 +1302,105 @@ class Database:
         enabled: bool = True,
         last_fired_at: str | None = None,
         next_run_at: str | None = None,
+        fallback_static: bool = False,
+        busy_wait_sec: int = 120,
     ) -> dict[str, Any]:
         ts = now_iso()
         with self.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO program_schedules (
-                    schedule_id, program_id, schedule_type, run_at, cron_expr, enabled, last_fired_at, created_at, next_run_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    schedule_id, program_id, schedule_type, run_at, cron_expr, enabled, last_fired_at,
+                    created_at, next_run_at, fallback_static, busy_wait_sec
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(schedule_id) DO UPDATE SET
                     program_id=excluded.program_id,
                     schedule_type=excluded.schedule_type,
                     run_at=excluded.run_at,
                     cron_expr=excluded.cron_expr,
                     enabled=excluded.enabled,
-                    last_fired_at=excluded.last_fired_at, next_run_at=excluded.next_run_at
+                    last_fired_at=excluded.last_fired_at,
+                    next_run_at=excluded.next_run_at,
+                    fallback_static=excluded.fallback_static,
+                    busy_wait_sec=excluded.busy_wait_sec
                 """,
-                (schedule_id, program_id, schedule_type, run_at, cron_expr, int(bool(enabled)), last_fired_at, ts, next_run_at),
+                (
+                    schedule_id, program_id, schedule_type, run_at, cron_expr,
+                    int(bool(enabled)), last_fired_at, ts, next_run_at,
+                    int(bool(fallback_static)), max(0, min(300, int(busy_wait_sec))),
+                ),
             )
             row = conn.execute(
                 "SELECT * FROM program_schedules WHERE schedule_id = ?",
                 (schedule_id,),
             ).fetchone()
-        return {**dict(row), "enabled": bool(row["enabled"])}
+        return {
+            **dict(row),
+            "enabled": bool(row["enabled"]),
+            "fallback_static": bool(row["fallback_static"]),
+            "busy_wait_sec": int(row["busy_wait_sec"] or 0),
+        }
+
+    def update_program_schedule_settings(
+        self,
+        schedule_id: str,
+        *,
+        enabled: bool | None = None,
+        next_run_at: str | None = None,
+        update_next_run: bool = False,
+        fallback_static: bool | None = None,
+        busy_wait_sec: int | None = None,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = []
+        params: list[Any] = []
+        if enabled is not None:
+            sets.append("enabled=?")
+            params.append(int(bool(enabled)))
+        if update_next_run:
+            sets.append("next_run_at=?")
+            params.append(next_run_at)
+        if fallback_static is not None:
+            sets.append("fallback_static=?")
+            params.append(int(bool(fallback_static)))
+        if busy_wait_sec is not None:
+            sets.append("busy_wait_sec=?")
+            params.append(max(0, min(300, int(busy_wait_sec))))
+        with self.transaction() as conn:
+            if sets:
+                params.append(schedule_id)
+                cur = conn.execute(
+                    f"UPDATE program_schedules SET {', '.join(sets)} WHERE schedule_id=?",
+                    params,
+                )
+                if cur.rowcount == 0:
+                    return None
+            row = conn.execute(
+                "SELECT * FROM program_schedules WHERE schedule_id = ?",
+                (schedule_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            **dict(row),
+            "enabled": bool(row["enabled"]),
+            "fallback_static": bool(row["fallback_static"]),
+            "busy_wait_sec": int(row["busy_wait_sec"] or 0),
+        }
 
     def list_program_schedules(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._require().execute(
                 "SELECT * FROM program_schedules ORDER BY created_at DESC, schedule_id"
             ).fetchall()
-        return [{**dict(row), "enabled": bool(row["enabled"])} for row in rows]
+        return [
+            {
+                **dict(row),
+                "enabled": bool(row["enabled"]),
+                "fallback_static": bool(row["fallback_static"]),
+                "busy_wait_sec": int(row["busy_wait_sec"] or 0),
+            }
+            for row in rows
+        ]
 
     def delete_program_schedule(self, schedule_id: str) -> bool:
         with self.transaction() as conn:

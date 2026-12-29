@@ -288,9 +288,10 @@ export interface PmsBooking {
 
 export interface PmsException {
   id: string
-  type: 'overdue_checkout' | 'rush_room' | string
+  type: 'overdue_checkout' | 'rush_room' | 'maintenance_room' | 'manual_exception' | string
   label_zh: string
   severity: 'critical' | 'high' | string
+  show_in_banner?: boolean
   room_no: string
   booking_id?: number
   booking_ref?: string
@@ -298,21 +299,80 @@ export interface PmsException {
   check_in?: string | null
   check_out?: string | null
   room_status?: string
+  task_id?: number
+  title?: string
+  assignee_type?: string
   message: string
   suggested_action?: string
+}
+
+export interface PmsOpsExceptionRule {
+  enabled: boolean
+  severity: 'critical' | 'high'
+  banner: boolean
+}
+
+export interface PmsOpsTaskRule {
+  enabled: boolean
+  priority: 'urgent' | 'high' | 'normal'
+  assignee_type: 'housekeeping' | 'front_desk' | 'purchasing' | 'engineering' | 'concierge'
+}
+
+export interface PmsOpsRules {
+  checkout_cutoff_hour: number
+  exceptions: {
+    overdue_checkout: PmsOpsExceptionRule
+    rush_room: PmsOpsExceptionRule
+    maintenance_room: PmsOpsExceptionRule
+  }
+  auto_tasks: {
+    turnover_clean: PmsOpsTaskRule
+    pre_arrival_prep: PmsOpsTaskRule
+    rush_turnover: PmsOpsTaskRule
+    overdue_followup: PmsOpsTaskRule
+    consumables_replenish: PmsOpsTaskRule
+    maintenance_check: PmsOpsTaskRule
+  }
+}
+
+export interface PmsTaskCreatePayload {
+  title: string
+  detail?: string
+  room_no?: string
+  priority: 'urgent' | 'high' | 'normal'
+  assignee_type: 'housekeeping' | 'front_desk' | 'purchasing' | 'engineering' | 'concierge'
+  task_type: string
+  is_exception?: boolean
+}
+
+export interface PmsTaskBatchResult {
+  ok: boolean
+  action: 'start' | 'complete'
+  updated_ids: number[]
+  skipped: Array<{ id: number; error: string; detail: string }>
 }
 
 export interface PmsTask {
   id: number
   source_mode?: string
   idempotency_key?: string
-  task_type: 'turnover_clean' | 'pre_arrival_prep' | 'rush_turnover' | 'overdue_followup' | 'consumables_replenish' | string
+  task_type:
+    | 'turnover_clean'
+    | 'pre_arrival_prep'
+    | 'rush_turnover'
+    | 'overdue_followup'
+    | 'consumables_replenish'
+    | 'maintenance_check'
+    | 'custom'
+    | string
   room_no?: string | null
   booking_id?: number | null
   item?: string | null
   priority: 'urgent' | 'high' | 'normal' | string
   status: 'pending' | 'dispatched' | 'in_progress' | 'completed' | 'cancelled' | string
   assignee_type?: string
+  origin?: 'auto' | 'manual'
+  is_exception?: boolean
   title: string
   detail?: string
   payload?: Record<string, unknown>
@@ -468,6 +528,7 @@ export interface PmsOverview {
   bookings: PmsBooking[]
   forecast: ConsumableForecast[]
   exceptions?: PmsException[]
+  ops_rules?: PmsOpsRules
   tasks?: PmsTask[]
   replenishment_orders?: ReplenishmentOrder[]
   stats: PmsStats
@@ -589,6 +650,48 @@ export interface ProgramLive extends ActiveTask {
   last_result?: ProgramStepResult
 }
 
+export interface SchedulerStatus {
+  running: boolean
+  last_tick_at: string | null
+  interval_sec: number
+}
+
+export interface ComposerOptions {
+  scene_preset?: string
+  target_duration_sec?: number
+  langs?: string[]
+  tone?: string
+  motion_mode?: 'static' | 'gesture' | 'dance'
+  include_photo?: boolean
+  include_wait?: boolean
+  include_clearance_notice?: boolean
+  step_count?: number
+}
+
+export interface ComposerResources {
+  ok: boolean
+  ai_available?: boolean
+  error?: string
+  detail?: string
+  resources: {
+    gestures: Record<string, string>
+    dances: Record<string, string>
+    screens: Record<string, string>
+    expressions: Record<string, string>
+    countdown_seconds: number[]
+  }
+}
+
+export interface TtsBroadcastResponse {
+  ok: boolean
+  error?: string
+  detail?: string
+  trace_id?: string
+  lang?: string
+  asset_id?: string
+  screen_ok?: boolean | null
+}
+
 export interface ProgramSchedule {
   schedule_id: string
   program_id: string
@@ -602,8 +705,12 @@ export interface ProgramSchedule {
   last_fired_at?: string
   revision: number
   has_wait: boolean
+  has_motion?: boolean
   needs_supervision: boolean
   supervised: boolean
+  fallback_static?: boolean
+  busy_wait_sec?: number
+  waiting_for_idle?: boolean
 }
 
 export interface ProgramStepResult {
@@ -811,6 +918,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ gesture_id, lang, supervised })
     }),
+  broadcastTts: (body: { text: string; lang: string; asset_id?: string }) =>
+    req<TtsBroadcastResponse>('/api/robot/tts', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  stopTts: () =>
+    req<{ ok: boolean; stopped?: boolean; trace_id?: string; error?: string; detail?: string }>('/api/robot/tts/stop', {
+      method: 'POST'
+    }),
   playHeadScreen: (asset_id: string, repeat?: number) =>
     req<{ ok: boolean; asset_id?: string; error?: string; detail?: string }>('/api/head-screen/play', {
       method: 'POST',
@@ -841,9 +957,16 @@ export const api = {
   getPrograms: () => req<{ programs: ProgramRecord[]; templates?: ProgramRecord[]; ai_available?: boolean }>('/api/programs'),
   getRehearsalTemplates: (signal: AbortSignal) =>
     req<{ templates: ProgramRecord[] }>('/api/programs/templates', { signal }),
-  generateProgram: (brief: string) =>
+  getComposerResources: () => req<ComposerResources>('/api/programs/composer/resources'),
+  generateProgram: (brief: string, options?: ComposerOptions) =>
     req<{ ok: boolean; program: ProgramRecord }>('/api/programs/generate', {
-      method: 'POST', body: JSON.stringify({ brief })
+      method: 'POST',
+      body: JSON.stringify(options ? { brief, options } : { brief })
+    }),
+  refineProgram: (body: { program_id: string; revision: number; instruction: string; motion_mode?: string }) =>
+    req<{ ok: boolean; program: ProgramRecord }>('/api/programs/refine', {
+      method: 'POST',
+      body: JSON.stringify(body)
     }),
   reviewProgram: (program: ProgramRecord) =>
     req<{ ok: boolean; program?: ProgramRecord; preview_id?: string; static_items?: ProgramItem[]; detail?: string }>(
@@ -888,10 +1011,24 @@ export const api = {
     directorRequest<ActionResponse>('/api/programs/control', {
       method: 'POST', body: JSON.stringify({ action, owner_id: live.owner_id, version: live.version })
     }),
-  getSchedules: () => req<{ schedules: ProgramSchedule[] }>('/api/programs/schedules'),
-  scheduleProgram: (body: { program_id: string; revision?: number; run_at?: string; cron_expr?: string }) =>
+  getSchedules: () => req<{ schedules: ProgramSchedule[]; scheduler?: SchedulerStatus }>('/api/programs/schedules'),
+  scheduleProgram: (body: {
+    program_id: string
+    revision?: number
+    run_at?: string
+    cron_expr?: string
+    fallback_static?: boolean
+    busy_wait_sec?: number
+  }) =>
     req<{ ok: boolean; schedule: ProgramSchedule }>('/api/programs/schedules', {
       method: 'POST', body: JSON.stringify(body)
+    }),
+  updateSchedule: (
+    id: string,
+    patch: { enabled?: boolean; fallback_static?: boolean; busy_wait_sec?: number }
+  ) =>
+    req<{ ok: boolean; schedule: ProgramSchedule }>(`/api/programs/schedules/${encodeURIComponent(id)}`, {
+      method: 'PATCH', body: JSON.stringify(patch)
     }),
   deleteSchedule: (id: string) =>
     req<ActionResponse>(`/api/programs/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -931,10 +1068,30 @@ export const api = {
         : '/api/pms/overview',
       { cache: 'no-store' }
     ),
-  getPmsTasks: (status: 'open' | 'all' | 'done' = 'all', offset = 0, limit = 50) =>
-    req<{ count: number; tasks: PmsTask[]; source_revision: string }>(
-      `/api/pms/tasks?status=${status}&offset=${offset}&limit=${limit}`, { cache: 'no-store' }
-    ),
+  getPmsRules: () => req<{ source_revision: string; rules: PmsOpsRules }>('/api/pms/rules', { cache: 'no-store' }),
+  updatePmsRules: (rules: PmsOpsRules, revision: string) =>
+    pmsWrite<{ ok: boolean; rules: PmsOpsRules }>('rules', revision, { rules }, 'PUT'),
+  getPmsTasks: (
+    status: 'open' | 'all' | 'done' = 'all',
+    offset = 0,
+    limit = 50,
+    filters?: { priority?: string; assignee_type?: string; task_type?: string; origin?: string; q?: string }
+  ) => {
+    const params = new URLSearchParams({ status, offset: String(offset), limit: String(limit) })
+    if (filters?.priority) params.set('priority', filters.priority)
+    if (filters?.assignee_type) params.set('assignee_type', filters.assignee_type)
+    if (filters?.task_type) params.set('task_type', filters.task_type)
+    if (filters?.origin) params.set('origin', filters.origin)
+    if (filters?.q?.trim()) params.set('q', filters.q.trim())
+    return req<{ count: number; total?: number; tasks: PmsTask[]; source_revision: string }>(
+      `/api/pms/tasks?${params.toString()}`,
+      { cache: 'no-store' }
+    )
+  },
+  createPmsTask: (body: PmsTaskCreatePayload, revision: string) =>
+    pmsWrite<{ ok: boolean; task: PmsTask }>('tasks', revision, body),
+  batchPmsTasks: (body: { task_ids: number[]; action: 'start' | 'complete'; complete_cleaning?: boolean }, revision: string) =>
+    pmsWrite<PmsTaskBatchResult>('tasks/batch', revision, body),
   startPmsTask: (taskId: number, revision: string) =>
     pmsWrite<{ ok: boolean; task: PmsTask }>(`tasks/${taskId}/start`, revision, {}),
   completePmsTask: (taskId: number, revision: string, completeCleaning = false) =>

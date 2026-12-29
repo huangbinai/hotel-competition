@@ -32,7 +32,7 @@ STATIC_ERRORS = {"CLEARANCE_BLOCKED", "CLEARANCE_UNAVAILABLE"}
 class ProgramRun:
     def __init__(
         self, robot: RobotService, program: dict[str, Any], *, mock_limit: float, schedule_id: str | None,
-        static_mode: bool = False,
+        static_mode: bool = False, auto_static_on_clearance: bool = False,
     ) -> None:
         self.robot = robot
         self.state = robot.state
@@ -56,6 +56,7 @@ class ProgramRun:
         self._error = ""
         self._cue_start = 0.0
         self._static = False
+        self._auto_static_on_clearance = bool(auto_static_on_clearance)
         if static_mode:
             self._set_static()
         self._skipped = False
@@ -318,6 +319,16 @@ class ProgramRun:
                         error = error or CueError("SCREEN_RESET_FAILED", "中断后头屏未能恢复，请核对后重试")
                         command = ""
             if error and (not command or error.code in SAFETY_ERRORS):
+                if error.code in STATIC_ERRORS and self._auto_static_on_clearance and not self._static:
+                    self.db.record_alert(
+                        "WARN",
+                        f"PROGRAM_{error.code}_STATIC",
+                        f"第 {self._index + 1} 步 · {error.detail}，已按排期策略自动降级为静态演出",
+                    )
+                    self._set_static()
+                    self._verify_inventory()
+                    self._save_step(started_at, started, "degraded", playback.details, error)
+                    continue
                 phase = "blocked" if error.code in SAFETY_ERRORS else "failed"
                 self._save_step(started_at, started, phase, playback.details, error)
                 self._phase_change(phase, error)

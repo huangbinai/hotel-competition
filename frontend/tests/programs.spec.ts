@@ -59,6 +59,7 @@ describe('演出日程', () => {
     await wrapper.get('form').trigger('submit')
     expect(save).toHaveBeenCalledWith({
       program_id: 'wedding', revision: 2,
+      fallback_static: true, busy_wait_sec: 120,
       ...(frequency === 'once' ? { run_at: '2027-04-04T18:30:00+08:00' } :
         { cron_expr: frequency === 'weekly' ? '30 18 * * 0,6' : '30 18 * * *' })
     })
@@ -79,7 +80,7 @@ describe('演出日程', () => {
     await flushPromises()
     expect(wrapper.get('[role=alert]').text()).toContain('时段重叠')
     expect(wrapper.find('form').exists()).toBe(true)
-    await wrapper.get('li button').trigger('click')
+    await wrapper.findAll('li button').find(b => b.text().includes('取消排期'))!.trigger('click')
     expect(cancel).toHaveBeenCalledWith('s')
     wrapper.unmount()
   })

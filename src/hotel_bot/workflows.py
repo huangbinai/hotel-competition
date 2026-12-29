@@ -9,7 +9,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from .db import Database
+from .db import Database, now_iso
 from .guest_labels import sanitize_guest_label
 from .robot.service import RobotService
 from .programs.manager import ProgramManager
@@ -95,6 +95,8 @@ class WorkflowManager(ProgramManager):
 
         self._sched_stop = threading.Event()
         self._sched_thread: threading.Thread | None = None
+        self._last_tick_at: str | None = None
+        self._sched_interval_sec: float = 1.0
 
     # --- Scheduler lifecycle ---
 
@@ -102,10 +104,11 @@ class WorkflowManager(ProgramManager):
         with self._lock:
             if self._sched_thread is not None and self._sched_thread.is_alive():
                 return
+            self._sched_interval_sec = max(0.1, float(interval_sec))
             self._sched_stop.clear()
             t = threading.Thread(
                 target=self._scheduler_loop,
-                args=(max(0.1, float(interval_sec)),),
+                args=(self._sched_interval_sec,),
                 name="hotel-workflow-scheduler",
                 daemon=True,
             )
@@ -116,8 +119,17 @@ class WorkflowManager(ProgramManager):
         while not self._sched_stop.wait(interval_sec):
             try:
                 self.tick_schedules()
+                self._last_tick_at = now_iso()
             except Exception:
                 logger.exception("workflow_scheduler_tick_failed")
+
+    def scheduler_status(self) -> dict[str, Any]:
+        thread = self._sched_thread
+        return {
+            "running": bool(thread is not None and thread.is_alive()),
+            "last_tick_at": self._last_tick_at,
+            "interval_sec": self._sched_interval_sec,
+        }
 
     def shutdown(self) -> None:
         self._sched_stop.set()

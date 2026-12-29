@@ -22,6 +22,76 @@ CORE_STATUS_LABELS_ZH: dict[str, str] = {
 }
 
 OPEN_TASK_STATUSES: tuple[str, ...] = ("pending", "dispatched", "in_progress")
+VALID_PRIORITIES: tuple[str, ...] = ("urgent", "high", "normal")
+VALID_SEVERITIES: tuple[str, ...] = ("critical", "high")
+VALID_DEPARTMENTS: tuple[str, ...] = ("housekeeping", "front_desk", "purchasing", "engineering", "concierge")
+VALID_TASK_TYPES: tuple[str, ...] = (
+    "turnover_clean",
+    "pre_arrival_prep",
+    "rush_turnover",
+    "overdue_followup",
+    "consumables_replenish",
+    "maintenance_check",
+    "custom",
+)
+
+
+def default_ops_rules(cutoff_hour: int = 14) -> dict[str, Any]:
+    hour = max(0, min(23, int(cutoff_hour)))
+    return {
+        "checkout_cutoff_hour": hour,
+        "exceptions": {
+            "overdue_checkout": {"enabled": True, "severity": "critical", "banner": True},
+            "rush_room": {"enabled": True, "severity": "high", "banner": True},
+            "maintenance_room": {"enabled": False, "severity": "high", "banner": True},
+        },
+        "auto_tasks": {
+            "turnover_clean": {"enabled": True, "priority": "high", "assignee_type": "housekeeping"},
+            "pre_arrival_prep": {"enabled": True, "priority": "normal", "assignee_type": "housekeeping"},
+            "rush_turnover": {"enabled": True, "priority": "urgent", "assignee_type": "housekeeping"},
+            "overdue_followup": {"enabled": True, "priority": "urgent", "assignee_type": "front_desk"},
+            "consumables_replenish": {"enabled": True, "priority": "urgent", "assignee_type": "purchasing"},
+            "maintenance_check": {"enabled": False, "priority": "high", "assignee_type": "engineering"},
+        },
+    }
+
+
+def normalize_ops_rules(
+    raw: dict[str, Any] | None,
+    *,
+    default_cutoff_hour: int = 14,
+) -> dict[str, Any]:
+    base = default_ops_rules(default_cutoff_hour)
+    if not raw or not isinstance(raw, dict):
+        return base
+    raw_hour = raw.get("checkout_cutoff_hour")
+    if isinstance(raw_hour, int) and not isinstance(raw_hour, bool) and 0 <= raw_hour <= 23:
+        base["checkout_cutoff_hour"] = raw_hour
+    raw_exc = raw.get("exceptions")
+    if isinstance(raw_exc, dict):
+        for key, defaults in base["exceptions"].items():
+            entry = raw_exc.get(key)
+            if not isinstance(entry, dict):
+                continue
+            if isinstance(entry.get("enabled"), bool):
+                defaults["enabled"] = entry["enabled"]
+            if entry.get("severity") in VALID_SEVERITIES:
+                defaults["severity"] = entry["severity"]
+            if isinstance(entry.get("banner"), bool):
+                defaults["banner"] = entry["banner"]
+    raw_tasks = raw.get("auto_tasks")
+    if isinstance(raw_tasks, dict):
+        for key, defaults in base["auto_tasks"].items():
+            entry = raw_tasks.get(key)
+            if not isinstance(entry, dict):
+                continue
+            if isinstance(entry.get("enabled"), bool):
+                defaults["enabled"] = entry["enabled"]
+            if entry.get("priority") in VALID_PRIORITIES:
+                defaults["priority"] = entry["priority"]
+            if entry.get("assignee_type") in VALID_DEPARTMENTS:
+                defaults["assignee_type"] = entry["assignee_type"]
+    return base
 
 
 def _booking_ident(booking: dict[str, Any]) -> str:
@@ -38,8 +108,16 @@ def detect_pms_exceptions(
     *,
     now_cn: datetime | None = None,
     cutoff_hour: int = 14,
+    rules: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect high-priority operational PMS exceptions: 超时未退 & 抢房风险."""
+    """Detect operational PMS exceptions according to hotel-owned rule settings."""
+    cfg = normalize_ops_rules(rules, default_cutoff_hour=cutoff_hour)
+    eff_cutoff = int(cfg["checkout_cutoff_hour"])
+    exc_rules = cfg["exceptions"]
+    overdue_rule = exc_rules["overdue_checkout"]
+    rush_rule = exc_rules["rush_room"]
+    maint_rule = exc_rules["maintenance_room"]
+
     current_cn = (now_cn or datetime.now(CN_TZ)).astimezone(CN_TZ)
     today_str = today.isoformat()
     room_map = {r["room_no"]: r for r in rooms}
@@ -53,20 +131,21 @@ def detect_pms_exceptions(
         start = bk.get("check_in")
         end = bk.get("check_out")
 
-        if status == "checked_in" and end:
+        if overdue_rule["enabled"] and status == "checked_in" and end:
             is_past_date = end < today_str
-            is_past_cutoff = end == today_str and current_cn.hour >= cutoff_hour
+            is_past_cutoff = end == today_str and current_cn.hour >= eff_cutoff
             if is_past_date or is_past_cutoff:
                 msg = (
                     f"{room_no} 室住客已超离店日（应退 {end}）仍未退房"
                     if is_past_date
-                    else f"{room_no} 室今日 {cutoff_hour:02d}:00 退房时限已过仍未办理退房"
+                    else f"{room_no} 室今日 {eff_cutoff:02d}:00 退房时限已过仍未办理退房"
                 )
                 exceptions.append({
                     "id": f"overdue:{room_no}:{bk['id']}",
                     "type": "overdue_checkout",
                     "label_zh": "超时未退",
-                    "severity": "critical",
+                    "severity": overdue_rule["severity"],
+                    "show_in_banner": bool(overdue_rule["banner"]),
                     "room_no": room_no,
                     "booking_id": bk["id"],
                     "booking_ref": bk["booking_ref"],
@@ -79,7 +158,7 @@ def detect_pms_exceptions(
                     "suggested_action": "联系宾客确认续住或办理退房手续",
                 })
 
-        if status == "reserved":
+        if rush_rule["enabled"] and status == "reserved":
             arrives_today = (start is None or start <= today_str) and (end is None or end > today_str)
             if arrives_today and room is not None and room["status"] != "vacant_clean":
                 reason_map = {
@@ -96,7 +175,8 @@ def detect_pms_exceptions(
                     "id": f"rush:{room_no}:{bk['id']}",
                     "type": "rush_room",
                     "label_zh": "抢房风险",
-                    "severity": "high",
+                    "severity": rush_rule["severity"],
+                    "show_in_banner": bool(rush_rule["banner"]),
                     "room_no": room_no,
                     "booking_id": bk["id"],
                     "booking_ref": bk["booking_ref"],
@@ -107,6 +187,28 @@ def detect_pms_exceptions(
                     "room_status": room["status"],
                     "message": f"{room_no} 室：{reason_map.get(room['status'], '今日预抵已排房，房间尚未就绪')}",
                     "suggested_action": action_map.get(room["status"], "立即核查房间状态并协调排房"),
+                })
+
+    if maint_rule["enabled"]:
+        for room in rooms:
+            if room.get("status") == "maintenance":
+                no = str(room["room_no"])
+                exceptions.append({
+                    "id": f"maintenance:{no}",
+                    "type": "maintenance_room",
+                    "label_zh": "维修房告警",
+                    "severity": maint_rule["severity"],
+                    "show_in_banner": bool(maint_rule["banner"]),
+                    "room_no": no,
+                    "booking_id": None,
+                    "booking_ref": "",
+                    "external_key": None,
+                    "guest_label": "",
+                    "check_in": None,
+                    "check_out": None,
+                    "room_status": "maintenance",
+                    "message": f"{no} 室处于维修状态，请工程部确认预计恢复时间",
+                    "suggested_action": "跟进工程维修进度，完成后转为待洁",
                 })
 
     severity_rank = {"critical": 0, "high": 1}
@@ -121,12 +223,42 @@ def enrich_rooms_operational_status(
     *,
     now_cn: datetime | None = None,
     cutoff_hour: int = 14,
+    rules: dict[str, Any] | None = None,
+    manual_exceptions: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Annotate rooms with 4 core operational statuses (空净/在住/预抵/预离) and exceptions."""
     today_str = today.isoformat()
-    exceptions = detect_pms_exceptions(rooms, bookings, today, now_cn=now_cn, cutoff_hour=cutoff_hour)
-    overdue_rooms = {e["room_no"] for e in exceptions if e["type"] == "overdue_checkout"}
-    rush_rooms = {e["room_no"] for e in exceptions if e["type"] == "rush_room"}
+    all_detected = detect_pms_exceptions(rooms, bookings, today, now_cn=now_cn, cutoff_hour=cutoff_hour, rules=rules)
+    overdue_rooms = {e["room_no"] for e in all_detected if e["type"] == "overdue_checkout"}
+    rush_rooms = {e["room_no"] for e in all_detected if e["type"] == "rush_room"}
+
+    banner_exceptions = [e for e in all_detected if e.get("show_in_banner", True)]
+    for t in (manual_exceptions or []):
+        if t.get("status") not in OPEN_TASK_STATUSES:
+            continue
+        banner_exceptions.append({
+            "id": f"manual:{t['id']}",
+            "type": "manual_exception",
+            "label_zh": "人工异常",
+            "severity": "critical" if t.get("priority") == "urgent" else "high",
+            "show_in_banner": True,
+            "room_no": str(t.get("room_no") or ""),
+            "booking_id": None,
+            "booking_ref": "",
+            "external_key": None,
+            "guest_label": "",
+            "check_in": None,
+            "check_out": None,
+            "room_status": "",
+            "task_id": t["id"],
+            "title": t.get("title", ""),
+            "assignee_type": t.get("assignee_type", "housekeeping"),
+            "message": t.get("detail") or t.get("title") or "人工标记的高优先级异常",
+            "suggested_action": "处理完成后在工单或告警条中标记完成",
+        })
+    severity_rank = {"critical": 0, "high": 1}
+    banner_exceptions.sort(key=lambda item: (severity_rank.get(item["severity"], 9), item.get("room_no", ""), item["id"]))
+    exceptions = banner_exceptions
 
     due_out_rooms: set[str] = set()
     expected_arrival_rooms: set[str] = set()
@@ -270,25 +402,37 @@ def sync_cleaning_cycles(db: Database, source_mode: str, rooms: list[dict], day:
 
 
 def _desired_tasks(rooms: list[dict], bookings: list[dict], forecast_rows: list[dict], today: date,
-                   now_cn: datetime | None, cutoff_hour: int) -> dict[str, dict[str, Any]]:
+                   now_cn: datetime | None, cutoff_hour: int,
+                   rules: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """Each key names a currently true condition. A later occurrence gets a fresh work order."""
+    cfg = normalize_ops_rules(rules, default_cutoff_hour=cutoff_hour)
+    task_rules = cfg["auto_tasks"]
     desired: dict[str, dict[str, Any]] = {}
     by_room = {r["room_no"]: r for r in rooms}
     day = today.isoformat()
 
     def add(kind: str, target: str, title: str, detail: str, payload: dict, *, room_no: str = "",
             booking_id: int | None = None, item: str = "", priority: str = "normal", owner: str = "housekeeping") -> None:
+        rule = task_rules.get(kind)
+        if rule is not None and not rule["enabled"]:
+            return
+        eff_priority = rule["priority"] if (rule and kind != "consumables_replenish") else priority
+        eff_owner = rule["assignee_type"] if rule else owner
         desired[f"{kind}:{target}"] = dict(task_type=kind, room_no=room_no, booking_id=booking_id,
-            item=item, priority=priority, assignee_type=owner, title=title, detail=detail,
+            item=item, priority=eff_priority, assignee_type=eff_owner, title=title, detail=detail,
             payload_json=json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
     for room in rooms:
-        if room["status"] == "dirty":
+        if room["status"] == "dirty" and task_rules["turnover_clean"]["enabled"]:
             no, rt = room["room_no"], room["room_type"]
             guests = arrival_guests(bookings, no, day)
             add("turnover_clean", no, f"{no} 室翻房清洁与补给", "完成清洁、核对耗材并确认房态。",
                 {"room_no": no, "room_type": rt, "scenario": "checkout_turnover",
                  "bom": catalog_bom(forecast_rows, rt, "checkout_turnover", guest_count=guests)}, room_no=no, priority="high")
+        if room["status"] == "maintenance" and task_rules["maintenance_check"]["enabled"]:
+            no, rt = room["room_no"], room["room_type"]
+            add("maintenance_check", no, f"{no} 室维修巡检", "确认维修进度与预计恢复可售时间。",
+                {"room_no": no, "room_type": rt}, room_no=no, priority="high", owner="engineering")
 
     for bk in bookings:
         if (bk["status"] != "reserved" or (bk.get("check_in") or day) > day
@@ -299,6 +443,9 @@ def _desired_tasks(rooms: list[dict], bookings: list[dict], forecast_rows: list[
             continue
         room = by_room[no]
         ready = room["status"] == "vacant_clean"
+        kind = "pre_arrival_prep" if ready else "rush_turnover"
+        if not task_rules[kind]["enabled"]:
+            continue
         scenario = "pre_arrival" if ready else "checkout_turnover"
         guests = bk.get("guest_count")
         bom = catalog_bom(forecast_rows, room["room_type"], scenario, guest_count=guests)
@@ -307,42 +454,47 @@ def _desired_tasks(rooms: list[dict], bookings: list[dict], forecast_rows: list[
                 key = row["item"]
                 if (row.get("pre_arrival") or 0) > bom.get(key, 0):
                     bom[key] = row["pre_arrival"]
-        add("pre_arrival_prep" if ready else "rush_turnover", f"{no}:{_booking_ident(bk)}",
+        add(kind, f"{no}:{_booking_ident(bk)}",
             f"{no} 室今日预抵备房" if ready else f"{no} 室加急抢房清洁",
             "按清单核对布草及客房用品。" if ready else "前台确认客房已腾空后，客房部优先清洁并备房。",
             {"room_no": no, "room_type": room["room_type"], "scenario": scenario,
              "bom": bom}, room_no=no,
             booking_id=None if bk.get("external_key") else bk["id"], priority="normal" if ready else "urgent")
 
-    for exc in detect_pms_exceptions(rooms, bookings, today, now_cn=now_cn, cutoff_hour=cutoff_hour):
-        if exc["type"] != "overdue_checkout":
-            continue
-        no = exc["room_no"]
-        ident = f"ext:{exc['external_key']}" if exc.get("external_key") else f"bk:{exc['booking_id']}"
-        add("overdue_followup", f"{no}:{ident}", f"{no} 室超时未退跟进", exc["message"],
-            {k: exc[k] for k in ("room_no", "booking_id", "booking_ref", "check_out")}, room_no=no,
-            booking_id=None if exc.get("external_key") else exc["booking_id"], priority="urgent", owner="front_desk")
+    if task_rules["overdue_followup"]["enabled"]:
+        for exc in detect_pms_exceptions(rooms, bookings, today, now_cn=now_cn, cutoff_hour=cutoff_hour, rules=cfg):
+            if exc["type"] != "overdue_checkout":
+                continue
+            no = exc["room_no"]
+            ident = f"ext:{exc['external_key']}" if exc.get("external_key") else f"bk:{exc['booking_id']}"
+            add("overdue_followup", f"{no}:{ident}", f"{no} 室超时未退跟进", exc["message"],
+                {k: exc[k] for k in ("room_no", "booking_id", "booking_ref", "check_out")}, room_no=no,
+                booking_id=None if exc.get("external_key") else exc["booking_id"], priority="urgent", owner="front_desk")
 
-    for row in forecast_rows:
-        if not row["reorder_triggered"] and not row["in_transit_qty"]:
-            continue
-        item, qty = row["item"], row["recommended_order_qty"]
-        title = f"{row['label_zh']}补货（建议 {qty} {row['unit']}）" if qty else f"{row['label_zh']}待收货"
-        detail = (f"现存 {row['stock']} {row['unit']}，触发点 {row['reorder_point']}，"
-                  f"安全库存 {row['safety']}，基准库存 {row['par_level']}")
-        if row["in_transit_qty"]:
-            detail += f"。待收 {row['in_transit_qty']}，预测期内可抵 {row['incoming_qty']}"
-            if row["next_eta"]:
-                detail += f"，最近预计 {row['next_eta']} 到货"
-            if row["overdue_qty"]:
-                title += " · 到货逾期"
-                detail += f"，逾期 {row['overdue_qty']}，请先核对原单"
-        add("consumables_replenish", item, title, detail,
-            {k: row[k] for k in ("item", "label_zh", "unit", "stock", "safety", "reorder_point", "par_level",
-                                  "replenish_qty", "recommended_order_qty", "trigger_reason", "pending_issue",
-                                  "in_transit_qty", "incoming_qty", "overdue_qty", "next_eta", "shortage_date")},
-            item=item, priority="urgent" if row["overdue_qty"] or row["stock"] < row["safety"] else
-            ("high" if qty else "normal"), owner="purchasing")
+    if task_rules["consumables_replenish"]["enabled"]:
+        replenish_base_priority = task_rules["consumables_replenish"]["priority"]
+        for row in forecast_rows:
+            if not row["reorder_triggered"] and not row["in_transit_qty"]:
+                continue
+            item, qty = row["item"], row["recommended_order_qty"]
+            title = f"{row['label_zh']}补货（建议 {qty} {row['unit']}）" if qty else f"{row['label_zh']}待收货"
+            detail = (f"现存 {row['stock']} {row['unit']}，触发点 {row['reorder_point']}，"
+                      f"安全库存 {row['safety']}，基准库存 {row['par_level']}")
+            if row["in_transit_qty"]:
+                detail += f"。待收 {row['in_transit_qty']}，预测期内可抵 {row['incoming_qty']}"
+                if row["next_eta"]:
+                    detail += f"，最近预计 {row['next_eta']} 到货"
+                if row["overdue_qty"]:
+                    title += " · 到货逾期"
+                    detail += f"，逾期 {row['overdue_qty']}，请先核对原单"
+            prio = "urgent" if row["overdue_qty"] or row["stock"] < row["safety"] else (
+                replenish_base_priority if qty else "normal"
+            )
+            add("consumables_replenish", item, title, detail,
+                {k: row[k] for k in ("item", "label_zh", "unit", "stock", "safety", "reorder_point", "par_level",
+                                      "replenish_qty", "recommended_order_qty", "trigger_reason", "pending_issue",
+                                      "in_transit_qty", "incoming_qty", "overdue_qty", "next_eta", "shortage_date")},
+                item=item, priority=prio, owner="purchasing")
     return desired
 
 
@@ -362,9 +514,9 @@ def _legacy_task_key(row: Any) -> str:
 
 def reconcile_tasks(db: Database, source_mode: str, rooms: list[dict], bookings: list[dict],
                     forecast_rows: list[dict], today: date, *, now_cn: datetime | None = None,
-                    cutoff_hour: int = 14) -> list[dict[str, Any]]:
+                    cutoff_hour: int = 14, rules: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Keep one ticket per continuous condition, including an employee's acknowledgement."""
-    desired = _desired_tasks(rooms, bookings, forecast_rows, today, now_cn, cutoff_hour)
+    desired = _desired_tasks(rooms, bookings, forecast_rows, today, now_cn, cutoff_hour, rules=rules)
     kits, _ = db.checkout_allocations(source_mode, today.isoformat())
     active_items = {row["item"] for row in forecast_rows}
     for ticket in desired.values():
@@ -396,8 +548,9 @@ def reconcile_tasks(db: Database, source_mode: str, rooms: list[dict], bookings:
     created = []
     with db.transaction(immediate=True) as conn:
         existing = conn.execute(
-            "SELECT * FROM pms_tasks WHERE source_mode=? AND (active_key IS NOT NULL OR "
-            "status IN ('pending','dispatched','in_progress')) ORDER BY active_key IS NULL, id DESC", (source_mode,),
+            "SELECT * FROM pms_tasks WHERE source_mode=? AND COALESCE(origin, 'auto')='auto' "
+            "AND (active_key IS NOT NULL OR status IN ('pending','dispatched','in_progress')) "
+            "ORDER BY active_key IS NULL, id DESC", (source_mode,),
         ).fetchall()
         for row in existing:
             key = row["active_key"] or _legacy_task_key(row)
@@ -406,8 +559,9 @@ def reconcile_tasks(db: Database, source_mode: str, rooms: list[dict], bookings:
                 if not row["active_key"]:
                     conn.execute("UPDATE pms_tasks SET active_key=? WHERE id=?", (key, row["id"]))
                 if row["status"] in OPEN_TASK_STATUSES and any(row[k] != v for k, v in wanted.items()):
-                    conn.execute("UPDATE pms_tasks SET priority=:priority, title=:title, detail=:detail, "
-                                 "booking_id=:booking_id, payload_json=:payload_json, updated_at=:ts WHERE id=:id",
+                    conn.execute("UPDATE pms_tasks SET priority=:priority, assignee_type=:assignee_type, "
+                                 "title=:title, detail=:detail, booking_id=:booking_id, payload_json=:payload_json, "
+                                 "updated_at=:ts WHERE id=:id",
                                  {**wanted, "ts": ts, "id": row["id"]})
                 continue
             if row["status"] not in OPEN_TASK_STATUSES:
