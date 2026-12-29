@@ -189,8 +189,63 @@ def test_yunhe_onsite_transcripts_use_one_local_escort(escort, second_turn):
     assert [c["poi_id"] for c in backend.commands if c["cmd"] == "navigate"] == ["elevator"]
 
 
+@pytest.mark.parametrize("heard,poi,stop,name", [
+    ("带我去和成会客厅。", "hecheng", "hecheng", "禾城会客厅"),
+    ("小森小森，带我去和城会客厅。", "hecheng", "hecheng", "禾城会客厅"),
+    ("请带我去一楼的年代听。", "niandai", "restroom", "年代厅"),
+    ("帮我导航到1F的年带厅。", "niandai", "restroom", "年代厅"),
+])
+def test_voice_hall_mishearing_only_dispatches_once_after_a_spoken_confirmation(escort, heard, poi, stop, name):
+    engine, _, backend, state, adapter, now, calls = escort
+    for event in ("ask", "repeat"):
+        output = _FakeVoiceResponse()
+        assert adapter.handle_audio_commit("guest", event, heard, 80, output) == "replied"
+        assert output.asr_finals == [heard]
+        assert name in "".join(output.deltas) and "？" in "".join(output.deltas)
+        assert not calls and not state.get_active_task()
+        assert not any(c["cmd"] == "navigate" for c in backend.commands)
+        now[0] += 10
+    confirmed = _FakeVoiceResponse()
+    assert adapter.handle_audio_commit("guest", "yes", "是的。", 80, confirmed) == "replied"
+    assert name in "".join(confirmed.deltas) and not calls
+    assert state.get_active_task()["poi_id"] == poi
+    assert state.get_active_task()["target_poi"] == stop
+    assert engine.fast_channel.pop_pending_guide("guest", now=now[0]) is None
+    now[0] += 10
+    adapter.handle_audio_commit("guest", "again", "是的。", 80, _FakeVoiceResponse())
+    assert [c["poi_id"] for c in backend.commands if c["cmd"] == "navigate"] == [stop]
+
+
+@pytest.mark.parametrize("heard,reply,stop", [
+    ("带我去和成会客厅。", "是的，带我过去。", "hecheng"),
+    ("带我去合诚会客厅。", "好的，请带我去吧。", "hecheng"),
+    ("带我去年代听。", "对，带我过去。", "restroom"),
+])
+def test_hall_voice_confirmation_after_silence_dispatches_once(escort, heard, reply, stop):
+    engine, _, backend, state, adapter, now, calls = escort
+    offer = _FakeVoiceResponse()
+    assert adapter.handle_audio_commit("guest", "offer", heard, 80, offer) == "replied"
+    assert "需要我带您" in "".join(offer.deltas)
+    adapter.handle_state("guest", "start", "tts_status", {"state": "playing"})
+    now[0] += 7
+    adapter.handle_state("guest", "end", "tts_status", {"state": "finished"})
+    now[0] += 2
+    assert adapter.handle_audio_commit("guest", "silence", "", 80, _FakeVoiceResponse()) == "ignored_empty"
+    assert not state.get_active_task() and not backend.nav_states
+    now[0] += 4
+    confirmed = _FakeVoiceResponse()
+    assert adapter.handle_audio_commit("guest", "yes", reply, 80, confirmed) == "replied"
+    assert confirmed.asr_finals == [reply] and "请随我来" in "".join(confirmed.deltas)
+    assert state.get_active_task()["target_poi"] == stop
+    assert engine.fast_channel.pop_pending_guide("guest", now=now[0]) is None
+    assert adapter.handle_audio_commit("guest", "yes", reply, 80, _FakeVoiceResponse()) == "ignored_duplicate"
+    assert [c["poi_id"] for c in backend.commands if c["cmd"] == "navigate"] == [stop]
+    assert not calls
+
+
+@pytest.mark.parametrize("heard", ["带我去银河中餐厅。", "带我去和成会客厅。", "带我去年代听。"])
 @pytest.mark.parametrize("case", ["partial", "superseded", "interrupted_output", "failed_output"])
-def test_unfinished_yunhe_offer_cannot_authorize_a_later_yes(escort, case):
+def test_unfinished_offer_cannot_authorize_a_later_yes(escort, case, heard):
     engine, _, backend, state, _, now, _ = escort
     valid = [case != "superseded"]
 
@@ -201,7 +256,7 @@ def test_unfinished_yunhe_offer_cannot_authorize_a_later_yes(escort, case):
             raise RuntimeError("simulated speech output failure")
 
     def offer():
-        return engine.handle_text("guest", "带我去银河中餐厅。", brake_only=case == "partial",
+        return engine.handle_text("guest", heard, brake_only=case == "partial",
                                   is_current=lambda: valid[0], on_delta=output)
 
     if case == "failed_output":
@@ -215,10 +270,11 @@ def test_unfinished_yunhe_offer_cannot_authorize_a_later_yes(escort, case):
     assert not any(c["cmd"] == "navigate" for c in backend.commands)
 
 
+@pytest.mark.parametrize("heard", ["带我去银河中餐厅。", "带我去和成会客厅。", "带我去年代听。"])
 @pytest.mark.parametrize("case", [
     "early_audio", "delta_rejected", "item_rejected", "sdk_rejected", "sdk_error", "intervening_turn",
 ])
-def test_yunhe_confirmation_must_follow_accepted_voice_output(escort, case):
+def test_confirmation_must_follow_accepted_voice_output(escort, case, heard):
     engine, _, backend, state, adapter, now, _ = escort
     before_offer = adapter._route_context()
     now[0] += 1
@@ -244,7 +300,7 @@ def test_yunhe_confirmation_must_follow_accepted_voice_output(escort, case):
                 # The earlier output must not recreate its offer after the topic changed.
                 assert engine.handle_text("guest", "早餐几点").intent == "faq"
 
-    status = adapter.process_text_event("guest", "offer", "带我去银河中餐厅。", Output())
+    status = adapter.process_text_event("guest", "offer", heard, Output())
     assert status == ("error" if case.endswith("_rejected") or case == "sdk_error" else "replied")
     now[0] += 10
     adapter.handle_audio_commit("guest", "yes", "是的.", 80, _FakeVoiceResponse(),
@@ -253,8 +309,9 @@ def test_yunhe_confirmation_must_follow_accepted_voice_output(escort, case):
     assert not any(c["cmd"] == "navigate" for c in backend.commands)
 
 
+@pytest.mark.parametrize("heard", ["带我去银河中餐厅。", "带我去和成会客厅。", "带我去年代听。"])
 @pytest.mark.parametrize("block", ["charging", "floor", "dashboard", "voice_wait"])
-def test_yunhe_candidate_does_not_override_a_motion_block_or_saved_route(escort, block):
+def test_candidate_does_not_override_a_motion_block_or_saved_route(escort, block, heard):
     engine, robot, backend, state, _, now, _ = escort
     if block in ("dashboard", "voice_wait"):
         assert robot.goto_poi("front_desk")["ok"]
@@ -265,10 +322,10 @@ def test_yunhe_candidate_does_not_override_a_motion_block_or_saved_route(escort,
     else:
         backend.mock_telemetry.update({"charging": True} if block == "charging" else {"pose": {"floor": None}})
     before = len(backend.nav_states)
-    ask = engine.handle_text("guest", "带我去银河中餐厅。")
+    ask = engine.handle_text("guest", heard)
     assert not ask.tool_calls
     now[0] += 10
-    yes = engine.handle_text("guest", "是的.")
+    yes = engine.handle_text("guest", "是的，带我过去。")
     if block in ("dashboard", "voice_wait"):
         assert ask.intent == "information_only" and not yes.tool_calls
         assert state.get_active_task()["phase"] == "WAITING_GUEST"

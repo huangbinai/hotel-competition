@@ -26,10 +26,10 @@ LANGUAGES = ("zh", "en", "ja", "ko")
 MAX_STEPS = 60
 MAX_SECONDS = 3600
 
-# Only dances and MCAPs have a resource duration. Remaining estimates are for
-# planning only. They must never signal that a hardware command has completed.
+# Clip lengths are planning data, never a substitute for completion receipts.
+# jugongzhixie2_Skeleton1.mcap spans 11.583 s, not the old 4 s placeholder.
 MOTION_SECONDS: dict[str, float] = {
-    "wave_hands": 4, "bow_welcome": 4, "hand_heart": 5, "photo_pose": 5,
+    "wave_hands": 4, "bow_welcome": 11.58, "hand_heart": 5, "photo_pose": 5,
     "greet_wave": 4, "taiji_pose": 12, "shrug_apology": 4, "look_around": 5,
     **{d["id"]: float(d["duration_sec"]) for d in DANCE_CATALOG},
     **{gid: duration / 1000 for gid, duration in ARRIVAL_GESTURE_META.values()},
@@ -84,7 +84,7 @@ def speech_seconds(text: str, lang: str) -> float:
     return max(1.0, math.ceil(units * 10) / 10)
 
 
-def _track_timing(data: dict[str, Any], step: dict[str, Any]) -> float:
+def track_windows(step: dict[str, Any]) -> dict[str, tuple[float, float]]:
     """Validate cue-local links. Computed starts are only used to estimate the timeline."""
     has_screen = bool(step.get("asset_id") or step.get("expression_id"))
     switch = step.get("expression_delay_sec", 0)
@@ -96,18 +96,16 @@ def _track_timing(data: dict[str, Any], step: dict[str, Any]) -> float:
         lengths["speech"] = step["speech_sec"]
     if step.get("gesture_id"):
         lengths["motion"] = step["motion_sec"]
-    end = data.get("screen_end", "cue")
+    end = step.get("screen_end", "cue")
     if end not in ("cue", "timed") or (end == "timed" and not has_screen):
         raise ValueError("画面结束方式无效，请先添加表情或头屏")
     if end == "timed":
         minimum = switch + 1 if switch else 0.5
         if hold < minimum:
             raise ValueError(f"画面时长至少为 {minimum:g} 秒，请留出表情显示时间")
-        step["screen_end"] = end
-
     for channel, name in TRACK_NAMES.items():
         key = f"{channel}_trigger"
-        trigger = data.get(key, "time")
+        trigger = step.get(key, "time")
         if trigger == "time":
             continue
         if not isinstance(trigger, str) or trigger not in TRIGGER_SOURCES or channel not in lengths:
@@ -117,7 +115,6 @@ def _track_timing(data: dict[str, Any], step: dict[str, Any]) -> float:
             raise ValueError(f"{name}不能跟随自身")
         if source not in lengths:
             raise ValueError(f"{name}缺少跟随的{TRACK_NAMES[source]}片段")
-        step[key] = trigger
 
     starts: dict[str, float] = {}
 
@@ -127,7 +124,7 @@ def _track_timing(data: dict[str, Any], step: dict[str, Any]) -> float:
         if channel not in starts:
             value = step.get(f"{channel}_delay_sec", 0)
             trigger = step.get(f"{channel}_trigger")
-            if trigger:
+            if trigger and trigger != "time":
                 source = TRIGGER_SOURCES[trigger]
                 value += start(source, (*path, channel))
                 if trigger.endswith("_end"):
@@ -135,8 +132,52 @@ def _track_timing(data: dict[str, Any], step: dict[str, Any]) -> float:
             starts[channel] = value
         return starts[channel]
 
-    ends = [start(channel) + length for channel, length in lengths.items()]
-    return max([hold, *ends])
+    return {key: (start(key), start(key) + length) for key, length in lengths.items()}
+
+
+def layers_of(step: dict[str, Any]) -> list[dict[str, Any]]:
+    return step["layers"] if step["type"] == "parallel" else [step]
+
+
+def has_motion(step: dict[str, Any]) -> bool:
+    return any(s.get("gesture_id") for s in layers_of(step))
+
+
+def _parallel(label: str, layers: list[dict[str, Any]]) -> dict[str, Any]:
+    # One physical output per lane. Check intervals here and also wait for
+    # actual completion before reusing a channel on the device.
+    windows = [track_windows(layer) for layer in layers]
+    for channel, name in TRACK_NAMES.items():
+        spans = sorted((*w[channel], i) for i, w in enumerate(windows, 1) if channel in w)
+        for (_, end, first), (start, _, second) in zip(spans, spans[1:]):
+            if start < end - 1e-6:
+                raise ValueError(f"{name}轨第 {first}、{second} 个片段重叠，请把后一个移到 {end:.2f} 秒或之后")
+    return {"type": "parallel", "label": label, "layers": layers,
+            "estimated_sec": max(s["estimated_sec"] for s in layers)}
+
+
+def _compile_parallel(raw: dict[str, Any]) -> dict[str, Any]:
+    layers = raw.get("layers")
+    if not isinstance(layers, list) or not 2 <= len(layers) <= MAX_STEPS:
+        raise ValueError("并行环节需包含 2 至 60 个片段")
+    label = safe_text(raw.get("label") or "并行环节", "环节标题", 64, required=True)
+    compiled = []
+    for i, layer in enumerate(layers, 1):
+        if not isinstance(layer, dict) or layer.get("type") not in (
+            "speech", "expression", "head_screen", "gesture", "dance", "scene"
+        ) or "layers" in layer:
+            raise ValueError("人工确认、合影和并行组不能嵌入并行环节")
+        try:
+            compiled.append(_compile_step(layer))
+        except ValueError as exc:
+            raise ValueError(f"片段 {i} · {exc}") from exc
+    result = _parallel(label, compiled)
+    if has_motion(result) or any(layer.get("static_text") for layer in compiled):
+        try:
+            static_step(result)
+        except ValueError as exc:
+            raise ValueError(f"静态替代 · {exc}") from exc
+    return result
 
 
 def _compile_step(raw: dict[str, Any]) -> dict[str, Any]:
@@ -249,7 +290,10 @@ def _compile_step(raw: dict[str, Any]) -> dict[str, Any]:
         hold = 2.0
     step["duration_sec"] = hold
     if kind != "countdown_photo":
-        estimate = _track_timing(data, step)
+        for key in ("screen_end", "screen_trigger", "speech_trigger", "motion_trigger"):
+            if key in data and data[key] != ("cue" if key == "screen_end" else "time"):
+                step[key] = data[key]
+        estimate = max([hold, *(end for _, end in track_windows(step).values())])
     step["estimated_sec"] = round(estimate, 2)
     return step
 
@@ -259,20 +303,29 @@ def compile_plan(name: str, items: list[dict[str, Any]], theme: str = "custom", 
     if not isinstance(items, list) or not 1 <= len(items) <= MAX_STEPS:
         raise ValueError(f"节目须包含 1 到 {MAX_STEPS} 个环节")
     steps = []
+    count = 0
     for index, raw in enumerate(items, 1):
         try:
             if not isinstance(raw, dict):
                 raise ValueError("环节格式无效")
-            steps.append(_compile_step(raw))
+            if raw.get("type") != "parallel" and "layers" in raw:
+                raise ValueError("只有并行环节可以包含子片段")
+            step = _compile_parallel(raw) if raw.get("type") == "parallel" else _compile_step(raw)
+            count += len(layers_of(step))
+            if count > MAX_STEPS:
+                raise ValueError("含并行内容在内最多 60 个环节")
+            steps.append(step)
         except ValueError as exc:
             raise ValueError(f"第 {index} 步 · {exc}") from exc
     total = round(sum(s["estimated_sec"] for s in steps), 2)
     if total > MAX_SECONDS:
         raise ValueError("预计演出时长超过 60 分钟，请分段编排")
+    if any(map(has_motion, steps)) and sum(static_step(s)["estimated_sec"] for s in steps) > MAX_SECONDS:
+        raise ValueError("静态演出时长超过 60 分钟，请分段编排")
     return {
         "name": title, "theme": safe_text(theme, "节目主题", 40) or "custom",
         "description": safe_text(description, "节目说明", 400), "items": steps,
-        "duration_sec": total, "has_motion": any(s.get("gesture_id") for s in steps),
+        "duration_sec": total, "has_motion": any(map(has_motion, steps)),
         "has_wait": any(s["type"] == "wait" for s in steps),
     }
 
@@ -284,6 +337,22 @@ def compile_record(record: dict[str, Any]) -> dict[str, Any]:
 
 def static_step(item: dict[str, Any]) -> dict[str, Any]:
     """Compile a separate, physically inert cue, including its actual fallback timing."""
+    if item["type"] == "parallel":
+        layers = []
+        for layer in item["layers"]:
+            # A motion-only layer shouldn't overwrite another layer's screen.
+            if layer.get("gesture_id") and not any(layer.get(k) for k in ("asset_id", "expression_id", "text")):
+                if layer.get("static_text"):
+                    layers.append(_compile_step({"type": "speech", "label": layer["label"],
+                                                 "text": layer["static_text"], "lang": layer.get("lang", "zh"),
+                                                 "speech_delay_sec": layer.get("motion_delay_sec", 0)}))
+                continue
+            layers.append(static_step(layer))
+        if not layers:
+            return _compile_step({"type": "expression", "label": item["label"], "expression_id": "smile"})
+        if len(layers) == 1:
+            return {**layers[0], "label": item["label"]}
+        return _parallel(item["label"], layers)
     if not item.get("gesture_id") and not item.get("static_text"):
         return item
     raw = {**item, "gesture_id": ""}

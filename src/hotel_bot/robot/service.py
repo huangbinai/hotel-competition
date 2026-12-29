@@ -27,7 +27,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_MOTION_CLEARANCE_M = 2.0
 ARRIVAL_GESTURE_CLEARANCE_M = 0.5
 LOW_BATTERY_THRESHOLD_PCT = 15
-DEFAULT_LOBBY_TOUR_POIS: tuple[str, ...] = ("front_desk", "self_checkin", "ballroom", "elevator", "restroom")
 
 # All 11 verified gestures + 5 verified dances matching hdu_bridge/resource_map.json verbatim.
 GESTURE_RESOURCES: dict[str, tuple[str, str, float]] = {

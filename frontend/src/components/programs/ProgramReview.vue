@@ -4,7 +4,7 @@ import { onMounted, ref } from 'vue'
 import { api, formatApiError, type ProgramItem, type ProgramRecord } from '@/services/api'
 import { formatGestureName, LANG_LABELS } from '@/data/hotelCatalog'
 import { clockText, screenLabel, stepMeta } from './steps'
-import { triggerText } from './tracks'
+import { layersOf, triggerText } from './tracks'
 
 const props = defineProps<{ source: ProgramRecord }>()
 const emit = defineEmits<{ close: []; edit: [program: ProgramRecord]; approved: [program: ProgramRecord] }>()
@@ -68,20 +68,27 @@ onMounted(preview)
         <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0" />包含肢体动作。真机开演前需另行确认一楼定位、两米净空、现场监护与硬件急停。
       </p>
       <ol class="divide-y divide-nanhu-border border-y border-nanhu-border">
-        <li v-for="(step, i) in program.items" :key="i" class="flex gap-3 py-4">
+        <li v-for="(cue, i) in program.items" :key="i" class="flex gap-3 py-4">
           <span class="w-6 shrink-0 text-sm font-semibold tabular-nums text-nanhu-gold-dark">{{ String(i+1).padStart(2,'0') }}</span>
-          <div class="min-w-0 flex-1 space-y-1.5 break-words">
-            <div class="flex flex-wrap items-baseline justify-between gap-2">
-              <h3 class="text-sm font-semibold text-nanhu-jade">{{ step.label }}</h3>
-              <span class="text-xs text-nanhu-ink-muted">{{ stepMeta(step.type).name }} · {{ step.type === 'wait' ? '人工放行' : clockText(step.estimated_sec || 0) }}</span>
+          <div class="min-w-0 flex-1 space-y-2 break-words">
+            <strong v-if="cue.layers" class="text-sm text-nanhu-jade">{{ cue.label }} · {{ cue.layers.length }} 个片段并行 · {{ clockText(cue.estimated_sec || 0) }}</strong>
+            <div v-for="(step, k) in layersOf(cue)" :key="k" class="space-y-1.5" :class="{ 'border-l-2 border-nanhu-celadon pl-3': cue.layers }">
+              <div class="flex flex-wrap items-baseline justify-between gap-2">
+                <h3 class="text-sm font-semibold text-nanhu-jade">{{ step.label }}</h3>
+                <span class="text-xs text-nanhu-ink-muted">{{ stepMeta(step.type).name }} · {{ step.type === 'wait' ? '人工放行' : clockText(step.estimated_sec || 0) }}</span>
+              </div>
+              <p v-if="step.text || step.prompt_text" class="text-sm leading-6"><span class="mr-2 text-xs text-nanhu-ink-muted">{{ LANG_LABELS[step.lang || 'zh'] }}{{ triggerText(step,'speech') ? ` · ${triggerText(step,'speech')}` : '' }}</span>{{ step.text || step.prompt_text }}</p>
+              <p v-if="step.static_text" class="text-sm leading-6"><span class="mr-2 text-xs text-nanhu-ink-muted">静态演出 · {{ LANG_LABELS[step.lang || 'zh'] }}</span>{{ step.static_text }}</p>
+              <p v-if="screenLabel(step)" class="text-xs text-nanhu-ink-muted">头屏 · {{ screenLabel(step) }}{{ step.expression_delay_sec ? `（${step.expression_delay_sec} 秒后切换）` : '' }}{{ triggerText(step,'screen') ? ` · ${triggerText(step,'screen')}` : '' }}{{ step.screen_end === 'timed' ? ` · 显示 ${step.duration_sec} 秒` : '' }}</p>
+              <p v-if="step.gesture_id" class="text-xs font-semibold text-nanhu-gold-dark">动作 · {{ formatGestureName(step.gesture_id) }}{{ triggerText(step,'motion') ? `（${triggerText(step,'motion')}）` : '' }} · 净空 ≥ 2 米</p>
+              <p v-if="!cue.layers && step.gesture_id && staticItems[i]" class="text-xs text-nanhu-ink-muted">
+                静态替代 · 省略动作{{ screenLabel(staticItems[i]) ? `，显示${screenLabel(staticItems[i])}` : '' }} · 约 {{ clockText(staticItems[i].estimated_sec || 0) }}
+              </p>
             </div>
-            <p v-if="step.text || step.prompt_text" class="text-sm leading-6"><span class="mr-2 text-xs text-nanhu-ink-muted">{{ LANG_LABELS[step.lang || 'zh'] }}{{ triggerText(step,'speech') ? ` · ${triggerText(step,'speech')}` : '' }}</span>{{ step.text || step.prompt_text }}</p>
-            <p v-if="step.static_text" class="text-sm leading-6"><span class="mr-2 text-xs text-nanhu-ink-muted">静态演出 · {{ LANG_LABELS[step.lang || 'zh'] }}</span>{{ step.static_text }}</p>
-            <p v-if="screenLabel(step)" class="text-xs text-nanhu-ink-muted">头屏 · {{ screenLabel(step) }}{{ step.expression_delay_sec ? `（${step.expression_delay_sec} 秒后切换）` : '' }}{{ triggerText(step,'screen') ? ` · ${triggerText(step,'screen')}` : '' }}{{ step.screen_end === 'timed' ? ` · 显示 ${step.duration_sec} 秒` : '' }}</p>
-            <p v-if="step.gesture_id" class="text-xs font-semibold text-nanhu-gold-dark">动作 · {{ formatGestureName(step.gesture_id) }}{{ triggerText(step,'motion') ? `（${triggerText(step,'motion')}）` : '' }} · 净空 ≥ 2 米</p>
-            <p v-if="step.gesture_id && staticItems[i]" class="text-xs text-nanhu-ink-muted">
-              静态替代 · 省略动作{{ screenLabel(staticItems[i]) ? `，显示${screenLabel(staticItems[i])}` : '' }} · 约 {{ clockText(staticItems[i].estimated_sec || 0) }}
-            </p>
+            <div v-if="cue.layers && staticItems[i] && cue.layers.some(p => p.gesture_id || p.static_text)" class="text-xs leading-5 text-nanhu-ink-muted">
+              静态替代 · 省略动作 · {{ clockText(staticItems[i].estimated_sec || 0) }}
+              <p v-for="(part,k) in layersOf(staticItems[i])" :key="k">{{ part.label }} {{ screenLabel(part) }} {{ part.text }} {{ triggerText(part,'speech') }} {{ triggerText(part,'screen') }}</p>
+            </div>
           </div>
         </li>
       </ol>

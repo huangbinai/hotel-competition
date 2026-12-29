@@ -87,14 +87,8 @@ export async function createRobot(canvas: HTMLCanvasElement, signal: AbortSignal
     camera.position.set(4 * Math.cos(frame.angle), 4 * Math.sin(frame.angle), target + .44)
     camera.lookAt(0, 0, target)
     camera.updateProjectionMatrix()
-    const { angles, bend } = poseAt(frame.gesture, frame.progress)
+    const { angles } = poseAt(frame.gesture, frame.progress)
     upperBody.forEach((name, i) => joints.get(name)!(angles[i]))
-    for (const side of ['left', 'right']) {
-      joints.get(`${side}_hip_pitch`)!(-bend)
-      joints.get(`${side}_knee`)!(2 * bend)
-      joints.get(`${side}_ankle_pitch`)!(-bend)
-    }
-    robot.position.z = -.785 * (1 - Math.cos(bend))
     paint.fillStyle = '#080f17'
     paint.fillRect(0, 0, 320, 144)
     if (frame.video && frame.video.readyState >= 2 && !frame.video.error) {

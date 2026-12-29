@@ -56,6 +56,8 @@ describe('编排工作台', () => {
     for (let i = 0; i < 65; i++) t.insert('wait')
     expect(t.draft.value.items.length).toBe(60)
     for (let i = 0; i < 65; i++) t.remove()
+    expect(t.draft.value.items.length).toBe(0)
+    t.undo()
     expect(t.draft.value.items.length).toBe(1)
   })
 
@@ -76,7 +78,7 @@ describe('编排工作台', () => {
     await w.findAll('li')[0].trigger('dragstart')
     await w.findAll('li')[3].trigger('drop')
     expect(w.findAll('li')[3].text()).toContain('7 秒')
-    await w.findAll('button').find(b => b.text() === '另存为模板')!.trigger('click')
+    await w.findAll('button').find(b => b.text() === '另存为预设')!.trigger('click')
     await flushPromises()
     expect(create).toHaveBeenCalledWith(expect.objectContaining({ is_template: true }))
     expect(create.mock.calls[0][0].revision).toBeUndefined()

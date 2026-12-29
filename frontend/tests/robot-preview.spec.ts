@@ -31,18 +31,25 @@ beforeEach(() => { vi.useFakeTimers(); vi.stubGlobal('fetch', vi.fn()) })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('本机三维预演', () => {
-  it('drives every catalog action from a deterministic pose and returns to rest at both ends', () => {
+  it('preserves both recorded endpoints and never invents poses for timing-only actions', () => {
     const idle = poseAt('', null)
     expect(upperBody).toHaveLength(19)
     expect(sampledMotion('photo_pose')).toBe(sampledMotion('hand_heart'))
+    expect(Object.keys(GESTURE_LABELS).filter(id => sampledMotion(id)).sort()).toEqual(
+      ['bow_welcome','hand_heart','photo_pose','point_front','point_left','point_right'])
     for (const id of Object.keys(GESTURE_LABELS)) {
       const pose = poseAt(id, .37)
+      const sample = sampledMotion(id)
+      if (!sample) {
+        expect(pose, id).toEqual(idle)
+        continue
+      }
       expect(pose, id).not.toEqual(idle)
       expect(pose.angles).toHaveLength(19)
       expect(pose.angles.every(Number.isFinite)).toBe(true)
       expect(poseAt(id, .37)).toEqual(pose)
-      expect(poseAt(id, 0).angles).toEqual(idle.angles)
-      expect(poseAt(id, 1).angles).toEqual(idle.angles)
+      expect(poseAt(id, 0).angles).toEqual(sample[0].map(v => v / 1000))
+      expect(poseAt(id, 1).angles).toEqual(sample.at(-1)!.map(v => v / 1000))
     }
   })
 

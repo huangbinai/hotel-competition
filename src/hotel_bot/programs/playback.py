@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 import logging
 import threading
 import time
@@ -13,7 +14,7 @@ from ..robot.backend import RobotBackendError
 from ..robot.head_screen import HeadScreenPriority
 from ..robot.service import RobotService, SafetyDenied
 from ..state import TaskPriority
-from .plan import EXPRESSIONS, MOTION_SECONDS, speech_seconds
+from .plan import EXPRESSIONS, MOTION_SECONDS, has_motion, layers_of, speech_seconds, track_windows
 
 
 logger = logging.getLogger(__name__)
@@ -56,6 +57,7 @@ class Scheduled:
     trigger: str
     delay: float
     action: Callable[[], None]
+    scope: str
 
 
 def check_receipt(res: dict[str, Any], channel: str) -> str:
@@ -80,6 +82,7 @@ class Playback:
         self.pending: dict[str, Pending] = {}
         self._events: dict[str, float] = {}
         self._receipts = threading.Lock()
+        self._scope: dict[str, str] = {}
         self.speaking = False
         self.details: dict[str, str] = {}
 
@@ -96,7 +99,7 @@ class Playback:
         if isinstance(res.get("result"), dict):
             check_receipt(res["result"], "screen")
         with self._receipts:
-            self._events[event] = time.monotonic()
+            self._events[self._scope["screen"] + event] = time.monotonic()
             self.details["screen"] = "accepted"
 
     def _clear_screen(self) -> None:
@@ -109,9 +112,9 @@ class Playback:
         with self._receipts:
             now = time.monotonic()
             if channel == "speech" and (status in {"PLAYING", "RUNNING"} or status in SUCCESS):
-                self._events.setdefault("speech_start", now)
+                self._events.setdefault(self._scope[channel] + "speech_start", now)
             if status in SUCCESS:
-                self._events.setdefault(f"{channel}_end", now)
+                self._events.setdefault(self._scope[channel] + f"{channel}_end", now)
 
     def _track(self, channel: str, result: dict[str, Any], timeout: float) -> None:
         self.check()
@@ -206,48 +209,50 @@ class Playback:
                         raise exc
                 raise next((exc for exc in failures if not isinstance(exc, Interrupted)), failures[0])
 
-    def _group(
-        self, *, estimated: float, hold: float = 0, lang: str = "zh", text: str = "",
-        screen: str = "", expression: str = "", delay: float = 0, gesture: str = "", countdown: int = 0,
-        motion_delay: float = 0, speech_delay: float = 0, screen_delay: float = 0,
-        screen_trigger: str = "time", speech_trigger: str = "time", motion_trigger: str = "time",
-        timed_screen: bool = False,
-    ) -> None:
+    def _group(self, parts: list[dict[str, Any]], estimated: float, countdown: int = 0) -> None:
+        """One clock, three physical output queues. Receipt events belong to one layer only."""
         self.check()
-        if gesture:
+        if any(s.get("gesture_id") for s in parts):
             self.robot.check_program_motion()
-        # Only the cue clock and verified receipts can release scheduled work.
-        # Event times are local to this group, including on replay and retries.
-        upcoming: list[Scheduled] = []
-        if screen:
-            upcoming.append(Scheduled("screen", screen_trigger, screen_delay, lambda: self._screen(screen)))
-        if expression:
-            upcoming.append(Scheduled("screen", "screen_start", delay,
-                                      lambda: self._screen(expression, "expression_start")))
-        if timed_screen:
-            anchor = "expression_start" if expression else "screen_start"
-            upcoming.append(Scheduled("screen", anchor, hold - delay, self._clear_screen))
-        if text:
-            upcoming.append(Scheduled("speech", speech_trigger, speech_delay, lambda: self._speak(text, lang)))
-        if gesture:
-            upcoming.append(Scheduled("motion", motion_trigger, motion_delay, lambda: self._move(gesture)))
-        if countdown:
-            self.publish({"countdown_left": countdown})
-            upcoming.append(Scheduled("speech", "time", 0, lambda: self._speak(NUMERALS[lang][countdown], lang)))
-
-        start = time.monotonic()
-        self._events = {"time": start}
         simulated = self.mock_limit is not None
         scale = min(1.0, self.mock_limit / estimated) if self.mock_limit is not None and estimated else 1.0
-        # The in-memory device immediately returns FINISHED. Space synchronous
-        # replies on its compressed clock, where one OS tick can span several
-        # scheduled events. Polled receipts and real devices keep their timestamps.
-        simulated_lengths = {}
-        if simulated and not countdown:
-            if text:
-                simulated_lengths["speech_end"] = speech_seconds(text, lang) * scale
-            if gesture:
-                simulated_lengths["motion_end"] = MOTION_SECONDS[gesture] * scale
+        lanes: dict[str, list[Scheduled]] = {"screen": [], "speech": [], "motion": []}
+        simulated_lengths: dict[str, float] = {}
+        windows = [track_windows(s) for s in parts]
+        # Sequence by clip position, independent of insertion order. A screen
+        # owns its lane through its cut and optional clear, never beyond the next clip.
+        for channel, queue in lanes.items():
+            order = sorted((w[channel][0], i) for i, w in enumerate(windows) if channel in w)
+            for _, i in order:
+                s = parts[i]
+                scope = f"{i}:"
+                trigger = s.get(f"{channel}_trigger", "time")
+                trigger = trigger if trigger == "time" else scope + trigger
+                offset = s.get(f"{channel}_delay_sec", 0)
+                if channel == "screen":
+                    asset = s.get("asset_id") or EXPRESSIONS[s["expression_id"]]
+                    queue.append(Scheduled(channel, trigger, offset, partial(self._screen, asset), scope))
+                    cut = s.get("expression_delay_sec", 0)
+                    if cut:
+                        expression = EXPRESSIONS[s["expression_id"]]
+                        queue.append(Scheduled(channel, scope + "screen_start", cut,
+                                               partial(self._screen, expression, "expression_start"), scope))
+                    anchor = scope + ("expression_start" if cut else "screen_start")
+                    hold = max(s["duration_sec"] - cut, 1 if cut else 0)
+                    release = self._clear_screen if s.get("screen_end") == "timed" else self.check
+                    queue.append(Scheduled(channel, anchor, hold, release, scope))
+                elif channel == "speech":
+                    queue.append(Scheduled(channel, trigger, offset, partial(self._speak, s["text"], s["lang"]), scope))
+                    simulated_lengths[scope + "speech_end"] = s["speech_sec"] * scale
+                else:
+                    queue.append(Scheduled(channel, trigger, offset, partial(self._move, s["gesture_id"]), scope))
+                    simulated_lengths[scope + "motion_end"] = s["motion_sec"] * scale
+        if countdown:
+            self.publish({"countdown_left": countdown})
+            lang = parts[0]["lang"]
+        start = time.monotonic()
+        self._events = {"time": start}
+        minimum = estimated if simulated else max(s["duration_sec"] for s in parts)
         tick = 1
         next_poll = 0.0
         next_safety = start + (0.03 if simulated else 0.35)
@@ -270,20 +275,23 @@ class Playback:
             if not simulated and tick < countdown and elapsed - tick > 0.85:
                 self.details["speech"] = "failed"
                 raise CueError("COUNTDOWN_LATE", "倒计时播报延迟，已停止本次合影，请重新就位")
+            # A late receipt blocks only the affected lane. Never replace a
+            # pending cmd_id / trace_id or release a follower on an estimate.
+            heads = [queue[0] for channel, queue in lanes.items() if queue and channel not in self.pending]
             due = [(self._events[task.trigger] + task.delay * scale, task)
-                   for task in upcoming if task.trigger in self._events]
-            if upcoming and not due and not self.pending:
+                   for task in heads if task.trigger in self._events]
+            if heads and not due and not self.pending:
                 raise CueError("TRIGGER_MISSING", "未收到跟随轨道的回执，已停止推进")
             earliest = min((when for when, _ in due), default=float("inf"))
             if time.monotonic() >= earliest:
                 actions = []
                 for when, task in due:
                     if when == earliest:
-                        upcoming.remove(task)
+                        lanes[task.channel].pop(0)
+                        self._scope[task.channel] = task.scope
                         actions.append((task.channel, task.action))
                 if any(channel == "motion" for channel, _ in actions):
-                    if motion_trigger != "time" or motion_delay:
-                        self.robot.check_program_motion()
+                    self.robot.check_program_motion()
                     next_safety = 0
                 before = set(self._events) if simulated else None
                 self._start_channels(actions)
@@ -299,57 +307,31 @@ class Playback:
                 tick += 1
                 next_poll = 0
                 continue
-            if not self.pending and not upcoming and tick >= countdown:
-                until = self._events.get("screen_start", start) + hold * scale
-                if expression:
-                    until = max(until, self._events["expression_start"] + scale)
-                if simulated:
-                    until = max(until, start + estimated * scale)
-                if time.monotonic() >= until:
+            if not self.pending and not any(lanes.values()) and tick >= countdown:
+                if time.monotonic() >= start + minimum * scale:
                     return
             self.cancel.wait(0.005 if simulated else 0.04)
 
     def play(self, step: dict[str, Any]) -> None:
-        lang = step.get("lang", "zh")
-        gesture = step.get("gesture_id", "")
-        screen = step.get("asset_id", "")
-        text = step.get("text", "")
-        expression = EXPRESSIONS.get(step.get("expression_id", ""), "") if step["type"] == "scene" else ""
         try:
-            if not gesture:
-                self.check()
+            self.check()
+            if not has_motion(step):
                 self.robot.check_program_output()
             if step["type"] == "countdown_photo":
-                prompt = step["prompt_text"]
-                if gesture:
+                lang = step["lang"]
+                if has_motion(step):
                     self.robot.check_program_motion()
-                if prompt:
-                    self._group(estimated=speech_seconds(prompt, lang), lang=lang, text=prompt)
+                if step["prompt_text"]:
+                    self._group([{"text": step["prompt_text"], "lang": lang, "speech_sec": step["prompt_sec"],
+                                  "duration_sec": 0}], step["prompt_sec"])
                 seconds = step["countdown_sec"]
-                delay = step["motion_delay_sec"] if gesture else 0
-                self._group(
-                    estimated=max(seconds, MOTION_SECONDS.get(gesture, 0) + delay), hold=seconds, lang=lang,
-                    screen=screen, gesture=gesture, countdown=seconds, motion_delay=delay,
-                )
+                photo = {**step, "duration_sec": seconds, "text": NUMERALS[lang][seconds], "speech_sec": 1}
+                self._group([photo], step["estimated_sec"] - step["prompt_sec"], seconds)
                 self.publish({"countdown_left": 0})
             else:
-                delay = step.get("expression_delay_sec", 0)
-                if expression and not screen:
-                    screen, expression = expression, ""
-                screen_delay = step.get("screen_delay_sec", 0)
-                hold = max(step["duration_sec"], delay + 1 if expression else 0)
-                if screen and not (gesture or text or hold):
-                    hold = 2.0
-                self._group(
-                    estimated=step["estimated_sec"], hold=hold, lang=lang, text=text,
-                    screen=screen, expression=expression, delay=delay, gesture=gesture,
-                    screen_delay=screen_delay, speech_delay=step.get("speech_delay_sec", 0),
-                    motion_delay=step.get("motion_delay_sec", 0),
-                    screen_trigger=step.get("screen_trigger", "time"), speech_trigger=step.get("speech_trigger", "time"),
-                    motion_trigger=step.get("motion_trigger", "time"), timed_screen=step.get("screen_end") == "timed",
-                )
+                self._group(layers_of(step), step["estimated_sec"])
         except SafetyDenied as exc:
-            if gesture:
+            if has_motion(step):
                 self.details["motion"] = "blocked"
             raise CueError(exc.code, exc.message, exc.min_obstacle_m) from exc
         except RobotBackendError as exc:

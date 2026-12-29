@@ -18,7 +18,7 @@ from hotel_bot.dialogue.linksoul_adapter import LinkSoulAdapter
 from hotel_bot.dialogue.models import ToolCall
 from hotel_bot.dialogue.slow_channel import SlowChannel
 from hotel_bot.robot.backend import MockRobotBackend
-from hotel_bot.robot.service import DEFAULT_LOBBY_TOUR_POIS, RobotService
+from hotel_bot.robot.service import RobotService
 from hotel_bot.state import AppState
 from hotel_bot.web.app import create_app
 
@@ -186,69 +186,25 @@ def test_acceptance_voice_refusal_regression_and_post_tts_attraction_recs() -> N
         db.close()
 
 
-def test_acceptance_dialogue_multi_point_lobby_tour_flows() -> None:
-    def tour_llm(messages: list[dict[str, Any]], tools: list[dict[str, Any]]):
-        return "", [ToolCall("guide_tour", {"poi_ids": ["front_desk", "self_checkin"]})], 128
-
+def test_multi_destination_clarification_then_single_destination_navigation() -> None:
     _, engine, robot, backend, state, db = _build_dialogue_env(
-        llm_caller=tour_llm,
-        auto_return_origin=False,
+        llm_caller=lambda *_: ("", [], 0), auto_return_origin=False,
     )
     try:
-        # 1. Fast whole-lobby tour via DialogueEngine ("带我参观大堂")
-        fast_tour = engine.handle_text("acc_fast_tour", "带我参观大堂")
-        assert fast_tour.channel == "fast"
-        assert fast_tour.intent == "guide_tour"
-        assert fast_tour.tool_results[0]["ok"] is True
-        assert fast_tour.tool_results[0]["poi_ids"] == list(DEFAULT_LOBBY_TOUR_POIS)
-
-        for idx, expected_poi in enumerate(DEFAULT_LOBBY_TOUR_POIS):
-            assert _wait_until(
-                lambda n=idx + 1: sum(1 for c in backend.commands if c["cmd"] == "navigate") >= n,
-                timeout=1.5,
-            )
-            nav_cmd = [c for c in backend.commands if c["cmd"] == "navigate"][idx]
-            assert nav_cmd["poi_id"] == expected_poi
-            backend.complete_nav(nav_cmd["task_id"], "SUCCEEDED")
-
-        assert _wait_until(lambda: state.get_active_task() is None, timeout=1.5)
-        events = db.list_events(limit=60)
-        assert sum(1 for e in events if e["category"] == "nav" and e["name"] == "tour_stop_arrived") == len(
-            DEFAULT_LOBBY_TOUR_POIS
-        )
-        assert any(
-            e["category"] == "nav"
-            and e["name"] == "tour_completed"
-            and e["payload"]["poi_ids"] == list(DEFAULT_LOBBY_TOUR_POIS)
-            for e in events
-        )
-
-        # 2. Multi-stop natural query via DialogueEngine -> SlowChannel ("先去前台再去自助入住机")
-        backend.commands.clear()
-        slow_tour = engine.handle_text("acc_slow_tour", "先去前台再去自助入住机")
-        assert slow_tour.channel == "slow"
-        assert slow_tour.intent == "guide_tour"
-        assert slow_tour.tool_results[0]["ok"] is True
-        assert slow_tour.tool_results[0]["poi_ids"] == ["front_desk", "self_checkin"]
-
-        for idx, expected_poi in enumerate(("front_desk", "self_checkin")):
-            assert _wait_until(
-                lambda n=idx + 1: sum(1 for c in backend.commands if c["cmd"] == "navigate") >= n,
-                timeout=1.5,
-            )
-            nav_cmd = [c for c in backend.commands if c["cmd"] == "navigate"][idx]
-            assert nav_cmd["poi_id"] == expected_poi
-            backend.complete_nav(nav_cmd["task_id"], "SUCCEEDED")
-
-        assert _wait_until(lambda: state.get_active_task() is None, timeout=1.5)
-        nav_pois = [c["poi_id"] for c in backend.commands if c["cmd"] == "navigate"]
-        assert nav_pois == ["front_desk", "self_checkin"]
+        for text in ("带我参观大堂", "先去前台再去自助入住机", "先去前台再去洗手间"):
+            answer = engine.handle_text("choose", text)
+            assert answer.intent == "clarify" and "先去哪" in answer.reply
+            assert not answer.tool_calls and state.get_active_task() is None
+        assert not any(c["cmd"] == "navigate" for c in backend.commands)
+        single = engine.handle_text("choose", "带我去前台")
+        assert single.tool_results[0]["ok"]
+        assert [c["poi_id"] for c in backend.commands if c["cmd"] == "navigate"] == ["front_desk"]
     finally:
         robot.shutdown()
         db.close()
 
 
-def test_acceptance_http_tour_and_charging_interlock_denial(tmp_path: Path) -> None:
+def test_acceptance_http_single_destination_and_charging_interlock_denial(tmp_path: Path) -> None:
     (tmp_path / "config").mkdir(parents=True, exist_ok=True)
     for name in ("pois.json", "fast_intents.yaml", "prompts.yaml", "hotel_knowledge.md", "asr_corrections.json"):
         shutil.copy2(ROOT / "config" / name, tmp_path / "config" / name)
@@ -259,32 +215,13 @@ def test_acceptance_http_tour_and_charging_interlock_denial(tmp_path: Path) -> N
     with TestClient(app) as client:
         # Speed up dwell/poll timers for fast deterministic acceptance execution.
         app.state.robot.nav_poll_interval_sec = 0.01
-        app.state.robot.tour_stop_dwell_sec = 0.02
         app.state.robot.return_dwell_sec = 0.02
-
-        resp = client.post(
-            "/api/robot/tour",
-            json={"poi_ids": ["front_desk", "self_checkin"], "lang": "zh",
-                  "motion_revision": client.get("/api/state").json()["motion_revision"]},
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["ok"] is True
-        assert body["mode"] == "tour"
-        assert body["poi_ids"] == ["front_desk", "self_checkin"]
-
+        assert client.post("/api/robot/tour", json={"poi_ids": ["front_desk", "self_checkin"]}).status_code == 404
+        resp = client.post("/api/robot/goto", json={"poi_id": "front_desk", "lang": "zh",
+                            "motion_revision": client.get("/api/state").json()["motion_revision"]})
+        assert resp.status_code == 200 and resp.json()["ok"]
         assert _wait_until(lambda: app.state.state.get_active_task() is None, timeout=2.5)
-        nav_pois = [c["poi_id"] for c in app.state.backend.commands if c["cmd"] == "navigate"]
-        assert nav_pois == ["front_desk", "self_checkin", "welcome_origin"]
-
-        events = app.state.db.list_events(limit=60)
-        assert sum(1 for e in events if e["category"] == "nav" and e["name"] == "tour_stop_arrived") == 2
-        assert any(
-            e["category"] == "nav"
-            and e["name"] == "tour_completed"
-            and e["payload"]["poi_ids"] == ["front_desk", "self_checkin"]
-            for e in events
-        )
+        assert [c["poi_id"] for c in app.state.backend.commands if c["cmd"] == "navigate"] == ["front_desk", "welcome_origin"]
 
         # Safety interlock denial: charging=True -> polite refusal without motion.
         nav_count_before = sum(1 for c in app.state.backend.commands if c["cmd"] == "navigate")
@@ -292,8 +229,8 @@ def test_acceptance_http_tour_and_charging_interlock_denial(tmp_path: Path) -> N
             app.state.backend.mock_telemetry["charging"] = True
 
         denied_http = client.post(
-            "/api/robot/tour",
-            json={"poi_ids": ["front_desk", "self_checkin"], "lang": "zh",
+            "/api/robot/goto",
+            json={"poi_id": "front_desk", "lang": "zh",
                   "motion_revision": client.get("/api/state").json()["motion_revision"]},
         )
         assert denied_http.status_code == 200
@@ -304,7 +241,7 @@ def test_acceptance_http_tour_and_charging_interlock_denial(tmp_path: Path) -> N
 
         denied_dialogue = client.post(
             "/api/dialogue/test",
-            json={"text": "带我参观大堂", "session_id": "acc_charging"},
+            json={"text": "带我去前台", "session_id": "acc_charging"},
         )
         assert denied_dialogue.status_code == 200
         dlg_body = denied_dialogue.json()

@@ -4,16 +4,17 @@ import { Link2, LockKeyhole, Plus, ShieldCheck, Trash2 } from 'lucide-vue-next'
 import { LANG_LABELS } from '@/data/hotelCatalog'
 import type { CatalogItem, HeadScreenAsset, ProgramItem, TrackTrigger } from '@/services/api'
 import { stepMeta } from './steps'
+import { motionSource } from './robotMotion'
 import {
   addTrack, changeTrigger, hasTrack, minScreenLength, removeTrack, screenLength, trackStart,
   tracks, triggerChoices, triggerFor, type Track
 } from './tracks'
 
 const props = defineProps<{
-  number: string; step: ProgramItem; estimate: ProgramItem; track: Track
+  number: string; step: ProgramItem; group?: ProgramItem; estimate: ProgramItem; track: Track
   gestures: CatalogItem[]; dances: CatalogItem[]; screens: HeadScreenAsset[]
 }>()
-const emit = defineEmits<{ patch: [value: Partial<ProgramItem>, typingKey?: string]; track: [key: Track] }>()
+const emit = defineEmits<{ patch: [value: Partial<ProgramItem>, typingKey?: string]; track: [key: Track]; remove: [] }>()
 const scene = computed(() => props.step.type === 'scene')
 const photo = computed(() => props.step.type === 'countdown_photo')
 const ordinary = computed(() => !photo.value && props.step.type !== 'wait')
@@ -60,13 +61,13 @@ function setScreenEnd(event: Event) {
     <textarea v-if="step.type === 'wait'" class="w-full rounded-lg border border-nanhu-border p-2 text-sm font-semibold"
       aria-label="环节名称" rows="2" :value="step.label" maxlength="64" @input="input('label', $event)" />
     <div v-if="ordinary" class="flex gap-1 rounded-lg bg-nanhu-paper p-1" aria-label="编辑轨道">
-      <button v-for="t in tracks" :key="t.key" type="button" :aria-pressed="track === t.key" :aria-label="`编辑${t.name}轨`"
+      <button v-for="t in tracks" :key="t.key" type="button" :data-track="t.key" :aria-pressed="track === t.key" :aria-label="`编辑${t.name}轨`"
         class="flex flex-1 items-center justify-center gap-1 rounded-md py-1.5 text-xs font-semibold"
-        :class="track === t.key ? 'bg-white text-nanhu-jade shadow-sm' : 'text-nanhu-ink-muted hover:bg-white/60'" @click="emit('track', t.key)">
-        <component :is="t.icon" class="h-3.5 w-3.5" />{{ t.name }}<Plus v-if="!hasTrack(step,t.key)" class="h-3 w-3" />
+        :class="track !== t.key && 'text-nanhu-ink-muted hover:bg-white/70'" @click="emit('track', t.key)">
+        <component :is="t.icon" class="h-3.5 w-3.5" />{{ t.name }}<Plus v-if="!hasTrack(group ?? step,t.key)" class="h-3 w-3" />
       </button>
     </div>
-    <p v-if="step.type === 'wait'" class="rounded-lg bg-amber-50 p-3 text-xs leading-5 text-amber-900">
+    <p v-if="step.type === 'wait'" class="rounded-lg bg-nanhu-gold-wash/50 p-3 text-xs leading-5 text-nanhu-gold-dark">
       把现场要确认的事项写在环节名称里。演出会停在这一步，等导演确认后继续。10 分钟内未操作将结束本场。
     </p>
     <div v-if="missing && !scene" class="rounded-lg bg-nanhu-paper p-3 text-xs leading-5 text-nanhu-ink-muted">
@@ -119,7 +120,7 @@ function setScreenEnd(event: Event) {
         </select>
       </label>
       <label v-if="step.type === 'expression' || scene" class="p2-field">面部表情
-        <select :value="step.expression_id || ''" @change="screenChange('expression_id', $event)">
+        <select aria-label="面部表情" :value="step.expression_id || ''" @change="screenChange('expression_id', $event)">
           <option v-if="scene" value="">不切换表情</option>
           <option v-for="item in expressions" :key="item.asset_id" :value="item.asset_id.slice(11)">{{ item.label_zh }}</option>
         </select>
@@ -137,10 +138,10 @@ function setScreenEnd(event: Event) {
       <select :value="step.gesture_id || ''" @change="emit('patch', scene && !text($event) && canRemove ? removeTrack(estimate,'motion') : { gesture_id: text($event) })">
         <option v-if="scene || photo" value="">不执行肢体动作</option>
         <optgroup v-if="step.type !== 'dance'" label="礼仪与指引">
-          <option v-for="item in gestures" :key="item.id" :value="item.id">{{ item.label }}</option>
+          <option v-for="item in gestures" :key="item.id" :value="item.id">{{ item.label }} · {{ motionSource(item.id) }}</option>
         </optgroup>
         <optgroup v-if="scene || step.type === 'dance'" label="舞蹈">
-          <option v-for="item in dances" :key="item.id" :value="item.id">{{ item.label }} · {{ item.duration_sec }} 秒</option>
+          <option v-for="item in dances" :key="item.id" :value="item.id">{{ item.label }} · {{ item.duration_sec }} 秒 · {{ motionSource(item.id) }}</option>
         </optgroup>
       </select>
     </label>
@@ -149,14 +150,15 @@ function setScreenEnd(event: Event) {
         <p v-if="linked"><Link2 />预计第 {{ +trackStart(estimate, track).toFixed(2) }} 秒开始，演出时等{{ trigger === 'speech_start' ? '开口' : trigger === 'speech_end' ? '播报结束' : '动作结束' }}回执。</p>
         <p v-if="track !== 'screen'"><LockKeyhole />{{ length ? `约 ${length} 秒，` : '' }}{{ track === 'speech' ? '随文案和实际语速变化。' : '时长由动作资源决定。' }}</p>
         <p v-else>{{ timed ? '到时收起画面，语音和动作继续。' : '达到最短停留时间后，画面会延续到被替换或整场结束。' }}</p>
+        <p v-if="track === 'motion' && (step.gesture_id === 'point_left' || step.gesture_id === 'point_right')">左右以机器人自身为准，面对机器人时方向相反。</p>
       </div>
       <p v-if="track === 'screen' && step.asset_id && step.expression_id" class="text-xs text-nanhu-ink-muted">时长包含头屏和表情，切换后至少显示 1 秒。</p>
     </template>
-    <p v-if="step.gesture_id && (track === 'motion' || photo)" class="flex items-start gap-2 rounded-lg bg-amber-50 p-2 text-xs leading-5 text-amber-900">
+    <p v-if="step.gesture_id && (track === 'motion' || photo)" class="flex items-start gap-2 rounded-lg bg-nanhu-gold-wash/50 p-2 text-xs leading-5 text-nanhu-gold-dark">
       <ShieldCheck class="mt-0.5 h-4 w-4 shrink-0" />节目动作仅限一楼，须有现场监护并保持 2 米净空。
     </p>
-    <button v-if="canRemove" type="button" class="inline-flex items-center gap-1 text-xs text-nanhu-cinnabar"
-      @click="emit('patch', removeTrack(estimate, track))"><Trash2 class="h-3.5 w-3.5" />移除{{ active.name }}片段</button>
+    <button v-if="!missing || canRemove" type="button" class="p2-btn danger w-full"
+      @click="emit('remove')"><Trash2 />{{ !ordinary ? '删除整个环节' : scene && track === 'screen' && step.asset_id && step.expression_id ? '移除整条画面（含切换）' : `移除${active.name}片段` }}</button>
     <p v-if="canRemove && followers.length" class="text-xs text-nanhu-ink-muted">移除后，{{ followers.join('和') }}将改为按预计起点触发。</p>
     <details v-if="scene || ['speech', 'dance', 'gesture'].includes(step.type)" class="rounded-lg bg-nanhu-mist/60 px-3 py-2 text-xs text-nanhu-jade">
       <summary class="cursor-pointer font-semibold">静态演出备用台词{{ step.static_text ? ' · 已设置' : '' }}</summary>

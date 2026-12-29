@@ -116,25 +116,6 @@ def build_tools(guidable_pois: list[str]) -> list[dict[str, Any]]:
         {
             "type": "function",
             "function": {
-                "name": "guide_tour",
-                "description": "当客人要求多点位连续带路（如“先去前台再去洗手间”）或全大堂导览时调用，按顺序传入2至6个1楼可导览点位。调用时只返回工具调用，不先输出承诺文本。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "poi_ids": {
-                            "type": "array",
-                            "items": {"type": "string", "enum": guidable_pois},
-                            "minItems": 2,
-                            "maxItems": 6,
-                        },
-                    },
-                    "required": ["poi_ids"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
                 "name": "perform_gesture",
                 "description": "当客人明确要求机器人做礼仪动作或表演迎宾舞时调用（执行前底层自动校验2m安全净空）。调用时只返回工具调用，不先输出承诺文本。",
                 "parameters": {

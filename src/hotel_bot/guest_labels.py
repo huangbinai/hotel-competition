@@ -18,3 +18,11 @@ def sanitize_guest_label(raw: str) -> str:
         return text[0] + "*"
     # Numbers, mixed scripts, arbitrary notes and foreign full names are not labels.
     return "宾客"
+
+
+def sanitize_optional_guest_label(raw: str | None) -> str:
+    """Return '' for blank room labels, otherwise apply lossy guest-label masking."""
+    text = unicodedata.normalize("NFKC", raw or "").strip()
+    if not text:
+        return ""
+    return sanitize_guest_label(text)

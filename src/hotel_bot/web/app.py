@@ -21,14 +21,16 @@ from ..dialogue.engine import DialogueEngine
 from ..dialogue.fast_channel import FastChannel
 from ..dialogue.linksoul_adapter import LinkSoulAdapter
 from ..dialogue.slow_channel import LlmCaller, SlowChannel
+from ..knowledge import DiningVenue
 from ..logging_setup import get_ring_buffer, setup_logging
-from ..pms.adapter import EmbeddedPmsAdapter, PmsValidationError
-from ..pms.sources import PmsManager
+from ..pms.adapter import CatalogAdapter, PmsValidationError, PurchaseAdapter, StaffTaskAdapter
+from ..pms.bom import MAX_GUEST_COUNT
+from ..pms.sources import FullHotelPms
 from ..programs.composer import ProgramComposer
-from ..programs.plan import compile_plan
+from ..programs.plan import MOTION_SECONDS, compile_plan
 from ..programs.templates import builtins as program_templates
 from ..robot.backend import HduHttpBackend, MockRobotBackend, RobotBackend
-from ..robot.service import DANCE_CATALOG, GESTURE_CATALOG, HEAD_SCREEN_CATALOG, RobotService
+from ..robot.service import DANCE_CATALOG, GESTURE_CATALOG, HEAD_SCREEN_CATALOG, RobotService, dining_route_poi
 from ..robot.ssh_tunnel import SshTunnelManager
 from ..state import AppState
 from ..workflows import WorkflowManager
@@ -58,8 +60,8 @@ class GotoBody(BaseModel):
     motion_revision: str = ""
 
 
-class TourBody(BaseModel):
-    poi_ids: list[str] = Field(..., min_length=1, max_length=6)
+class GotoDiningBody(BaseModel, extra="forbid"):
+    dining_id: str = Field(..., min_length=1, strict=True)
     lang: str = "zh"
     motion_revision: str = ""
 
@@ -116,6 +118,7 @@ class BookingCreateBody(BaseModel):
     status: str = "reserved"
     check_in: str | None = None
     check_out: str | None = None
+    guest_count: int | None = Field(None, ge=1, le=MAX_GUEST_COUNT, strict=True)
 
 
 class RoomStatusBody(BaseModel):
@@ -123,9 +126,19 @@ class RoomStatusBody(BaseModel):
     guest_label: str = ""
 
 
-class PmsSourceBody(BaseModel):
-    mode: str
-    source_revision: str
+class TaskCompleteBody(BaseModel):
+    complete_cleaning: bool = Field(False, strict=True)
+
+
+class CatalogImportBody(BaseModel):
+    content: str = Field(min_length=1, max_length=262144)
+    token: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
+    create_only: bool = Field(False, strict=True)
+
+
+class CatalogStatusBody(BaseModel):
+    active: bool = Field(strict=True)
+    revision: int = Field(ge=0, strict=True)
 
 
 class InventoryBody(BaseModel):
@@ -134,6 +147,25 @@ class InventoryBody(BaseModel):
     quantity: int | None = Field(None, strict=True)
     safety: int | None = Field(None, strict=True)
     daily_bias: int | None = Field(None, strict=True)
+    par_level: int | None = Field(None, strict=True)
+    reorder_point: int | None = Field(None, strict=True)
+    ewma_enabled: bool | None = Field(None, strict=True)
+    reset_ewma: bool | None = Field(None, strict=True)
+    unlinked_receipt: bool | None = Field(None, strict=True)
+
+
+class PurchaseCreateBody(BaseModel):
+    item: str
+    revision: int = Field(ge=0, strict=True)
+    quantity: int = Field(ge=1, le=1_000_000, strict=True)
+    eta: str
+
+
+class PurchaseUpdateBody(BaseModel):
+    operation: str
+    revision: int = Field(ge=0, strict=True)
+    quantity: int | None = Field(None, ge=1, le=1_000_000, strict=True)
+    eta: str | None = None
 
 
 class ProgramCreateBody(BaseModel):
@@ -219,7 +251,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         ring = setup_logging(cfg)
-        db = Database(cfg.db_path)
+        db = Database(cfg.db_path, seed_pms=False)
         db.open()
         pois_data = cfg.load_pois()
         pois = [p for p in pois_data.get("pois", []) if isinstance(p, dict)]
@@ -262,7 +294,7 @@ def create_app(
             state=state,
             db=db,
         )
-        pms = PmsManager(EmbeddedPmsAdapter(db, state=state), cfg, state, mock=use_mock)
+        pms = FullHotelPms(cfg, state)
         workflows = WorkflowManager(db, robot, state)
         workflows.start_scheduler(interval_sec=1.0)
 
@@ -302,14 +334,15 @@ def create_app(
 
         logger.info("hotel_bot_v2_started mock=%s voice_active=%s db=%s", use_mock, voice_active, cfg.db_path)
         try:
+            pms.start_scheduler()
             yield
         finally:
+            pms.close()
             workflows.shutdown()
             robot.shutdown()
             voice.stop()
             if tunnel is not None:
                 tunnel.stop()
-            pms.close()
             db.close()
             logger.info("hotel_bot_v2_stopped")
 
@@ -402,6 +435,7 @@ def create_app(
         app.state.workflows.stop_program()
         app.state.robot.cancel_nav(return_origin=False)
         seed_mock_showcase(app.state.db, app.state.state, force_reset=True, fast=app.state.dialogue.fast_channel)
+        app.state.pms.reset_demo()
         summary = build_dashboard_summary(
             app.state.db,
             app.state.robot,
@@ -411,11 +445,28 @@ def create_app(
         app.state.state.publish_event("system", "demo_reset", {"seeded": True})
         return {"ok": True, "seeded": True, "summary": summary}
 
+    def dining_routes() -> dict[str, tuple[DiningVenue, str]]:
+        """Only expose guest destinations that still resolve to the 1F corridor entrance."""
+        pois = {p["poi_id"]: p for p in app.state.state.pois}
+        entrance = pois.get("elevator", {})
+        if entrance.get("floor") != "1F" or entrance.get("colocated_with"):
+            return {}
+        routes = {}
+        for venue in app.state.dialogue.fast_channel.knowledge.dining.values():
+            poi_id = dining_route_poi(venue)
+            if not poi_id or poi_id not in pois:
+                continue
+            poi = pois[poi_id]
+            if poi.get("floor") == "1F" and (poi.get("colocated_with") or poi_id) == "elevator":
+                routes[venue.key] = (venue, poi_id)
+        return routes
+
     @app.get("/api/catalog")
     def get_catalog() -> dict[str, Any]:
         return {
             "pois": app.state.state.pois,
-            "gestures": GESTURE_CATALOG,
+            "dining": [venue for venue, _ in dining_routes().values()],
+            "gestures": [{**g, "duration_sec": MOTION_SECONDS[g["id"]]} for g in GESTURE_CATALOG],
             "dances": DANCE_CATALOG,
             "head_screen": HEAD_SCREEN_CATALOG,
         }
@@ -479,10 +530,22 @@ def create_app(
         return dashboard_motion(body.motion_revision, lambda revision: app.state.robot.goto_poi(
             body.poi_id, lang=body.lang, expected_revision=revision))
 
-    @app.post("/api/robot/tour")
-    def robot_tour(body: TourBody) -> dict[str, Any]:
-        return dashboard_motion(body.motion_revision, lambda revision: app.state.robot.start_lobby_tour(
-            body.poi_ids, lang=body.lang, expected_revision=revision))
+    @app.post("/api/robot/goto-dining")
+    def robot_goto_dining(body: GotoDiningBody) -> dict[str, Any]:
+        def dispatch(revision: str) -> dict[str, Any]:
+            route = dining_routes().get(body.dining_id)
+            if not route:
+                return {"ok": False, "error": "INVALID_DINING_ROUTE", "detail": "餐饮目的地不可用，请刷新后核实"}
+            if app.state.state.get_active_task():
+                return {"ok": False, "error": "TASK_BUSY", "detail": "机器人正在执行任务，请稍后再试"}
+            venue, poi_id = route
+            # Jia Café has its own logical POI and arrival prompt. All other venues share the entrance.
+            return app.state.robot.goto_poi(
+                poi_id, dining_id=venue.key if poi_id == "elevator" else None,
+                lang=body.lang, expected_revision=revision,
+            )
+
+        return dashboard_motion(body.motion_revision, dispatch)
 
     @app.post("/api/robot/cancel")
     def robot_cancel(body: CancelBody) -> dict[str, Any]:
@@ -669,25 +732,79 @@ def create_app(
     def cancel_checkin(session_id: str) -> dict[str, Any]:
         return app.state.workflows.cancel_checkin(session_id)
 
-    # --- PMS. Hold the source lock in the endpoint thread, never across a FastAPI yield. ---
+    # --- PMS. Hold the ledger lock in the endpoint thread, never across a FastAPI yield. ---
 
     @app.exception_handler(PmsValidationError)
     async def pms_error(_request: Request, exc: PmsValidationError) -> JSONResponse:
         return JSONResponse(status_code=exc.http_status, content={"error": exc.code, "detail": str(exc)})
 
-    @app.post("/api/pms/source")
-    def pms_source(body: PmsSourceBody) -> dict[str, Any]:
-        return app.state.pms.switch(body.mode, body.source_revision)
+    @app.get("/api/pms/tasks")
+    def pms_list_tasks(
+        status: str | None = Query(None),
+        limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+    ) -> dict[str, Any]:
+        return app.state.pms.task_page(status=status, limit=limit, offset=offset)
+
+    @app.post("/api/pms/tasks/{task_id}/start")
+    def pms_start_task(task_id: int, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            if not isinstance(pms, StaffTaskAdapter):
+                raise PmsValidationError("TASKS_UNSUPPORTED", "当前数据源不支持员工工单", http_status=409)
+            task = pms.start_task(task_id)
+        return {"ok": True, "task": task}
+
+    @app.post("/api/pms/tasks/{task_id}/complete")
+    def pms_complete_task(
+        task_id: int,
+        body: TaskCompleteBody | None = None,
+        x_pms_revision: str | None = Header(None),
+    ) -> dict[str, Any]:
+        complete_cleaning = bool(body.complete_cleaning) if body is not None else False
+        with app.state.pms.write(x_pms_revision) as pms:
+            if not isinstance(pms, StaffTaskAdapter):
+                raise PmsValidationError("TASKS_UNSUPPORTED", "当前数据源不支持员工工单", http_status=409)
+            task = pms.complete_task(task_id, complete_cleaning=complete_cleaning)
+        return {"ok": True, "task": task}
+
+    @app.post("/api/pms/catalog/import")
+    def import_catalog(body: CatalogImportBody, x_pms_revision: str = Header(...)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            if not isinstance(pms, CatalogAdapter):
+                raise PmsValidationError("CATALOG_UNSUPPORTED", "当前数据源不支持耗材目录", http_status=409)
+            return pms.import_catalog(**body.model_dump())
+
+    @app.post("/api/pms/catalog/{item}/active")
+    def set_item_active(item: str, body: CatalogStatusBody, x_pms_revision: str = Header(...)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            if not isinstance(pms, CatalogAdapter):
+                raise PmsValidationError("CATALOG_UNSUPPORTED", "当前数据源不支持耗材目录", http_status=409)
+            return pms.set_item_active(item, **body.model_dump())
 
     @app.post("/api/pms/inventory/{item}")
     def pms_inventory(item: str, body: InventoryBody, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
         with app.state.pms.write(x_pms_revision) as pms:
-            updated = pms.change_inventory(item, **body.model_dump())
+            updated = pms.change_inventory(item, **body.model_dump(exclude_none=True))
             return {"ok": True, "inventory": updated, "forecast": pms.consumables_forecast()}
 
+    @app.post("/api/pms/purchases")
+    def create_purchase(body: PurchaseCreateBody, x_pms_revision: str = Header(...)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            if not isinstance(pms, PurchaseAdapter):
+                raise PmsValidationError("PURCHASES_UNSUPPORTED", "当前数据源不支持在途采购", http_status=409)
+            return {"ok": True, "purchase": pms.create_purchase(**body.model_dump())}
+
+    @app.post("/api/pms/purchases/{purchase_id}")
+    def update_purchase(purchase_id: int, body: PurchaseUpdateBody,
+                        x_pms_revision: str = Header(...)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            if not isinstance(pms, PurchaseAdapter):
+                raise PmsValidationError("PURCHASES_UNSUPPORTED", "当前数据源不支持在途采购", http_status=409)
+            return {"ok": True, "purchase": pms.update_purchase(purchase_id, **body.model_dump(exclude_none=True))}
+
     @app.get("/api/pms/overview")
-    def pms_overview() -> dict[str, Any]:
-        return app.state.pms.overview()
+    def pms_overview(horizon_days: int | None = Query(None, ge=1, le=14)) -> dict[str, Any]:
+        return app.state.pms.overview(horizon_days=horizon_days)
 
     @app.patch("/api/pms/rooms/{room_no}")
     def pms_update_room(room_no: str, body: RoomStatusBody, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
@@ -705,7 +822,7 @@ def create_app(
     @app.post("/api/pms/bookings")
     def create_booking(body: BookingCreateBody, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
         with app.state.pms.write(x_pms_revision) as pms:
-            created = pms.create_booking(**body.model_dump())
+            created = pms.create_booking(**body.model_dump(exclude_none=True))
         return {"ok": True, "booking": created}
 
     @app.post("/api/pms/bookings/{booking_id}/checkin")

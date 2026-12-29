@@ -25,27 +25,6 @@ def _photo(seconds: int, prompt: str, pose: str = "photo_pose"):
 
 SCRIPTS = (
     (
-        "nanhu_romance", "南湖浪漫婚宴", "wedding",
-        "比赛示范 · 四季国际宴会厅。双语开场、司仪交接、比心祝福、庆典舞与五秒合影，含两次现场确认。",
-        [
-            _scene("湖光迎客", "欢迎各位来到嘉兴南湖雷迪森酒店四季国际宴会厅。今晚，让我们为两位新人留住这一刻。",
-                   "welcome", banner="wedding", expression_delay_sec=3),
-            _scene("双语问候", "Welcome, dear family and friends. Thank you for being part of this beautiful day.",
-                   "smile", lang="en"),
-            _scene("留出舞台", "请大家在两米线外欣赏，把中间的空地留给我。准备好掌声，一起迎接两位新人吧！", "guiding"),
-            _wait("司仪确认新人入场、舞台净空和监护就位"),
-            _scene("送一颗心", "今天，我学会了一个不用翻译的祝福。请看，这颗心送给你们！", "love", "hand_heart",
-                   static_text="请看我脸上的这颗心。愿你们一直这样，笑着望向彼此！"),
-            _scene("庆典迎宾舞", "让掌声再响亮一点！", "celebrate", "wedding_celebration_01",
-                   "wedding", expression_delay_sec=2, static_text="亲友们，请用最热烈的掌声，把这份祝福送给两位新人！"),
-            _scene("邀请合影", "请两位新人站在标记处，和我保持两米距离。亲友们请望向摄影师，一起比个心吧。", "smile"),
-            _wait("摄影师确认取景与站位，监护员确认两米净空"),
-            _photo(5, "准备好了吗？倒数到一，请摄影师按下快门。"),
-            _scene("交还司仪", "愿你们往后的每一个平常日子，都有今天这样的笑容。祝二位新婚快乐！接下来，有请现场司仪。",
-                   "love", banner="wedding", expression_delay_sec=3),
-        ],
-    ),
-    (
         "wedding_wishes", "喜宴迎亲与祝酒", "wedding", "轻量婚宴串场。迎宾致意、祝酒交接和无动作合影，适合桌席间隙。",
         [
             _scene("迎接亲友", "亲爱的家人和朋友，欢迎入席。今晚，远道而来的每一份心意，都在这里团圆。", "welcome", banner="wedding"),

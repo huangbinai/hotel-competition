@@ -18,7 +18,6 @@ from hotel_bot.robot.backend import MockRobotBackend
 from hotel_bot.robot.service import (
     ARRIVAL_GESTURE_BY_POI,
     ARRIVAL_PROMPTS,
-    DEFAULT_LOBBY_TOUR_POIS,
     RobotService,
     tour_safety_apology_text,
 )
@@ -59,7 +58,6 @@ def _copy_config(dst: Path) -> None:
 
 
 def test_lobby_tour_constants_and_validation_and_deduplication() -> None:
-    assert DEFAULT_LOBBY_TOUR_POIS == ("front_desk", "self_checkin", "ballroom", "elevator", "restroom")
     assert set(ARRIVAL_PROMPTS["welcome_origin"]) == {"zh", "en", "ja", "ko"}
 
     svc, be, state, db = _make_env(nav_poll_interval_sec=0.01, auto_return_origin=False)
@@ -500,24 +498,6 @@ def test_tour_http_endpoint_and_analytics_classification(tmp_path: Path) -> None
     app = create_app(isolated, mock=True, enable_voice=False, mock_auto_complete_nav_sec=None)
 
     with TestClient(app) as client:
-        assert client.post("/api/robot/tour", json={"poi_ids": []}).status_code == 422
-        assert (
-            client.post(
-                "/api/robot/tour",
-                json={"poi_ids": ["front_desk", "self_checkin", "ballroom", "elevator", "restroom", "luggage", "restaurant"]},
-            ).status_code
-            == 422
-        )
-
-        resp = client.post(
-            "/api/robot/tour",
-            json={"poi_ids": ["front_desk", "self_checkin"], "lang": "zh",
-                  "motion_revision": client.get("/api/state").json()["motion_revision"]},
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["ok"] is True
-        assert body["mode"] == "tour"
-        assert body["poi_ids"] == ["front_desk", "self_checkin"]
-
-        client.post("/api/robot/cancel", json={"return_origin": False})
+        assert "/api/robot/tour" not in client.get("/openapi.json").json()["paths"]
+        assert client.post("/api/robot/tour", json={"poi_ids": ["front_desk", "restroom"]}).status_code == 404
+        assert not any(c["cmd"] == "navigate" for c in app.state.backend.commands)

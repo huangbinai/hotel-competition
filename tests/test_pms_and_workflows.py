@@ -1,4 +1,4 @@
-"""Tests for native embedded PMS (30 rooms, 13 consumables forecast), programs, and check-in companion."""
+"""Tests for native embedded PMS (225 rooms, 13 consumables forecast), programs, and check-in companion."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def test_pms_rooms_bookings_and_forecast_without_robot_dispatch() -> None:
     db, _, backend, robot, pms, _ = _env()
     try:
         ov = pms.overview()
-        assert len(ov["rooms"]) == 30
+        assert len(ov["rooms"]) == 225
         assert len(ov["forecast"]) == 13
 
         bk = pms.create_booking(booking_ref="V100", guest_label="林先生", room_no="2001")

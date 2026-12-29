@@ -12,7 +12,7 @@ from typing import Any
 from ..dialogue.slow_channel import SlowChannel
 from ..robot.backend import RobotBackendError
 from ..robot.service import DANCE_CATALOG, GESTURE_CATALOG, HEAD_SCREEN_CATALOG, PHOTO_CLIPS, RobotService
-from .plan import DANCES, EXPRESSIONS, GESTURES, SCREENS, compile_plan, safe_text
+from .plan import DANCES, EXPRESSIONS, GESTURES, SCREENS, compile_plan, layers_of, safe_text
 
 
 logger = logging.getLogger(__name__)
@@ -57,11 +57,12 @@ class Resources:
 
     def check(self, plan: dict[str, Any], *, offset: int = 0) -> None:
         for i, item in enumerate(plan["items"], offset + 1):
-            if item.get("gesture_id") and item["gesture_id"] not in self.actions:
-                raise ValueError(f"第 {i} 步 · 当前设备未登记该动作，请更换或移除")
-            assets = {item.get("asset_id"), EXPRESSIONS.get(item.get("expression_id"))} - {None, ""}
-            if not assets.issubset(self.screens):
-                raise ValueError(f"第 {i} 步 · 当前设备未提供所选头屏素材，请更换或移除")
+            for part in layers_of(item):
+                if part.get("gesture_id") and part["gesture_id"] not in self.actions:
+                    raise ValueError(f"第 {i} 步 · 当前设备未登记该动作，请更换或移除")
+                assets = {part.get("asset_id"), EXPRESSIONS.get(part.get("expression_id"))} - {None, ""}
+                if not assets.issubset(self.screens):
+                    raise ValueError(f"第 {i} 步 · 当前设备未提供所选头屏素材，请更换或移除")
 
     def prompt_catalog(self) -> dict[str, Any]:
         return {

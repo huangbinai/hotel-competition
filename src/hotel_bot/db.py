@@ -1,4 +1,4 @@
-"""Single WAL-mode SQLite database for Hotel Bot V2 (events, dialogue, PMS, programs, check-in)."""
+"""WAL-mode SQLite storage for the robot runtime and the independent PMS demo ledger."""
 
 from __future__ import annotations
 
@@ -11,12 +11,13 @@ import sqlite3
 import threading
 from typing import Any, Iterator
 
-from .guest_labels import sanitize_guest_label
+from .guest_labels import sanitize_guest_label, sanitize_optional_guest_label
 
 
 CN_TZ = timezone(timedelta(hours=8))
 # Old databases can retain retired columns. Only expose fields in the active PMS contract.
-BOOKING_COLUMNS = "id, booking_ref, guest_label, room_no, status, check_in, check_out, created_at, arrived_on, departed_on"
+BOOKING_COLUMNS = ("id, booking_ref, guest_label, room_no, status, check_in, check_out, created_at, "
+                   "arrived_on, departed_on, guest_count")
 logger = logging.getLogger(__name__)
 
 
@@ -24,28 +25,37 @@ def now_iso() -> str:
     return datetime.now(CN_TZ).isoformat(timespec="seconds")
 
 
-SEED_ROOMS: list[tuple[str, int, str, str, str]] = [
-    *[(f"14{i:02d}", 14, "twin", "兴悦雅致双床房", "vacant_clean") for i in range(1, 11)],
-    *[(f"15{i:02d}", 15, "king", "嘉悦雅尊大床房", "vacant_clean") for i in range(1, 11)],
-    *[(f"16{i:02d}", 16, "family", "嘉悦雅轩亲子房", "vacant_clean") for i in range(1, 6)],
-    *[(f"20{i:02d}", 20, "suite", "嘉禾雅玺行政套房", "vacant_clean") for i in range(1, 6)],
-]
+ROOM_LABELS = {"twin": "标准间", "king": "大床房", "family": "亲子房", "suite": "套房", "accessible": "无障碍房"}
 
-# 13 official hotel consumables matching module_b_pms/forecast.py.
-SEED_INVENTORY: list[tuple[str, str, str, int, int, int]] = [
-    ("water", "饮用水", "瓶", 20, 20, 4),
-    ("dental", "牙具套装", "套", 36, 10, 1),
-    ("slippers", "一次性拖鞋", "双", 120, 10, -1),
-    ("shampoo", "洗发露", "瓶", 15, 5, 0),
-    ("wash", "沐浴露", "瓶", 110, 5, 1),
-    ("paper", "纸巾", "盒", 50, 10, 2),
-    ("comb", "梳子", "把", 20, 5, 0),
-    ("shower_cap", "浴帽", "个", 12, 4, -1),
-    ("shaving_kit", "剃须套装", "套", 35, 5, -2),
-    ("child_dental", "儿童牙具", "套", 4, 2, 0),
-    ("child_slippers", "儿童拖鞋", "双", 10, 2, 0),
-    ("coffee", "咖啡包", "包", 30, 10, 2),
-    ("tea", "茶包", "包", 75, 10, 0),
+
+def demo_rooms() -> list[tuple[str, int, str, str, str]]:
+    """Only the totals and floor range come from the hotel. All room assignments are synthetic."""
+    kinds = ["twin"] * 125 + ["king"] * 82 + ["family"] * 8 + ["suite"] * 9 + ["accessible"]
+    rooms = []
+    for i in range(len(kinds)):
+        floor = 14 + i // 25
+        kind = kinds[(i * 83) % len(kinds)]
+        rooms.append((f"{floor}{1 + i % 25:02d}", floor, kind, ROOM_LABELS[kind], "vacant_clean"))
+    return rooms
+
+
+SEED_ROOMS = demo_rooms()
+
+# Demo inventory, not a hotel stock list: (item, label_zh, unit, stock, safety, daily_bias, par_level, reorder_point).
+SEED_INVENTORY: list[tuple[str, str, str, int, int, int, int, int]] = [
+    ("water", "饮用水", "瓶", 20, 20, 4, 90, 35),
+    ("dental", "牙具套装", "套", 36, 10, 1, 60, 18),
+    ("slippers", "一次性拖鞋", "双", 120, 10, -1, 120, 18),
+    ("shampoo", "洗发露", "瓶", 15, 5, 0, 30, 10),
+    ("wash", "沐浴露", "瓶", 110, 5, 1, 110, 10),
+    ("paper", "纸巾", "盒", 50, 10, 2, 60, 18),
+    ("comb", "梳子", "把", 20, 5, 0, 40, 10),
+    ("shower_cap", "浴帽", "个", 12, 4, -1, 30, 8),
+    ("shaving_kit", "剃须套装", "套", 35, 5, -2, 40, 10),
+    ("child_dental", "儿童牙具", "套", 4, 2, 0, 12, 4),
+    ("child_slippers", "儿童拖鞋", "双", 10, 2, 0, 12, 4),
+    ("coffee", "咖啡包", "包", 30, 10, 2, 60, 18),
+    ("tea", "茶包", "包", 75, 10, 0, 75, 18),
 ]
 
 SEED_PROGRAMS: list[dict[str, Any]] = [
@@ -105,9 +115,11 @@ SEED_PROGRAMS: list[dict[str, Any]] = [
 class Database:
     """Thread-safe SQLite store shared by every V2 subsystem."""
 
-    def __init__(self, path: Path | str, *, seed_rooms: list[tuple[str, int, str, str, str]] | None = None) -> None:
+    def __init__(self, path: Path | str, *, seed_rooms: list[tuple[str, int, str, str, str]] | None = None,
+                 seed_pms: bool = True) -> None:
         self.path = Path(path)
-        self._seed_rooms = SEED_ROOMS if seed_rooms is None else seed_rooms
+        self._seed_rooms = (SEED_ROOMS if seed_rooms is None else seed_rooms) if seed_pms else []
+        self._seed_inventory = SEED_INVENTORY if seed_pms else []
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._tx_depth = 0
@@ -234,9 +246,35 @@ class Database:
                 unit TEXT NOT NULL,
                 stock INTEGER NOT NULL,
                 safety INTEGER NOT NULL,
-                daily_bias INTEGER NOT NULL DEFAULT 0
+                daily_bias INTEGER NOT NULL DEFAULT 0,
+                par_level INTEGER NOT NULL DEFAULT 0,
+                reorder_point INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS pms_room_bookings ON pms_bookings (room_no, status);
+            CREATE TABLE IF NOT EXISTS pms_daily_usage (
+                source_mode TEXT NOT NULL,
+                day TEXT NOT NULL,
+                item TEXT NOT NULL,
+                planned INTEGER NOT NULL,
+                issued INTEGER NOT NULL,
+                excluded INTEGER NOT NULL DEFAULT 0,
+                sealed INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (source_mode, day, item)
+            );
+            CREATE INDEX IF NOT EXISTS pms_unsealed_usage ON pms_daily_usage(source_mode, day) WHERE sealed=0;
+            CREATE TABLE IF NOT EXISTS pms_purchases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_mode TEXT NOT NULL,
+                item TEXT NOT NULL REFERENCES pms_inventory(item),
+                quantity INTEGER NOT NULL CHECK (quantity > 0),
+                received INTEGER NOT NULL DEFAULT 0 CHECK (received BETWEEN 0 AND quantity),
+                eta TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('open','received','cancelled')),
+                revision INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS pms_purchase_status ON pms_purchases(source_mode, status, item, eta);
             CREATE TABLE IF NOT EXISTS pms_inventory_moves (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts TEXT NOT NULL,
@@ -248,6 +286,42 @@ class Database:
                 safety_after INTEGER NOT NULL,
                 bias_before INTEGER NOT NULL,
                 bias_after INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pms_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_mode TEXT NOT NULL,
+                idempotency_key TEXT UNIQUE NOT NULL,
+                task_type TEXT NOT NULL,
+                room_no TEXT NOT NULL DEFAULT '',
+                booking_id INTEGER,
+                item TEXT NOT NULL DEFAULT '',
+                priority TEXT NOT NULL DEFAULT 'normal',
+                status TEXT NOT NULL DEFAULT 'pending',
+                assignee_type TEXT NOT NULL DEFAULT 'housekeeping',
+                active_key TEXT,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS pms_tasks_status_idx ON pms_tasks (source_mode, status, task_type);
+            CREATE TABLE IF NOT EXISTS pms_checkout_deductions (
+                deduction_key TEXT PRIMARY KEY,
+                source_mode TEXT NOT NULL,
+                booking_id INTEGER,
+                room_no TEXT NOT NULL,
+                room_type TEXT NOT NULL,
+                ts TEXT NOT NULL,
+                items_json TEXT NOT NULL,
+                pending_json TEXT NOT NULL DEFAULT '{}',
+                cleared_on TEXT
+            );
+            CREATE TABLE IF NOT EXISTS pms_sync_state (
+                source_mode TEXT PRIMARY KEY,
+                snapshot_json TEXT NOT NULL,
+                synced_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS programs (
@@ -294,10 +368,27 @@ class Database:
             """
         )
         ts = now_iso()
+        legacy_deductions = "cleared_on" not in {r["name"] for r in conn.execute("PRAGMA table_info(pms_checkout_deductions)")}
+        pre_inventory_cols = {row["name"] for row in conn.execute("PRAGMA table_info(pms_inventory)")}
         # Existing V2 installations keep all edited timelines and historical runs.
         for table, additions in {
-            "pms_inventory": {"revision": "INTEGER NOT NULL DEFAULT 0"},
-            "pms_bookings": {"arrived_on": "TEXT", "departed_on": "TEXT"},
+            "pms_inventory": {
+                "revision": "INTEGER NOT NULL DEFAULT 0",
+                "active": "INTEGER NOT NULL DEFAULT 1",
+                "stayover": "INTEGER",
+                "checkout_turnover": "INTEGER",
+                "pre_arrival": "INTEGER",
+                "par_level": "INTEGER NOT NULL DEFAULT 0",
+                "reorder_point": "INTEGER NOT NULL DEFAULT 0",
+                "ewma_enabled": "INTEGER NOT NULL DEFAULT 1",
+                "ewma_factor": "REAL NOT NULL DEFAULT 1",
+                "ewma_samples": "INTEGER NOT NULL DEFAULT 0",
+                "ewma_last_day": "TEXT",
+            },
+            "pms_inventory_moves": {"purchase_id": "INTEGER"},
+            "pms_tasks": {"active_key": "TEXT"},
+            "pms_checkout_deductions": {"pending_json": "TEXT NOT NULL DEFAULT '{}'", "cleared_on": "TEXT"},
+            "pms_bookings": {"arrived_on": "TEXT", "departed_on": "TEXT", "guest_count": "INTEGER"},
             "programs": {
                 "revision": "INTEGER NOT NULL DEFAULT 1",
                 "is_template": "INTEGER NOT NULL DEFAULT 0",
@@ -318,6 +409,14 @@ class Database:
             for column, ddl in additions.items():
                 if column not in columns:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS pms_active_task ON pms_tasks(source_mode, active_key) "
+                     "WHERE active_key IS NOT NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS pms_deduction_cycle ON pms_checkout_deductions(source_mode, cleared_on)")
+        if legacy_deductions:
+            # Earlier ledgers only recorded the requested BOM. Do not replay historical issues.
+            conn.execute("UPDATE pms_checkout_deductions SET cleared_on=substr(ts,1,10) "
+                         "WHERE room_no NOT IN (SELECT room_no FROM pms_rooms WHERE status='dirty') "
+                         "OR rowid NOT IN (SELECT max(rowid) FROM pms_checkout_deductions GROUP BY source_mode, room_no)")
         interrupted = conn.execute(
             "UPDATE program_runs SET status='interrupted', ended_at=?, detail='服务重启，未自动恢复演出' "
             "WHERE status='running'", (ts,),
@@ -358,14 +457,19 @@ class Database:
                 "VALUES (?, ?, ?, ?, ?, '', ?)",
                 (room_no, floor, room_type, label, status, ts),
             )
-        for item, label_zh, unit, stock, safety, daily_bias in SEED_INVENTORY:
+        for item, label_zh, unit, stock, safety, daily_bias, par_level, reorder_point in self._seed_inventory:
             if not self._seed_rooms:  # External room data uses a separate, uninitialised local stock ledger.
-                stock = safety = daily_bias = 0
+                stock = safety = daily_bias = par_level = reorder_point = 0
             conn.execute(
-                "INSERT OR IGNORE INTO pms_inventory (item, label_zh, unit, stock, safety, daily_bias) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (item, label_zh, unit, stock, safety, daily_bias),
+                "INSERT OR IGNORE INTO pms_inventory (item, label_zh, unit, stock, safety, daily_bias, par_level, reorder_point) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (item, label_zh, unit, stock, safety, daily_bias, par_level, reorder_point),
             )
+            if "par_level" not in pre_inventory_cols and self._seed_rooms:
+                conn.execute(
+                    "UPDATE pms_inventory SET par_level=?, reorder_point=? WHERE item=?",
+                    (par_level, reorder_point, item),
+                )
         # Older installations accepted free text. Do not expose old labels on the public dashboard.
         for table in ("pms_bookings", "pms_rooms", "checkin_sessions"):
             for row in conn.execute(f"SELECT rowid AS rid, guest_label FROM {table} WHERE guest_label <> ''"):
@@ -635,10 +739,11 @@ class Database:
 
     def update_room_status(self, room_no: str, status: str, guest_label: str = "") -> dict[str, Any] | None:
         ts = now_iso()
+        safe_label = sanitize_optional_guest_label(guest_label)
         with self.transaction() as conn:
             cur = conn.execute(
                 "UPDATE pms_rooms SET status = ?, guest_label = ?, updated_at = ? WHERE room_no = ?",
-                (status, guest_label, ts, room_no),
+                (status, safe_label, ts, room_no),
             )
             if cur.rowcount == 0:
                 return None
@@ -676,26 +781,29 @@ class Database:
         status: str = "reserved",
         check_in: str | None = None,
         check_out: str | None = None,
+        guest_count: int | None = None,
     ) -> dict[str, Any]:
         ts = now_iso()
+        safe_label = sanitize_guest_label(guest_label)
         with self.transaction() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO pms_bookings (
-                    booking_ref, guest_label, room_no, status, check_in, check_out, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    booking_ref, guest_label, room_no, status, check_in, check_out, created_at, guest_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (booking_ref, guest_label, room_no, status, check_in, check_out, ts),
+                (booking_ref, safe_label, room_no, status, check_in, check_out, ts, guest_count),
             )
             booking_id = int(cur.lastrowid)
         return {
             "id": booking_id,
             "booking_ref": booking_ref,
-            "guest_label": guest_label,
+            "guest_label": safe_label,
             "room_no": room_no,
             "status": status,
             "check_in": check_in,
             "check_out": check_out,
+            "guest_count": guest_count,
             "created_at": ts,
         }
 
@@ -810,6 +918,90 @@ class Database:
         with self._lock:
             row = self._require().execute("SELECT COUNT(*) FROM pms_bookings").fetchone()
         return int(row[0]) if row else 0
+
+    @staticmethod
+    def _pms_task_row(row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        # Whitelist public fields, including on databases from earlier deployments.
+        data = {k: data[k] for k in ("id", "source_mode", "idempotency_key", "task_type", "room_no", "booking_id",
+                                   "item", "priority", "status", "assignee_type", "title", "detail", "created_at",
+                                   "updated_at", "completed_at")}
+        raw_payload = row["payload_json"]
+        try:
+            payload = json.loads(raw_payload)
+        except (ValueError, TypeError):
+            payload = {}
+        data["payload"] = payload if isinstance(payload, dict) else {}
+        return data
+
+    def list_pms_tasks(
+        self,
+        source_mode: str,
+        *,
+        status: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        clauses = ["source_mode = ?"]
+        params: list[Any] = [source_mode]
+        if status == "open":
+            clauses.append("status IN ('pending','dispatched','in_progress')")
+        elif status == "done":
+            clauses.append("status IN ('completed','cancelled')")
+        elif status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        params.extend((max(1, min(limit, 500)), max(0, offset)))
+        sql = (
+            "SELECT * FROM pms_tasks WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'dispatched' THEN 1 WHEN 'in_progress' THEN 2 "
+            "WHEN 'completed' THEN 3 ELSE 4 END, "
+            "CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, "
+            "id DESC LIMIT ? OFFSET ?"
+        )
+        with self._lock:
+            rows = self._require().execute(sql, params).fetchall()
+        return [self._pms_task_row(r) for r in rows]
+
+    def get_pms_task(self, source_mode: str, task_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._require().execute(
+                "SELECT * FROM pms_tasks WHERE source_mode = ? AND id = ?",
+                (source_mode, task_id),
+            ).fetchone()
+        return self._pms_task_row(row) if row else None
+
+    def pms_task_summary(self, source_mode: str) -> tuple[int, int, dict[str, dict[str, Any]]]:
+        with self._lock:
+            conn = self._require()
+            totals = conn.execute(
+                "SELECT count(*), count(CASE WHEN status IN ('pending','dispatched','in_progress') THEN 1 END) "
+                "FROM pms_tasks WHERE source_mode=?", (source_mode,),
+            ).fetchone()
+            orders = conn.execute(
+                "SELECT id, item, status FROM pms_tasks WHERE source_mode=? AND task_type='consumables_replenish' "
+                "AND status IN ('pending','dispatched','in_progress')", (source_mode,),
+            ).fetchall()
+        return totals[0], totals[1], {r["item"]: dict(r) for r in orders}
+
+    def checkout_allocations(self, source_mode: str, day: str) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
+        """A dirty cycle survives midnight. Its issue also covers arrival on the day it is cleaned."""
+        with self._lock:
+            rows = self._require().execute(
+                "SELECT room_no, cleared_on, items_json, pending_json FROM pms_checkout_deductions WHERE source_mode=? "
+                "AND (cleared_on IS NULL OR cleared_on=? OR pending_json <> '{}') ORDER BY rowid", (source_mode, day),
+            ).fetchall()
+        covered: dict[str, dict[str, int]] = {}
+        pending: dict[str, int] = {}
+        for row in rows:
+            outstanding = json.loads(row["pending_json"])
+            if row["cleared_on"] in (None, day):
+                covered[row["room_no"]] = {k: v + outstanding.get(k, 0)
+                                           for k, v in json.loads(row["items_json"]).items()}
+            for item, quantity in outstanding.items():
+                pending[item] = pending.get(item, 0) + quantity
+        return covered, pending
 
     # --- Programs ---
 
@@ -1025,17 +1217,34 @@ class Database:
                 (fired_at, int(not disable), next_run_at, status, detail, schedule_id),
             )
 
-    def reset_for_demo(self) -> None:
-        """Reset transient demo tables and restore clean baseline rooms/programs (mock-only)."""
+    def reset_pms_for_demo(self) -> None:
+        """Clear the demo ledger before rebuilding stays and their work orders."""
         ts = now_iso()
         with self.transaction() as conn:
-            for tbl in ("events", "dialogue_turns", "alerts", "pms_bookings", "pms_inventory_moves", "program_runs", "checkin_sessions"):
+            for tbl in (
+                "pms_bookings",
+                "pms_inventory_moves",
+                "pms_daily_usage",
+                "pms_purchases",
+                "pms_tasks",
+                "pms_checkout_deductions",
+                "pms_sync_state",
+            ):
                 conn.execute(f"DELETE FROM {tbl}")
+            conn.execute("DELETE FROM pms_inventory WHERE stayover IS NOT NULL")
             conn.executemany(
-                "UPDATE pms_inventory SET stock=?, safety=?, daily_bias=?, revision=revision+1 WHERE item=?",
-                [(stock, safety, bias, item) for item, _, _, stock, safety, bias in SEED_INVENTORY],
+                "UPDATE pms_inventory SET active=1, stock=?, safety=?, daily_bias=?, par_level=?, reorder_point=?, "
+                "ewma_enabled=1, ewma_factor=1, ewma_samples=0, ewma_last_day=NULL, revision=revision+1 WHERE item=?",
+                [(stock, safety, bias, par_level, reorder_point, item) for item, _, _, stock, safety, bias, par_level, reorder_point in SEED_INVENTORY],
             )
             conn.execute("UPDATE pms_rooms SET status = 'vacant_clean', guest_label = '', updated_at = ?", (ts,))
+
+    def reset_showcase(self) -> None:
+        """Restore mock robot activity without touching any legacy PMS tables."""
+        ts = now_iso()
+        with self.transaction() as conn:
+            for tbl in ("events", "dialogue_turns", "alerts", "program_runs", "checkin_sessions"):
+                conn.execute(f"DELETE FROM {tbl}")
             for prog in SEED_PROGRAMS:
                 conn.execute(
                     """

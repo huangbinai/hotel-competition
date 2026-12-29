@@ -114,6 +114,10 @@ nav_cancel:
       ko: "알겠습니다. 잠시 멈추겠습니다."
 
 guide:
+  # 完整厅名的疑似误听只用于复述确认。不能放进全局替换表或直接带路别名。
+  meeting_name_candidates:
+    hecheng: ["和成会客厅", "和城会客厅", "合成会客厅", "合城会客厅", "合诚会客厅", "禾成会客厅", "河城会客厅", "河成会客厅", "何城会客厅", "何成会客厅", "荷城会客厅", "荷成会客厅", "和诚会客厅", "和程会客厅", "禾城会客听", "和成会客听", "合成会客听"]
+    niandai: ["年代听", "年代亭", "年代庭", "年带厅", "年戴厅", "年待厅", "念代厅", "年带听"]
   action_patterns:
     zh: "带我去|带我到|带我过去|带我走|带我回|带路|领我去|领我过去|引路|带我找|带我一趟|送我去|请带我去|麻烦带我去|^(?:请|麻烦|帮我|请帮我)?导航(?:到|去|至)(?:(?:一|1)楼的?)?(?:年代厅|禾城会客厅)[吧。！!]*$"
     en: "\\b(?:guide|take|lead|escort|walk)\\s+me\\s+to\\b|\\bshow\\s+me\\s+the\\s+way\\s+to\\b"
@@ -196,7 +200,8 @@ guide:
     - "ウェルカム原点に?戻(?:って|る|り)"
     - "웰컴\\s*원점으로\\s*돌아가"
   confirm_positive_patterns:
-    - "^\\s*(?:请|麻烦你?)?(?:带路|带我去|带我过去|领我去)(?:吧|好吧)?\\s*[!！.。~～]*\\s*$"
+    # ASR 可将“是的，带我过去”合成一条终稿。整句匹配，不能吞掉否定、改目的地或附加条件。
+    - '^\s*(?:(?:是[的啊]|对的?|好[的呀啊啦]?|行[的啊]?|没问题)[，,、。.!！\s]*)?(?:请你?|麻烦你?)?(?:带路|带我去|带我过去|领我去)(?:吧|好吧)?\s*[!！.。~～]*\s*$'
     - "^\\s*(?:好[的呀啊啦]?|行[的啊]?|可以|确认|走吧|出发|请带路|是[的啊]?|没问题|ok|okay|yes|sure|go\\s+ahead|let'?s\\s+go)\\s*[!！.。~～]*\\s*$"
     - "^\\s*(?:はい|お願い(?:します)?|いいですよ|了解|進めてください|案内してください)\\s*[!！.。]*\\s*$"
     - "^\\s*(?:네|좋아요|알겠습니다|부탁합니다|안내해\\s*주세요|가요)\\s*[!！.。]*\\s*$"
@@ -242,8 +247,7 @@ guide:
       ja: "お荷物のお預かりについてフロントでご相談ください。ご案内いたします。"
       ko: "수하물 보관 문의를 위해 프런트로 안내하겠습니다. 따라오세요."
 
-guide_tour:
-  default_stops: ["front_desk", "self_checkin", "ballroom", "elevator", "restroom"]
+guide_destination_clarification:
   patterns:
     - "(?:大堂|大厅)(?:多点位|全点位)?(?:引导)?(?:导览|带路|参观|巡游|逛一逛)"
     - "(?:带我|领我|陪我)(?:参观|逛一逛|逛逛|游览|转一转|看一看|走一圈)(?:一楼)?(?:大堂|大厅)"
@@ -252,10 +256,10 @@ guide_tour:
     - "ロビー(?:案内|ツアー|見学)"
     - "로비\\s*(?:투어|안내|구경)"
   replies:
-    zh: "好的，我带您逛逛一楼大堂。我们依次去前台、自助入住机、四季国际宴会厅、电梯通道口和洗手间，请随我来。"
-    en: "On this lobby tour, we’ll visit the front desk, self check-in kiosk, Four Seasons Ballroom, entrance to the elevator corridor, and restroom. Please follow me."
-    ja: "1階ロビーのフロント、セルフチェックイン機、フォーシーズンズ宴会場、エレベーターへ続く通路の入口、お手洗いの順にご案内します。どうぞこちらへ。"
-    ko: "1층 로비의 프런트, 셀프 체크인 기기, 포시즌스 연회장, 엘리베이터 통로 입구, 화장실 순서로 안내해 드리겠습니다. 저를 따라오세요."
+    zh: "我可以为您带路到一楼大堂的一个地点。您想先去哪儿？"
+    en: "I can guide you to one lobby destination at a time. Where would you like to go first?"
+    ja: "1階ロビーの目的地へ一か所ずつご案内できます。最初にどちらへ行かれますか？"
+    ko: "1층 로비에서 한 곳씩 안내해 드릴 수 있습니다. 먼저 어디로 가시겠어요?"
 
 gestures:
   - id: hand_heart
@@ -368,10 +372,10 @@ faqs:
   - id: robot_capabilities
     triggers: ["你能做什么", "你会做什么", "你可以做什么", "你有什么功能", "what can you do"]
     replies:
-      zh: "我是嘉兴南湖雷迪森酒店一楼大堂迎宾助手Luka。我可以为您解答酒店设施、餐饮营业时间与嘉兴周边景点推荐，也能带您前往一楼大堂已标定点位或进行多点位大堂导览。"
-      en: "I am Luka, the lobby welcome assistant at Landison Hotel Jiaxing Nanhu. I can answer hotel and dining questions, recommend nearby attractions, and guide you to first-floor lobby locations or give a lobby tour."
-      ja: "ジャシン・ナンフ・レディソンホテルの1階ロビー案内アシスタント、ルカです。館内施設や朝食時間、周辺観光のご案内、1階各スポットへの道案内やロビーツアーができます。"
-      ko: "저는 자싱 난후 랜디슨 호텔 1층 로비 안내 도우미 루카입니다. 호텔 시설, 조식 시간, 주변 관광지 추천은 물론 1층 주요 지점 안내와 로비 투어를 도와드릴 수 있습니다."
+      zh: "我是嘉兴南湖雷迪森酒店一楼大堂迎宾助手Luka。我可以为您解答酒店设施、餐饮营业时间与嘉兴周边景点推荐，也能带您前往一楼大堂已标定点位。"
+      en: "I am Luka, the lobby welcome assistant at Landison Hotel Jiaxing Nanhu. I can answer hotel and dining questions, recommend nearby attractions, and guide you to first-floor lobby locations."
+      ja: "ジャシン・ナンフ・レディソンホテルの1階ロビー案内アシスタント、ルカです。館内施設や朝食時間、周辺観光のご案内、1階各スポットへの道案内ができます。"
+      ko: "저는 자싱 난후 랜디슨 호텔 1층 로비 안내 도우미 루카입니다. 호텔 시설, 조식 시간, 주변 관광지 추천은 물론 1층 주요 지점 안내를 도와드릴 수 있습니다."
   - id: checkout_unspecified
     triggers: ["几点退房", "最晚几点退房", "退房时间", "什么时候退房", "check-out time", "checkout time", "what time is checkout", "チェックアウトは何時ですか", "체크아웃은 몇 시예요"]
     replies:

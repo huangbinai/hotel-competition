@@ -52,6 +52,7 @@ export interface ActiveTask {
   task_id?: string | number
   poi_id?: string
   target_poi?: string
+  dining_id?: string | null
   dining_name?: string
   dining_floor?: number
   program_id?: string
@@ -103,6 +104,9 @@ export interface DialogueStats {
 }
 
 export interface ReplenishmentAlert {
+  incoming_qty?: number
+  overdue_qty?: number
+  next_eta?: string | null
   item: string
   label_zh: string
   stock: number
@@ -141,6 +145,9 @@ export interface DashboardSummary {
   top_demands: TopDemandItem[]
   dialogue_stats: DialogueStats
   pms_summary: {
+    horizon_days?: number
+    open_tasks_count?: number
+    overdue_purchases?: number
     source_label?: string
     source_revision?: string
     synced_at?: string | null
@@ -156,6 +163,18 @@ export interface DashboardSummary {
     }
     shortage_items: number
     replenishment_alerts: ReplenishmentAlert[]
+    core_status_counts?: {
+      vacant_clean: number
+      occupied: number
+      expected_arrival: number
+      expected_departure: number
+    }
+    exceptions?: {
+      overdue_checkout_count: number
+      rush_room_count: number
+      total: number
+      items?: PmsException[]
+    }
   }
   unacked_alerts_count: number
   recent_events: Array<{
@@ -191,6 +210,13 @@ export interface PoiItem {
   is_origin?: boolean
   colocated_with?: string
   guide_name_zh?: string
+}
+
+export interface DiningVenue {
+  key: string
+  name: string
+  floor: number
+  number: number | null
 }
 
 export interface CatalogItem {
@@ -239,12 +265,20 @@ export interface PmsRoom {
   guest_label: string
   active_booking_ids?: number[]
   needs_review?: boolean
+  core_status?: 'vacant_clean' | 'occupied' | 'expected_arrival' | 'expected_departure' | 'dirty' | 'maintenance' | string
+  core_status_zh?: string
+  is_due_out?: boolean
+  is_expected_arrival?: boolean
+  has_same_day_turn?: boolean
+  overdue_checkout?: boolean
+  rush_room?: boolean
 }
 
 export interface PmsBooking {
   id: number
   booking_ref: string
   guest_label: string
+  guest_count?: number | null
   room_no: string
   status: string
   check_in?: string | null
@@ -252,24 +286,123 @@ export interface PmsBooking {
   created_at: string
 }
 
+export interface PmsException {
+  id: string
+  type: 'overdue_checkout' | 'rush_room' | string
+  label_zh: string
+  severity: 'critical' | 'high' | string
+  room_no: string
+  booking_id?: number
+  booking_ref?: string
+  guest_label?: string
+  check_in?: string | null
+  check_out?: string | null
+  room_status?: string
+  message: string
+  suggested_action?: string
+}
+
+export interface PmsTask {
+  id: number
+  source_mode?: string
+  idempotency_key?: string
+  task_type: 'turnover_clean' | 'pre_arrival_prep' | 'rush_turnover' | 'overdue_followup' | 'consumables_replenish' | string
+  room_no?: string | null
+  booking_id?: number | null
+  item?: string | null
+  priority: 'urgent' | 'high' | 'normal' | string
+  status: 'pending' | 'dispatched' | 'in_progress' | 'completed' | 'cancelled' | string
+  assignee_type?: string
+  title: string
+  detail?: string
+  payload?: Record<string, unknown>
+  payload_json?: string
+  created_at?: string
+  updated_at?: string
+  completed_at?: string | null
+}
+
+export interface ScenarioPlanDay {
+  date: string
+  stayovers: number
+  checkout_turnovers: number
+  pre_arrivals: number
+}
+
+export interface ReplenishmentOrder {
+  item: string
+  label_zh?: string
+  unit?: string
+  stock?: number
+  safety?: number
+  reorder_point?: number
+  par_level?: number
+  replenish_qty?: number
+  recommended_order_qty: number
+  trigger_reason?: string
+  task_id?: number | null
+  task_status?: string | null
+}
+
 export interface ConsumableForecast {
+  manual_base?: number[]
+  issued_today?: number
+  ewma_enabled?: boolean
+  ewma_samples?: number
+  ewma_factor?: number
+  ewma_last_day?: string | null
+  ewma_last_plan?: number | null
+  ewma_last_issued?: number | null
+  ewma_today_plan?: number | null
+  ewma_today_excluded?: number | null
+  ewma_min_days?: number
+  ewma_alpha?: number
+  ewma_suggested?: number[]
+  ewma_applied?: number[]
+  incoming_daily?: number[]
+  incoming_qty?: number
+  in_transit_qty?: number
+  overdue_qty?: number
+  next_eta?: string | null
+  replenishment_task_id?: number | null
+  pending_issue?: number
   item: string
   label_zh: string
   unit: string
   stock: number
   safety: number
+  par_level?: number
+  reorder_point?: number
+  par_gap?: number
+  projected_end_stock?: number
+  below_safety?: boolean
+  below_reorder?: boolean
+  reorder_triggered?: boolean
+  trigger_reason?: 'below_safety' | 'projected_shortage' | 'below_reorder_point' | 'ok' | string
+  recommended_order_qty?: number
   day1_demand: number
+  day2_demand?: number
+  day3_demand?: number
   daily_demand: number[]
   base_demand: number[]
   daily_bias: number
   shortage_date: string | null
   revision: number
   demand_3d: number
+  demand_horizon?: number
   replenish_qty: number
-  status: 'ok' | 'shortage'
+  scenario_demand?: {
+    stayover: number
+    checkout_turnover: number
+    pre_arrival: number
+  }
+  status: 'ok' | 'reorder' | 'shortage'
 }
 
 export interface PmsStats {
+  overdue_purchases?: number
+  task_count?: number
+  open_tasks_count?: number
   mode: string
   label: string
   read_only: boolean
@@ -280,39 +413,111 @@ export interface PmsStats {
   occupancy_rate: number
   total_bookings: number
   shortage_items: number
+  core_status_counts?: {
+    vacant_clean: number
+    occupied: number
+    expected_arrival: number
+    expected_departure: number
+  }
+  dirty_rooms?: number
+  maintenance_rooms?: number
+  expected_arrivals_today?: number
+  expected_departures_today?: number
+  overdue_checkout_count?: number
+  rush_room_count?: number
+  exception_count?: number
+}
+
+export interface CatalogValues {
+  item: string
+  label_zh: string
+  unit: string
+  stock: number
+  safety: number
+  par_level: number
+  reorder_point: number
+  stayover: number | null
+  checkout_turnover: number | null
+  pre_arrival: number | null
+}
+export interface CatalogItemRow extends CatalogValues {
+  revision: number
+  active: boolean
+  origin: string
+}
+export interface CatalogPreview {
+  token: string
+  changes: { action: 'create' | 'update' | 'skip'; before: CatalogValues | null; after: CatalogValues }[]
 }
 
 export interface PmsOverview {
+  catalog_supported?: boolean
+  catalog?: CatalogItemRow[]
+  catalog_columns?: string[]
+  staff_tasks_supported?: boolean
+  purchases_supported?: boolean
+  purchases?: PurchaseOrder[]
   business_date: string
   source_revision: string
+  horizon_days?: number
   sources: { mode: string; label: string; read_only: boolean }[]
   plan: { date: string; turnovers: number; stayovers: number }[]
+  scenario_plan?: ScenarioPlanDay[]
   inventory_moves: InventoryMove[]
   rooms: PmsRoom[]
   bookings: PmsBooking[]
   forecast: ConsumableForecast[]
+  exceptions?: PmsException[]
+  tasks?: PmsTask[]
+  replenishment_orders?: ReplenishmentOrder[]
   stats: PmsStats
 }
 
-export type InventoryOperation = 'receive' | 'issue' | 'count' | 'settings'
+export interface PurchaseOrder {
+  id: number
+  item: string
+  quantity: number
+  received: number
+  remaining: number
+  eta: string
+  overdue: boolean
+  revision: number
+  status: 'open' | 'received' | 'cancelled'
+}
+export type PurchaseChange =
+  | { operation: 'receive'; revision: number; quantity: number }
+  | { operation: 'reschedule'; revision: number; eta: string }
+  | { operation: 'cancel'; revision: number }
+
+export type InventoryOperation = 'receive' | 'issue' | 'count' | 'settings' | 'checkout_deduct'
 export interface InventoryChange {
   operation: InventoryOperation
   revision: number
   quantity?: number
   safety?: number
   daily_bias?: number
+  par_level?: number
+  reorder_point?: number
+  ewma_enabled?: boolean
+  reset_ewma?: boolean
+  unlinked_receipt?: boolean
 }
 export interface InventoryMove {
+  purchase_id?: number | null
   id: number
   ts: string
   item: string
-  operation: InventoryOperation
+  operation: InventoryOperation | 'catalog_create' | 'catalog_update' | 'catalog_disable' | 'catalog_restore'
   stock_before: number
   stock_after: number
   safety_before: number
   safety_after: number
   bias_before: number
   bias_after: number
+  par_before?: number
+  par_after?: number
+  reorder_before?: number
+  reorder_after?: number
 }
 
 export type ProgramItemType = 'speech' | 'head_screen' | 'expression' | 'gesture' | 'dance' | 'countdown_photo' | 'wait' | 'scene'
@@ -320,6 +525,7 @@ export type TrackTrigger = 'time' | 'speech_start' | 'speech_end' | 'motion_end'
 
 export interface ProgramItem {
   type: ProgramItemType | string
+  layers?: ProgramItem[]
   label?: string
   duration_sec?: number
   text?: string
@@ -548,7 +754,7 @@ export const api = {
       method: 'POST'
     }),
   getCatalog: () =>
-    req<{ pois: PoiItem[]; gestures: CatalogItem[]; dances: CatalogItem[]; head_screen: HeadScreenAsset[] }>(
+    req<{ pois: PoiItem[]; dining?: DiningVenue[]; gestures: CatalogItem[]; dances: CatalogItem[]; head_screen: HeadScreenAsset[] }>(
       '/api/catalog'
     ),
   getLogs: (limit = 100, level?: string) =>
@@ -580,10 +786,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ poi_id, lang, motion_revision })
     }),
-  startTour: (poi_ids: string[], motion_revision: string, lang = 'zh') =>
-    robotRequest<ActionResponse>('/api/robot/tour', {
+  gotoDining: (dining_id: string, motion_revision: string, lang = 'zh') =>
+    robotRequest<ActionResponse>('/api/robot/goto-dining', {
       method: 'POST',
-      body: JSON.stringify({ poi_ids, lang, motion_revision })
+      body: JSON.stringify({ dining_id, lang, motion_revision })
     }),
   cancelNav: (owner_id: string, return_origin: boolean, motion_revision: string, hold_id?: string | null, lang = 'zh') =>
     robotRequest<ActionResponse>('/api/robot/cancel', {
@@ -718,14 +924,38 @@ export const api = {
       `/api/checkin/sessions/${encodeURIComponent(session_id)}/cancel`,
       { method: 'POST' }
     ),
-  getPmsOverview: () => req<PmsOverview>('/api/pms/overview', { cache: 'no-store' }),
-  switchPmsSource: (mode: string, source_revision: string) =>
-    req<PmsOverview>('/api/pms/source', { method: 'POST', body: JSON.stringify({ mode, source_revision }) }),
+  getPmsOverview: (horizonDays?: number) =>
+    req<PmsOverview>(
+      horizonDays
+        ? `/api/pms/overview?horizon_days=${encodeURIComponent(String(horizonDays))}`
+        : '/api/pms/overview',
+      { cache: 'no-store' }
+    ),
+  getPmsTasks: (status: 'open' | 'all' | 'done' = 'all', offset = 0, limit = 50) =>
+    req<{ count: number; tasks: PmsTask[]; source_revision: string }>(
+      `/api/pms/tasks?status=${status}&offset=${offset}&limit=${limit}`, { cache: 'no-store' }
+    ),
+  startPmsTask: (taskId: number, revision: string) =>
+    pmsWrite<{ ok: boolean; task: PmsTask }>(`tasks/${taskId}/start`, revision, {}),
+  completePmsTask: (taskId: number, revision: string, completeCleaning = false) =>
+    pmsWrite<{ ok: boolean; task?: PmsTask }>(`tasks/${taskId}/complete`, revision, {
+      complete_cleaning: completeCleaning
+    }),
   changeInventory: (item: string, change: InventoryChange, revision: string) =>
     pmsWrite<{ ok: boolean }>(`inventory/${encodeURIComponent(item)}`, revision, change),
+  previewCatalog: (content: string, create_only: boolean, revision: string) =>
+    pmsWrite<CatalogPreview>('catalog/import', revision, { content, create_only }),
+  applyCatalog: (content: string, create_only: boolean, token: string, revision: string) =>
+    pmsWrite<{ applied: number }>('catalog/import', revision, { content, create_only, token }),
+  setCatalogActive: (item: CatalogItemRow, active: boolean, revision: string) =>
+    pmsWrite<{ active: boolean }>(`catalog/${encodeURIComponent(item.item)}/active`, revision, { active, revision: item.revision }),
+  createPurchase: (body: { item: string; quantity: number; eta: string; revision: number }, sourceRevision: string) =>
+    pmsWrite<{ ok: boolean; purchase: PurchaseOrder }>('purchases', sourceRevision, body),
+  updatePurchase: (id: number, body: PurchaseChange, sourceRevision: string) =>
+    pmsWrite<{ ok: boolean; purchase: PurchaseOrder }>(`purchases/${id}`, sourceRevision, body),
   updateRoomStatus: (room: string, status: string, revision: string) =>
     pmsWrite<{ ok: boolean; room: PmsRoom }>(`rooms/${encodeURIComponent(room)}`, revision, { status }, 'PATCH'),
-  createBooking: (body: { booking_ref: string; guest_label: string; room_no: string; check_in: string; check_out: string }, revision: string) =>
+  createBooking: (body: { booking_ref: string; guest_label: string; room_no: string; check_in: string; check_out: string; guest_count?: number }, revision: string) =>
     pmsWrite<{ ok: boolean; booking: PmsBooking }>('bookings', revision, body),
   bookingAction: (id: number, action: 'checkin' | 'checkout' | 'cancel', revision: string) =>
     pmsWrite<{ ok: boolean; detail?: string; error?: string; room?: PmsRoom }>(`bookings/${id}/${action}`, revision)

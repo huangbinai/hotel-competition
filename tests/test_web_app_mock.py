@@ -25,6 +25,97 @@ def navigation_client(tmp_path):
         yield client, app.state.robot
 
 
+def test_dashboard_dining_uses_the_voice_catalog_and_only_the_corridor_stop(navigation_client):
+    client, robot = navigation_client
+    catalog = client.get("/api/catalog").json()
+    assert len(catalog["pois"]) == 11
+    venues = catalog["dining"]
+    assert len(venues) == 18
+    assert {v["key"]: v["floor"] for v in venues if v["number"] is None} == {
+        "restaurant": 13, "yunhe": 12, "hexiaoguan": 12, "lobby_bar": 1, "yunding": 13, "chinese_private": 12,
+    }
+    assert {v["number"]: v["floor"] for v in venues if v["number"]} == {
+        **dict.fromkeys([1, 2, 3, 5, 6, 7, 8, 9, 10, 11], 12), 12: 13, 13: 13,
+    }
+    for v in venues:
+        assert set(v) == {"key", "name", "floor", "number"}
+        body = {"dining_id": v["key"], "motion_revision": client.get("/api/state").json()["motion_revision"]}
+        result = client.post("/api/robot/goto-dining", json=body).json()
+        assert result["ok"] and result["target_poi"] == "elevator"
+        assert client.post("/api/robot/goto-dining", json=body).json()["error"] == "NAV_CHANGED"
+        task = client.get("/api/state").json()["active_task"]
+        assert task["target_poi"] == "elevator"
+        if v["key"] == "restaurant":
+            assert task["poi_id"] == "restaurant" and not task.get("dining_id")
+        else:
+            assert task["poi_id"] == "elevator"
+            assert (task["dining_id"], task["dining_name"], task["dining_floor"]) == (v["key"], v["name"], v["floor"])
+        assert client.post("/api/robot/cancel", json={"owner_id": task["owner_id"], "return_origin": False}).json()["ok"]
+    assert [c["poi_id"] for c in robot.backend.commands if c["cmd"] == "navigate"] == ["elevator"] * len(venues)
+
+
+def test_dashboard_dining_rejects_unknown_unavailable_and_unsafe_routes(navigation_client):
+    client, robot = navigation_client
+
+    def send(key, **extra):
+        return client.post("/api/robot/goto-dining", json={
+            "dining_id": key, "motion_revision": client.get("/api/state").json()["motion_revision"], **extra,
+        })
+
+    for key in ("vip_4", "elevator", "front_desk", "包厢"):
+        assert send(key).json()["error"] == "INVALID_DINING_ROUTE"
+    for key in ("", None, 12):
+        assert send(key).status_code == 422
+    assert send("yunhe", poi_id="front_desk").status_code == 422
+    assert send("vip_12", floor=12).status_code == 422
+    assert client.post("/api/robot/goto-dining", json={"dining_id": "yunhe"}).json()["error"] == "NAV_CHANGED"
+    telemetry = robot.backend.mock_telemetry
+    for patch, error in [({"charging": True}, "ROBOT_CHARGING"), ({"estop": True}, "ESTOP_ACTIVE"),
+                         ({"pose": {"floor": "2F"}}, "NON_1F_FLOOR")]:
+        original = telemetry.copy()
+        telemetry.update(patch)
+        assert send("lobby_bar").json()["error"] == error
+        telemetry.update(original)
+    entrance = next(p for p in robot.state.pois if p["poi_id"] == "elevator")
+    entrance["floor"] = "2F"
+    assert not client.get("/api/catalog").json()["dining"]
+    assert send("restaurant").json()["error"] == "INVALID_DINING_ROUTE"
+    robot.state.set_motion_paused(True, "暂停移动")
+    assert send("yunhe").json()["error"] == "MOTION_PAUSED"
+    assert not robot.backend.nav_states and not robot.state.get_active_task()
+
+
+@pytest.mark.parametrize("key,expected", [
+    ("vip_12", ("由拳包厢", "十三楼")), ("lobby_bar", ("曜大堂吧", "左手边")), ("restaurant", ("嘉咖啡", "十三楼")),
+])
+def test_dashboard_dining_keeps_the_arrival_prompt_after_pause(navigation_client, key, expected):
+    client, robot = navigation_client
+
+    def command(endpoint, **fields):
+        return client.post("/api/robot/" + endpoint, json={
+            **fields, "motion_revision": client.get("/api/state").json()["motion_revision"],
+        }).json()
+
+    nav = command("goto-dining", dining_id=key)
+    assert nav["ok"]
+    held = client.post("/api/robot/nav/pause", json={"owner_id": nav["owner_id"]}).json()
+    assert held["ok"] and command("goto-dining", dining_id="yunhe")["error"] == "TASK_BUSY"
+    resume = command("nav/resume", hold_id=held["hold_id"])
+    assert resume["ok"] and resume["target_poi"] == "elevator"
+    robot.backend.complete_nav(resume["task_id"])
+    deadline = time.monotonic() + 3
+    while robot.navigation_mode() != "dwelling":
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    spoken, = [c["text"] for c in robot.backend.commands if c["cmd"] == "play_tts"]
+    assert all(word in spoken for word in expected)
+    if key == "lobby_bar":
+        assert "乘梯" not in spoken and "右转" not in spoken
+    assert [c["action_id"] for c in robot.backend.commands if c["cmd"] == "play_mcap"] == ["point_front"]
+    assert command("goto-dining", dining_id="yunhe")["error"] == "TASK_BUSY"
+    assert len(robot.backend.nav_states) == 2
+
+
 def test_dashboard_view_is_short_lived_single_use_and_invalidated_by_this_tabs_refresh(navigation_client, monkeypatch):
     client, robot = navigation_client
     page = {"X-Dashboard-Page": "staff-a"}
@@ -171,11 +262,11 @@ def test_web_app_mock_end_to_end(tmp_path: Path) -> None:
         assert client.post("/api/head-screen/play", json={"asset_id": "hotel_expr_happy"}).json()["ok"] is True
 
         ov = client.get("/api/pms/overview").json()
-        assert len(ov["rooms"]) == 30 and len(ov["forecast"]) == 13
-        bad_b = client.post("/api/pms/bookings", json={"booking_ref": "B_BAD", "guest_label": "陈先生", "room_no": "1808"})
+        assert len(ov["rooms"]) == 225 and len(ov["forecast"]) == 13
+        bad_b = client.post("/api/pms/bookings", json={"booking_ref": "B_BAD", "guest_label": "陈先生", "room_no": "2301"})
         assert bad_b.status_code == 400 and "ROOM_NOT_FOUND" in bad_b.text
 
-        b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": "1501"})
+        b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": "1410"})
         assert b.status_code == 200 and b.json()["ok"] is True
 
         dup_b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": "1502"})

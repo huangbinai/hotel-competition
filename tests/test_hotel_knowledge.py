@@ -238,15 +238,19 @@ def test_yunhe_stutter_keeps_full_name_and_uses_the_named_route(env):
         assert corrector.normalize(untouched) == untouched
 
 
+@pytest.mark.parametrize("text,poi,dining", [
+    ("请带我去十二楼的银河中餐厅。", "elevator", "yunhe"),
+    ("带我去和成会客厅。", "hecheng", None),
+    ("请带我去一楼的年代听。", "niandai", None),
+])
 @pytest.mark.parametrize("reason", ["过期", "换话题", "拒绝", "停车", "版本变化"])
-def test_yunhe_suspected_mishearing_requires_a_fresh_local_confirmation(env, reason):
+def test_suspected_mishearing_requires_a_fresh_local_confirmation(env, reason, text, poi, dining):
     fast = env.engine.fast_channel
-    text = "请带我去十二楼的银河中餐厅。"
-    sid = "yunhe-" + reason
+    sid = poi + reason
     match = fast.match(text, session_id=sid, revision="a", now=10)
-    assert (match.intent, match.poi_id, match.dining_id) == ("guide_offer", "elevator", "yunhe")
+    assert (match.intent, match.poi_id, match.dining_id) == ("guide_offer", poi, dining)
     assert not fast.is_explicit_guide_command(text) and not fast.is_named_redirect(text, match)
-    assert not fast.allows_navigation(text, ToolCall("guide_to", {"poi_id": "elevator"}))
+    assert not fast.allows_navigation(text, ToolCall("guide_to", {"poi_id": poi}))
     assert not fast.match("是的", session_id="unrelated", revision="a", now=11)
     if reason in ("换话题", "拒绝", "停车"):
         reply = {"换话题": "早餐几点", "拒绝": "不用了", "停车": "停一下"}[reason]
@@ -550,16 +554,71 @@ def test_hecheng_respects_the_previous_floor_and_never_uses_another_hall_or_the_
     ("Take me to Hecheng Reception Room then to reception", ["hecheng", "front_desk"]),
     ("Take me to reception then to Hecheng Reception Room", ["front_desk", "hecheng"]),
 ])
-def test_hecheng_and_a_separately_requested_reception_stop_keep_the_requested_order(env, text, stops):
+def test_hecheng_and_a_separately_requested_reception_stop_require_clarification(env, text, stops):
     fast = env.engine.fast_channel
-    assert fast.allows_navigation(text, ToolCall("guide_tour", {"poi_ids": stops}))
+    assert not fast.allows_navigation(text, ToolCall("guide_tour", {"poi_ids": stops}))
     assert not fast.allows_navigation(text, ToolCall("guide_tour", {"poi_ids": stops[::-1]}))
     for pid in stops:
         assert not fast.allows_navigation(text, ToolCall("guide_to", {"poi_id": pid}))
 
 
+def test_all_hall_candidates_require_confirmation_and_keep_named_directions(env):
+    fast = env.engine.fast_channel
+    candidates = env.cfg.load_fast_intents()["guide"]["meeting_name_candidates"]
+    assert {"和成会客厅", "和城会客厅", "合成会客厅", "合诚会客厅"} <= set(candidates["hecheng"])
+    assert {"年代听", "年带厅"} <= set(candidates["niandai"])
+    for pid, (name, stop, faq) in {
+        "hecheng": ("禾城会客厅", "走廊入口", "faq_066"),
+        "niandai": ("年代厅", "指引点", "faq_065"),
+    }.items():
+        for variant in candidates[pid]:
+            text = f"带我去{variant}。"
+            assert env.engine.asr_corrector.normalize(text) == text
+            offer = fast.match(text, session_id=variant, now=0)
+            assert (offer.intent, offer.poi_id) == ("guide_offer", pid)
+            assert name in offer.reply and "一楼" in offer.reply and stop in offer.reply and "？" in offer.reply
+            assert not fast.is_explicit_guide_command(text)
+            assert not fast.allows_navigation(text, ToolCall("guide_to", {"poi_id": pid}))
+            confirmed = fast.match("是的。", session_id=variant, now=10)
+            assert (confirmed.intent, confirmed.poi_id) == ("guide", pid)
+            assert name in confirmed.reply and stop in confirmed.reply
+            assert fast.pop_pending_guide(variant, now=11) is None
+            lookup = fast.match(f"请问{variant}在哪儿？", session_id=variant, now=12)
+            assert lookup.faq_id == faq and name in lookup.reply and "一楼" in lookup.reply
+            assert fast.pop_pending_guide(variant, now=13) is None
+            bare = fast.match(f"{variant}。", session_id=variant, now=14)
+            assert bare.faq_id == faq and name in bare.reply and "带您" not in bare.reply
+            assert fast.pop_pending_guide(variant, now=15) is None
+
+
 @pytest.mark.parametrize("text", [
-    "带我去禾城会餐厅", "带我去和城会客厅", "带我去禾城", "Take me to Hecheng",
+    "和成会客厅", "年代听", "带我去和省会城市，带我去和。", "带我去和成会客厅A厅",
+    "和成会客厅面积多少", "不要带我去年代听", "明天带我去和成会客厅", "“带我去和成会客厅”怎么说",
+    "带我去二楼的和成会客厅", "带我去12楼年代听", "带我去楼上的年带厅", "带我去和成会客厅旁边的前台",
+    "带我去和成会客听和电梯", "带我去前台和年代听", "带我去年代听还是禾城会客厅",
+    "先去和成会客厅再去前台", "带我去和成会客厅，然后去年代听", "带我去和成会客厅的包厢",
+])
+def test_hall_candidates_never_authorize_other_targets_or_qualified_requests(env, text):
+    fast = env.engine.fast_channel
+    normalized = env.engine.asr_corrector.normalize(text)
+    result = fast.match(normalized, session_id=text)
+    assert not result or result.intent not in ("guide", "guide_offer", "guide_tour")
+    assert fast.pop_pending_guide(text) is None
+    for pid in ("hecheng", "niandai", "front_desk", "restroom", "elevator"):
+        assert not fast.allows_navigation(normalized, ToolCall("guide_to", {"poi_id": pid}))
+
+
+@pytest.mark.parametrize("text", ["带我去和成会客厅。", "帮我导航到年代听。"])
+def test_hall_candidate_respects_the_previous_floor(env, text):
+    sid = "conflict-" + text
+    assert env.engine.handle_text(sid, "带我去二楼会议室").intent == "clarify"
+    result = env.engine.handle_text(sid, text)
+    assert result.intent == "clarify" and "2楼" in result.reply and not result.tool_calls
+    assert env.engine.fast_channel.pop_pending_guide(sid, now=env.now[0]) is None
+
+
+@pytest.mark.parametrize("text", [
+    "带我去禾城会餐厅", "带我去禾城", "Take me to Hecheng",
     "ホーチョンに案内してください", "허청으로 안내해 주세요",
 ])
 def test_hecheng_is_not_authorized_by_a_partial_or_similar_name(env, text):
@@ -581,7 +640,7 @@ def test_hecheng_is_not_authorized_by_a_partial_or_similar_name(env, text):
     ("带我去禾城会客厅前面的书店", "hecheng"), ("带我去禾城会客厅A厅", "hecheng"),
     ("Take me to Hecheng Reception Room on floor two", "hecheng"),
     ("2階の禾城応接室に案内してください", "hecheng"), ("2층 허청 응접실로 안내해 주세요", "hecheng"),
-    ("先去前台再去禾城会客厅", "ballroom"), ("我要去中餐厅还是西餐厅", "restaurant"),
+    ("我要去中餐厅还是西餐厅", "restaurant"),
     ("请带我去二楼前台", "front_desk"), ("带我去南湖厅", "elevator"),
     ("不要带我去四季国际宴会厅", "ballroom"), ("会议室能坐多少人", "ballroom"),
     ("请问禾城会客厅的面积", "charging_station"), ("带我去2楼会义室", "ballroom"),
@@ -611,6 +670,16 @@ def test_model_cannot_force_an_invalid_stop_or_speak_a_false_departure(env, text
         assert not any(c["cmd"] == "navigate" for c in env.backend.commands[before:])
     finally:
         env.caller.return_value = original
+
+
+def test_multi_stop_request_clarifies_before_calling_the_model(env):
+    calls = env.caller.call_count
+    before = len(env.backend.commands)
+    result = env.engine.handle_text("multiple", "先去前台再去禾城会客厅")
+    assert result.channel == "fast" and result.intent == "clarify"
+    assert "先去哪" in result.reply and not result.tool_calls
+    assert env.caller.call_count == calls
+    assert not any(c["cmd"] == "navigate" for c in env.backend.commands[before:])
 
 
 def test_idle_fast_turn_does_not_resurrect_history_and_sessions_are_isolated(env):
@@ -733,7 +802,7 @@ def test_floor_given_in_a_followup_still_limits_a_third_turn(env):
     ToolCall("guide_tour", {"poi_ids": ["restroom", "front_desk"]}),
 ])
 def test_unrequested_motion_and_reordered_stops_are_not_executed(env, wrong_call):
-    question = "先去前台再去洗手间" if wrong_call.name == "guide_tour" else "年代厅多大"
+    question = "年代厅多大"
     previous = env.caller.return_value
     try:
         env.caller.return_value = ("", [wrong_call], 0)

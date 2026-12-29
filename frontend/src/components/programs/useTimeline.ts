@@ -21,14 +21,14 @@ export function useTimeline(initial: ProgramDraft) {
     index.value = next.index
   }
   function edit(value: ProgramDraft, at: number, key = '') {
-    if (value.items.length < 1 || value.items.length > 60) return
+    if (value.items.reduce((n, item) => n + (item.layers?.length ?? 1), 0) > 60) return
     const now = Date.now()
     if (!key || key !== lastKey || now - lastAt > 900) past.value = [...past.value.slice(-79), frame()]
     future.value = []
     lastKey = key
     lastAt = now
     draft.value = value
-    index.value = at
+    index.value = Math.max(0, Math.min(at, value.items.length - 1))
   }
   function undo() {
     if (!past.value.length) return
@@ -51,18 +51,24 @@ export function useTimeline(initial: ProgramDraft) {
     edit({ ...draft.value, [key]: value }, index.value, key === 'theme' ? '' : key)
   }
   function patchStep(patch: Partial<ProgramItem>, typingKey = '') {
+    if (!current.value) return
     const items = [...draft.value.items]
     items[index.value] = { ...current.value, ...patch }
     edit({ ...draft.value, items }, index.value, typingKey && `${index.value}-${typingKey}`)
   }
   function insert(type: ProgramItemType | 'copy', at = index.value + 1) {
+    if (type === 'copy' && !current.value) return
     const items = [...draft.value.items]
     items.splice(at, 0, type === 'copy' ? { ...current.value } : newStep(type))
     edit({ ...draft.value, items }, at)
   }
   function remove() {
+    if (!current.value) return
     const items = draft.value.items.filter((_, i) => i !== index.value)
     edit({ ...draft.value, items }, Math.min(index.value, items.length - 1))
+  }
+  function replaceItems(items: ProgramItem[], at: number, typingKey = '') {
+    edit({ ...draft.value, items }, at, typingKey)
   }
   function move(from: number, to: number) {
     const items = [...draft.value.items]
@@ -75,7 +81,7 @@ export function useTimeline(initial: ProgramDraft) {
     edit({ ...draft.value, items: items.map(s => ({ ...s })), theme, description, name }, 0)
   }
   return {
-    draft, current, index, dirty, patchTitle, patchStep, move, insert, select, remove, applyTemplate, undo, redo,
+    draft, current, index, dirty, patchTitle, patchStep, move, insert, select, remove, applyTemplate, undo, redo, replaceItems,
     canUndo: computed(() => !!past.value.length), canRedo: computed(() => !!future.value.length)
   }
 }

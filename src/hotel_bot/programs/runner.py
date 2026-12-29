@@ -14,7 +14,7 @@ from ..robot.backend import RobotBackendError
 from ..robot.service import RobotService
 from ..state import TaskPriority
 from .composer import Resources
-from .plan import static_step
+from .plan import has_motion, layers_of, static_step
 from .playback import CueError, Interrupted, Playback, SAFETY_ERRORS
 
 
@@ -277,12 +277,12 @@ class ProgramRun:
                 "step_type": item["type"], "step_label": item["label"],
             })
             playback = Playback(self.robot, self.owner, self._cancel, self._publish, mock_limit=self.mock_limit)
-            if self._static and self.original[self._index].get("gesture_id"):
+            if self._static and has_motion(self.original[self._index]):
                 playback.details["motion"] = "omitted"
             error = None
             try:
                 if not waiting:
-                    if self._static and item.get("gesture_id"):
+                    if self._static and has_motion(item):
                         raise CueError("STATIC_MOTION_FORBIDDEN", "静态模式下禁止执行动作")
                     # Once a cue is being played, a manual stop must always
                     # request the device-wide stop acknowledgement, including
@@ -311,7 +311,7 @@ class ProgramRun:
                     self._save_step(started_at, started, "failed", playback.details,
                                     CueError("STOP_UNCONFIRMED", self.abort_error))
                     raise
-                if item["type"] == "countdown_photo" or item.get("screen_end") == "timed" or error:
+                if item["type"] == "countdown_photo" or error or any(s.get("screen_end") == "timed" for s in layers_of(item)):
                     cleared = self.robot.clear_head_screen_source("program")
                     if not cleared.get("ok"):
                         logger.warning("program_screen_reset_failed run_id=%s error=%s", self._run_id, cleared.get("error"))

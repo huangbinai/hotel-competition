@@ -94,9 +94,9 @@ const defaultSummary = {
   },
   pms_summary: {
     occupancy: {
-      occupied: 19,
-      total: 30,
-      occupancy_rate: 0.633,
+      occupied: 137,
+      total: 225,
+      occupancy_rate: 0.609,
       stayovers: 16,
       checked_out: 2,
       dirty: 2,
@@ -140,6 +140,25 @@ function navigationState(task: unknown = null, revision = 'revision-1') {
     active_task: task, robot_telemetry: { ...defaultSummary.robot, pose: { floor: '1F' } },
     robot_status: { online: true, telemetry: defaultSummary.robot }
   }
+}
+
+const diningCatalog = {
+  pois: [
+    { poi_id: 'front_desk', name_zh: '前台', floor: '1F', category: 'service' },
+    { poi_id: 'restaurant', name_zh: '嘉·咖啡西餐厅', floor: '1F', category: 'dining', colocated_with: 'elevator' },
+    { poi_id: 'elevator', name_zh: '电梯通道口', floor: '1F', category: 'transit' }
+  ],
+  dining: [
+    { key: 'restaurant', name: '嘉·咖啡西餐厅', floor: 13, number: null },
+    { key: 'yunhe', name: '云禾中餐厅', floor: 12, number: null },
+    { key: 'hexiaoguan', name: '禾小馆平价海鲜餐厅', floor: 12, number: null },
+    { key: 'lobby_bar', name: '曜大堂吧', floor: 1, number: null },
+    { key: 'chinese_private', name: '中餐包厢', floor: 12, number: null },
+    { key: 'yunding', name: '云顶包厢', floor: 13, number: null },
+    { key: 'vip_1', name: '1号包厢烟雨画楼', floor: 12, number: 1 },
+    { key: 'vip_10', name: '10号包厢西塘廊影', floor: 12, number: 10 },
+    { key: 'vip_12', name: '12号由拳包厢', floor: 13, number: 12 }
+  ]
 }
 
 function makeFetchMock(overrides: Record<string, (url: string, init?: RequestInit) => unknown> = {}) {
@@ -226,10 +245,11 @@ function makeFetchMock(overrides: Record<string, (url: string, init?: RequestIni
           }
         ],
         stats: {
-          mode: 'embedded_sqlite',
-          total_rooms: 30,
-          occupied_rooms: 19,
-          occupancy_rate: 0.633,
+          mode: 'demo_225',
+          label: '全店演示',
+          total_rooms: 225,
+          occupied_rooms: 137,
+          occupancy_rate: 0.609,
           total_bookings: 1,
           shortage_items: 1
         }
@@ -342,12 +362,12 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
 
   it('distinguishes the hotel totals from simulated floor and room assignments', async () => {
     const view = (await (await makeFetchMock()('/api/pms/overview')).json()) as any
-    Object.assign(view.stats, { mode: 'demo_225', total_rooms: 225, label: '全店模拟' })
     vi.stubGlobal('fetch', makeFetchMock({ '/api/pms/overview': () => view }))
     const wrapper = mount(PmsView)
     await flushPromises()
-    expect(wrapper.text()).toContain('14–22 层共 225 间')
-    expect(wrapper.text()).toContain('每层 25 间、房号、各层房型分布和订单均为模拟')
+    expect(wrapper.text()).toContain('全店演示 · 225 间')
+    expect(wrapper.text()).toContain('客房位于 14–22 层')
+    expect(wrapper.text()).toContain('演示按每层 25 间排布，房号、房型分布和订单均为模拟')
     wrapper.unmount()
   })
 
@@ -441,7 +461,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     wrapper.unmount()
   })
 
-  it('switches DispatchView right-column 3 sub-tabs with zero VIP text', async () => {
+  it('switches DispatchView right-column 2 sub-tabs with zero VIP text', async () => {
     const router = makeRouter()
     router.push('/dispatch')
     await router.isReady()
@@ -457,9 +477,8 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     expect(wrapper.find('[data-testid="dispatch-tab-checkin"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.text()).toContain('忆客自助入住伴随引导')
 
-    await wrapper.find('[data-testid="dispatch-tab-headscreen"]').trigger('click')
-    expect(wrapper.find('[data-testid="dispatch-tab-headscreen"]').attributes('aria-selected')).toBe('true')
-    expect(wrapper.text()).toContain('热情迎宾')
+    expect(wrapper.find('[data-testid="dispatch-tab-headscreen"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('曲面头屏')
 
     wrapper.unmount()
   })
@@ -489,6 +508,8 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await wrapper.find('[data-testid="programs-tab-actions"]').trigger('click')
     expect(wrapper.find('[data-testid="programs-tab-actions"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.text()).toContain('活力独舞')
+    expect(wrapper.text()).toContain('机器人头屏试播')
+    expect(wrapper.text()).toContain('热情迎宾')
 
     await wrapper.find('[data-testid="programs-tab-list"]').trigger('click')
     await wrapper.find('[data-testid="edit-program-btn"]').trigger('click')
@@ -579,7 +600,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     expect(wrapper.text()).toContain('等待期间不会自动出发')
     expect(wrapper.text()).toContain('本次由看板暂停')
     expect(wrapper.text()).toContain('楼层未确认')
-    expect(wrapper.get('[data-testid="tour-preset-btn"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeDefined()
     expect(button().attributes('disabled')).toBeDefined()
     await button().trigger('click')
     expect(resume).not.toHaveBeenCalled()
@@ -617,8 +638,83 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     if (phase === 'STOP_UNCONFIRMED') {
       expect(wrapper.text()).toContain('必要时使用硬件急停')
       expect(wrapper.text()).not.toContain('已停稳')
-      expect(wrapper.get('[data-testid="tour-start-btn"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeDefined()
     }
+    wrapper.unmount()
+  })
+
+  it('lists each dining destination once and sends only the selected key and current page revision', async () => {
+    const send = vi.fn((_url: string, _init?: RequestInit) => ({ ok: true }))
+    const gotoPoi = vi.fn()
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/catalog': () => diningCatalog, '/api/robot/goto-dining': send, '/api/robot/goto': gotoPoi
+    }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('餐饮带路')
+    expect(wrapper.text()).toContain('机器人只带到一楼电梯通道口')
+    for (const venue of diningCatalog.dining.filter(v => v.number === null)) {
+      const buttons = wrapper.findAll(`[data-testid="goto-${venue.key}"]`)
+      expect(buttons).toHaveLength(1)
+      const card = buttons[0].element.parentElement!.textContent!
+      expect(card).toContain(venue.name)
+      expect(card).toContain(`${venue.floor}F`)
+      expect(card).toContain(venue.floor === 1 ? '同层步行' : `自行乘梯至 ${venue.floor} 楼`)
+      await buttons[0].trigger('click')
+      await flushPromises()
+      expect(JSON.parse(String(send.mock.lastCall?.[1]?.body))).toEqual({
+        dining_id: venue.key, lang: 'zh', motion_revision: 'revision-1'
+      })
+    }
+    expect(send).toHaveBeenCalledTimes(6)
+    expect(gotoPoi).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('filters rooms by exact number or name and requires an explicit dispatch click', async () => {
+    const send = vi.fn((_url: string, _init?: RequestInit) => ({ ok: true }))
+    vi.stubGlobal('fetch', makeFetchMock({ '/api/catalog': () => diningCatalog, '/api/robot/goto-dining': send }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    const input = wrapper.get('[aria-label="按名称或编号查找包厢"]')
+    const matches = () => wrapper.findAll('[data-testid^="goto-vip_"]').map(b => b.attributes('aria-label'))
+    expect(matches()).toEqual([])
+    await wrapper.get('button[aria-expanded="false"]').trigger('click')
+    expect(matches()).toHaveLength(3)
+    await input.setValue('1')
+    expect(matches()).toEqual(['派往1号包厢烟雨画楼'])
+    await input.setValue('4号')
+    expect(matches()).toEqual([])
+    expect(wrapper.text()).toContain('没有匹配的包厢')
+    await input.setValue('西塘')
+    expect(matches()).toEqual(['派往10号包厢西塘廊影'])
+    await input.setValue('１２ 号包厢')
+    await input.trigger('keydown.enter')
+    expect(matches()).toEqual(['派往12号由拳包厢'])
+    const button = wrapper.get('[data-testid="goto-vip_12"]')
+    expect(button.element.parentElement!.textContent).toContain('13F')
+    expect(send).not.toHaveBeenCalled()
+    await Promise.all([button.trigger('click'), wrapper.get('[data-testid="goto-yunhe"]').trigger('click')])
+    await flushPromises()
+    expect(send).toHaveBeenCalledOnce()
+    expect(JSON.parse(String(send.mock.calls[0][1]?.body))).toEqual({
+      dining_id: 'vip_12', lang: 'zh', motion_revision: 'revision-1'
+    })
+    wrapper.unmount()
+  })
+
+  it('highlights only the selected venue and preserves its name when the room list is closed', async () => {
+    const task = { kind: 'nav', phase: 'NAVIGATING', poi_id: 'elevator', target_poi: 'elevator',
+      dining_id: 'vip_12', dining_name: '12号由拳包厢', dining_floor: 13 }
+    vi.stubGlobal('fetch', makeFetchMock({ '/api/catalog': () => diningCatalog, '/api/state': () => navigationState(task) }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="nav-target"]').text()).toContain('电梯通道口（12号由拳包厢指引）')
+    await wrapper.get('[aria-label="按名称或编号查找包厢"]').setValue('由拳')
+    const current = wrapper.findAll('[aria-current="true"]')
+    expect(current).toHaveLength(1)
+    expect(current[0].text()).toContain('由拳包厢')
+    expect(wrapper.findAll('[data-testid^="goto-"]:enabled')).toHaveLength(0)
     wrapper.unmount()
   })
 
@@ -698,7 +794,6 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     ['NAVIGATING', 'nav-end', '/api/robot/cancel'],
     ['NAVIGATING', 'nav-return', '/api/robot/cancel'],
     ['', 'goto-front_desk', '/api/robot/goto'],
-    ['', 'tour-preset-btn', '/api/robot/tour']
   ])('times out %s %s including a hung body, refreshes, never resends or treats timeout as a stop', async (phase, id, endpoint) => {
     vi.useFakeTimers()
     const task = phase ? { kind: 'nav', phase, owner_id: 'route', hold_id: phase === 'NAVIGATING' ? undefined : 'h' } : null
@@ -720,11 +815,11 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     expect(read.mock.calls.length).toBeGreaterThan(reads)
     expect(wrapper.text()).toContain('后台仍在处理移动请求')
     expect(wrapper.text()).not.toContain('确认中…')
-    expect(wrapper.get('[data-testid="tour-preset-btn"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeDefined()
     if (phase === 'WAITING_GUEST') expect(button.attributes('disabled')).toBeDefined()
     state = navigationState(null, 'settled')
     await vi.advanceTimersByTimeAsync(3000)
-    expect(wrapper.get('[data-testid="tour-preset-btn"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeUndefined()
     expect(request).toHaveBeenCalledOnce()
     wrapper.unmount()
   })
@@ -774,13 +869,18 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
   ])('never enables dispatch with stale or unsafe state %o', async patch => {
     const goto = vi.fn()
     vi.stubGlobal('fetch', makeFetchMock({
-      '/api/state': () => ({ ...navigationState(), ...patch }), '/api/robot/goto': goto
+      '/api/state': () => ({ ...navigationState(), ...patch }), '/api/robot/goto': goto,
+      '/api/catalog': () => diningCatalog
     }))
     const wrapper = mount(DispatchView)
     await flushPromises()
-    const button = wrapper.get('[data-testid="goto-front_desk"]')
-    expect(button.attributes('disabled')).toBeDefined()
-    await button.trigger('click')
+    await wrapper.get('[aria-label="按名称或编号查找包厢"]').setValue('由拳')
+    for (const id of ['front_desk', 'restaurant', 'lobby_bar', 'vip_12']) {
+      const button = wrapper.get(`[data-testid="goto-${id}"]`)
+      expect(button.attributes('disabled')).toBeDefined()
+      await button.trigger('click')
+    }
+    if (patch.robot_telemetry?.charging) expect(wrapper.text()).toContain('充电中，暂不可派发')
     expect(goto).not.toHaveBeenCalled()
     wrapper.unmount()
   })
@@ -830,7 +930,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     wrapper.unmount()
   })
 
-  it('formats nav tour events and launches multi-point lobby tour from DispatchView', async () => {
+  it('reads historical tour events but offers only single-destination guidance', async () => {
     const tourSpy = vi.fn((_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body || '{}'))
       return { ok: true, mode: 'tour', poi_ids: body.poi_ids }
@@ -875,24 +975,12 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     const wrapper = mount(AppShell, { global: { plugins: [router] } })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('大堂多点位联动导览')
+    expect(wrapper.text()).not.toContain('大堂多点位联动导览')
     expect(wrapper.text().toLowerCase()).not.toContain('vip')
     expect(wrapper.text()).not.toContain('poi_id')
-
-    await wrapper.find('[data-testid="tour-preset-btn"]').trigger('click')
-    await flushPromises()
-    expect(tourSpy).toHaveBeenCalledTimes(1)
-    const sentBody = JSON.parse(String(tourSpy.mock.calls[0][1]?.body || '{}'))
-    expect(sentBody.poi_ids).toEqual(['front_desk', 'self_checkin', 'ballroom', 'elevator', 'restroom'])
-    expect(sentBody.motion_revision).toBe('revision-1')
-
-    // Toggle off front_desk and start custom 4-stop route
-    await wrapper.find('[data-testid="tour-stop-front_desk"]').trigger('click')
-    await wrapper.find('[data-testid="tour-start-btn"]').trigger('click')
-    await flushPromises()
-    expect(tourSpy).toHaveBeenCalledTimes(2)
-    const customBody = JSON.parse(String(tourSpy.mock.calls[1][1]?.body || '{}'))
-    expect(customBody.poi_ids).toEqual(['self_checkin', 'ballroom', 'elevator', 'restroom'])
+    expect(wrapper.get('[data-testid="goto-front_desk"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid^="tour-"]').exists()).toBe(false)
+    expect(tourSpy).not.toHaveBeenCalled()
 
     wrapper.unmount()
 
@@ -925,7 +1013,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await router2.isReady()
     const wrapper2 = mount(AppShell, { global: { plugins: [router2] } })
     await flushPromises()
-    expect(wrapper2.text()).toContain('导览结束 · 正在返回迎宾点')
+    expect(wrapper2.get('[data-testid="nav-target"]').text()).toContain('返航 · 迎宾原点')
     expect(wrapper2.text()).not.toContain('导览中 · 第 5/5 站')
 
     wrapper2.unmount()

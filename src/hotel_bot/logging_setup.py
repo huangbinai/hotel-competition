@@ -11,11 +11,15 @@ import logging
 from logging.handlers import RotatingFileHandler
 import threading
 from typing import Any
+import weakref
 
 from .config import Settings, redact_text
 
 
 CN_TZ = timezone(timedelta(hours=8))
+_secrets_lock = threading.Lock()
+_runtime_secrets: list[str] = []
+_active_filters: weakref.WeakSet["SecretMaskingFilter"] = weakref.WeakSet()
 
 
 class SecretMaskingFilter(logging.Filter):
@@ -23,15 +27,27 @@ class SecretMaskingFilter(logging.Filter):
 
     def __init__(self, secrets: list[str] | tuple[str, ...] = ()) -> None:
         super().__init__()
-        self._secrets = list(secrets)
+        self._lock = threading.Lock()
+        self._secrets = list(dict.fromkeys(s for s in secrets if s))
 
     def update_secrets(self, secrets: list[str] | tuple[str, ...]) -> None:
-        self._secrets = list(secrets)
+        with self._lock:
+            self._secrets = list(dict.fromkeys(s for s in secrets if s))
+
+    def add_secret(self, secret: str) -> None:
+        clean = (secret or "").strip()
+        if not clean:
+            return
+        with self._lock:
+            if clean not in self._secrets:
+                self._secrets.append(clean)
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
+            with self._lock:
+                secrets = list(self._secrets)
             rendered = record.getMessage()
-            masked = redact_text(rendered, self._secrets)
+            masked = redact_text(rendered, secrets)
             if masked != rendered:
                 record.msg = masked
                 record.args = ()
@@ -47,19 +63,30 @@ class RingBufferHandler(logging.Handler):
         super().__init__()
         self._buf: deque[dict[str, Any]] = deque(maxlen=max(50, capacity))
         self._lock = threading.Lock()
-        self._secrets = list(secrets)
+        self._secrets = list(dict.fromkeys(s for s in secrets if s))
 
     def set_secrets(self, secrets: list[str] | tuple[str, ...]) -> None:
-        self._secrets = list(secrets)
+        with self._lock:
+            self._secrets = list(dict.fromkeys(s for s in secrets if s))
+
+    def add_secret(self, secret: str) -> None:
+        clean = (secret or "").strip()
+        if not clean:
+            return
+        with self._lock:
+            if clean not in self._secrets:
+                self._secrets.append(clean)
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             ts = datetime.fromtimestamp(record.created, tz=CN_TZ).isoformat(timespec="milliseconds")
-            msg = redact_text(record.getMessage(), self._secrets)
+            with self._lock:
+                secrets = list(self._secrets)
+            msg = redact_text(record.getMessage(), secrets)
             exc_text = None
             if record.exc_info:
                 formatter = self.formatter or logging.Formatter()
-                exc_text = redact_text(formatter.formatException(record.exc_info), self._secrets)
+                exc_text = redact_text(formatter.formatException(record.exc_info), secrets)
             entry = {
                 "ts": ts,
                 "level": record.levelname,
@@ -91,9 +118,26 @@ def get_ring_buffer() -> RingBufferHandler:
     return _ring_handler
 
 
+def register_runtime_secret(secret: str) -> None:
+    """Thread-safely register a runtime secret across all active log filters and ring buffer."""
+    clean = (secret or "").strip()
+    if not clean:
+        return
+    with _secrets_lock:
+        if clean not in _runtime_secrets:
+            _runtime_secrets.append(clean)
+        filters = list(_active_filters)
+        ring = _ring_handler
+    for filt in filters:
+        filt.add_secret(clean)
+    if ring is not None:
+        ring.add_secret(clean)
+
+
 def setup_logging(settings: Settings) -> RingBufferHandler:
     """Attach console, rotating file, and ring-buffer handlers to the root logger."""
-    secrets = settings.secret_values()
+    with _secrets_lock:
+        secrets = list(dict.fromkeys([*settings.secret_values(), *_runtime_secrets]))
     level = getattr(logging, settings.log_level.upper(), logging.INFO)
 
     root_logger = logging.getLogger()
@@ -101,6 +145,8 @@ def setup_logging(settings: Settings) -> RingBufferHandler:
 
     fmt = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
     mask_filter = SecretMaskingFilter(secrets)
+    with _secrets_lock:
+        _active_filters.add(mask_filter)
 
     ring = get_ring_buffer()
     ring.set_secrets(secrets)

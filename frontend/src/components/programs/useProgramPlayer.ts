@@ -2,9 +2,9 @@
 // the same clock and the same compiled track offsets.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type ComputedRef } from 'vue'
 import { formatHeadScreenName, LANG_LABELS } from '@/data/hotelCatalog'
-import type { ProgramPlan } from '@/services/api'
+import type { ProgramItem, ProgramPlan } from '@/services/api'
 import { stepMeta } from './steps'
-import { screenSwitch, trackStart } from './tracks'
+import { layersOf, screenSwitch, trackStart } from './tracks'
 
 export function useProgramPlayer(plan: ComputedRef<ProgramPlan>, initialIndex = 0) {
   const index = ref(initialIndex)
@@ -16,7 +16,9 @@ export function useProgramPlayer(plan: ComputedRef<ProgramPlan>, initialIndex = 
   const soundError = ref('')
   const listening = ref(false)
   const strip = ref<HTMLElement>()
-  const step = computed(() => plan.value.items[Math.min(index.value, plan.value.items.length - 1)])
+  const empty: ProgramItem = { type: 'empty', label: '等待添加片段', estimated_sec: 0 }
+  const step = computed(() => plan.value.items[Math.min(index.value, plan.value.items.length - 1)] || empty)
+  const parts = computed(() => layersOf(step.value))
   const duration = computed(() => Number(step.value.estimated_sec || 0))
   const waiting = computed(() => step.value.type === 'wait' && !done.value)
   const playing = computed(() => !done.value && !paused.value && !waiting.value)
@@ -32,14 +34,16 @@ export function useProgramPlayer(plan: ComputedRef<ProgramPlan>, initialIndex = 
     if (done.value) return
     let clock = seconds.value
     for (let i = index.value; i >= 0; i--) {
-      const s = plan.value.items[i]
-      if (!s) continue
-      if (i < index.value) clock += s.estimated_sec || 0
-      if (s.type === 'countdown_photo') {
-        if (clock >= (s.prompt_sec || 0)) return
+      const cue = plan.value.items[i]
+      if (!cue) continue
+      if (i < index.value) clock += cue.estimated_sec || 0
+      if (cue.type === 'countdown_photo') {
+        if (clock >= (cue.prompt_sec || 0)) return
         continue
       }
-      if (!s.expression_id && !s.asset_id) continue
+      const s = layersOf(cue).filter(p => (p.expression_id || p.asset_id) && trackStart(p, 'screen') <= clock)
+        .sort((a,b) => trackStart(b,'screen') - trackStart(a,'screen'))[0]
+      if (!s) continue
       const t = clock - trackStart(s, 'screen')
       if (t < 0) continue
       if (s.screen_end === 'timed' && t >= (s.duration_sec || 0)) return
@@ -52,6 +56,7 @@ export function useProgramPlayer(plan: ComputedRef<ProgramPlan>, initialIndex = 
   const screenSeconds = computed(() => counting.value ? sincePrompt.value : screenFrame.value?.t || 0)
   const screen = computed(() => {
     const s = step.value
+    if (s.type === 'empty') return '从左侧选择素材开始编排'
     if (done.value) return '本场彩排已结束'
     if (waiting.value) return '等待现场确认'
     if (isPhoto.value) return counting.value ? `倒计时 ${numeral.value}` : sincePrompt.value < 0 ? '合影引导' : '合影定格'
@@ -60,20 +65,27 @@ export function useProgramPlayer(plan: ComputedRef<ProgramPlan>, initialIndex = 
     if (s.asset_id || s.expression_id) return '等待画面'
     return stepMeta(s.type).name
   })
+  const speechPart = computed(() => parts.value.find(p => {
+    const t = seconds.value - trackStart(p, 'speech')
+    return p.text && t >= 0 && t < (p.speech_sec ?? Infinity)
+  }))
   const line = computed(() => {
     if (done.value || waiting.value) return ''
-    if (!isPhoto.value) {
-      const elapsed = seconds.value - trackStart(step.value, 'speech')
-      return elapsed >= 0 && elapsed < (step.value.speech_sec ?? Infinity) ? step.value.text || '' : ''
-    }
+    if (!isPhoto.value) return speechPart.value?.text || ''
     return numeral.value ? String(numeral.value) : sincePrompt.value < 0 ? step.value.prompt_text || '' : ''
   })
-  const motionProgress = computed(() => {
-    const t = (isPhoto.value ? sincePrompt.value : seconds.value) - trackStart(step.value, 'motion')
-    const length = step.value.motion_sec ?? duration.value
-    return !done.value && !waiting.value && !!step.value.gesture_id && t >= 0 && t < length ? t / length : null
+  const motionFrame = computed(() => {
+    if (done.value || waiting.value) return
+    for (const p of parts.value) {
+      const t = (isPhoto.value ? sincePrompt.value : seconds.value) - trackStart(p, 'motion')
+      const length = p.motion_sec ?? duration.value
+      if (p.gesture_id && t >= 0 && t < length) return { id: p.gesture_id, progress: t / length }
+    }
   })
-  const sampleText = computed(() => isPhoto.value ? line.value : step.value.text)
+  const motionProgress = computed(() => motionFrame.value?.progress ?? null)
+  const motionId = computed(() => motionFrame.value?.id ?? '')
+  const samplePart = computed(() => speechPart.value ?? (step.value.type === 'parallel' ? undefined : step.value))
+  const sampleText = computed(() => isPhoto.value ? line.value : samplePart.value?.text)
   const soundSupported = !!window.speechSynthesis && !!window.SpeechSynthesisUtterance
   let timer = 0
   let last = 0
@@ -96,7 +108,7 @@ export function useProgramPlayer(plan: ComputedRef<ProgramPlan>, initialIndex = 
     stopVoice()
     soundError.value = ''
     if (!text || !soundSupported) return
-    const lang = step.value.lang || 'zh'
+    const lang = samplePart.value?.lang || 'zh'
     const synth = window.speechSynthesis
     listening.value = single
     const start = () => {
@@ -140,6 +152,12 @@ export function useProgramPlayer(plan: ComputedRef<ProgramPlan>, initialIndex = 
     stopVoice()
     generation.value++
     soundError.value = ''
+    if (!plan.value.items.length) {
+      index.value = seconds.value = 0
+      paused.value = true
+      done.value = false
+      return
+    }
     if (to >= plan.value.items.length) {
       done.value = true
       paused.value = true
@@ -171,14 +189,14 @@ export function useProgramPlayer(plan: ComputedRef<ProgramPlan>, initialIndex = 
     const now = performance.now()
     seconds.value += (now - last) / 1000 * speed.value
     last = now
-    if (seconds.value >= duration.value) seek(index.value + 1, true)
+    if (seconds.value >= duration.value) seek(index.value + 1, true, seconds.value - duration.value)
   }
   function onVisibilityChange() {
     if (!document.hidden) return
     stopVoice()
     if (playing.value) toggle()
   }
-  watch([line, playing, generation, speed, localSound], () => {
+  watch([line, speechPart, playing, generation, speed, localSound], () => {
     speak(localSound.value && playing.value ? line.value : '')
   })
   onMounted(() => {
@@ -194,7 +212,7 @@ export function useProgramPlayer(plan: ComputedRef<ProgramPlan>, initialIndex = 
   return {
     index, seconds, speed, paused, done, localSound, soundError, strip, step, waiting, playing, sampleText, listening, listen,
     planLength: computed(() => plan.value.items.length),
-    elapsed, progress, counting, screen, screenAsset, screenSeconds, line, motionProgress, soundSupported, seek, toggle
+    elapsed, progress, counting, screen, screenAsset, screenSeconds, line, motionId, motionProgress, soundSupported, seek, toggle
   }
 }
 

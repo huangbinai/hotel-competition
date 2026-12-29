@@ -25,6 +25,11 @@ from .routing import (
 
 _MEETING_POI_ROWS = {"ballroom": 64, "niandai": 65, "hecheng": 66}
 _NAMED_VENUE_POIS = frozenset(_MEETING_POI_ROWS) | {"restaurant"}
+_MEETING_REQUEST = re.compile(
+    r"(?:现在|请你?|麻烦你?|帮我|能不能|可不可以|可以|能){0,3}"
+    r"(?:(?:带|领|送|陪)我们?(?:去|到|前往|找)|(?:导航|带路)(?:去|到|至)|(?:我想|我要|想|要)?(?:去|到|前往))"
+    r"(?:一下)?(?:(?:一|1)(?:楼|层|f)的?)?(?P<name>.+?)(?:吧|好吗|可以吗|行吗|吗)?"
+)
 _MULTI_QUESTION_RE = re.compile(r"[?？].*[?？]")
 _MULTI_CLAUSE_PUNCT_RE = re.compile(r"[，,；;？?]")
 _CJK_ALL_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
@@ -204,17 +209,9 @@ class FastChannel:
             guide_cfg.get("return_origin_confirm_replies") or {}
         )
 
-        tour_cfg = intents.get("guide_tour") or {}
-        self._guide_tour_res = compile_patterns(tour_cfg.get("patterns", []))
-        raw_tour_stops = [
-            str(p).strip()
-            for p in (tour_cfg.get("default_stops") or [])
-            if isinstance(p, str) and p.strip()
-        ]
-        if not 2 <= len(raw_tour_stops) <= 6 or not set(raw_tour_stops) <= self._guidable:
-            raise ValueError("默认大堂导览仅允许 2–6 个已登记的 1F 服务点")
-        self._guide_tour_stops = tuple(raw_tour_stops)
-        self._guide_tour_replies: dict[str, str] = dict(tour_cfg.get("replies") or {})
+        clarify_cfg = intents["guide_destination_clarification"]
+        self._destination_res = compile_patterns(clarify_cfg["patterns"])
+        self._destination_replies = clarify_cfg["replies"]
 
         self._info_only_aliases = sorted(self.dining.exclusions)
         for item in poi_catalog.get("information_only", []):
@@ -241,6 +238,18 @@ class FastChannel:
             for alias in {c.strip() for c in candidates if isinstance(c, str) and c.strip()}:
                 self._guide_aliases.append((alias, pid))
         self._guide_aliases.sort(key=lambda item: len(item[0]), reverse=True)
+
+        # Never rewrite these ASR results into literal names. Both the fast path
+        # and the model's tool validator must still see that consent is missing.
+        self._meeting_candidates: dict[str, str] = {}
+        for pid, variants in guide_cfg.get("meeting_name_candidates", {}).items():
+            if pid not in _MEETING_POI_ROWS or pid not in self._guidable:
+                raise ValueError(f"未登记的会场纠错目标：{pid}")
+            for variant in variants:
+                if (not variant or variant in self._meeting_candidates or self._named_targets(variant)
+                        or variant in self._info_only_aliases):
+                    raise ValueError(f"会场纠错名称冲突：{variant}")
+                self._meeting_candidates[variant] = pid
 
         self._gestures = list(intents.get("gestures") or [])
         self._gestures_by_id = {
@@ -316,23 +325,8 @@ class FastChannel:
     def _guide_reply(self, poi_id: str, lang: str) -> str:
         return self.guide_reply(poi_id, lang)
 
-    def guide_tour_reply(self, poi_ids: tuple[str, ...] | list[str], lang: str) -> str:
-        norm_lang = lang if lang in ("zh", "en", "ja", "ko") else "zh"
-        stops = tuple(p for p in poi_ids if isinstance(p, str) and p.strip())
-        if stops == self._guide_tour_stops and self._guide_tour_replies:
-            reply = self._guide_tour_replies.get(norm_lang) or self._guide_tour_replies.get("zh")
-            if reply:
-                return reply
-        if len(stops) == 1:
-            return self.guide_reply(stops[0], norm_lang)
-        names = [self._localized_poi_name(pid, norm_lang) for pid in stops]
-        if norm_lang == "en":
-            return f"Okay, I will guide you sequentially to {', '.join(names)}. Please follow me."
-        if norm_lang == "ja":
-            return f"承知いたしました。{'、'.join(names)}の順にご案内いたします。どうぞお越しください。"
-        if norm_lang == "ko":
-            return f"알겠습니다. {', '.join(names)} 순서로 안내해 드리겠습니다. 따라오세요."
-        return f"好的，我带您依次前往{'、'.join(names)}，请随我来。"
+    def destination_question(self, lang: str) -> str:
+        return self._destination_replies.get(lang) or self._destination_replies["zh"]
 
     def _is_declarative_guide_wish(self, cleaned: str) -> bool:
         if not self._guide_wish_res:
@@ -471,7 +465,7 @@ class FastChannel:
         return bool(_SPEECH_ONLY_STOP_RE.match(cleaned))
 
     def is_explicit_guide_command(self, text: str) -> bool:
-        """Pure non-consuming check: True if text is an explicit guide/guide_tour command."""
+        """Pure non-consuming check: True if text is an explicit single-destination command."""
         res = self._match_impl(
             text,
             session_id="__guide_probe__",
@@ -480,7 +474,7 @@ class FastChannel:
             has_active_nav=None,
             mutate=False,
         )
-        return res is not None and res.intent in ("guide", "guide_tour")
+        return res is not None and res.intent == "guide"
 
     @staticmethod
     def waiting_command(text: str) -> str:
@@ -543,10 +537,10 @@ class FastChannel:
 
         text_lower = cleaned.lower()
 
-        # 1. Guide action (including clipped "带我去。") / wish / short <去|到><POI> / location inquiry / return-origin / guide_tour.
+        # 1. Guide action (including clipped "带我去。") / wish / short <去|到><POI> / location inquiry / return-origin / destination clarification.
         if any(pat.search(cleaned) for pat in self._return_origin_res):
             return True
-        if any(pat.search(cleaned) for pat in self._guide_tour_res) and not self._hit_guardrails(cleaned, text_lower):
+        if any(pat.search(cleaned) for pat in self._destination_res) and not self._hit_guardrails(cleaned, text_lower):
             return True
         if any(pat.search(cleaned) for pat in self._guide_action_res) and not self._hit_guardrails(cleaned, text_lower):
             return True
@@ -726,7 +720,33 @@ class FastChannel:
             return floors == {self.knowledge.cafe_floor}
         return floors == {1} and "restaurant" not in targets
 
+    def _meeting_candidate(self, text: str) -> str | None:
+        compact = re.sub(r"\s+", "", text)
+        return next((v for v in self._meeting_candidates if v in compact), None)
+
+    def _verify_meeting_name(self, text: str, variant: str, previous: str) -> FastMatchResult | None:
+        request = _WAKE_PREFIX.sub("", text)
+        if complex_request(request) or self._hit_guardrails(request, request.lower()):
+            return None
+        pid = self._meeting_candidates[variant]
+        row = _MEETING_POI_ROWS[pid]
+        name = self._pois_by_id[pid]["name_zh"]
+        key = question_key(request)
+        # A name alone can clarify the location, but must not promise an escort.
+        if key == variant or self.knowledge.lookup(key.replace(variant, name)) == row:
+            floor = spoken_floor(self.knowledge.floor(row), "zh")
+            return FastMatchResult("faq", f"您说的可能是{name}，在{floor}楼。", "zh", faq_id=f"faq_{row:03}")
+        # Only a complete, single-destination request may create a pending offer.
+        match = _MEETING_REQUEST.fullmatch(key)
+        if not match or match["name"] != variant:
+            return None
+        if not floors_in(request) and (conflict := self.conflicting_followup(previous, name, "zh")):
+            return conflict
+        return FastMatchResult("guide_offer", self.location_offer_reply(pid, "zh"), "zh", poi_id=pid)
+
     def _ambiguous_venue(self, text: str) -> str | None:
+        if self._meeting_candidate(text):
+            return "meeting"
         # Remove explicit names first. A remaining generic word can belong to a second request.
         remainder = text.lower()
         for alias, pid in self._guide_aliases:
@@ -767,12 +787,9 @@ class FastChannel:
 
     def allows_navigation(self, text: str, call: ToolCall) -> bool:
         """Validate the actual plan, even when a model ignores the tool schema or adds a stop."""
-        if call.name == "guide_to":
-            stops = [call.arguments.get("poi_id")]
-        else:
-            stops = call.arguments.get("poi_ids")
-            if not isinstance(stops, list) or not 2 <= len(stops) <= 6:
-                return False
+        if call.name != "guide_to":
+            return False
+        stops = [call.arguments.get("poi_id")]
         if any(not isinstance(p, str) or p not in self._guidable for p in stops):
             return False
         lower = text.lower()
@@ -781,32 +798,20 @@ class FastChannel:
                 or self._hits_phonetic_info_only(text) or self._ambiguous_venue(text)
                 or not self._floor_allowed(text, set(stops))):
             return False
-        if tuple(stops) == self._guide_tour_stops and any(p.search(text) for p in self._guide_tour_res):
-            return True
         if not (any(p.search(text) for p in self._guide_action_res + self._guide_wish_res + self._guide_short_wish_res)
                 or re.search(r"先去|领我|带我|陪我|escort me|一緒に行|案内して|같이 가|안내해", lower)):
             return False
         named = self._named_targets(text)
         if re.search(r"柜台|レセプション|안내 데스크", text):
             named.add("front_desk")
-        if len(stops) == 1:
-            if stops[0] == "restaurant":
-                route = self.dining.match(text, detect_language(text))
-                return bool(route and route.intent == "guide" and route.poi_id == "restaurant")
-            return set(stops) == self._disambiguate_pois(named, lower)
-        if set(stops) != named or len(set(stops)) != len(stops):
-            return False
-        # A model cannot rearrange a requested sequence or turn it into repeated trips.
-        positions = {}
-        for alias, pid in self._guide_aliases + [("柜台", "front_desk"), ("レセプション", "front_desk"),
-                                                 ("안내 데스크", "front_desk")]:
-            if pid in named and (offset := _alias_position(lower, alias)) >= 0:
-                positions[pid] = min(positions.get(pid, len(lower)), offset)
-        return stops == sorted(named, key=positions.__getitem__)
+        if stops[0] == "restaurant":
+            route = self.dining.match(text, detect_language(text))
+            return bool(route and route.intent == "guide" and route.poi_id == "restaurant")
+        return set(stops) == self._disambiguate_pois(named, lower)
 
     def needs_navigation_review(self, text: str) -> bool:
         """Delay speech on sensitive turns until any proposed tool plan has been checked."""
-        return bool(venue_category(text) or floors_in(text) or self._named_targets(text)
+        return bool(venue_category(text) or self._meeting_candidate(text) or floors_in(text) or self._named_targets(text)
                     or self._hit_guardrails(text, text.lower()) or re.search(
                         r"领我|带我|陪我|柜台|一緒に行|안내|같이 가|guide me|take me|escort me", text, re.I,
                     ))
@@ -903,6 +908,14 @@ class FastChannel:
         # 3. Strict safety guardrails: let Slow Channel handle complex/negated/non-1F text.
         if any(p.search(cleaned) for p in self._negation_res + self._quote_res):
             return None
+        if (any(p.search(cleaned) for p in self._destination_res)
+                or (len(self._named_targets(cleaned)) > 1 and not navigation_question(cleaned)
+                    and re.search(r"先去|再去|然后去|再带|\bthen\b|次に|그다음", cleaned, re.I))):
+            if mutate:
+                self.pop_pending_guide(session_id, now=now)
+            return FastMatchResult(intent="clarify", reply=self.destination_question(lang), lang=lang)
+        if variant := self._meeting_candidate(cleaned):
+            return self._verify_meeting_name(cleaned, variant, previous)
         if dining := self.dining.match(cleaned, lang, previous):
             if dining.poi_id and dining.poi_id not in self._guidable:
                 return None
@@ -940,19 +953,6 @@ class FastChannel:
                 intent="guide_offer",
                 poi_id="welcome_origin",
                 reply=self.return_origin_confirm_reply(lang),
-                lang=lang,
-            )
-
-        # 3c. Explicit whole-lobby multi-point tour request.
-        if any(pat.search(cleaned) for pat in self._guide_tour_res):
-            if mutate:
-                self.pop_pending_guide(session_id, now=now)
-            stops = self._guide_tour_stops
-            return FastMatchResult(
-                intent="guide_tour",
-                poi_id=stops[0] if stops else None,
-                poi_ids=stops,
-                reply=self.guide_tour_reply(stops, lang),
                 lang=lang,
             )
 

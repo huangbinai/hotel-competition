@@ -90,6 +90,10 @@ const occupancyPctValue = computed(() => {
 })
 const replenishmentAlerts = computed(() => pmsSummary.value?.replenishment_alerts ?? [])
 const shortageCount = computed(() => pmsSummary.value?.shortage_items ?? 0)
+const coreCounts = computed(() => pmsSummary.value?.core_status_counts ?? null)
+const pmsExceptions = computed(() => pmsSummary.value?.exceptions ?? null)
+const overdueCount = computed(() => pmsExceptions.value?.overdue_checkout_count ?? 0)
+const rushCount = computed(() => pmsExceptions.value?.rush_room_count ?? 0)
 
 const hourlyTrend = computed(() => {
   const raw = dialogueStats.value?.hourly_today
@@ -356,7 +360,7 @@ onMounted(() => {
                 <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-nanhu-gold-wash text-nanhu-gold-dark">
                   <BedDouble class="h-3.5 w-3.5" />
                 </span>
-                <h2 class="text-sm font-semibold text-nanhu-ink">房态与未来 3 日耗材预警</h2>
+                <h2 class="text-sm font-semibold text-nanhu-ink">房态与未来 {{ pmsSummary?.horizon_days ?? 3 }} 日耗材预警</h2>
               </div>
               <RouterLink to="/pms" class="panel-link">
                 房态工作台
@@ -364,7 +368,6 @@ onMounted(() => {
               </RouterLink>
             </div>
 
-            <p v-if="pmsSummary?.sync_error" class="text-xs text-nanhu-cinnabar">同步失败，以下为上次成功同步的数据</p>
             <div class="rounded-xl border border-nanhu-border bg-[#f8faf9] px-3 py-2">
               <div class="flex items-center justify-between text-xs tabular-nums text-nanhu-ink-muted">
                 <span>在住 {{ occupancy ? `${occupancy.occupied}/${occupancy.total} 间` : '—' }} · 待洁 {{ occupancy?.dirty ?? '—' }} 间</span>
@@ -376,11 +379,39 @@ onMounted(() => {
                   :style="{ width: `${Math.min(100, Math.max(0, occupancyPctValue))}%` }"
                 />
               </div>
+              <div v-if="coreCounts" class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] tabular-nums text-nanhu-ink-muted" data-testid="dashboard-core-status">
+                <span>空净 <b class="text-nanhu-ink">{{ coreCounts.vacant_clean }}</b></span>
+                <span>在住 <b class="text-nanhu-ink">{{ coreCounts.occupied }}</b></span>
+                <span>预抵 <b class="text-nanhu-ink">{{ coreCounts.expected_arrival }}</b></span>
+                <span>预离 <b class="text-nanhu-ink">{{ coreCounts.expected_departure }}</b></span>
+              </div>
             </div>
 
+            <div v-if="overdueCount > 0 || rushCount > 0" class="flex flex-wrap items-center gap-1.5" data-testid="dashboard-pms-exceptions">
+              <RouterLink
+                v-if="overdueCount > 0"
+                to="/pms"
+                class="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-800 hover:bg-rose-100"
+              >
+                <AlertTriangle class="h-3 w-3 shrink-0 text-nanhu-cinnabar" />
+                超时未退 {{ overdueCount }} 间
+              </RouterLink>
+              <RouterLink
+                v-if="rushCount > 0"
+                to="/pms"
+                class="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100"
+              >
+                <AlertTriangle class="h-3 w-3 shrink-0 text-amber-600" />
+                抢房风险 {{ rushCount }} 间
+              </RouterLink>
+            </div>
+
+            <RouterLink v-if="pmsSummary?.overdue_purchases" to="/pms" class="block rounded-lg bg-nanhu-cinnabar-wash px-3 py-1.5 text-xs text-nanhu-cinnabar">
+              {{ pmsSummary.overdue_purchases }} 单采购逾期，请核对到货或改期
+            </RouterLink>
             <div v-if="!replenishmentAlerts.length" class="flex items-center gap-2 rounded-lg bg-emerald-50/70 px-3 py-1.5 text-xs text-emerald-800">
               <CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-              未来 3 日客房耗材库存充足
+              未来 {{ pmsSummary?.horizon_days ?? 3 }} 日暂无新增补货需求
             </div>
             <div v-else class="flex flex-wrap gap-1.5">
               <span
@@ -394,6 +425,7 @@ onMounted(() => {
                 />
                 <span class="font-medium text-nanhu-ink">{{ item.label_zh }}</span>
                 <strong class="text-nanhu-cinnabar">+{{ item.suggested }}{{ item.unit }}</strong>
+                <span v-if="item.incoming_qty" class="text-nanhu-ink-muted">已计在途 {{ item.incoming_qty }}</span>
               </span>
               <span v-if="shortageCount > 3" class="inline-flex items-center gap-1 rounded-lg bg-nanhu-paper px-2 py-1 text-[11px] text-nanhu-ink-muted">
                 <PackageCheck class="h-3 w-3 text-nanhu-jade" />

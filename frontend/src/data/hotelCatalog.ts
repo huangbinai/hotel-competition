@@ -33,7 +33,7 @@ export const POI_META_MAP: Record<string, PoiMeta> = {
     name_zh: '行李寄存咨询',
     floor: '1F',
     zone: '礼宾接待',
-    note: '引领至前台咨询寄存条件及费用'
+    note: '引导至前台，确认寄存时长和可存物品'
   },
   restaurant: {
     poi_id: 'restaurant',
@@ -190,6 +190,23 @@ export const ROOM_STATUS_LABELS: Record<string, string> = {
   occupied: '在住',
   dirty: '待洁',
   maintenance: '维修'
+}
+
+export const CORE_ROOM_STATUS_LABELS: Record<string, string> = {
+  vacant_clean: '空净',
+  occupied: '在住',
+  expected_arrival: '预抵',
+  expected_departure: '预离',
+  dirty: '待洁',
+  maintenance: '维修'
+}
+
+export const PMS_TASK_TYPE_LABELS: Record<string, string> = {
+  turnover_clean: '退房翻房清洁',
+  pre_arrival_prep: '预抵客房准备',
+  rush_turnover: '抢房加急翻房',
+  overdue_followup: '超时未退跟进',
+  consumables_replenish: '耗材补货备货'
 }
 
 export const LANG_LABELS: Record<string, string> = {
@@ -449,7 +466,7 @@ export function formatHumanEvent(ev: {
     } else if (name === 'tour_completed') {
       const stops = Array.isArray(p.poi_ids) ? p.poi_ids.map((id) => formatPoiName(id)).join(' → ') : ''
       title = '多点位导览完成'
-      summary = stops || '大堂多点位联动导览已完成'
+      summary = stops || '历史路线已完成'
       setStatus('completed')
     } else if (name === 'returning_origin') {
       title = '自动返回迎宾位'
@@ -535,14 +552,32 @@ export function formatHumanEvent(ev: {
       title = '取消预订'
       summary = `${roomNo} 已释放预订时段`
       setStatus('completed')
-    } else if (name === 'source_changed' || name === 'source_refreshed') {
-      title = name === 'source_changed' ? '房态数据源已切换' : '房态已同步'
-      summary = String(p.label || '')
-      setStatus('completed')
     } else if (name === 'inventory_updated') {
       title = '耗材库存更新'
       summary = '已登记库存变更，补货建议已重算'
       setStatus('completed')
+    } else if (name === 'checkout_closure') {
+      title = '退房处理完成'
+      summary = p.deducted ? `${roomNo} 已登记耗材和清洁工单` : `${roomNo} 仍有在住订单，请核对`
+      setStatus('completed')
+    } else if (name === 'task_started') {
+      title = '员工已开始处理工单'
+      const taskLabel = PMS_TASK_TYPE_LABELS[String(p.task_type || '')] || '客房运维任务'
+      summary = roomNo ? `${roomNo} · ${taskLabel}` : taskLabel
+      setStatus('started')
+    } else if (name === 'task_completed') {
+      title = '运维任务已完成'
+      const taskLabel = PMS_TASK_TYPE_LABELS[String(p.task_type || '')] || '客房运维任务'
+      summary = roomNo ? `${roomNo} · ${taskLabel}` : taskLabel
+      setStatus('completed')
+    } else if (name === 'tasks_reconciled') {
+      title = '员工工单已核对'
+      summary = '已按当前房态、预订和库存更新任务'
+      setStatus('completed')
+    } else if (name === 'task_cancelled') {
+      title = '运维任务已取消'
+      summary = roomNo ? `${roomNo} 关联预订已释放` : '关联任务已关闭'
+      setStatus('cancelled')
     } else if (name === 'room_updated') {
       const st = ROOM_STATUS_LABELS[String(p.status || '')] || '已更新'
       title = '客房状态更新'

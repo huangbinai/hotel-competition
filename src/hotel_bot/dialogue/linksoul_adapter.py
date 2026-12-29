@@ -752,7 +752,7 @@ class LinkSoulAdapter:
                 if not emitted_chunks and result.reply.strip():
                     _emit(result.reply.strip())
                 is_nav_cue = (
-                    result.intent in ("guide", "guide_to", "guide_tour", "resume_guide", "resume_return")
+                    result.intent in ("guide", "guide_to", "resume_guide", "resume_return")
                     and any(
                         isinstance(r, dict)
                         and r.get("ok") is True
@@ -778,7 +778,7 @@ class LinkSoulAdapter:
 
                 is_farewell = (
                     self.engine.fast_channel.is_farewell_only(cleaned)
-                    and result.intent not in ("guide", "guide_offer", "guide_tour")
+                    and result.intent not in ("guide", "guide_offer")
                 )
                 self._notify_chat_activity(is_farewell)
                 return "replied"
@@ -812,17 +812,6 @@ class LinkSoulAdapter:
             self.engine.fast_channel.pop_pending_guide(probe_sid)
         if fast is None:
             return False
-
-        if fast.intent == "guide_tour":
-            active = self.engine.state.get_active_task()
-            if isinstance(active, dict) and active.get("mode") == "tour":
-                return True
-            return bool(
-                "多点位导览" in last_reply_raw
-                or "lobby tour" in last_reply_raw.lower()
-                or "順にご案内" in last_reply_raw
-                or "차례로 안내" in last_reply_raw
-            )
 
         if fast.intent == "guide" and fast.poi_id:
             reply_pois: set[str] = set()
@@ -868,7 +857,6 @@ class LinkSoulAdapter:
         if fast is not None and fast.intent in (
             "guide",
             "guide_offer",
-            "guide_tour",
             "gesture",
             "cancel_return",
             "stop_hold",

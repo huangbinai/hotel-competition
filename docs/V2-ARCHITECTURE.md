@@ -14,9 +14,10 @@ flowchart LR
         Knowledge --> Slow
         Slow["Slow Channel (Ark LLM + Prefix Cache + Tools)"]
         Safety["RobotService Safety Interlocks + motion_paused"]
-        PMS["Switchable PMS (local sample / 225-room simulation / read-only HTTP) + 13-item stock ledger"]
+        PMS["Full-hotel PMS demo (225 rooms) + editable consumables catalog and staff work orders"]
         WF["Workflows (Program Studio, Live Director, Schedules, Check-in Companion)"]
-        DB[("SQLite (WAL)")]
+        DB[("Robot runtime SQLite (WAL)")]
+        PMS --> Ledger[("pms-demo-225.sqlite3 (WAL)")]
         Logs["Redacted Ring-Buffer + File Logs"]
     end
     App -->|"HTTP /api/v1/* (127.0.0.1 or LAN)"| Bridge["hdu_bridge (ARM64 HDU :18739)"]
@@ -31,12 +32,12 @@ flowchart LR
 1. The [knowledge build](HOTEL-KNOWLEDGE.md) reads the competition workbook and two Word documents in `reference/`. Both channels use the same generated `config/hotel_knowledge.md`. Source discrepancies are recorded separately.
 2. The voice path masks explicit identifiers and normalizes local names using `config/asr_corrections.json`. Emergency instructions take precedence over ordinary FAQs and pending guide offers.
 3. The fast channel checks whole questions and reviewed variants against the 85 FAQ rows. It clarifies generic venues, respects stated floors, and permits single-use guide confirmations for 20 seconds. `config/pois.json` describes operational stops. Only confirmed 1F guest targets are eligible.
-4. The slow channel uses a stable system prefix with the complete corpus for compound questions, recommendations and follow-ups. History expires after more than 90 seconds of inactivity. The engine validates tool plans before dispatch. The five native tools are `guide_to`, `guide_tour`, `perform_gesture`, `trigger_ota` and `escalate_staff`.
+4. The slow channel uses a stable system prefix with the complete corpus for compound questions, recommendations and follow-ups. History expires after more than 90 seconds of inactivity. The four native tools are `guide_to`, `perform_gesture`, `trigger_ota` and `escalate_staff`. A request for a lobby tour or several destinations prompts a question about which destination to visit first. The engine rejects retired tour calls and multiple navigation commands before any motion.
 5. Dining guidance keeps the guest's destination separate from the physical stop. The fast channel resolves the venue against the generated corpus. `RobotService` stops at the existing 1F elevator corridor entrance and points forward. For upstairs venues, the arrival message gives the turn and elevator floor. For `lobby_bar`, it directs guests to walk down the corridor and look to their left. This on-site instruction applies only while FAQ 063 places the bar on 1F. No new pose is required.
 6. [Navigation waits and operator acceptance](NAVIGATION-WAIT.md) use local commands for stop, pause, resume and cancellation. “停止” and “别走了” end the trip in place after verified braking. A temporary pause or bare cancellation preserves the route. Only the current voice session and hold can authorize a local, explicit change to one named destination. Resume and redirection share one preflight and submission path. A confirmed voice wait ends in place at the earlier of 90 seconds of inactivity or 180 seconds from the first pause. The timer cannot move the robot, release an unconfirmed brake or clear a staff hold. Dashboard takeover retires the voice grant. `RETURN_PAUSED` remains a separate timed stop for ordinary questions on an empty return.
 7. Voice brakes bypass the normal conversation queue. A per-stop completion supplies the final result even when a late navigation receipt arrives after the initial response. SDK output is serialized separately from motion control. Incomplete transcripts can only request a safe stop or help. No streaming early-stop mode is enabled.
-8. Niandai Hall uses the logical destination `niandai` and the existing 1F `restroom` stop. FAQ 065 supplies the floor. An explicit guide request preserves `niandai` through waits and tours. On arrival the robot points forward and tells guests to walk straight, then turn right at the end of the hallway. The two destinations keep separate arrival messages.
-9. The Hecheng Reception Room (`hecheng`, FAQ 066) has a dedicated 1F hallway entrance. The private binding and PNC payload must agree on the hotel map and native point 21. Only after arrival does the robot point left and give the walking directions. Generic reception room requests require clarification. The default lobby tour stays unchanged.
+8. Niandai Hall uses the logical destination `niandai` and the existing 1F `restroom` stop. FAQ 065 supplies the floor. An explicit guide request preserves `niandai` through waits. On arrival the robot points forward and tells guests to walk straight, then turn right at the end of the hallway. The two destinations keep separate arrival messages.
+9. The Hecheng Reception Room (`hecheng`, FAQ 066) has a dedicated 1F hallway entrance. The private binding and PNC payload must agree on the hotel map and native point 21. Only after arrival does the robot point left and give the walking directions. Generic reception room requests require clarification.
 
 ## 3. Always-On Safety Invariants
 

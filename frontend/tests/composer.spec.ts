@@ -58,7 +58,7 @@ describe('AI 编排', () => {
       source: { ...draft, review_state }, templates: [], gestures: [], dances: [], screens: [], startBlocked: false
     } })
     expect(w.text()).not.toContain('保存并演出')
-    expect(w.text()).not.toContain('另存为模板')
+    expect(w.text()).not.toContain('另存为预设')
     expect(w.text()).toContain('保存并预览确认')
     await w.get('[data-testid=studio-save]').trigger('click')
     expect(update).toHaveBeenCalledWith('demo', expect.objectContaining({ revision: 3 }))

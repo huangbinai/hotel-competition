@@ -90,24 +90,33 @@ def samples(file: Path):
     # timestamps, motor parameters and any other data from the recording.
     with file.open("rb") as stream:
         reader = make_reader(stream, decoder_factories=[DecoderFactory()])
+        times = []
         if file.name == "wbc.mcap":
             frames = []
-            for _, _, _, decoded in reader.iter_decoded_messages(topics=["/ta/whole_body_command"]):
+            for _, _, msg, decoded in reader.iter_decoded_messages(topics=["/ta/whole_body_command"]):
+                times.append(msg.log_time)
                 data = decoded.data
                 frames.append([*data.waist_command.angles_rad, *data.head_command.angles_rad,
                                *data.arm_command.angles_rad])
             a = np.array(frames)
         else:
-            rows = [np.frombuffer(msg.data, dtype="<f8") for _, _, msg in reader.iter_messages(topics=["trajectory"])]
+            rows = []
+            for _, _, msg in reader.iter_messages(topics=["trajectory"]):
+                times.append(msg.log_time)
+                rows.append(np.frombuffer(msg.data, dtype="<f8"))
             if not rows or any(len(row) != 39 for row in rows):
                 raise ValueError(f"Unknown trajectory layout in {file.name}")
             a = np.array(rows)[:, 1:20]
     if a.ndim != 2 or a.shape[1] != 19 or len(a) < 2 or not np.isfinite(a).all() or np.abs(a).max() > np.pi:
         raise ValueError(f"Invalid preview samples in {file.name}")
-    # Sample uniformly over the source pose sequence. The dashboard maps
-    # these keyframes onto the compiled clip length, never onto robot time.
-    indices = np.linspace(0, len(a) - 1, min(len(a), 121)).round().astype(int)
-    return (a[indices] * 1000).round().astype(int).tolist()
+    # The whole-body stream has a variable sampling period. Preserve its
+    # timing and both endpoints when building uniformly spaced display frames.
+    clock = np.array([ts - times[0] for ts in times])
+    if (np.diff(clock) <= 0).any():
+        raise ValueError(f"Unordered timestamps in {file.name}")
+    ticks = np.linspace(0, clock[-1], min(len(a), 121))
+    values = np.column_stack([np.interp(ticks, clock, joint) for joint in a.T])
+    return (values * 1000).round().astype(int).tolist()
 
 
 if __name__ == "__main__":

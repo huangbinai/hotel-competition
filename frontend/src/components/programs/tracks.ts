@@ -9,7 +9,16 @@ export const tracks = [
   { key: 'motion', name: '动作', icon: Hand, delay: 'motion_delay_sec' }
 ] as const
 export type Track = typeof tracks[number]['key']
-export type Clip = { track: Track; start: number; length: number; title: string; detail: string; transition?: boolean }
+export type Clip = { track: Track; start: number; length: number; title: string; detail: string; transition?: boolean; layer?: number }
+export const layersOf = (s: ProgramItem): ProgramItem[] => s.type === 'parallel' ? s.layers || [] : [s]
+export const layerAt = (s: ProgramItem, n = 0): ProgramItem => s.layers?.[n] ?? s
+export const canLayer = (s?: ProgramItem) => !!s && s.type !== 'wait' && s.type !== 'countdown_photo'
+export const itemCount = (items: ProgramItem[]) => items.reduce((total, s) => total + layersOf(s).length, 0)
+export function groupOf(parts: ProgramItem[], label?: string): ProgramItem {
+  if (parts.length === 1) return parts[0]
+  return { type: 'parallel', label: label || '并行环节', layers: parts,
+    estimated_sec: Math.max(0, ...parts.map(p => p.estimated_sec || 0)) }
+}
 export const delayKey = (key: Track) => tracks.find(t => t.key === key)!.delay
 export const stepNumber = (i: number) => String(i + 1).padStart(2, '0')
 export const triggerLabels: Record<TrackTrigger, string> = {
@@ -101,7 +110,8 @@ export function timecode(seconds: number, decimal = true) {
   return `${pad(Math.floor(ticks / 600))}:${pad(Math.floor(ticks / 10) % 60)}${decimal ? `.${ticks % 10}` : ''}`
 }
 
-export function hasTrack(s: ProgramItem, track: Track) {
+export function hasTrack(s: ProgramItem, track: Track): boolean {
+  if (s.type === 'parallel') return layersOf(s).some(p => hasTrack(p, track))
   if (s.type === 'wait') return false
   if (track === 'motion') return !!s.gesture_id
   if (s.type === 'countdown_photo') return true
@@ -109,8 +119,8 @@ export function hasTrack(s: ProgramItem, track: Track) {
   return !!(s.asset_id || s.expression_id)
 }
 
-export function firstTrack(s: ProgramItem) {
-  return tracks.find(t => hasTrack(s, t.key))?.key ?? 'screen'
+export function firstTrack(s?: ProgramItem) {
+  return (s && tracks.find(t => hasTrack(s, t.key))?.key) || 'screen'
 }
 
 // Turning a single-channel step into a scene must not play the same expression twice.
@@ -139,6 +149,17 @@ export function removeTrack(s: ProgramItem, track: Track): Partial<ProgramItem> 
 // Durations come from the same validated plan used for playback. When the
 // editor is waiting for validation, retain the last estimate for each cue.
 export function clipsFor(s: ProgramItem, length: number): Clip[] {
+  if (s.type === 'parallel') {
+    const all = layersOf(s).flatMap((p, layer) =>
+      clipsFor(p, p.estimated_sec || length).map(c => ({ ...c, layer })))
+    // Auto-held visuals last up to the next screen clip, including during
+    // longer audio or motion. A timed clip keeps its own explicit out-point.
+    const screens = all.filter(c => c.track === 'screen').sort((a, b) => a.start - b.start)
+    screens.forEach((c, i) => {
+      if (layerAt(s, c.layer).screen_end !== 'timed') c.length = Math.max(0, (screens[i + 1]?.start ?? length) - c.start)
+    })
+    return all
+  }
   const clips: Clip[] = []
   const put = (track: Track, start: number, duration: number, title: string, detail: string, transition = false) => {
     clips.push({ track, start, length: Math.max(0, duration), title, detail, transition })

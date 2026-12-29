@@ -225,7 +225,6 @@ def test_directions_are_only_spoken_at_the_entrance(guide, language, landmark, t
         for line in (
             fast.guide_reply(pid, language),
             fast.location_offer_reply(pid, language),
-            fast.guide_tour_reply(["front_desk", pid], language),
             tour_transition_prompt_text(pid, language, robot._pois),
         ):
             assert landmark not in line
@@ -392,11 +391,8 @@ def test_transfer_uses_only_the_registered_entrance_and_its_interlocks(guide, qu
 def test_tour_uses_one_stop_and_keeps_dining_directions(guide):
     engine, robot, backend = guide
     res = engine.handle_text("guest", "先去电梯再去嘉咖啡")
-    assert res.tool_results[0]["poi_id"] == "restaurant"
-    assert res.reply == engine.fast_channel.guide_reply("restaurant", "zh")
-    assert res.reply.count("通道口") == 1
-    robot.cancel_nav(return_origin=False)
-    backend.commands.clear()
+    assert res.intent == "clarify" and not res.tool_calls
+    assert not any(c["cmd"] == "navigate" for c in backend.commands)
     tour = robot.start_lobby_tour(["front_desk", "restaurant", "elevator"], auto_return=False)
     assert tour["poi_ids"] == ["front_desk", "restaurant"]
     backend.complete_nav(tour["task_id"])

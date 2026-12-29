@@ -67,8 +67,11 @@ class Settings:
     log_level: str = "INFO"
 
     mock: bool = False
+    # Standalone adapter integrations only. The dashboard does not load connection settings.
     pms_snapshot_url: str = ""
     pms_token: str = ""
+    pms_checkout_cutoff_hour: int = 14
+    pms_forecast_horizon_days: int = 3
     bridge_url: str = "http://127.0.0.1:18739"
     bridge_token: str = ""
     ssh_host: str = ""
@@ -104,6 +107,16 @@ class Settings:
             value = getattr(self, name)
             if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} 必须是有限正数")
+        if (
+            type(self.pms_checkout_cutoff_hour) is not int
+            or not (0 <= self.pms_checkout_cutoff_hour <= 23)
+        ):
+            raise ValueError("pms_checkout_cutoff_hour 必须是 0..23 的整数")
+        if (
+            type(self.pms_forecast_horizon_days) is not int
+            or not (1 <= self.pms_forecast_horizon_days <= 14)
+        ):
+            raise ValueError("pms_forecast_horizon_days 必须是 1..14 的整数")
 
     @property
     def config_dir(self) -> Path:
@@ -196,8 +209,8 @@ class Settings:
             port=_as_int(get("HOTEL_PORT"), 8080),
             log_level=get("HOTEL_LOG_LEVEL", "INFO").upper(),
             mock=_as_bool(get("HOTEL_MOCK"), False),
-            pms_snapshot_url=get("HOTEL_PMS_SNAPSHOT_URL").strip(),
-            pms_token=get("HOTEL_PMS_TOKEN").strip(),
+            pms_checkout_cutoff_hour=_as_int(get("HOTEL_PMS_CHECKOUT_CUTOFF_HOUR"), 14),
+            pms_forecast_horizon_days=_as_int(get("HOTEL_PMS_FORECAST_HORIZON_DAYS"), 3),
             bridge_url=bridge_url,
             bridge_token=bridge_token,
             ssh_host=ssh_host,

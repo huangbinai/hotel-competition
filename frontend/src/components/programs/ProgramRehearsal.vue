@@ -46,14 +46,14 @@ const { index, speed, done, localSound, strip, waiting, playing, elapsed, progre
           <button class="p2-btn" :disabled="done" @click="seek(index + 1, true)"><SkipForward />跳过本步</button>
           <button class="p2-btn ml-auto" @click="$emit('close')">退出彩排</button>
         </div>
-        <p class="text-xs leading-5 text-nanhu-ink-muted">左右拖动模型可旋转，点击取景框可切换半身。动作按估时预演，试听使用本机音色。</p>
+        <p class="text-xs leading-5 text-nanhu-ink-muted">拖动模型可旋转，取景框可切换半身。只回放已采样的上身轨迹，缺少轨迹时仅显示时长。试听使用本机音色。</p>
       </div>
       <div ref="strip" class="max-h-[28rem] min-w-0 space-y-1.5 overflow-y-auto p-1" aria-label="彩排环节">
         <button v-for="(item, i) in plan.items" :key="i" class="flex w-full items-center gap-2 rounded-xl border p-3 text-left text-sm"
           :class="i === index ? 'border-nanhu-jade/50 bg-nanhu-mist text-nanhu-jade' : 'border-nanhu-border hover:bg-nanhu-paper'"
           :aria-current="i === index ? 'step' : undefined" @click="seek(i)">
           <span class="text-xs tabular-nums text-nanhu-gold-dark">{{ String(i+1).padStart(2, '0') }}</span>
-          <span class="flex-1 break-words">{{ item.label }}</span>
+          <span class="flex-1 break-words">{{ item.label }}<small v-if="item.layers" class="block text-nanhu-ink-muted">{{ item.layers.length }} 个片段并行</small></span>
           <span class="text-xs tabular-nums text-nanhu-ink-muted">{{ item.type === 'wait' ? '等待' : clockText(item.estimated_sec || 0) }}</span>
           <ChevronRight class="h-3.5 w-3.5 text-nanhu-ink-subtle" />
         </button>

@@ -12,8 +12,9 @@ import time
 import pytest
 
 from hotel_bot.db import CN_TZ, Database
+from hotel_bot.programs.composer import Resources
 from hotel_bot.programs.plan import compile_plan, compile_record, static_step
-from hotel_bot.programs.templates import builtins
+from p2_handoff_fixture import handoff_plan
 from hotel_bot.robot.backend import MockRobotBackend, RobotBackendError
 from hotel_bot.robot.head_screen import HeadScreenCoordinator, HeadScreenPriority
 from hotel_bot.robot.service import RobotService
@@ -69,6 +70,144 @@ def start(wf, items):
     result = wf.start_program(prog["program_id"])
     assert result["ok"], result
     return prog
+
+
+def parallel(*parts):
+    return {"type": "parallel", "label": "舞台并行", "layers": list(parts)}
+
+
+def test_parallel_round_trip_repeated_channels_wait_for_group_not_sum(stage):
+    wf, be = stage
+    cue = parallel(
+        {"type": "dance", "gesture_id": "welcome_dance_01", "motion_sec": 1},
+        {"type": "speech", "text": "稍后见", "speech_delay_sec": 20},
+        {"type": "expression", "expression_id": "happy", "screen_delay_sec": 12},
+        {"type": "speech", "text": "欢迎"},
+        {"type": "expression", "expression_id": "smile"},
+    )
+    saved = start(wf, [cue, {"type": "wait"}, {"type": "speech", "text": "交接"}])
+    assert saved["has_motion"] and saved["has_wait"] and saved["duration_sec"] == 47
+    assert saved["items"][0]["estimated_sec"] == 46
+    assert compile_record(wf.db.get_program(saved["program_id"])) == saved
+    hold = at(wf, "waiting", 2)
+    assert [c["text"] for c in be.commands if c["cmd"] == "play_tts"] == ["欢迎", "稍后见"]
+    assert [c["asset_id"] for c in be.commands if c["cmd"] == "play_head_screen"] == [
+        "hotel_expr_smile", "hotel_expr_happy",
+    ]
+    assert [c["action_id"] for c in be.commands if c["cmd"] == "play_action"] == ["welcome_dance_01"]
+    assert press(wf, hold, "confirm")["ok"]
+    assert finished(wf)["status"] == "completed"
+    assert [c["text"] for c in be.commands if c["cmd"] == "play_tts"][-1] == "交接"
+
+
+@pytest.mark.parametrize("parts,reason", [
+    ([{"type": "wait"}, {"type": "speech", "text": "欢迎"}], "人工确认"),
+    ([{"type": "countdown_photo"}, {"type": "gesture", "gesture_id": "hand_heart"}], "合影"),
+    ([{"type": "parallel", "layers": []}, {"type": "speech", "text": "欢迎"}], "嵌入"),
+    ([{"type": "gesture", "gesture_id": "hand_heart"}], "2 至 60"),
+    ([{"type": "speech", "text": "欢迎"}, {"type": "speech", "text": "请坐", "speech_delay_sec": .9}], "TTS轨"),
+    ([{"type": "scene", "gesture_id": "bow_welcome"},
+      {"type": "gesture", "gesture_id": "hand_heart", "motion_delay_sec": 11.57}], "动作轨"),
+    ([{"type": "expression", "expression_id": "happy"},
+      {"type": "head_screen", "asset_id": "hotel_banner_gala", "screen_delay_sec": 1}], "表情轨"),
+    ([{"type": "gesture", "gesture_id": "hand_heart"},
+      {"type": "speech", "text": "请联系 138 1234 5678"}], "个人信息"),
+    ([{"type": "speech", "text": "欢迎", "static_text": "静态演出要说更长的一句话"},
+      {"type": "speech", "text": "请坐", "speech_delay_sec": 1}], "静态替代"),
+    ([{"type": "gesture", "gesture_id": "hand_heart", "static_text": "欢迎"},
+      {"type": "speech", "text": "请坐"}], "静态替代"),
+])
+def test_parallel_rejects_conflicts_and_invalid_layers(parts, reason):
+    with pytest.raises(ValueError, match=reason):
+        compile_plan("校验", [parallel(*parts)])
+
+
+def test_parallel_count_and_motion_resource_checks_include_children(stage):
+    wf, be = stage
+    layers = [{"type": "speech", "text": "你好", "speech_delay_sec": n} for n in range(60)]
+    assert compile_plan("边界", [parallel(*layers)])["duration_sec"] == 60
+    with pytest.raises(ValueError, match="最多 60"):
+        compile_plan("超量", [parallel(*layers), {"type": "wait"}])
+    step = parallel({"type": "gesture", "gesture_id": "bow_welcome"},
+                    {"type": "expression", "expression_id": "happy"})
+    saved = wf.create_program(name="资源核对", items=[step])
+    assert saved["duration_sec"] == 11.58
+    with pytest.raises(ValueError, match="动作"):
+        Resources(frozenset(), frozenset({"hotel_expr_happy"})).check(saved)
+    with pytest.raises(ValueError, match="头屏"):
+        Resources(frozenset({"bow_welcome"}), frozenset()).check(saved)
+    wf.state.mock = False
+    assert wf.start_program(saved["program_id"], revision=1)["error"] == "SUPERVISION_REQUIRED"
+    assert not be.commands
+
+
+def test_parallel_static_does_not_override_another_layers_screen(stage):
+    wf, be = stage
+    saved = wf.create_program(name="静态", items=[parallel(
+        {"type": "dance", "gesture_id": "welcome_dance_01"},
+        {"type": "expression", "expression_id": "happy"},
+        {"type": "speech", "text": "欢迎"},
+    )])
+    assert wf.start_program(saved["program_id"], static_mode=True)["ok"]
+    result = finished(wf)
+    assert result["status"] == "degraded" and result["steps"][0]["channels"]["motion"] == "omitted"
+    assert not any(c["cmd"] == "play_action" for c in be.commands)
+    assert [c["asset_id"] for c in be.commands if c["cmd"] == "play_head_screen"] == [
+        "hotel_expr_happy", "hotel_expr_neutral",
+    ]
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_parallel_late_speech_does_not_interrupt_or_release_another_layers_follower(stage, monkeypatch, cancel):
+    wf, be = stage
+    spoken, polls = [], []
+    release = threading.Event()
+
+    def say(text, **_):
+        spoken.append(text)
+        return {"ok": True, "trace_id": str(len(spoken)), "status": "PLAYING"}
+
+    def poll(trace):
+        polls.append(trace)
+        return {"ok": True, "trace_id": trace, "tts_status": "FINISHED" if release.is_set() else "PLAYING"}
+
+    monkeypatch.setattr(be, "play_tts", say)
+    monkeypatch.setattr(be, "tts_status", poll)
+    start(wf, [parallel(
+        {"type": "scene", "text": "第二句", "speech_delay_sec": 1, "gesture_id": "hand_heart",
+         "motion_trigger": "speech_start"},
+        {"type": "speech", "text": "第一句"},
+        {"type": "expression", "expression_id": "smile", "screen_delay_sec": 2},
+    )])
+    until(lambda: len(polls) >= 12)
+    assert spoken == ["第一句"] and set(polls) == {"1"}
+    assert be.last_head_screen == "hotel_expr_smile"
+    assert not any(c["cmd"] == "play_action" for c in be.commands)
+    if cancel:
+        assert wf.stop_program()["ok"]
+    release.set()
+    assert finished(wf)["status"] == ("stopped" if cancel else "completed")
+    assert spoken == (["第一句"] if cancel else ["第一句", "第二句"])
+    assert sum(c["cmd"] == "play_action" for c in be.commands) == int(not cancel)
+
+
+def test_parallel_rechecks_clearance_before_second_motion(stage, monkeypatch):
+    wf, be = stage
+    say = be.play_tts
+
+    def crowd(*args, **kwargs):
+        be.mock_min_obstacle_m = 1.8
+        return say(*args, **kwargs)
+
+    monkeypatch.setattr(be, "play_tts", crowd)
+    start(wf, [parallel(
+        {"type": "gesture", "gesture_id": "wave_hands"},
+        {"type": "speech", "text": "谢谢", "speech_delay_sec": 5},
+        {"type": "gesture", "gesture_id": "hand_heart", "motion_delay_sec": 8},
+    )])
+    assert at(wf, "blocked")["error"] == "CLEARANCE_BLOCKED"
+    assert wf.stop_program()["ok"]
+    assert [c["action_id"] for c in be.commands if c["cmd"] == "play_action"] == ["wave_hands"]
 
 
 @pytest.mark.parametrize("gesture_id", ["point_left", "point_right", "point_front"])
@@ -806,7 +945,7 @@ def test_schedule_does_not_preempt_lower_priority_navigation_even_if_started_dur
 
 def test_complete_romantic_wedding_follows_both_handoffs_and_hardware_channels(stage):
     wf, be = stage
-    wedding = builtins()[0]
+    wedding = handoff_plan()
     prog = wf.create_program(**{key: wedding[key] for key in ("name", "theme", "items", "description")})
     assert wf.start_program(prog["program_id"])["ok"]
     one = at(wf, "waiting", 4)

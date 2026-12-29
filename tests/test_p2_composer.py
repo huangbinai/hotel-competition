@@ -166,17 +166,32 @@ def test_concurrent_generation_does_not_double_submit():
 
 def test_all_templates_compile_and_all_static_variants_are_inert():
     presets = builtins()
-    assert len(presets) == 5
+    assert len(presets) == 4
     assert {"banquet", "festival", "lobby_activity", "wedding"} == {p["theme"] for p in presets}
     for preset in presets:
         assert preset["builtin"] and preset["is_template"] and compile_record(preset) == preset
         CATALOG.check(preset)
         assert all(not static_step(step).get("gesture_id") for step in preset["items"])
-    wedding = presets[0]
-    assert wedding["name"] == "南湖浪漫婚宴"
-    assert [i for i, step in enumerate(wedding["items"], 1) if step["type"] == "wait"] == [4, 8]
-    assert wedding["items"][8]["countdown_sec"] == 5
-    assert "欢迎" in wedding["items"][0]["text"]
+    assert {p["program_id"] for p in presets} == {
+        "preset_wedding_wishes", "preset_annual_gala", "preset_festival", "preset_lobby",
+    }
+
+
+def test_regrouping_an_unreviewed_draft_still_requires_review(tmp_path):
+    shutil.copytree(ROOT / "config", tmp_path / "config")
+    script = {"name": "大堂迎宾", "items": [
+        {"type": "speech", "text": "欢迎光临。"}, {"type": "expression", "expression_id": "smile"},
+    ]}
+    app = create_app(Settings(root=tmp_path, mock=True, voice_enabled=False),
+                     llm_caller=lambda messages, tools: (json.dumps(script), [], 0))
+    with TestClient(app) as client:
+        draft = client.post("/api/programs/generate", json={"brief": "两步大堂迎宾"}).json()["program"]
+        assert draft["review_state"] == "pending"
+        grouped = {"name": "迎宾副本", "items": [{"type": "parallel", "layers": draft["items"]}]}
+        copy = client.post("/api/programs", json=grouped).json()["program"]
+        assert copy["review_state"] == "pending"
+        assert client.post("/api/programs", json={**grouped, "is_template": True}).status_code == 400
+        assert not app.state.backend.commands
 
 
 def test_generation_requires_an_explicit_one_time_review_on_the_exact_saved_revision(tmp_path):
@@ -191,7 +206,7 @@ def test_generation_requires_an_explicit_one_time_review_on_the_exact_saved_revi
     with TestClient(app) as client:
         post = lambda endpoint, **data: client.post("/api/programs" + endpoint, json=data)
         library = client.get("/api/programs").json()
-        assert len(library["programs"]) == 4 and len(library["templates"]) == 5 and library["ai_available"]
+        assert len(library["programs"]) == 4 and len(library["templates"]) == 4 and library["ai_available"]
         assert post("/generate", brief="婚宴来宾 13812345678").status_code == 400 and not calls
         draft = post("/generate", brief="婚宴两步迎宾").json()["program"]
         assert draft["review_state"] == "pending" and draft["revision"] == 1 and calls[0][1] == []

@@ -1,7 +1,7 @@
 """Executive dashboard analytics aggregator and mock-only hotel showcase seeder.
 
 HARD INVARIANT: `seed_mock_showcase()` MUST NEVER run when `state.mock` is False.
-Real robot mode strictly reflects live SQLite records with zero synthetic data.
+Robot activity is separate from the full-hotel demonstration ledger.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from .config import Settings
 from .db import Database
 from .dialogue.fast_channel import FastChannel
 from .dialogue.routing import protected_answer
+from .guest_labels import sanitize_guest_label
 from .pms.sources import PmsReader
 from .robot.service import RobotService, _extract_battery_min_pct
 from .state import AppState
@@ -312,6 +313,7 @@ def build_dashboard_summary(
     # --- PMS occupancy & replenishment alerts ---
     view = pms.overview(today_date)
     rooms, bookings, forecast = view["rooms"], view["bookings"], view["forecast"]
+    pms_stats = view.get("stats") if isinstance(view.get("stats"), dict) else {}
 
     total_rooms = len(rooms)
     occupied_rooms = sum(1 for r in rooms if r.get("status") == "occupied")
@@ -322,8 +324,8 @@ def build_dashboard_summary(
                                   and (b.get("arrived_on") or b["check_in"]) == today_date.isoformat())
     stayovers = max(0, occupied_rooms - checked_in_today_bookings)
 
-    shortage_rows = [f for f in forecast if int(f.get("replenish_qty") or 0) > 0]
-    shortage_rows.sort(key=lambda f: (-int(f["replenish_qty"]), int(f["stock"]) - int(f["safety"])))
+    shortage_rows = [f for f in forecast if f.get("reorder_triggered") or int(f.get("replenish_qty") or 0) > 0]
+    shortage_rows.sort(key=lambda f: (-int(f.get("recommended_order_qty", f["replenish_qty"])), int(f["stock"]) - int(f["safety"])))
     replenishment_alerts = [
         {
             "item": f["item"],
@@ -331,12 +333,86 @@ def build_dashboard_summary(
             "stock": int(f["stock"]),
             "safety": int(f["safety"]),
             "demand_3d": int(f["demand_3d"]),
-            "suggested": int(f["replenish_qty"]),
+            "suggested": int(f.get("recommended_order_qty", f["replenish_qty"])),
+            "incoming_qty": f.get("incoming_qty", 0),
+            "overdue_qty": f.get("overdue_qty", 0),
+            "next_eta": f.get("next_eta"),
             "unit": f["unit"],
             "level": "urgent" if int(f["stock"]) <= int(f["safety"]) else "warning",
         }
         for f in shortage_rows
     ]
+
+    today_str = today_date.isoformat()
+    raw_core = pms_stats.get("core_status_counts")
+    if isinstance(raw_core, dict):
+        core_status_counts = {
+            "vacant_clean": int(raw_core.get("vacant_clean") or 0),
+            "occupied": int(raw_core.get("occupied") or 0),
+            "expected_arrival": int(raw_core.get("expected_arrival") or 0),
+            "expected_departure": int(raw_core.get("expected_departure") or 0),
+        }
+    else:
+        due_out_set = {
+            str(b.get("room_no") or "")
+            for b in bookings
+            if b.get("status") == "checked_in" and b.get("check_out") and str(b["check_out"]) <= today_str
+        }
+        arr_set = {
+            str(b.get("room_no") or "")
+            for b in bookings
+            if b.get("status") == "reserved"
+            and (not b.get("check_in") or str(b["check_in"]) <= today_str)
+            and (not b.get("check_out") or str(b["check_out"]) > today_str)
+        }
+        core_status_counts = {
+            "vacant_clean": sum(
+                1
+                for r in rooms
+                if r.get("status") == "vacant_clean"
+                and r.get("room_no") not in due_out_set
+                and r.get("room_no") not in arr_set
+            ),
+            "occupied": occupied_rooms,
+            "expected_arrival": sum(1 for r in rooms if r.get("room_no") in arr_set),
+            "expected_departure": sum(1 for r in rooms if r.get("room_no") in due_out_set),
+        }
+
+    raw_exceptions = view.get("exceptions") if isinstance(view.get("exceptions"), list) else []
+    safe_exception_items = [
+        {
+            "id": str(ex.get("id") or ""),
+            "type": str(ex.get("type") or ""),
+            "label_zh": str(ex.get("label_zh") or ""),
+            "severity": str(ex.get("severity") or ""),
+            "room_no": str(ex.get("room_no") or ""),
+            "booking_id": ex.get("booking_id"),
+            "booking_ref": str(ex.get("booking_ref") or ""),
+            "guest_label": sanitize_guest_label(str(ex.get("guest_label") or "")) if ex.get("guest_label") else "",
+            "check_in": ex.get("check_in"),
+            "check_out": ex.get("check_out"),
+            "room_status": str(ex.get("room_status") or ""),
+            "message": str(ex.get("message") or ""),
+            "suggested_action": str(ex.get("suggested_action") or ""),
+        }
+        for ex in raw_exceptions[:20]
+        if isinstance(ex, dict)
+    ]
+    overdue_checkout_count = int(
+        pms_stats.get("overdue_checkout_count")
+        if pms_stats.get("overdue_checkout_count") is not None
+        else sum(1 for e in safe_exception_items if e["type"] == "overdue_checkout")
+    )
+    rush_room_count = int(
+        pms_stats.get("rush_room_count")
+        if pms_stats.get("rush_room_count") is not None
+        else sum(1 for e in safe_exception_items if e["type"] == "rush_room")
+    )
+    exception_total = int(
+        pms_stats.get("exception_count")
+        if pms_stats.get("exception_count") is not None
+        else len(raw_exceptions)
+    )
 
     return {
         "generated_at": current.isoformat(timespec="seconds"),
@@ -381,6 +457,9 @@ def build_dashboard_summary(
         },
         "pms_summary": {
             "source_label": view["stats"]["label"],
+            "horizon_days": view.get("horizon_days", 3),
+            "open_tasks_count": pms_stats.get("open_tasks_count", 0),
+            "overdue_purchases": pms_stats.get("overdue_purchases", 0),
             "sync_error": view["stats"]["sync_error"],
             "synced_at": view["stats"]["synced_at"],
             "source_revision": view.get("source_revision"),
@@ -395,6 +474,13 @@ def build_dashboard_summary(
             },
             "shortage_items": len(shortage_rows),
             "replenishment_alerts": replenishment_alerts,
+            "core_status_counts": core_status_counts,
+            "exceptions": {
+                "overdue_checkout_count": overdue_checkout_count,
+                "rush_room_count": rush_room_count,
+                "total": exception_total,
+                "items": safe_exception_items,
+            },
         },
         "unacked_alerts_count": db.count_unacked_alerts(),
         "recent_events": db.list_events(limit=25),
@@ -402,25 +488,6 @@ def build_dashboard_summary(
 
 
 # --- Mock-Only Realistic Hotel Showcase Seeder (Jiaxing Nanhu Landison Hotel) ---
-
-# 19 occupied rooms (~63.3%), 2 dirty rooms, 9 vacant_clean (1501 intentionally left vacant_clean).
-_DEMO_OCCUPIED_ROOMS: tuple[tuple[str, str], ...] = (
-    ("1401", "吴先生"), ("1402", "孙女士"), ("1403", "郑先生"), ("1404", "冯女士"),
-    ("1405", "褚先生"), ("1406", "卫女士"), ("1407", "蒋先生"),
-    ("1502", "周先生"), ("1503", "沈女士"), ("1504", "韩先生"), ("1505", "杨女士"),
-    ("1506", "朱先生"), ("1507", "秦女士"), ("1508", "许先生"),
-    ("1601", "何女士"), ("1602", "吕先生"), ("1603", "施女士"),
-    ("2001", "陈先生"), ("2002", "林女士"),
-)
-_DEMO_DIRTY_ROOMS: tuple[str, ...] = ("1408", "1509")
-
-_DEMO_BOOKINGS: tuple[dict[str, Any], ...] = (
-    {"booking_ref": "NH261201", "guest_label": "陈先生", "room_no": "2001", "status": "checked_in"},
-    {"booking_ref": "NH261202", "guest_label": "林女士", "room_no": "2002", "status": "checked_in"},
-    {"booking_ref": "NH261203", "guest_label": "周先生", "room_no": "1502", "status": "checked_in"},
-    {"booking_ref": "NH261204", "guest_label": "王女士", "room_no": "1604", "status": "reserved"},
-    {"booking_ref": "NH261205", "guest_label": "赵先生", "room_no": "1408", "status": "checked_out"},
-)
 
 # Synthetic dashboard history only. Empty fast replies are rendered by the real offline matcher.
 _DEMO_DIALOGUE_TURNS: tuple[tuple[str, str, str, str, list[dict[str, Any]], str, float, int], ...] = (
@@ -494,12 +561,6 @@ def seed_mock_showcase(
     if not state.mock:
         raise PermissionError("Mock showcase seeding is strictly forbidden in real robot mode")
 
-    if not force_reset:
-        if db.count_dialogue_turns() > 0 or db.count_bookings() > 0:
-            return False
-    else:
-        db.reset_for_demo()
-
     current = (now or datetime.now(CN_TZ)).astimezone(CN_TZ)
 
     def _ago(minutes: float) -> str:
@@ -515,32 +576,13 @@ def seed_mock_showcase(
     total_demo = len(_DEMO_DIALOGUE_TURNS)
     span_minutes = min(600, max(120, current.hour * 45 + 180)) if current.hour >= 8 else 600
 
-    with db.transaction():
-        # 1. Seed 19 occupied + 2 dirty rooms (total 30 rooms; 1501 remains vacant_clean).
-        for room_no, guest in _DEMO_OCCUPIED_ROOMS:
-            db.update_room_status(room_no, "occupied", guest)
-        for room_no in _DEMO_DIRTY_ROOMS:
-            db.update_room_status(room_no, "dirty", "")
+    with db.transaction(immediate=True):
+        if force_reset:
+            db.reset_showcase()
+        elif db.count_dialogue_turns() > 0:
+            return False
 
-        # Each occupied room has a checkout-capable stay. Keep the original five sample references.
-        existing = {b["room_no"] for b in _DEMO_BOOKINGS}
-        stays = [
-            {"booking_ref": f"STAY-{room}", "guest_label": guest, "room_no": room, "status": "checked_in"}
-            for room, guest in _DEMO_OCCUPIED_ROOMS if room not in existing
-        ]
-        for bk in [*stays, *_DEMO_BOOKINGS]:
-            past = bk["status"] == "checked_out"
-            arrival = current.date() - timedelta(days=1 if past or bk["booking_ref"].startswith("STAY-") else 0)
-            db.create_booking(
-                booking_ref=bk["booking_ref"],
-                guest_label=bk["guest_label"],
-                room_no=bk["room_no"],
-                status=bk["status"],
-                check_in=arrival.isoformat(),
-                check_out=(current.date() + timedelta(days=0 if past else 2)).isoformat(),
-            )
-
-        # 3. Seed realistic 4-lang dialogue turns chronologically (oldest -> newest, all <= current).
+        # Seed realistic 4-lang dialogue turns chronologically (oldest -> newest, all <= current).
         # Reserve the last 4 turns within the last 25 minutes so even at 00:30 today_total > 0.
         pending_events: list[tuple[datetime, str, str, dict[str, Any]]] = []
         for idx, (lang, channel, user_text, intent, tool_calls, reply_text, elapsed_ms, _hour_slot) in enumerate(
@@ -577,7 +619,7 @@ def seed_mock_showcase(
             if any(tc.get("name") == "trigger_ota" for tc in tool_calls):
                 pending_events.append((dt, "ota", "ota_triggered", {"reason": "guest_praise", "lang": lang}))
 
-        # 4. Queue realistic nav arrival events (11 arrived + 1 cancelled -> 91.7% success), all <= current.
+        # Queue realistic nav arrival events (11 arrived + 1 cancelled -> 91.7% success), all <= current.
         for idx, (poi_id, lang) in enumerate(_DEMO_NAV_ARRIVALS):
             mins_ago = 12 + (len(_DEMO_NAV_ARRIVALS) - idx) * 24
             dt = current - timedelta(minutes=mins_ago)
@@ -591,7 +633,7 @@ def seed_mock_showcase(
             )
         )
 
-        # 5. Seed completed program runs & check-in sessions + chronological business events.
+        # Seed completed program runs & check-in sessions + chronological business events.
         db.record_program_run(
             "prog_nanhu_wedding_welcome",
             "南湖婚宴迎宾主持",
@@ -622,7 +664,6 @@ def seed_mock_showcase(
             status="completed",
             retries=0,
         )
-        pending_events.append((current - timedelta(minutes=52), "pms", "booking_checked_in", {"room_no": "2001"}))
         pending_events.append(
             (
                 current - timedelta(minutes=34),
@@ -640,12 +681,12 @@ def seed_mock_showcase(
         for dt, cat, name, payload in pending_events:
             db.record_event(cat, name, payload, ts=dt.isoformat(timespec="seconds"))
 
-        # 6. Seed 1 mild unacknowledged sample alert 11 minutes ago (strictly <= current).
+        # Seed 1 mild unacknowledged sample alert 11 minutes ago (strictly <= current).
         db.record_alert(
             "WARN",
             "CHECKIN_HANDOFF",
             "自助入住机护照核验提醒：外宾证件建议由一楼前台人工协助办理",
             ts=_ago(11),
         )
-    logger.info("mock_showcase_seeded turns=%d bookings=%d occupied=%d", len(_DEMO_DIALOGUE_TURNS), db.count_bookings(), len(_DEMO_OCCUPIED_ROOMS))
+    logger.info("mock_showcase_seeded turns=%d", len(_DEMO_DIALOGUE_TURNS))
     return True

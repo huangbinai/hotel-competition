@@ -9,7 +9,7 @@ import threading
 import time
 
 from hotel_bot.programs.plan import SCREENS
-from hotel_bot.programs.templates import builtins
+from p2_handoff_fixture import handoff_plan
 from hotel_bot.robot.backend import HduHttpBackend
 from hotel_bot.robot.service import PHOTO_CLIPS
 from test_p2_bridge import ReceiptRpc, wire_stage  # noqa: F401  (pytest fixture)
@@ -29,7 +29,7 @@ def test_wedding_through_hdu_http_and_both_handoffs(wire_stage):
     sampler = threading.Thread(target=publish_scan, name="p2-loopback-scan", daemon=True)
     sampler.start()
     try:
-        draft = wf.store_generated(builtins()[0])
+        draft = wf.store_generated(handoff_plan())
         pid = draft["program_id"]
         review = wf.preview_review(pid, 1)
         approved = wf.confirm_review(pid, revision=1, preview_id=review["preview_id"], confirmed=True)

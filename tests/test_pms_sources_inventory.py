@@ -15,9 +15,9 @@ import pytest
 from hotel_bot.config import ROOT, Settings
 from hotel_bot.db import Database
 from hotel_bot.guest_labels import sanitize_guest_label
-from hotel_bot.pms import EmbeddedPmsAdapter, PmsAdapter
+from hotel_bot.pms import EmbeddedPmsAdapter, PmsAdapter, PmsManager
 from hotel_bot.pms.adapter import PmsValidationError, hotel_today
-from hotel_bot.pms.sources import demo_rooms, parse_snapshot
+from hotel_bot.pms.sources import HttpPmsAdapter, demo_rooms, parse_snapshot
 from hotel_bot.web.app import create_app
 
 
@@ -148,7 +148,7 @@ def test_first_night_allocation_survives_checkin_and_delayed_arrival(pms):
     assert pms.checkin_booking(booking["id"])["ok"]
     assert item(pms)["base_demand"] == expected
     assert pms.overview()["plan"][0] == {"date": day(), "turnovers": 1, "stayovers": 0}
-    pms.db.create_booking(booking_ref="LATE", room_no="1503", guest_label="宾客", status="reserved",
+    pms.db.create_booking(booking_ref="LATE", room_no="1502", guest_label="宾客", status="reserved",
                           check_in=day(-1), check_out=day(2))
     pms.db.create_booking(booking_ref="EXPIRED", room_no="1504", guest_label="宾客", status="reserved",
                           check_in=day(-1), check_out=day())
@@ -185,43 +185,108 @@ def mock_app(tmp_path, **kw):
     return create_app(Settings(root=tmp_path, mock=True, voice_enabled=False, **kw))
 
 
-def test_switch_sources_and_inventory_isolation(tmp_path):
+def test_only_full_hotel_is_served_and_restarts_keep_the_ledger(tmp_path):
     assert Counter(r[1] for r in demo_rooms()) == {floor: 25 for floor in range(14, 23)}
     assert len({r[0] for r in demo_rooms()}) == 225
     assert Counter(r[2] for r in demo_rooms()) == {"twin":125, "king":82, "family":8, "suite":9, "accessible":1}
-    app = mock_app(tmp_path)
+    # Even an old deployment with a configured snapshot must open only the full hotel.
+    app = mock_app(tmp_path, pms_snapshot_url="https://unused.invalid/snapshot", pms_token="unused")
     with TestClient(app) as c:
         original = c.get("/api/pms/overview").json()
         initial = original["source_revision"]
-        body = {"booking_ref": "TEST", "guest_label": "张三丰", "room_no": "1501", "vip": True}
-        new = c.post("/api/pms/bookings", json=body).json()["booking"]
-        assert "vip" not in new and new["guest_label"] == "张*" and new["check_out"] == day(1)
-        assert c.post(f"/api/pms/bookings/{new['id']}/cancel").json()["ok"]
-        assert not any(x["cmd"] == "navigate" for x in app.state.backend.commands)
-        assert c.post("/api/pms/source", json={"mode": "external_http", "source_revision": initial}).status_code == 404
-        switched = c.post("/api/pms/source", json={"mode": "demo_225", "source_revision": initial}).json()
-        assert len(switched["rooms"]) == 225 and "manual_welcome" not in switched["stats"]
-        assert not any(r["needs_review"] for r in switched["rooms"])
+        assert original["sources"] == [{"mode": "demo_225", "label": "全店演示", "read_only": False}]
+        assert original["stats"]["mode"] == "demo_225" and len(original["rooms"]) == 225
+        assert not any(r["needs_review"] for r in original["rooms"])
+        assert "manual_welcome" not in original["stats"]
+        assert not app.state.db.list_rooms() and not app.state.db.list_inventory()
+        assert not list(app.state.settings.runtime_dir.glob("pms-external*.sqlite3"))
         assert c.get("/api/state").json()["pms_summary"]["total_rooms"] == 225
-        assert c.get("/api/dashboard/summary").json()["pms_summary"]["occupancy"]["total"] == 225
-        revision = switched["source_revision"]
+        summary = c.get("/api/dashboard/summary").json()["pms_summary"]
+        assert summary["source_revision"] == initial and summary["occupancy"]["total"] == 225
+        assert summary["occupancy"]["occupied"] == original["stats"]["occupied_rooms"]
+        assert summary["core_status_counts"]["occupied"] == summary["occupancy"]["occupied"]
+        assert original["stats"]["core_status_counts"]["occupied"] == original["stats"]["occupied_rooms"]
+        for path in ("/api/pms/source", "/api/pms/external-config"):
+            assert path not in app.openapi()["paths"]
+            assert c.get(path).status_code in (404, 405)
+            assert c.post(path, json={"mode": "embedded_sqlite", "source_revision": initial}).status_code in (404, 405)
+        assert not hasattr(app.state.pms, "switch") and not hasattr(app.state.pms, "configure_external_http")
+        headers = {"X-Pms-Revision": initial}
+        body = {"booking_ref": "TEST", "guest_label": "张三丰", "room_no": "1410", "vip": True}
+        new = c.post("/api/pms/bookings", json=body, headers=headers).json()["booking"]
+        assert "vip" not in new and new["guest_label"] == "张*" and new["check_out"] == day(1)
+        assert not any(x["cmd"] == "navigate" for x in app.state.backend.commands)
         path = "/api/pms/inventory/water"
         change = {"revision": 0, "operation": "count", "quantity": 600}
-        for headers in ({}, {"X-Pms-Revision": initial}):
-            assert c.post(path, json=change, headers=headers).status_code == 409
-        headers = {"X-Pms-Revision": revision}
         assert c.post(path, json={**change, "quantity": True}, headers=headers).status_code == 422
         assert c.post(path, json=change, headers=headers).status_code == 200
         assert c.post(path, json=change, headers=headers).status_code == 409
-        restored = c.post("/api/pms/source", json={"mode": "embedded_sqlite", "source_revision": revision}).json()
-        assert restored["forecast"][0]["stock"] == original["forecast"][0]["stock"]
-        assert restored["bookings"][0]["status"] == "cancelled" and not restored["inventory_moves"]
-        assert c.post("/api/pms/bookings", json=body, headers={"X-Pms-Revision": initial}).status_code == 409
     with TestClient(app) as c:
         current = c.get("/api/pms/overview").json()
-        assert current["stats"]["mode"] == "embedded_sqlite"
-        demo = c.post("/api/pms/source", json={"mode":"demo_225", "source_revision":current["source_revision"]}).json()
-        assert demo["forecast"][0]["stock"] == 600 and len(demo["inventory_moves"]) == 1
+        assert current["stats"]["mode"] == "demo_225" and len(current["rooms"]) == 225
+        assert new.items() <= current["bookings"][0].items()
+        assert len(current["bookings"]) == len(original["bookings"]) + 1
+        assert current["forecast"][0]["stock"] == 600 and len(current["inventory_moves"]) == 1
+        assert c.post(f"/api/pms/bookings/{new['id']}/cancel", headers=headers).status_code == 409
+        assert c.post(f"/api/pms/bookings/{new['id']}/cancel",
+                      headers={"X-Pms-Revision": current["source_revision"]}).json()["ok"]
+        reset = c.post("/api/demo/reset").json()["summary"]["pms_summary"]
+        restored = c.get("/api/pms/overview").json()
+        assert reset["source_revision"] == restored["source_revision"] != current["source_revision"]
+        assert reset["occupancy"]["total"] == len(restored["rooms"]) == 225
+        assert restored["forecast"][0]["stock"] == original["forecast"][0]["stock"]
+        assert restored["stats"]["open_tasks_count"] == original["stats"]["open_tasks_count"] > 0
+        assert not restored["inventory_moves"] and not any(r["needs_review"] for r in restored["rooms"])
+        assert {b["booking_ref"] for b in restored["bookings"]} == {b["booking_ref"] for b in original["bookings"]}
+        assert c.post("/api/pms/bookings", json=body, headers={"X-Pms-Revision": current["source_revision"]}).status_code == 409
+        assert c.post("/api/pms/bookings", json=body, headers={"X-Pms-Revision": restored["source_revision"]}).status_code == 200
+
+
+def test_demo_reset_does_not_erase_legacy_local_orders_or_stock(tmp_path):
+    app = mock_app(tmp_path)
+    legacy = Database(Settings(root=tmp_path).db_path, seed_rooms=[("1501", 15, "king", "大床房", "vacant_clean")])
+    try:
+        legacy.create_booking(booking_ref="LEGACY", room_no="1501", guest_label="宾客")
+        EmbeddedPmsAdapter(legacy).change_inventory("water", operation="count", quantity=777, revision=0)
+        legacy.close()
+        with TestClient(app) as c:
+            assert c.post("/api/demo/reset").status_code == 200
+            view = c.get("/api/pms/overview").json()
+            assert not any(b["booking_ref"] == "LEGACY" for b in view["bookings"])
+            assert view["forecast"][0]["stock"] != 777
+            assert app.state.db.get_booking_by_ref("LEGACY") and len(app.state.db.list_rooms()) == 1
+            assert app.state.db.list_inventory()[0]["stock"] == 777
+    finally:
+        legacy.close()
+
+
+def test_existing_full_hotel_without_bookings_keeps_manual_room_changes(tmp_path):
+    app = mock_app(tmp_path)
+    ledger = Database(Settings(root=tmp_path).runtime_dir / "pms-demo-225.sqlite3")
+    try:
+        ledger.update_room_status("1401", "maintenance")
+    finally:
+        ledger.close()
+    with TestClient(app) as c:
+        view = c.get("/api/pms/overview").json()
+        assert len(view["rooms"]) == 225 and not view["bookings"]
+        assert view["rooms"][0]["status"] == "maintenance"
+        assert c.post("/api/demo/reset").status_code == 200
+        restored = c.get("/api/pms/overview").json()
+        assert restored["bookings"] and restored["rooms"][0]["status"] == "occupied"
+
+
+def test_failed_demo_rebuild_keeps_ledger_and_revision(tmp_path, monkeypatch):
+    app = mock_app(tmp_path)
+    with TestClient(app) as c:
+        view = c.get("/api/pms/overview").json()
+        with app.state.pms.write(view["source_revision"]) as ledger:
+            def fail_rebuild(*args, **kwargs):
+                raise RuntimeError("task rebuild interrupted")
+            monkeypatch.setattr(ledger, "reconcile_tasks", fail_rebuild)
+        with pytest.raises(RuntimeError, match="task rebuild interrupted"):
+            app.state.pms.reset_demo()
+        assert c.get("/api/pms/overview").json() == view
 
 
 def test_http_source_validates_before_switch_and_keeps_last_good_snapshot(tmp_path):
@@ -238,40 +303,42 @@ def test_http_source_validates_before_switch_and_keeps_last_good_snapshot(tmp_pa
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     t = Thread(target=server.serve_forever, daemon=True)
     t.start()
+    cfg = Settings(root=tmp_path, pms_snapshot_url=f"http://127.0.0.1:{server.server_port}/snapshot")
+    mgr = PmsManager(EmbeddedPmsAdapter(Database(":memory:"), owns_db=True), cfg, None)
     try:
-        app = mock_app(tmp_path, pms_snapshot_url=f"http://127.0.0.1:{server.server_port}/snapshot")
-        with TestClient(app) as c:
-            def switch():
-                return c.post("/api/pms/source", json={"mode":"external_http", "source_revision":rev})
-            rev = c.get("/api/pms/overview").json()["source_revision"]
-            assert switch().status_code == 502
-            assert c.get("/api/pms/overview").json()["source_revision"] == rev
-            data["rooms"].append(dict(room_no="A1", floor=16, room_type="family", status="occupied", guest_label="张三丰"))
-            data["bookings"].append(dict(room_no="A1", status="checked_in", check_in=day(), check_out=day(2),
-                                         booking_ref="external-private-id", guest_label="张三丰", vip=True))
-            res = switch()
-            assert res.status_code == 200 and "张三丰" not in res.text and "external-private-id" not in res.text
-            assert "vip" not in res.json()["bookings"][0]
-            rev = res.json()["source_revision"]
-            headers = {"X-Pms-Revision":rev}
-            assert res.json()["stats"]["read_only"] and res.json()["forecast"][0]["stock"] == 0
-            for op in ("checkin", "checkout", "cancel"):
-                assert c.post(f"/api/pms/bookings/1/{op}", headers=headers).status_code == 403
-            assert c.post("/api/pms/inventory/water", headers=headers,
-                          json={"operation":"count", "revision":0, "quantity":50}).status_code == 200
-            data["bookings"].append(dict(room_no="A1", status="reserved", check_in=day(), check_out=day(1)))
-            with pytest.raises(ValueError, match="overlapping"):
-                parse_snapshot(data)
-            assert switch().status_code == 502
-            last = c.get("/api/pms/overview").json()
-            assert last["stats"]["sync_error"] and len(last["bookings"]) == 1
-            assert last["forecast"][0]["stock"] == 50
-            data["bookings"].clear()
-            data["rooms"][0]["status"] = "dirty"
-            updated = switch().json()
-            assert not updated["stats"]["sync_error"] and updated["stats"]["occupied_rooms"] == 0
-            assert seen == [("GET", "/snapshot")] * 4
+        rev = mgr.register_adapter(HttpPmsAdapter(cfg, None))["source_revision"]
+        with pytest.raises(PmsValidationError, match="PMS_SYNC_FAILED"):
+            mgr.switch("external_http", rev)
+        assert mgr.overview()["source_revision"] == rev
+        data["rooms"].append(dict(room_no="A1", floor=16, room_type="family", status="occupied", guest_label="张三丰"))
+        data["bookings"].append(dict(room_no="A1", status="checked_in", check_in=day(), check_out=day(2),
+                                     booking_ref="external-private-id", guest_label="张三丰", vip=True))
+        result = mgr.switch("external_http", rev)
+        assert "张三丰" not in str(result) and "external-private-id" not in str(result)
+        assert "vip" not in result["bookings"][0]
+        rev = result["source_revision"]
+        assert result["stats"]["read_only"] and result["forecast"][0]["stock"] == 0
+        with mgr.write(rev) as external:
+            for op in (external.checkin_booking, external.checkout_booking, external.cancel_booking):
+                with pytest.raises(PmsValidationError, match="PMS_READ_ONLY") as denied:
+                    op(1)
+                assert denied.value.http_status == 403
+            external.change_inventory("water", operation="count", revision=0, quantity=50)
+        data["bookings"].append(dict(room_no="A1", status="reserved", check_in=day(), check_out=day(1)))
+        with pytest.raises(ValueError, match="overlapping"):
+            parse_snapshot(data)
+        with pytest.raises(PmsValidationError, match="PMS_SYNC_FAILED"):
+            mgr.switch("external_http", rev)
+        last = mgr.overview()
+        assert last["stats"]["sync_error"] and len(last["bookings"]) == 1
+        assert last["forecast"][0]["stock"] == 50
+        data["bookings"].clear()
+        data["rooms"][0]["status"] = "dirty"
+        updated = mgr.switch("external_http", rev)
+        assert not updated["stats"]["sync_error"] and updated["stats"]["occupied_rooms"] == 0
+        assert seen == [("GET", "/snapshot")] * 4
     finally:
+        mgr.close()
         server.shutdown()
         server.server_close()
         t.join()

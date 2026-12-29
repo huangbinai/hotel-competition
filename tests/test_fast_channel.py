@@ -53,6 +53,29 @@ def test_pending_guide_confirmation_ttl(fast: FastChannel) -> None:
     assert fast.match("走吧", session_id="s2", now=125.0) is None
 
 
+def test_compound_confirmation_requires_a_current_offer_in_the_same_session(fast: FastChannel) -> None:
+    for reply in ("是的，带我过去。", "好的, 请带我去吧！", "对，麻烦你带路。", "是的带我过去", "好。带我去吧"):
+        assert fast.is_guide_confirmation(reply)
+        assert not fast.is_explicit_guide_command(reply)
+        fast.set_pending_guide("guest", "hecheng", now=0)
+        assert fast.match(reply, session_id="other", now=10) is None
+        go = fast.match(reply, session_id="guest", now=13)
+        assert go and (go.intent, go.poi_id) == ("guide", "hecheng")
+        assert fast.match(reply, session_id="guest", now=14) is None
+        fast.set_pending_guide("guest", "niandai", now=20)
+        assert fast.match(reply, session_id="guest", now=41) is None
+
+
+def test_extra_clauses_or_questions_do_not_confirm_the_offered_route(fast: FastChannel) -> None:
+    for reply in ("是的，不用带我过去。", "是的，带我过去吗？", "好的，带我过去？", "好的，等会儿带我去。",
+                  "是的，带我去前台。", "是的，带我过去再去前台。", "“是的，带我过去”怎么说？"):
+        assert not fast.is_guide_confirmation(reply)
+        fast.set_pending_guide("guest", "hecheng", now=0)
+        result = fast.match(reply, session_id="guest", now=13)
+        assert not result or result.poi_id != "hecheng"
+        assert fast.match("是的，带我过去。", session_id="guest", now=14) is None
+
+
 def test_gestures_and_faqs(fast: FastChannel) -> None:
     g = fast.match("给我比个心")
     assert g is None  # not exact trigger "比心" -> safely falls through to LLM
@@ -73,7 +96,6 @@ def test_gestures_and_faqs(fast: FastChannel) -> None:
         "不要带我去前台",
         "我不想去洗手间",
         "“带我去前台”是什么意思",
-        "先去前台再去洗手间",
         "带我去南湖厅",
         "带我去云禾中餐厅附近的商店",
         "带我去二楼四季国际宴会厅",

@@ -1,4 +1,4 @@
-"""Wave 7 M2 tests: fast/slow routing, wish-verb safety, guide_tour dispatch/coalescing, FAQs, and mixed-tool guards."""
+"""Wave 7 M2 tests: fast/slow routing, wish-verb safety, single-destination guidance, FAQs, and mixed-tool guards."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from hotel_bot.dialogue.fast_channel import FastChannel
 from hotel_bot.dialogue.models import ToolCall
 from hotel_bot.dialogue.slow_channel import SlowChannel, build_tools
 from hotel_bot.robot.backend import MockRobotBackend
-from hotel_bot.robot.service import DEFAULT_LOBBY_TOUR_POIS, RobotService
+from hotel_bot.robot.service import RobotService
 from hotel_bot.state import AppState
 
 
@@ -50,22 +50,19 @@ def _build_env(*, llm_caller=None, auto_return_origin: bool = False):
     return settings, engine, robot, backend, state, db
 
 
-def test_config_knowledge_prompts_and_slow_tools_include_guide_tour() -> None:
+def test_config_knowledge_prompts_and_slow_tools_only_offer_single_destinations() -> None:
     settings = Settings.load()
     knowledge = settings.load_knowledge_text()
     prompts = settings.load_prompts()
     assert "迎宾原点" not in knowledge and "多点位" not in knowledge
-    assert "迎宾原点" in prompts["system_prompt"] and "多点位" in prompts["system_prompt"]
-    assert "guide_tour" in str(prompts.get("system_prompt") or "")
+    assert "迎宾原点" in prompts["system_prompt"] and "一次只带到一个目的地" in prompts["system_prompt"]
+    assert "guide_tour" not in str(prompts.get("system_prompt") or "")
     assert "90" in str(prompts.get("system_prompt") or "")
 
     tools = build_tools(["welcome_origin", "front_desk", "restroom"])
     by_name = {t["function"]["name"]: t["function"] for t in tools}
-    assert "guide_tour" in by_name
-    poi_prop = by_name["guide_tour"]["parameters"]["properties"]["poi_ids"]
-    assert poi_prop["type"] == "array"
-    assert poi_prop["minItems"] == 2
-    assert poi_prop["maxItems"] == 6
+    assert "guide_tour" not in by_name
+    assert "guide_to" in by_name
 
 
 def test_live_refusal_homophone_and_declarative_wish_verbs() -> None:
@@ -164,74 +161,31 @@ def test_whole_lobby_guide_tour_fast_path_and_interception(utterance: str, expec
     fast = FastChannel.from_files(ROOT / "config" / "fast_intents.yaml", ROOT / "config" / "pois.json")
     res = fast.match(utterance)
     assert res is not None
-    assert res.intent == "guide_tour"
+    assert res.intent == "clarify" and not res.poi_id
     assert res.lang == expected_lang
-    assert res.poi_id == DEFAULT_LOBBY_TOUR_POIS[0]
-    assert res.poi_ids == DEFAULT_LOBBY_TOUR_POIS
+    assert res.reply == fast.destination_question(expected_lang)
     assert fast.is_valid_return_interception(utterance) is True
 
 
-def test_multi_stop_falls_through_while_fast_guide_tour_executes_and_skips_return_pause() -> None:
-    fast = FastChannel.from_files(ROOT / "config" / "fast_intents.yaml", ROOT / "config" / "pois.json")
-    # Preserve tests/test_fast_channel.py:77 + negation guardrail
-    assert fast.match("先去前台再去洗手间") is None
-    assert fast.match("不要大堂导览") is None
+def test_retired_tour_tool_never_dispatches_or_plays_accompanying_gesture() -> None:
+    def fake_llm(*_):
+        return "请跟我来。", [ToolCall("guide_tour", {"poi_ids": ["front_desk", "restroom"]}),
+                       ToolCall("perform_gesture", {"gesture_id": "wave_hands"})], 128
 
-    pause_calls: list[str] = []
-
-    def fake_llm(messages: list[dict[str, Any]], tools: list[dict[str, Any]]):
-        return "", [ToolCall("guide_tour", {"poi_ids": ["front_desk", "restroom"]})], 128
-
-    _, engine, robot, backend, state, db = _build_env(llm_caller=fake_llm, auto_return_origin=True)
-    orig_pause = robot.pause_return_for_chat
-
-    def _spy_pause(reason: str = "guest_voice_intercept") -> dict[str, Any]:
-        pause_calls.append(reason)
-        return orig_pause(reason)
-
-    robot.pause_return_for_chat = _spy_pause  # type: ignore[method-assign]
+    _, engine, robot, backend, state, db = _build_env(llm_caller=fake_llm)
     try:
-        # 1. Start empty return to origin, then trigger fast guide_tour -> must NOT pause_return_for_chat!
-        ret = robot.goto_poi("welcome_origin", lang="zh")
-        assert ret["ok"] is True and robot.navigation_mode() == "returning"
-
-        tour_fast = engine.handle_text("t_fast", "带我参观大堂")
-        assert tour_fast.channel == "fast" and tour_fast.intent == "guide_tour"
-        assert tour_fast.tool_results[0]["ok"] is True
-        assert tour_fast.tool_results[0]["mode"] == "tour"
-        assert tour_fast.tool_results[0]["poi_ids"] == list(DEFAULT_LOBBY_TOUR_POIS)
-        assert pause_calls == []
-        assert robot.navigation_mode() == "outbound"
-        assert robot.last_head_screen == "hotel_expr_guiding"
-
-        robot.cancel_nav(return_origin=False)
-        backend.commands.clear()
-
-        # 2. Multi-stop "先去前台再去洗手间" falls through to SlowChannel guide_tour with synthesized reply
-        for sid, text in (
-            ("ms_zh", "先去前台再去洗手间"),
-            ("ms_en", "Please take me to the front desk then to the restroom"),
-        ):
-            r = engine.handle_text(sid, text)
-            assert r.channel == "slow"
-            assert r.intent == "guide_tour"
-            assert r.reply.strip() != ""
-            assert r.tool_results[0]["ok"] is True
-            assert r.tool_results[0]["poi_ids"] == ["front_desk", "restroom"]
-            robot.cancel_nav(return_origin=False)
-
-        # 3. Safety denial on guide_tour sets hotel_expr_apology and localized note
-        state.set_motion_paused(True, "测试暂停")
-        denied = engine.handle_text("t_den", "大堂导览")
-        assert denied.tool_results[0]["ok"] is False
-        assert "测试暂停" in denied.reply
-        assert robot.last_head_screen == "hotel_expr_apology"
+        assert engine.fast_channel.match("不要大堂导览") is None
+        result = engine.handle_text("retired", "麻烦领我找一下前面那个柜台并挥挥手")
+        assert result.channel == "slow" and result.intent == "clarify"
+        assert not result.tool_calls and "先去哪" in result.reply
+        assert state.get_active_task() is None
+        assert not any(c["cmd"] in ("navigate", "play_action") for c in backend.commands)
     finally:
         robot.shutdown()
         db.close()
 
 
-def test_slow_channel_coalesces_multiple_guide_to_and_guards_mixed_gesture() -> None:
+def test_slow_channel_rejects_multiple_guide_to_and_guards_mixed_gesture() -> None:
     planned_calls: list[ToolCall] = []
 
     def fake_llm(messages: list[dict[str, Any]], tools: list[dict[str, Any]]):
@@ -239,22 +193,12 @@ def test_slow_channel_coalesces_multiple_guide_to_and_guards_mixed_gesture() -> 
 
     _, engine, robot, backend, _, db = _build_env(llm_caller=fake_llm)
     try:
-        # 1. Multiple guide_to calls in one turn coalesce into single start_lobby_tour!
-        planned_calls[:] = [
-            ToolCall("guide_to", {"poi_id": "front_desk"}),
-            ToolCall("guide_to", {"poi_id": "self_checkin"}),
-            ToolCall("guide_to", {"poi_id": "restroom"}),
-        ]
-        res = engine.handle_text("coal_1", "麻烦先带我去前台再去自助入住机最后去洗手间")
-        assert res.channel == "slow"
-        assert res.intent == "guide_tour"
-        assert len(res.tool_calls) == 1 and res.tool_calls[0]["name"] == "guide_tour"
-        assert res.tool_results[0]["ok"] is True
-        assert res.tool_results[0]["mode"] == "tour"
-        assert res.tool_results[0]["poi_ids"] == ["front_desk", "self_checkin", "restroom"]
-        assert "前台" in res.reply and "洗手间" in res.reply
-        robot.cancel_nav(return_origin=False)
-        backend.commands.clear()
+        # A model emitting multiple navigation commands must not start even the first leg.
+        planned_calls[:] = [ToolCall("guide_to", {"poi_id": pid}) for pid in ("front_desk", "restroom")]
+        res = engine.handle_text("coal_1", "麻烦领我找一下前面那个柜台并挥挥手")
+        assert res.channel == "slow" and res.intent == "clarify"
+        assert not res.tool_calls and not res.tool_results
+        assert not any(c["cmd"] == "navigate" for c in backend.commands)
 
         # 2. Mixed guide_to + perform_gesture (both orders): skips gesture while moving, no TASK_BUSY!
         for order in (

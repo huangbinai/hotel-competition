@@ -21,7 +21,7 @@ async function load() {
     if (controller.signal.aborted) throw new Error('timeout')
     templates.value = result.templates.filter(p => p.builtin && p.items?.length && !p.invalid)
     if (!templates.value.length) throw new Error('empty')
-    selected.value = templates.value.find(p => p.program_id === 'preset_nanhu_romance')
+    selected.value = templates.value.length === 1 ? templates.value[0] : undefined
   } catch {
     failed.value = true
   } finally {

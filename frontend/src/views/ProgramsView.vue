@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { AlertTriangle, CalendarClock, ClipboardCheck, Copy, Hand, Heart, History, LayoutTemplate, MonitorPlay, Music2, Pencil, Play, Plus, ShieldAlert, Sparkles, Trash2, X } from 'lucide-vue-next'
+import { AlertTriangle, CalendarClock, ClipboardCheck, Copy, Hand, History, MonitorPlay, Music2, Pencil, Play, Plus, ShieldAlert, Sparkles, Trash2, X } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import ProgramDirector from '@/components/programs/ProgramDirector.vue'
@@ -16,7 +16,7 @@ import { api, formatApiError, type CatalogItem, type HeadScreenAsset, type Progr
 
 const { activeTask, motionPaused, estopActive, showToast, refreshAll, health, programEvent } = useBotState()
 
-const activeTab = ref<'programs' | 'actions' | 'schedules' | 'templates'>('programs')
+const activeTab = ref<'programs' | 'actions' | 'schedules'>('programs')
 
 const programs = ref<ProgramRecord[]>([])
 const builtins = ref<ProgramRecord[]>([])
@@ -33,18 +33,27 @@ const startingId = ref<string | null>(null)
 const director = ref<InstanceType<typeof ProgramDirector>>()
 const calendar = ref<InstanceType<typeof ProgramSchedules>>()
 const screens = ref<HeadScreenAsset[]>([])
+const playingAsset = ref('')
+async function playExpression(asset: HeadScreenAsset) {
+  if (playingAsset.value || startBlocked.value || activeTask.value) return
+  playingAsset.value = asset.asset_id
+  try {
+    const result = await api.playHeadScreen(asset.asset_id)
+    if (result.ok) showToast(`机器人头屏已切换为「${asset.label_zh}」`)
+    else showToast(result.detail || '头屏未确认播放', 'error')
+  } catch (err) { showToast(formatApiError(err), 'error') }
+  finally { playingAsset.value = '' }
+}
 const studio = ref<InstanceType<typeof ProgramStudio>>()
 const editing = ref<ProgramRecord | null>()
 const asCopy = ref(false)
 const rehearsal = ref<ProgramRecord>()
-const shows = computed(() => programs.value.filter(p => !p.is_template))
-const templates = computed(() => [...builtins.value, ...programs.value.filter(p => p.is_template)])
-const demo = computed(() => builtins.value.find(p => p.program_id === 'preset_nanhu_romance'))
+const templates = computed(() => [...programs.value.filter(p => p.is_template), ...builtins.value])
 const editable = computed(() => editing.value !== undefined)
 const browsing = computed(() => !editable.value && !rehearsal.value && !composing.value && !reviewing.value)
 const recentId = ref('')
 const visiblePrograms = computed(() => {
-  const list = activeTab.value === 'templates' ? templates.value : shows.value
+  const list = programs.value
   const recent = list.find(p => p.program_id === recentId.value)
   return recent ? [recent, ...list.filter(p => p !== recent)] : list
 })
@@ -152,7 +161,7 @@ async function loadAll() {
   } catch (err) {
     if (request !== loadEpoch) return
     loadError.value = formatApiError(err)
-    showToast(`加载节目单失败：${loadError.value}`, 'error')
+    showToast(`加载节目库失败：${loadError.value}`, 'error')
   } finally {
     if (request === loadEpoch) loading.value = false
   }
@@ -192,7 +201,7 @@ function showTop() {
 function saved(record: ProgramRecord, play: boolean) {
   editing.value = undefined
   recentId.value = record.program_id
-  activeTab.value = record.is_template ? 'templates' : 'programs'
+  activeTab.value = 'programs'
   showTop()
   showToast(`已保存《${record.name}》`)
   void loadAll()
@@ -201,7 +210,7 @@ function saved(record: ProgramRecord, play: boolean) {
 }
 function templateSaved(record: ProgramRecord) {
   recentId.value = record.program_id
-  showToast(`已另存为模板《${record.name}》`)
+  showToast(`已另存为预设《${record.name}》`)
   void loadAll()
 }
 function rehearse(program: ProgramRecord) {
@@ -377,12 +386,7 @@ onBeforeUnmount(() => { loadEpoch++; runsEpoch++; window.clearTimeout(followUpTi
             @click="activeTab = 'programs'"
           >
             <CalendarClock class="h-3.5 w-3.5" />
-            酒店节目单 ({{ shows.length }})
-          </button>
-          <button role="tab" data-testid="programs-tab-templates" :aria-selected="activeTab === 'templates'"
-            class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold"
-            :class="activeTab === 'templates' ? 'bg-white text-nanhu-jade shadow-sm' : 'text-[#526e68]'" @click="activeTab = 'templates'">
-            <LayoutTemplate class="h-3.5 w-3.5" />节目模板 ({{ templates.length }})
+            节目库 ({{ programs.length }})
           </button>
           <button
             type="button"
@@ -435,22 +439,13 @@ onBeforeUnmount(() => { loadEpoch++; runsEpoch++; window.clearTimeout(followUpTi
       {{ estopActive ? '急停已激活' : '运动已暂停' }}，已锁定演出与快捷动作。
     </p>
 
-    <section v-if="browsing && (activeTab === 'programs' || activeTab === 'templates')" class="pb-4">
-      <div v-if="demo && activeTab === 'programs'" class="mb-3.5 flex flex-wrap items-center gap-3 rounded-2xl border border-nanhu-gold/35 bg-nanhu-gold-wash px-4 py-3 sm:px-5">
-        <Heart class="h-5 w-5 shrink-0 text-nanhu-gold-dark" />
-        <div class="min-w-48 flex-1">
-          <h3 class="font-serif font-bold text-nanhu-jade">{{ demo.name }} <span class="ml-1 text-xs font-medium text-nanhu-gold-dark">比赛示范</span></h3>
-          <p class="mt-1 text-xs leading-5 text-nanhu-ink-muted">双语迎宾、比心、庆典舞与合影 · {{ demo.items.length }} 步，约 {{ Math.ceil(demo.duration_sec) }} 秒，另含两次人工确认</p>
-        </div>
-        <button class="p2-btn" @click="rehearse(demo)"><MonitorPlay />示范彩排</button>
-        <button class="p2-btn primary" @click="openEditor(demo,true)">用此模板编排</button>
-      </div>
+    <section v-if="browsing && activeTab === 'programs'" class="pb-4">
       <div v-if="loading && !programs.length" class="nanhu-card py-10 text-center text-xs text-nanhu-ink-muted">
         正在载入酒店节目库…
       </div>
 
       <p v-else-if="!visiblePrograms.length" class="nanhu-card p-10 text-center text-sm text-nanhu-ink-muted">
-        {{ activeTab === 'templates' ? '在编排工作台选择“另存为模板”，即可在这里复用。' : '还没有节目，点击“新建节目”开始编排。' }}
+        还没有节目。点击“新建节目”自由编排，或在工作台中套用预设。
       </p>
       <div v-else class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <article
@@ -470,7 +465,7 @@ onBeforeUnmount(() => { loadEpoch++; runsEpoch++; window.clearTimeout(followUpTi
             </div>
 
             <h4 class="mt-2.5 break-words font-serif text-[17px] font-bold text-nanhu-jade">{{ p.name }}
-              <span v-if="p.builtin" class="ml-1 text-xs font-medium text-nanhu-ink-muted">酒店预设</span>
+              <span v-if="p.is_template" class="ml-1 text-xs font-medium text-nanhu-ink-muted">自存预设</span>
               <span v-else-if="p.review_state === 'pending'" class="ml-1 text-xs font-semibold text-nanhu-gold-dark">AI 草稿 · 待确认</span>
               <span v-else-if="p.review_state === 'approved'" class="ml-1 text-xs font-medium">AI 编排 · 已确认</span>
             </h4>
@@ -497,7 +492,7 @@ onBeforeUnmount(() => { loadEpoch++; runsEpoch++; window.clearTimeout(followUpTi
           <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-nanhu-border pt-3">
             <div class="flex flex-wrap items-center gap-2">
               <button v-if="p.review_state === 'pending'" class="p2-btn primary" :disabled="!!p.invalid || editingDisabled" @click="review(p)"><ClipboardCheck />预览确认</button>
-              <button v-else-if="p.is_template" class="p2-btn primary" :disabled="!!p.invalid || editingDisabled" @click="openEditor(p,true)"><Plus />使用模板</button>
+              <button v-else-if="p.is_template" class="p2-btn primary" :disabled="!!p.invalid || editingDisabled" @click="openEditor(p,true)"><Plus />用作新节目</button>
               <button
                 v-else
                 type="button"
@@ -554,6 +549,17 @@ onBeforeUnmount(() => { loadEpoch++; runsEpoch++; window.clearTimeout(followUpTi
 
     <!-- Tab 2: Quick 5 Dances + 11 Gestures -->
     <div v-if="browsing && activeTab === 'actions'" class="grid grid-cols-1 gap-4 lg:grid-cols-12">
+      <details v-if="screens.length" class="nanhu-card p-4 text-xs lg:col-span-12">
+        <summary class="cursor-pointer font-semibold text-nanhu-jade">机器人头屏试播（{{ screens.length }}）</summary>
+        <p class="my-3 text-nanhu-ink-muted">点击后会立即切换机器人面部屏幕。请在机器人空闲时试播。</p>
+        <div v-for="group in new Set(screens.map(s => s.group))" :key="group" class="mt-3 flex flex-wrap items-center gap-2">
+          <span class="w-16 font-semibold text-nanhu-ink-muted">{{ group }}</span>
+          <button v-for="asset in screens.filter(s => s.group === group)" :key="asset.asset_id" type="button"
+            :disabled="!!playingAsset || startBlocked || !!activeTask" class="rounded-lg border border-nanhu-border px-3 py-2 hover:bg-nanhu-mist disabled:opacity-50" @click="playExpression(asset)">
+            {{ playingAsset === asset.asset_id ? '播放中…' : asset.label_zh }}
+          </button>
+        </div>
+      </details>
       <section class="nanhu-card p-4 sm:p-5 lg:col-span-6">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">

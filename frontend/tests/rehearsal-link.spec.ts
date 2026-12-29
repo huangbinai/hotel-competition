@@ -5,7 +5,7 @@ import App from '@/App.vue'
 import dashboardRouter from '@/router'
 
 const show = {
-  program_id: 'preset_nanhu_romance', name: '南湖浪漫婚宴', builtin: true, duration_sec: 3,
+  program_id: 'preset_lobby', name: '初见南湖 · 大堂迎宾', builtin: true, duration_sec: 3,
   items: [{ type: 'speech', label: '迎宾', text: '欢迎', estimated_sec: 3 }]
 }
 
@@ -33,7 +33,7 @@ describe('独立彩排链接', () => {
     })
     vi.stubGlobal('fetch', fetcher)
     const w = await openLink()
-    expect(w.text()).toContain('南湖浪漫婚宴')
+    expect(w.text()).toContain('初见南湖 · 大堂迎宾')
     expect(w.text()).not.toContain('开始演出')
     expect(w.get('[data-testid=rehearsal-play]').text()).toBe('开始彩排')
     await w.get('[data-testid=rehearsal-play]').trigger('click')

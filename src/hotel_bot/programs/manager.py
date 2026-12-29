@@ -64,9 +64,18 @@ class ProgramManager:
         return record
 
     def _copies_unreviewed(self, plan: dict[str, Any]) -> bool:
-        def content(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            # Previously saved drafts predate per-track display estimates.
-            return [{k: v for k, v in step.items() if k not in ("label", "speech_sec", "motion_sec")} for step in items]
+        def content(items: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+            # Grouping, titles and regenerated display estimates must not
+            # turn a pending copy into an independently approved program.
+            parts = []
+            for step in items:
+                layers = step.get("layers") if step.get("type") == "parallel" else [step]
+                if not isinstance(layers, list) or not all(isinstance(s, dict) for s in layers):
+                    return None
+                parts.extend({k: v for k, v in layer.items()
+                              if k not in ("label", "speech_sec", "motion_sec", "estimated_sec", "prompt_sec")}
+                             for layer in layers)
+            return parts
         target = content(plan["items"])
         return any(row["review_state"] == "pending" and isinstance(row.get("items"), list)
                    and all(isinstance(step, dict) for step in row["items"]) and content(row["items"]) == target

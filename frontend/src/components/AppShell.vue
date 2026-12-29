@@ -193,12 +193,12 @@ async function toggleMute() {
 
 async function handleResetDemo() {
   if (resettingDemo.value || !health.value?.mock) return
-  if (typeof window.confirm === 'function' && !window.confirm('将停止当前模拟任务，重置本地样本的对话、告警、房态、预订、库存和流水。全店模拟与外部来源不受影响。确认重置吗？')) return
+  if (typeof window.confirm === 'function' && !window.confirm('将停止当前模拟任务，恢复全店 225 间客房的初始房态、预订、耗材和工单，并清除自定义耗材、采购记录、库存流水、校准数据、模拟对话和告警。确认重置吗？')) return
   resettingDemo.value = true
   opsOpen.value = false
   try {
     await triggerDemoReset()
-    showToast('已重置酒店标准演示数据', 'info')
+    showToast('已恢复全店演示数据', 'info')
   } catch (err) {
     showToast(`重置失败：${formatApiError(err)}`, 'error')
   } finally {

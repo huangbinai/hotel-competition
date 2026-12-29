@@ -37,7 +37,6 @@ class FastMatchResult:
     reply: str
     lang: str
     poi_id: str | None = None
-    poi_ids: tuple[str, ...] = ()
     gesture_id: str | None = None
     faq_id: str | None = None
     dining_id: str | None = None  # Source-backed onward directions. Never a physical POI.
