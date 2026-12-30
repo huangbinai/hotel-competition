@@ -15,6 +15,7 @@ from .catalog import COLUMNS, apply_import, describe_items, preview_import, reco
 from .errors import PmsValidationError, conflict
 from .forecast import forecast_with_scenarios
 from .supply import inventory_for_day, list_purchases, purchase_view, record_usage, seal_usage
+from .validation import save_tomorrow
 from .tasks import (
     VALID_DEPARTMENTS,
     VALID_PRIORITIES,
@@ -546,6 +547,8 @@ class BasePmsAdapter:
                 return task  # A retry, including one from a previous dirty cycle, has no side effects.
             if task["status"] == "cancelled":
                 raise conflict("TASK_CANCELLED", "该任务已取消，无法完成")
+            if task["task_type"] == "checkin_help" and task["status"] != "in_progress":
+                raise conflict("CHECKIN_ACCEPT_REQUIRED", "请先接手入住求助，现场处理后再结单")
             if task["task_type"] == "consumables_replenish":
                 raise conflict("INVENTORY_REQUIRED", "请先登记到货或盘点，补货需求解除后自动完成工单")
             if complete_cleaning:
@@ -583,6 +586,9 @@ class BasePmsAdapter:
         sync_cleaning_cycles(self.db, self.mode, rooms, today.isoformat())
         seal_usage(self.db, self.mode, today)
         rows, _, _ = self._forecast(rooms, bookings, today, self.default_horizon_days)
+        future = rows if self.default_horizon_days >= 2 else self._forecast(rooms, bookings, today, 2)[0]
+        with self.db.transaction() as conn:
+            save_tomorrow(conn, self.mode, today, future)
         rules = self.get_ops_rules()
         return reconcile_tasks(self.db, self.mode, rooms, bookings, rows, today, now_cn=now,
                                cutoff_hour=self.checkout_cutoff_hour, rules=rules)
@@ -648,6 +654,7 @@ class BasePmsAdapter:
                 "demand_horizon": r["demand_horizon"],
                 "replenish_qty": r["replenish_qty"],
                 "recommended_order_qty": r["recommended_order_qty"],
+                "advance_plan": r["advance_plan"],
                 "trigger_reason": r["trigger_reason"],
                 "shortage_date": r["shortage_date"],
                 "incoming_qty": r["incoming_qty"],
@@ -669,6 +676,7 @@ class BasePmsAdapter:
             "plan": plan,
             "scenario_plan": scenario_plan,
             "horizon_days": horizon,
+            "task_horizon_days": self.default_horizon_days,
             "business_date": effective_today.isoformat(),
             "exceptions": exceptions,
             "ops_rules": rules,

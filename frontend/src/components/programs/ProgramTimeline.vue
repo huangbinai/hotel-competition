@@ -2,7 +2,7 @@
 import { ArrowLeft, ArrowRight, Copy, GripVertical, Layers3, Link2, LockKeyhole, Magnet, Maximize, Minus, PauseCircle, Plus, Scissors, Trash2, Ungroup } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ProgramItem } from '@/services/api'
-import { stepMeta } from './steps'
+import { stepMeta, waitRoles } from './steps'
 import {
   canLayer, clipsFor, delayKey, groupOf, itemCount, layerAt, layersOf, layoutTracks, moveClip, screenLength, stepNumber, timecode, trackStart,
   tracks, triggerFor, triggerText, trimScreen, waitWidth, type Clip, type Track
@@ -178,7 +178,8 @@ const hint = computed(() => {
     const key = d.clip.track
     return triggerFor(item, key) === 'time' ? `片段起点 +${(item[delayKey(key)] || 0).toFixed(1)} 秒` : triggerText(item, key)
   }
-  if (selected.value.wait) return '人工确认后继续，不计入时长'
+  if (selected.value.wait) return selected.value.item.wait_mode === 'optional'
+    ? '普通等待 · 可跳过，不计入时长' : '必需确认 · 不可跳过，不计入时长'
   if (selected.value.item.type === 'countdown_photo') return '合影三轨联动，倒计时自动对齐'
   if (triggerFor(selectedPart.value, props.track) !== 'time') return '已关联 · 横拖调整触发后的延迟'
   return '拖片段移位 · 拖标题换序 · 右键更多'
@@ -345,7 +346,7 @@ function nudge(dir: number) {
       <template v-if="notice">{{ notice }}</template>
       <template v-else>
         <b>{{ stepNumber(index) }}</b>
-        <span class="truncate">{{ isClip ? activeClip?.title : selected.item.label || stepMeta(selected.item.type).name }}</span>
+        <span :class="selected.wait ? 'whitespace-normal break-words' : 'truncate'">{{ isClip ? activeClip?.title : selected.item.label || stepMeta(selected.item.type).name }}</span>
         <span v-if="selected.item.layers" class="shrink-0 font-medium text-nanhu-jade">{{ selected.item.layers.length }} 段并行</span>
         <span v-if="!selected.wait" class="shrink-0 font-mono text-[#526e68]">{{ timecode(selected.start + (isClip ? activeClip?.start || 0 : 0)) }} – {{ timecode(selected.start + (isClip ? (activeClip?.start || 0) + (activeClip?.length || 0) : selected.length)) }}</span>
         <button v-if="isClip" class="ml-auto shrink-0" title="选中本环节的所有片段" @click="emit('seek',index,seconds)">选整个环节</button>
@@ -381,8 +382,10 @@ function nudge(dir: number) {
                   <span>{{ c.item.label || stepMeta(c.item.type).name }}</span>
                 </span>
               </button>
-              <button v-if="c.wait" class="wait-marker" :title="c.item.label" :aria-label="c.item.label" @click="emit('seek',c.i,0)">
-                <PauseCircle />确认
+              <button v-if="c.wait" class="wait-marker" :title="c.item.label"
+                :aria-label="`${waitRoles[c.item.wait_role || 'stage']} · ${c.item.wait_mode === 'optional' ? '可跳过' : '必需确认'} · ${c.item.label}`"
+                @click="emit('seek',c.i,0)">
+                <PauseCircle /><span>{{ waitRoles[c.item.wait_role || 'stage'] }}</span>{{ c.item.wait_mode === 'optional' ? '可跳过' : '必确认' }}
               </button>
               <template v-else>
                 <div v-for="t in tracks" :key="t.key" :data-track="t.key" class="track-lane"

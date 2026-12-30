@@ -19,6 +19,8 @@ from ..config import redact_text
 
 logger = logging.getLogger(__name__)
 MAX_BODY = 1024 * 1024
+MAX_RESOURCE_RESPONSE = 4 * 1024 * 1024
+MAX_MAP_RESPONSE = 16 * 1024 * 1024
 LEASE_RENEW_INTERVAL_SEC = 2.5
 
 # Verified A3-Ultra arrival pointing .mcap metadata matching hdu_bridge DEFAULT_HOTEL_RESOURCES.
@@ -45,6 +47,7 @@ class RobotBackend(Protocol):
     """Hardware-facing contract implemented by HduHttpBackend and MockRobotBackend."""
 
     def health(self) -> dict[str, Any]: ...
+    def resource_inventory(self) -> dict[str, Any]: ...
     def telemetry(self) -> dict[str, Any]: ...
     def fresh_telemetry(self) -> dict[str, Any]: ...
     def clearance(self, radius_m: float = 2.0) -> dict[str, Any]: ...
@@ -159,12 +162,18 @@ class HduHttpBackend:
         if query:
             path += "?" + urlencode(query)
         body = None if payload is None else json.dumps(payload, allow_nan=False).encode("utf-8")
+        if endpoint == "maps" and body is None and "map_id" in query:
+            limit = MAX_MAP_RESPONSE
+        elif endpoint == "resources" and body is None:
+            limit = MAX_RESOURCE_RESPONSE
+        else:
+            limit = MAX_BODY
         conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout or self.timeout)
         try:
             conn.request("GET" if body is None else "POST", path, body, self._headers)
             resp = conn.getresponse()
             status = resp.status
-            raw = resp.read(MAX_BODY + 1)
+            raw = resp.read(limit + 1)
         except TimeoutError as exc:
             raise RobotBackendError("BRIDGE_TIMEOUT", f"{endpoint} timed out after {timeout or self.timeout}s") from exc
         except (OSError, http.client.HTTPException) as exc:
@@ -173,8 +182,8 @@ class HduHttpBackend:
         finally:
             conn.close()
 
-        if len(raw) > MAX_BODY:
-            raise RobotBackendError("BRIDGE_RESPONSE_TOO_LARGE", f"{endpoint} exceeded {MAX_BODY} bytes", status)
+        if len(raw) > limit:
+            raise RobotBackendError("BRIDGE_RESPONSE_TOO_LARGE", f"{endpoint} exceeded {limit} bytes", status)
         text = raw.decode("utf-8", errors="replace")
         try:
             data = json.loads(text)
@@ -309,6 +318,13 @@ class HduHttpBackend:
     def health(self, *, timeout: float | None = None) -> dict[str, Any]:
         return self._request("health", timeout=timeout)
 
+    def resource_inventory(self) -> dict[str, Any]:
+        return self._request("resources", timeout=max(self.timeout, 12.0))
+
+    def read_maps(self, map_id: str = "") -> dict[str, Any]:
+        """Authenticated read only. Never take a motion lease for map management."""
+        return self._request("maps", timeout=max(self.timeout, 7.0), **({"map_id": map_id} if map_id else {}))
+
     def telemetry(self) -> dict[str, Any]:
         return self._request("telemetry", timeout=min(self.timeout, 1.0))
 
@@ -406,7 +422,10 @@ class HduHttpBackend:
             payload["clearance_tier"] = eff_tier
         if duration_ms is not None:
             payload["duration_ms"] = max(1000, min(30_000, int(duration_ms)))
-        return self._leased_request("aimdk/action", payload, timeout=max(self.timeout, 5.0))
+        result = self._leased_request("aimdk/action", payload, timeout=max(self.timeout, 5.0))
+        if result.get("cmd_id") != payload["cmd_id"]:
+            raise RobotBackendError("ACTION_UNCONFIRMED", "动作回执与本次指令不符")
+        return result
 
     def action_status(self, cmd_id: str) -> dict[str, Any]:
         return self._request("aimdk/action/status", cmd_id=cmd_id)
@@ -437,7 +456,10 @@ class HduHttpBackend:
             "priority_level": "INTERACTION_L6",
             "is_interrupted": bool(is_interrupted),
         }
-        return self._leased_request("aimdk/tts", payload)
+        result = self._leased_request("aimdk/tts", payload)
+        if result.get("trace_id") != payload["trace_id"]:
+            raise RobotBackendError("TTS_UNCONFIRMED", "语音回执与本次指令不符")
+        return result
 
     def tts_status(self, trace_id: str) -> dict[str, Any]:
         return self._request("aimdk/tts/status", trace_id=trace_id)
@@ -483,9 +505,11 @@ class MockRobotBackend:
 
     def __init__(self, *, auto_complete_nav_sec: float | None = None) -> None:
         self._lock = threading.Lock()
+        self.inventory_instance = uuid4().hex[:24]
         self.commands: list[dict[str, Any]] = []
         self._task_seq = 100
         self.nav_states: dict[int, str] = {}
+        self._nav_goals: dict[int, dict[str, Any]] = {}
         self._nav_started_at: dict[int, float] = {}
         self.auto_complete_nav_sec: float | None = (
             max(0.0, float(auto_complete_nav_sec)) if auto_complete_nav_sec is not None else None
@@ -512,14 +536,54 @@ class MockRobotBackend:
         logger.debug("mock_robot_command %s", entry)
         return entry
 
+    def _apply_goal_pose_locked(self, task_id: int) -> None:
+        goal = self._nav_goals.get(task_id)
+        if not isinstance(goal, dict):
+            return
+        target = goal.get("target")
+        if not isinstance(target, dict):
+            return
+        x, y = target.get("x"), target.get("y")
+        yaw = target.get("yaw", 0.0)
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            pose = dict(self.mock_telemetry.get("pose") or {})
+            pose.update(x=round(float(x), 3), y=round(float(y), 3), yaw=round(float(yaw or 0.0), 4), floor="1F")
+            self.mock_telemetry["pose"] = pose
+
     def complete_nav(self, task_id: int | None = None, state: str = "SUCCEEDED") -> int | None:
         """Deterministically transition an active mock nav task (for tests/demos)."""
         with self._lock:
             target = task_id if task_id is not None else self._task_seq
             if target in self.nav_states:
                 self.nav_states[target] = state
+                if state == "SUCCEEDED":
+                    self._apply_goal_pose_locked(target)
                 return target
         return None
+
+    def resource_inventory(self) -> dict[str, Any]:
+        from .service import DANCE_CATALOG, GESTURE_RESOURCES
+
+        times = {r["id"]: r["duration_sec"] for r in DANCE_CATALOG}
+        aliases: dict[tuple[str, str], list[str]] = {}
+        for alias, (kind, name, _) in GESTURE_RESOURCES.items():
+            if not name.startswith(("mc:", "/")):
+                aliases.setdefault((kind, name), []).append(alias)
+        items = [dict(key=f"sync_{kind}_{i:024x}", name=name, kind=kind, seconds=times.get(ids[0], 5),
+                      source="native", aliases=ids, eligible=False)
+                 for i, ((kind, name), ids) in enumerate(aliases.items())]
+        items.append(dict(key="sync_dance_" + "f" * 24, name="模拟舞蹈", kind="dance", seconds=18.5,
+                          source="native", aliases=[], eligible=True))
+        for code, kind, name in [(1, "motion", "模拟挥手"), (2, "emoticon", "模拟微笑"), (3, "audio", "模拟音频"),
+                                 (6, "skill", "模拟才艺"), (8, "offring_work", "模拟创作")]:
+            items.append(dict(key=f"res_{code}_1_" + "a" * 24, kind=kind, resource_id=1, name=name, seconds=10,
+                              source="linkcraft" if code == 8 else "default", aliases=[], eligible=False))
+            if code == 8:
+                items[-1].update(whole_body=True, interruptible=False, tracks={"motions": 1, "audios": 1},
+                                 package=dict(check="verified", work_key="sync_work_" + "b" * 24, dof=29,
+                                              motion_ms=10000, motion_start_ms=0, audio_ms=9000, audio_start_ms=0,
+                                              feedback=False, player=False))
+        return dict(ok=True, instance=self.inventory_instance, items=items, missing=[])
 
     def health(self) -> dict[str, Any]:
         with self._lock:
@@ -527,6 +591,7 @@ class MockRobotBackend:
         return {
             "ok": True,
             "version": "mock-2.0",
+            "inventory_instance": self.inventory_instance,
             "active_pnc_task_id": active,
             "active_action_cmd_id": None,
             "pnc_pending": False,
@@ -569,6 +634,7 @@ class MockRobotBackend:
             self._task_seq += 1
             task_id = self._task_seq
             self.nav_states[task_id] = "RUNNING"
+            self._nav_goals[task_id] = dict(goal or {})
             self._nav_started_at[task_id] = time.monotonic()
         self._record("navigate", task_id=task_id, poi_id=poi_id, goal=goal or {})
         return {"ok": True, "accepted": True, "task_id": task_id, "poi_id": poi_id, "status": "STARTED"}
@@ -582,6 +648,7 @@ class MockRobotBackend:
                 if started is not None and (time.monotonic() - started) >= self.auto_complete_nav_sec:
                     state = "SUCCEEDED"
                     self.nav_states[tid] = state
+                    self._apply_goal_pose_locked(tid)
         return {"ok": True, "task_id": tid, "state": state, "cached": False, "error": None}
 
     def pnc_control(self, task_id: int, action: str) -> dict[str, Any]:

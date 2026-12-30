@@ -1,10 +1,10 @@
 import { init, use, type EChartsCoreOption } from 'echarts/core'
-import { BarChart, PieChart } from 'echarts/charts'
+import { BarChart, LineChart, PieChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { onBeforeUnmount, ref, watch } from 'vue'
 
-use([BarChart, PieChart, GridComponent, TooltipComponent, CanvasRenderer])
+use([BarChart, LineChart, PieChart, GridComponent, TooltipComponent, CanvasRenderer])
 
 function supportsCanvas(): boolean {
   if (typeof document === 'undefined') return false
@@ -37,8 +37,9 @@ export function useDashboardChart(options: () => EChartsCoreOption) {
         chart = init(el)
         chart.setOption(options())
         observer?.observe(el)
-      } catch {
-        chart = undefined
+      } catch (error) {
+        console.error('图表初始化失败', error)
+        dispose()
       }
     },
     { flush: 'post' }
@@ -47,7 +48,7 @@ export function useDashboardChart(options: () => EChartsCoreOption) {
   watch(
     options,
     (value) => {
-      if (chart) chart.setOption(value)
+      if (chart) chart.setOption(value, { notMerge: true })
     },
     { flush: 'post' }
   )

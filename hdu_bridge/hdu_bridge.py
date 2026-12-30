@@ -15,9 +15,12 @@ No URL, executable RPC name or unverified resource ID is taken from the wire.
 """
 
 import argparse
+import base64
+import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -37,12 +40,14 @@ from typing import Protocol
 from urllib.parse import parse_qs, urlsplit
 
 if __package__:
-    from . import hfa_face, ros_rpc
+    from . import hfa_face, linkcraft, resource_inventory, ros_rpc
 else:
     # Both an isolated (-I) script and the zipapp have sibling hfa_face and ros_rpc.
     sys.path.insert(0, str(Path(__file__).parent))
     try:
         import hfa_face
+        import linkcraft
+        import resource_inventory
         import ros_rpc
     finally:
         sys.path.pop(0)
@@ -51,7 +56,14 @@ else:
 ADDRESS = ("127.0.0.1", 18739)
 VERSION = "1.0"
 MAX_BODY = 65536
+MAP_ROOT = Path("/agibot/data/var/MapManagerModule")
+MAP_IMAGE_LIMIT = 8 * 1024 * 1024
+MAP_TOPOLOGY_LIMIT = 2 * 1024 * 1024
 POLL_MS = 5000
+# A fresh wheel sample can request an earlier status read for the same running job.
+# It never supplies the arrival result. Diagnostic and error backoff remain independent.
+PNC_SETTLE_POLL_MS = 500
+PNC_SETTLE_MAX_READS = 3
 # One active utterance can be shorter than a second (photo countdown).
 # Keep the slow navigation/diagnostic budget independent of its receipts.
 ACTIVE_TTS_POLL_MS = 200
@@ -594,16 +606,40 @@ class PendingAlert:
 class RosTelemetry:
     """Independent source times; a failed callback invalidates only its own channel."""
 
-    def __init__(self, clock=monotonic_ms, on_motion=None):
+    def __init__(self, clock=monotonic_ms, on_motion=None, on_skill=None):
         self.clock = clock
         self._lock = threading.Lock()
         self._samples = {}
         self._pending_alert = None
         self._motion_ns = 0
         self._on_motion = on_motion
+        self._on_skill = on_skill
+        self._skill_seen = None
+
+    def skill_publishers(self, count):
+        with self._lock:
+            self._skill_seen = self.clock() if count == 1 else None
+
+    def skill_connected(self):
+        with self._lock:
+            return self._skill_seen is not None and 0 <= self.clock() - self._skill_seen <= MAX_AGE_MS
 
     def receive(self, topic, message, now_ns):
         received = self.clock()
+        if topic == linkcraft.TOPIC:
+            if not self._on_skill:
+                return
+            try:
+                if message.serialization_type != "pb" or not 0 < len(message.data) <= 1024:
+                    raise ValueError("invalid skill status wrapper")
+                event = linkcraft.status(ros_rpc.decode_wire_fields(ros_rpc.wrapper_octets(message.data)))
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                self.skill_publishers(0)
+                self._on_skill(None, received)
+                return
+            if event is not None:
+                self._on_skill(event, received)
+            return
         try:
             ns, fields = (odometry_fields(message) if topic == ODOM_TOPIC else safety_fields(topic, message))
             if topic == ALERT_TOPIC:
@@ -650,6 +686,7 @@ class RosTelemetry:
         with self._lock:
             self._samples.clear()
             self._motion_ns = 0
+            self._skill_seen = None
 
     def confirm_no_alerts(self, started_ms, stamp_ns):
         """Only a new, successful empty GetAlertList can retire a ROS alarm."""
@@ -720,7 +757,7 @@ def run_ros(sensor, kind, topic, frame, done, telemetry):
             def update(message):
                 telemetry.receive(source, message, node.get_clock().now().nanoseconds)
 
-            node.create_subscription(msg_type, source, update, qos_profile_sensor_data)
+            return node.create_subscription(msg_type, source, update, qos_profile_sensor_data)
 
         if kind != "none":
             try:
@@ -735,6 +772,7 @@ def run_ros(sensor, kind, topic, frame, done, telemetry):
             subscribe(ODOM_TOPIC, Odometry)
         except (ImportError, OSError, RuntimeError):
             pass
+        skill_subscription = None
         try:
             from ros2_plugin_proto.msg import RosMsgWrapper
         except (ImportError, OSError, RuntimeError):
@@ -745,9 +783,22 @@ def run_ros(sensor, kind, topic, frame, done, telemetry):
                     subscribe(source, RosMsgWrapper)
                 except (ImportError, OSError, RuntimeError):
                     telemetry.receive(source, None, 0)
+            try:
+                skill_subscription = subscribe(linkcraft.TOPIC, RosMsgWrapper)
+            except (ImportError, OSError, RuntimeError):
+                logging.exception("SkillStatus subscription unavailable")
         sensor.ros_available = True
+        next_skill_check = 0.0
         while not done.is_set() and context.ok():
             executor.spin_once(timeout_sec=0.1)
+            if skill_subscription is not None and time.monotonic() >= next_skill_check:
+                next_skill_check = time.monotonic() + .15
+                try:
+                    telemetry.skill_publishers(skill_subscription.get_publisher_count())
+                except (AttributeError, RuntimeError, OSError):
+                    logging.exception("SkillStatus publisher check failed")
+                    telemetry.skill_publishers(0)
+                    skill_subscription = None
     finally:
         sensor.ros_available = False
         sensor.invalidate()
@@ -768,9 +819,11 @@ DEFAULT_ROUTES = {
        for name in ("PlayTTS", "PlayMediaFile", "GetAudioStatus", "StopTTSTraceId")},
     **{name: f"http://10.42.10.12:56322/rpc/aimdk.protocol.MotionControlMotionService/{name}"
        for name in ("SelectDanceType", "PlayMotion", "PauseMotion", "ResumeMotion", "StopMotion",
-                    "SetMotionInterrupt")},
+                    "SetMotionInterrupt", "GetDanceTypeList", "GetMotionList")},
     SKILLPILOT_MOTION_METHOD: "http://10.42.10.12:52893/rpc/aimdk.protocol.MotionCommandService/SendMotionCommand",
+    linkcraft.METHOD: "http://10.42.10.12:52893/rpc/aimdk.protocol.SkillPilotService/SkillPackage",
     "GetCurrentWorkingMap": "http://10.42.10.11:50807/rpc/aimdk.protocol.MappingService/GetCurrentWorkingMap",
+    "GetResourceMaps": "http://10.42.10.11:50807/rpc/aimdk.protocol.MappingService/GetResourceMaps",
     "GetAction": "http://10.42.10.12:56322/rpc/aimdk.protocol.MotionControlActionService/GetAction",
     "GetAlertList": "http://10.42.10.12:50587/rpc/aimdk.protocol.HDSService/GetAlertList",
     "GetResourceList": "http://10.42.10.10:51049/rpc/aimdk.protocol.ResourceService/GetResourceList",
@@ -938,7 +991,9 @@ class HttpRpc:
         if method not in self.routes:
             raise BridgeError(409, "RESOURCE_UNMAPPED")
         host, port, path = self.routes[method]
-        if method in TELEMETRY_RPCS:
+        if method in resource_inventory.READS or method == "GetResourceMaps":
+            rpc_timeout = 1.5
+        elif method in TELEMETRY_RPCS:
             rpc_timeout = .25
         elif method in ("ActionCancel", "ActionPause", "ActionResume"):
             rpc_timeout = 1.2
@@ -948,8 +1003,11 @@ class HttpRpc:
         try:
             conn.request("POST", path, encode(payload), {"Content-Type": "application/json"})
             response = conn.getresponse()
-            raw = response.read(MAX_BODY + 1)
-            if response.status != 200 or len(raw) > MAX_BODY:
+            # A single additional creation can take the list over 64 KiB.
+            limit = (MAP_TOPOLOGY_LIMIT if method == "GetResourceMaps" else
+                     2 * 1024 * 1024 if method in resource_inventory.READS else MAX_BODY)
+            raw = response.read(limit + 1)
+            if response.status != 200 or len(raw) > limit:
                 raise BridgeError(502, "UPSTREAM_ERROR")
             return decode_object(raw)
         finally:
@@ -984,6 +1042,14 @@ class MotionJob(Job):
     clearance_radius_m: float = DEFAULT_MOTION_CLEARANCE_M
     mcap_end_ms: int | None = None
     soft_interrupt: bool = False
+    skill: linkcraft.Session | None = None
+    first_fault: str | None = None
+
+    def invalidate(self, cause):
+        # Preserve the first observation. A later software latch must not
+        # replace the initiating fault with a supposed hardware E-stop.
+        self.invalid = True
+        self.first_fault = self.first_fault or cause
 
 
 @dataclass
@@ -1026,17 +1092,22 @@ class Bridge:
         self._lobby_map = verified_lobby_map(floor_bindings)
         self.clock = clock
         self.sensor = sensor or ClearanceSensor(clock=clock)
-        self.ros = RosTelemetry(clock, on_motion=self._motion_frame)
+        self.ros = RosTelemetry(clock, on_motion=self._motion_frame, on_skill=self._skill_frame)
         self._ros_client = ros_client
         self._head_screen = head_screen
         # The former diagnostic option remains accepted for old route files.
         # It cannot disable local monitoring. GetMotionStatus field 4 is neck enable.
         self.resources = resources or {}
+        self.inventory_instance = os.urandom(12).hex()
+        self._inventory_lock = threading.Lock()
+        self._map_read_lock = threading.Lock()
         self._lock = threading.Condition()
         self._closed = False
         self._session = self._deadline = self._expired_session = None
         self._estop = False
+        self._motion_lock_reason = None
         self._active: dict[str, Job] = {}
+        self._work_epoch = 0
         self._last_action = None
         self._poll_lock = threading.Lock()
         self._tts_poll_lock = threading.Lock()
@@ -1053,6 +1124,7 @@ class Bridge:
         self._pnc_checks = set()
         self._cancelled_pnc = {}
         self._cached_generation = None
+        self._settle_reads = 0
         self._cached = None
         # A Control PC may use a canonical path or its locally configured alias.
         # Never use a caller-supplied URL as the destination of an RPC.
@@ -1103,6 +1175,13 @@ class Bridge:
                 if self._closed:
                     return
                 if self._deadline is None:
+                    job = self._active.get("action")
+                    if isinstance(job, MotionJob) and job.interrupted:
+                        if job.interrupt_idle and not job.stops_pending:
+                            self._finish("action", job, "FAILED")
+                            continue
+                        self._lock.wait(0.05)
+                        continue
                     self._lock.wait()
                     continue
                 remaining = self._deadline - self.clock()
@@ -1112,24 +1191,46 @@ class Bridge:
                     self._lock.wait(min(remaining, 50) / 1000 if monitor else remaining / 1000)
             self.expire()
 
+    def _skill_frame(self, event, stamp):
+        with self._lock:
+            job = self._active.get("action")
+            if not isinstance(job, MotionJob) or not job.skill:
+                return
+            if event is None:
+                job.invalidate("SKILL_FRAME_INVALID")
+            elif stamp >= job.started_ms:
+                job.skill.receive(*event, stamp)
+            self._lock.notify_all()
+
     def _motion_frame(self, sample):
         with self._lock:
             job = self._active.get("action")
             if not isinstance(job, MotionJob) or not job.name:
                 return
             if sample is None:
-                job.invalid = True
+                job.invalidate("MOTION_FRAME_INVALID")
             elif sample[0] > job.last_frame_ms:
                 stamp, info = sample
                 if stamp - job.last_frame_ms > MAX_AGE_MS:
-                    job.invalid = True
+                    job.invalidate("MOTION_FRAME_STALE")
                 job.last_frame_ms = stamp
+                if job.skill:
+                    # The motion name in a package need not match its display name.
+                    if (info["motion_paused"] or info["motion_running"]) and not job.skill.stop_sent:
+                        job.invalidate("SKILL_MOTION_CONFLICT")
+                    if info["is_dancing"] and job.skill.success_ms is None and not job.skill.stop_sent:
+                        job.seen_running = True
+                    job.skill.motion(stamp, info)
+                    job.interrupt_idle = job.skill.stop_sent and job.skill.idle
+                    job.ended = job.seen_running and job.skill.idle and not job.skill.stop_sent
+                    self._lock.notify_all()
+                    return
                 dance = job.method == "SelectDanceType"
                 running = info["is_dancing"] if dance else info["motion_running"]
                 name = info["dance_name"] if dance else info["motion_name"]
                 if (running and name and name != job.name) or (
                         info["motion_running"] if dance else info["is_dancing"]):
-                    job.invalid = True
+                    job.invalidate("MOTION_RESOURCE_CONFLICT")
                 elif job.interrupt_ms is not None:
                     if stamp > job.interrupt_ms:
                         job.interrupt_idle = not running and not info["motion_paused"]
@@ -1149,6 +1250,10 @@ class Bridge:
             return clearance["reason"]
         if job.invalid or (job.name and self.ros.motion() is None):
             return "MOTION_STATUS_UNAVAILABLE"
+        if job.skill and (not self.ros.skill_connected() or job.skill.failed
+                          or job.skill.success_ms is not None and not job.seen_running
+                          or not (job.skill.running and job.seen_running) and self.clock() - job.started_ms > 3000):
+            return "SKILL_STATUS_UNCONFIRMED"
         # The ROS callbacks and this timer are local to the HDU. A PC which
         # keeps renewing leases but stops polling cannot bypass the guard.
         if isinstance(self.rpc, HttpRpc) and "Telemetry" not in self.rpc.routes:
@@ -1163,9 +1268,26 @@ class Bridge:
             return "MOTION_UNSAFE"
         return None
 
+    def _latch_motion(self, job, reason):
+        """Called under the bridge lock. Never log names, commands or vendor payloads."""
+        self._estop = True
+        if self._motion_lock_reason is None:
+            self._motion_lock_reason = job.first_fault or reason
+            logging.error("motion_guard_latched cause=%s elapsed_ms=%d seen_running=%s",
+                          self._motion_lock_reason, self.clock() - job.started_ms, job.seen_running)
+
+    def _retire_interrupted_action_locked(self):
+        job = self._active.get("action")
+        if (isinstance(job, MotionJob) and job.interrupted
+                and job.interrupt_idle and not job.stops_pending):
+            self._finish("action", job, "FAILED")
+            return True
+        return False
+
     def expire(self):
         soft_reasons = ("CLEARANCE_BLOCKED", "CLEARANCE_UNAVAILABLE", "MOTION_TIMEOUT")
         with self._lock:
+            self._retire_interrupted_action_locked()
             if self._deadline is None:
                 return
             expired = self.clock() >= self._deadline
@@ -1181,7 +1303,7 @@ class Bridge:
                     # A refused or unconfirmed interrupt never frees the
                     # robot for another start. Continue guarding until idle.
                     if reason and not (job.soft_interrupt and reason in soft_reasons):
-                        self._estop = True
+                        self._latch_motion(job, reason)
                     if job.interrupt_idle and not job.stops_pending:
                         self._finish("action", job, "FAILED")
                     return
@@ -1194,7 +1316,7 @@ class Bridge:
                         self._finish("action", job, "COMPLETED")
                     return
                 if not (job.soft_interrupt and reason in soft_reasons):
-                    self._estop = True
+                    self._latch_motion(job, reason)
                 job.interrupted = True
         if expired:
             self._abort("LEASE_EXPIRED")
@@ -1257,6 +1379,8 @@ class Bridge:
                 return job.identifier if job else None
 
             return dict(ok=True, version=VERSION, allow_motion=self.allow_motion,
+                        inventory_instance=self.inventory_instance,
+                        skill_status_connected=self.ros.skill_connected(),
                         program_resources={
                             kind: sorted(name for name, value in self.resources.get(kind, {}).items()
                                          if value and isinstance(name, str))
@@ -1383,8 +1507,9 @@ class Bridge:
         if self._lobby_map and str(fields.get("map_id")) != self._lobby_map and pose:
             pose = dict(pose, floor=None)
         alerts = fields.get("alerts")
+        hardware_estop = boolean("estop")
         with self._lock:
-            estop = True if (_include_soft_estop and self._estop) else boolean("estop")
+            estop = True if (_include_soft_estop and self._estop) else hardware_estop
         result = dict(map_id=fields.get("map_id"), pose=pose,
                       localization_ok=boolean("localization_ok") if pose is not None else None,
                       stationary=boolean("stationary"), motion_free=boolean("motion_free"),
@@ -1396,12 +1521,25 @@ class Bridge:
         motion = self.ros.motion()
         with self._lock:
             job = self._active.get("action")
-            if isinstance(job, MotionJob) and (
-                    result["motion_action"] != "MotionControlAction_MOTION" or result["motion_free"] is None
-                    or result["charging"] is not False or result["estop"] is not False
-                    or result["alerts"] != [] or blockers or not self._located_on_lobby(result)):
-                job.invalid = True
-                self._lock.notify_all()
+            if isinstance(job, MotionJob):
+                cause = None
+                if hardware_estop is not False:
+                    cause = "HARDWARE_ESTOP_ACTIVE" if hardware_estop else "ESTOP_UNCONFIRMED"
+                elif result["charging"] is not False:
+                    cause = "CHARGING_OR_UNKNOWN"
+                elif result["motion_action"] != "MotionControlAction_MOTION":
+                    cause = "MOTION_MODE_CHANGED" if result["motion_action"] else "MOTION_MODE_UNAVAILABLE"
+                elif result["motion_free"] is None:
+                    cause = "MOTION_STATE_UNKNOWN"
+                elif result["alerts"] != [] or blockers:
+                    cause = "TELEMETRY_BLOCKED"
+                elif not self._located_on_lobby(result):
+                    cause = "FLOOR_UNCONFIRMED"
+                elif result["estop"] is not False:
+                    cause = "ESTOP_LATCHED"
+                if cause:
+                    job.invalidate(cause)
+                    self._lock.notify_all()
         if isinstance(job, MotionJob) and job.invalid:
             self.expire()
         if motion is not None:
@@ -1415,6 +1553,24 @@ class Bridge:
             result["motion_free"] = None
             if not any(b.startswith("MOTION_INFO_") for b in blockers):
                 blockers = [*blockers, "MOTION_INFO_UNAVAILABLE"]
+        # expire() above can latch the guard while the caller is reading this
+        # very sample. Report the latch on that response, not a poll later.
+        with self._lock:
+            active = self._active.get("action")
+            pending_stop = isinstance(active, MotionJob) and active.interrupted
+            result.update(hardware_estop=hardware_estop, estop_latched=self._estop,
+                          motion_lock_reason=self._motion_lock_reason, motion_stop_unconfirmed=pending_stop)
+            if _include_soft_estop and self._estop:
+                result["estop"] = True
+            # Only the dashboard's opaque command IDs are suitable for export.
+            # No paths, names, skill session IDs or raw replies cross this boundary.
+            if isinstance(active, MotionJob):
+                receipt = (active.identifier, "STOP_UNCONFIRMED" if pending_stop else
+                           "PENDING" if active.pending else "STARTED")
+            else:
+                receipt = self._last_action
+            if receipt and isinstance(receipt[0], str) and re.fullmatch(r"[0-9a-f]{12,16}", receipt[0]):
+                result["action_receipt"] = dict(cmd_id=receipt[0], status=receipt[1])
         velocity_stamp = fields.get("velocity_sample_ms" if live else "timestamp_ms")
         return dict(ok=any(fields.get(k) is not None and v is not None for k, v in result.items()),
                     timestamp_ms=now_ms, velocity_sample_ms=velocity_stamp if type(velocity_stamp) is int else None,
@@ -1456,15 +1612,23 @@ class Bridge:
             raise BridgeError(409, "BRIDGE_CLOSED")
         cmd = text(data.get("cmd_id"))
         text(data.get("reason", "operator_unlock"))
-        snapshot = self.telemetry(_include_soft_estop=False)
+        snapshot = self.telemetry(_include_soft_estop=False, force_fresh=True)
         if snapshot.get("estop") is True:
             raise BridgeError(409, "HARDWARE_ESTOP_ACTIVE")
         if snapshot.get("estop") is not False:
             raise BridgeError(409, "TELEMETRY_UNAVAILABLE")
         with self._lock:
+            self._retire_interrupted_action_locked()
             if self._active:
                 raise BridgeError(409, "CHANNEL_BUSY")
+            if self._motion_lock_reason and (
+                    snapshot.get("stationary") is not True or snapshot.get("motion_free") is not True
+                    or snapshot.get("motion_action") != "MotionControlAction_MOTION"
+                    or snapshot.get("blockers") or snapshot.get("alerts") != []
+                    or any(snapshot.get(key) is not False for key in ("is_dancing", "motion_running", "motion_paused"))):
+                raise BridgeError(409, "STOP_UNCONFIRMED")
             self._estop = False
+            self._motion_lock_reason = None
             self._expired_session = None
             self._session = None
             self._deadline = None
@@ -1501,6 +1665,14 @@ class Bridge:
                     # network read before acknowledging the independent stop RPC.
                     self._pnc_generation += 1
                 if isinstance(job, MotionJob):
+                    if job.skill:
+                        # A package stop is scoped to the session returned by Start.
+                        # A late Start response is reconciled by _play_work itself.
+                        if not job.skill.sid or job.skill.stop_sent:
+                            self._latch_motion(job, "STOP_UNCONFIRMED")
+                            return False, None, "STOP_UNCONFIRMED"
+                        job.skill.stop_sent = True
+                        job.skill.idle = False
                     if job.method == "SelectDanceType":
                         if job.interrupt_ms is not None:
                             return False, None, "STOP_UNCONFIRMED"
@@ -1515,6 +1687,8 @@ class Bridge:
         native = isinstance(job, MotionJob)
         is_mc = native and job.method == ros_rpc.SEND_MOTION_COMMAND
         is_http_mcap = native and job.method == SKILLPILOT_MOTION_METHOD
+        if native and job.skill:
+            return self._stop_work(job)
         if is_http_mcap:
             method = SKILLPILOT_MOTION_METHOD
             payload = {
@@ -1542,9 +1716,10 @@ class Bridge:
                 reply = self._call(method, payload)
         except BridgeError as exc:
             if native:
+                logging.exception("motion_stop_rpc_failed")
                 with self._lock:
                     job.stops_pending -= 1
-                    self._estop = True
+                    self._latch_motion(job, "STOP_FAILED")
                 return False, None, "STOP_FAILED"
             call_error = exc.error
         if reply is None:
@@ -1629,6 +1804,8 @@ class Bridge:
         if reply is None:
             return False, None, call_error or "STOP_FAILED"
         if native:
+            # A zero transport code cannot override an explicit refusal.
+            stopped = stopped and reply.get("is_success", True) is True
             if is_http_mcap:
                 stopped = stopped and "header" in reply and reply.get("error_message", "") == ""
             else:
@@ -1643,13 +1820,16 @@ class Bridge:
                                and self.ros.motion() is not None)
                     if not stopped:
                         job.stops_pending -= 1
-                        self._estop = True
+                        self._latch_motion(job, "STOP_UNCONFIRMED")
+                        logging.error("dance_stop_unconfirmed acknowledged=True idle_frame=%s invalid=%s",
+                                      job.interrupt_idle, job.invalid)
                         if job.interrupt_idle and not job.pending:
                             self._finish(channel, job, "FAILED")
                         return False, reply, "STOP_UNCONFIRMED"
                 job.stops_pending -= 1
                 if not stopped:
-                    self._estop = True
+                    self._latch_motion(job, "STOP_FAILED")
+                    logging.error("motion_stop_unconfirmed acknowledged=False")
                 elif not job.stops_pending:
                     self._finish(channel, job, "ABORTED")
         elif stopped and job:
@@ -1666,6 +1846,7 @@ class Bridge:
     def _abort(self, reason, *, include_pnc=True, include_tts=True):
         # Capture IDs under the lock. No I/O under this lock, even on a stuck start.
         with self._lock:
+            self._work_epoch += 1
             targets = {key: job for key, job in self._active.items()
                        if (include_pnc or key != "pnc") and (include_tts or key != "tts")}
             native = isinstance(self._active.get("action"), MotionJob)
@@ -1743,6 +1924,9 @@ class Bridge:
         with self._lock:
             self._gate()
             job = self._active.get(channel)
+            current = self._active.get("action")
+            if isinstance(current, MotionJob) and current.skill and channel == "tts":
+                raise BridgeError(409, "CHANNEL_BUSY")
             if channel == "pnc" and identifier in self._cancelled_pnc:
                 raise BridgeError(409, "INTERRUPTED")
             if control:
@@ -1855,20 +2039,49 @@ class Bridge:
                     error=None if accepted else "UPSTREAM_REJECTED")
 
     def _pnc_state(self, number):
-        # This limit is global, including failed requests and changes of task ID.
+        # Failures, diagnostics and changes of task ID share the original global cooldown.
         with self._poll_lock:
             with self._lock:
                 job = self._active.get("pnc")
                 generation = self._pnc_generation
                 if number in self._pnc_checks or (job and job.identifier == number and job.pending):
                     raise BridgeError(409, "TASK_PENDING")
-            wait = self._next_poll - self.clock()
+            now = self.clock()
+            wait = self._next_poll - now
+            same_running = (
+                job is not None and job.identifier == number and not job.pending and not job.interrupted
+                and self._cached and generation == self._cached_generation
+                and self._cached["task_id"] == number and self._cached["ok"] is True
+                and self._cached["state"] == "RUNNING"
+            )
+            if generation != self._cached_generation:
+                self._settle_reads = 0
+            if same_running and 0 < wait <= POLL_MS - PNC_SETTLE_POLL_MS:
+                # Local ROS snapshot only. Do not fetch extra telemetry RPCs or infer
+                # success from a pause, a stall, a coordinate or the wheel speed.
+                frame = self.ros.snapshot()
+                stamp = frame.get("velocity_sample_ms")
+                if (type(stamp) in (int, float) and self._next_poll - POLL_MS < stamp <= now
+                        and now - stamp <= MAX_AGE_MS):
+                    # A blocked corridor can leave the wheels still for minutes.
+                    # Limit the burst until a new moving sample or another job.
+                    if frame.get("stationary") is False:
+                        self._settle_reads = 0
+                    elif frame.get("stationary") is True and self._settle_reads < PNC_SETTLE_MAX_READS:
+                        self._settle_reads += 1
+                        wait = 0
             if wait > 0:
                 if (self._cached and self._cached["task_id"] == number
                         and generation == self._cached_generation):
-                    return dict(self._cached, cached=True, next_poll_in_ms=wait)
+                    result = dict(self._cached, cached=True, next_poll_in_ms=wait)
+                    if same_running:
+                        result["next_check_in_ms"] = min(wait, PNC_SETTLE_POLL_MS)
+                    return result
                 return dict(ok=False, task_id=number, cached=True, next_poll_in_ms=wait,
                             reply=None, state=None, error="POLL_RATE_LIMITED")
+            with self._lock:
+                if generation != self._pnc_generation or (job is not None and job.interrupted):
+                    return dict(ok=False, task_id=number, cached=False, state=None, error="TASK_CHANGED")
             try:
                 reply = self._call("ActionGetState", {"task_id": number})
                 state = reply.get("state")
@@ -1887,6 +2100,8 @@ class Bridge:
             self._cached_generation = generation
             self._cached = dict(ok=ok, task_id=number, state=state, cached=False,
                                 next_poll_in_ms=POLL_MS, reply=reply, error=error)
+            if ok and job and job.identifier == number and state == "RUNNING" and not job.interrupted:
+                self._cached["next_check_in_ms"] = PNC_SETTLE_POLL_MS
             if (ok and job and job.identifier == number
                     and state in ("COMPLETED", "SUCCEEDED", "CANCELED", "CANCELLED", "FAILED", "ABORTED")):
                 self._finish("pnc", job)
@@ -2074,6 +2289,246 @@ class Bridge:
             raise BridgeError(409, "MOTION_UNSAFE")
         return sample
 
+    @staticmethod
+    def _map_files(mid):
+        """Only fixed, regular files in a direct numeric MapManager directory."""
+        folder = MAP_ROOT / mid
+        if (not folder.is_dir() or folder.is_symlink()
+                or folder.resolve().parent != MAP_ROOT.resolve()):
+            return {}
+        files = {}
+        for name, limit in (("occupancy_map.png", MAP_IMAGE_LIMIT), ("occupancy_map.yaml", MAX_BODY),
+                            ("topology_info.json", MAP_TOPOLOGY_LIMIT)):
+            path = folder / name
+            if path.is_symlink() or not path.is_file() or path.resolve().parent != folder.resolve():
+                continue
+            stat = path.stat()
+            if not 0 < stat.st_size <= limit:
+                raise BridgeError(409, "MAP_FILE_INVALID")
+            files[name] = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        return files
+
+    def _read_maps(self, selected=None):
+        """Read-only map selector and a bounded snapshot for an off-board V2 process."""
+        numeric = re.compile(r"[1-9][0-9]{0,19}")
+        require(selected is None or numeric.fullmatch(selected))
+        if not self._map_read_lock.acquire(timeout=2):
+            raise BridgeError(409, "MAP_READ_BUSY")
+        try:
+            reply = self.rpc.call("GetResourceMaps", {})
+            if not upstream_ok(reply) or not isinstance(reply.get("maps"), list):
+                raise BridgeError(502, "MAP_LIST_UNCONFIRMED")
+            resources = {}
+            for item in reply["maps"]:
+                mid = str(item.get("map_id") or "") if isinstance(item, dict) else ""
+                if not numeric.fullmatch(mid):
+                    continue
+                if mid in resources:
+                    raise BridgeError(409, "MAP_ID_AMBIGUOUS")
+                resources[mid] = item
+            ids = set(resources)
+            if MAP_ROOT.is_dir():
+                ids.update(d.name for d in MAP_ROOT.iterdir()
+                           if numeric.fullmatch(d.name) and d.is_dir() and not d.is_symlink())
+            rows = []
+            for mid in sorted(ids):
+                if selected and mid != selected:
+                    continue
+                item = resources.get(mid, {})
+                try:
+                    files = self._map_files(mid)
+                except (OSError, BridgeError):
+                    if selected:
+                        raise
+                    logging.exception("map assets unavailable map_id=%s", mid)
+                    files = {}
+                available = "occupancy_map.png" in files and "occupancy_map.yaml" in files
+                topology = item.get("topology_info") or ""
+                if not isinstance(topology, str):
+                    raise BridgeError(502, "MAP_TOPOLOGY_INVALID")
+                name = str(item.get("map_name") or mid)[:128]
+                stamp = hashlib.sha256(encode([mid, name, item.get("map_uuid"), item.get("map_version"),
+                                                topology, files])).hexdigest()
+                row = dict(map_id=mid, map_name=name, available=available, source_revision=stamp)
+                if not selected:
+                    rows.append(row)
+                    continue
+                if not available:
+                    break
+
+                def read(name):
+                    with (MAP_ROOT / mid / name).open("rb") as stream:
+                        content = stream.read(files[name][2] + 1)
+                    if len(content) != files[name][2]:
+                        raise BridgeError(409, "MAP_CHANGED")
+                    return content
+
+                png = read("occupancy_map.png")
+                if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise BridgeError(409, "MAP_FILE_INVALID")
+                meta = read("occupancy_map.yaml").decode("utf-8")
+                if "topology_info.json" in files:
+                    topology = read("topology_info.json").decode("utf-8")
+                if self._map_files(mid) != files:
+                    raise BridgeError(409, "MAP_CHANGED")
+                return dict(ok=True, **row, png_base64=base64.b64encode(png).decode("ascii"),
+                            yaml_text=meta, topology_info=topology)
+            if selected:
+                raise BridgeError(404, "MAP_NOT_FOUND")
+            return dict(ok=True, maps=rows)
+        except BridgeError:
+            raise
+        except Exception as exc:
+            logging.exception("robot map read failed")
+            raise BridgeError(502, "MAP_READ_FAILED") from exc
+        finally:
+            self._map_read_lock.release()
+
+    def _inventory(self):
+        if not self._inventory_lock.acquire(blocking=False):
+            raise BridgeError(409, "INVENTORY_BUSY")
+        try:
+            catalog = resource_inventory.collect(self._call, self.resources)
+            for item in catalog["items"]:
+                if item["eligible"] and not self._supports_named(item["kind"]):
+                    item["eligible"] = False
+                if "package" in item:
+                    package = item["package"]
+                    package.update(feedback=self.ros.skill_connected(), player=self._has_player())
+                    item["eligible"] = bool(package["check"] == "verified" and package["feedback"]
+                                            and package["player"] and item["interruptible"]
+                                            and item["seconds"] and item["seconds"] <= 65)
+            return dict(ok=True, instance=self.inventory_instance, **catalog)
+        except (BridgeError, ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError) as exc:
+            logging.exception("robot inventory unavailable")
+            raise BridgeError(502, "INVENTORY_UNAVAILABLE") from exc
+        finally:
+            self._inventory_lock.release()
+
+    def _has_player(self):
+        return (self.allow_motion and isinstance(self.rpc, HttpRpc) and linkcraft.METHOD in self.rpc.routes)
+
+    def _play_work(self, data, logical, cmd):
+        if (not linkcraft.WORK_KEY.fullmatch(logical)
+                or data.get("resource_id") != self.inventory_instance + ":" + logical
+                or data.get("clearance_tier") != "standard" or data.get("require_clearance_2m") is not True
+                or set(data) - {"cmd_id", "kind", "dance_id", "resource_id", "require_clearance_2m", "clearance_tier"}):
+            raise BridgeError(409, "RESOURCE_UNMAPPED")
+        with self._lock:
+            self._gate()
+            lease = self._session
+            epoch = self._work_epoch
+            if not self._has_player() or not self.ros.skill_connected():
+                raise BridgeError(409, "SKILL_STATUS_UNAVAILABLE")
+        try:
+            path = resource_inventory.resolve_work(self._call, logical)
+        except (ValueError, TypeError, KeyError, OverflowError, AttributeError) as exc:
+            logging.exception("LinkCraft package recheck failed")
+            raise BridgeError(409, "RESOURCE_CHANGED") from exc
+        sample = self._motion_snapshot()
+        if (sample.get("motion_free") is not True or sample.get("stationary") is not True
+                or sample.get("motion_action") != "MotionControlAction_MOTION"):
+            raise BridgeError(409, "MOTION_UNSAFE")
+        with self._lock:
+            self._gate()
+            if epoch != self._work_epoch or lease != self._session:
+                raise BridgeError(409, "INTERRUPTED")
+            if self._last_action and self._last_action[0] == cmd:
+                raise BridgeError(409, "DUPLICATE_COMMAND")
+            if self._active or self._pnc_checks:
+                raise BridgeError(409, "CHANNEL_BUSY")
+            now = self.clock()
+            job = MotionJob(cmd, name=logical, method=linkcraft.METHOD, started_ms=now, last_frame_ms=now,
+                            deadline=now + MOTION_TIMEOUT_MS, skill=linkcraft.Session())
+            hazard = self._motion_hazard(job)
+            if hazard:
+                raise BridgeError(409, hazard)
+            info = self.ros.motion()
+            if not info or info["motion_running"] or info["is_dancing"] or info["motion_paused"]:
+                raise BridgeError(409, "MOTION_UNSAFE")
+            self._active["action"] = job
+            self._lock.notify_all()
+        # One Start, no retry. A response without a usable session cannot be
+        # repaired by stopping an unrelated global motion or guessing an ID.
+        try:
+            reply = self._call(linkcraft.METHOD, dict(source="custom", command="Start", path=path, session_id=""))
+        except BridgeError:
+            with self._lock:
+                job.pending = False
+                job.interrupted = True
+                self._latch_motion(job, "SKILL_START_UNCONFIRMED")
+            raise
+        with self._lock:
+            job.pending = False
+            sid = reply.get("session_id")
+            rejected = (
+                "header" in reply
+                and (not acknowledged(reply)
+                     or reply.get("is_success", True) is not True
+                     or bool(reply.get("error_message")))
+            )
+            if rejected and not sid:
+                self._finish("action", job, "FAILED")
+                raise BridgeError(502, "UPSTREAM_REJECTED")
+            try:
+                job.skill.bind(sid)
+            except ValueError as exc:
+                job.interrupted = True
+                self._latch_motion(job, "SKILL_START_UNCONFIRMED")
+                raise BridgeError(502, "SKILL_START_UNCONFIRMED") from exc
+            cancelled = (job.interrupted or self._closed or self._estop or self._session != lease
+                         or self._deadline is None or self.clock() >= self._deadline
+                         or "header" not in reply or not acknowledged(reply) or reply.get("error_message")
+                         or reply.get("is_success", True) is not True
+                         or self._motion_hazard(job))
+            if not cancelled:
+                return dict(ok=True, accepted=True, cmd_id=cmd, status="STARTED", error=None)
+        self._stop("action", cmd, "SKILL_START_UNCONFIRMED", expected=job)
+        raise BridgeError(409, "SKILL_START_UNCONFIRMED")
+
+    def _stop_work(self, job):
+        session = job.skill
+        try:
+            reply = self._call(linkcraft.METHOD, dict(source="custom", command="Stop", path="", session_id=session.sid))
+        except BridgeError:
+            logging.exception("LinkCraft stop request failed")
+            reply = None
+        matched = (reply is not None and "header" in reply and acknowledged(reply, stop=True)
+                   and reply.get("is_success", True) is True
+                   and not reply.get("error_message") and reply.get("session_id") == session.sid)
+        with self._lock:
+            job.stops_pending -= 1
+            if matched:
+                self._lock.wait_for(lambda: session.idle, timeout=.6)
+            if (matched and session.stopped_ms is not None and session.idle
+                    and self.ros.motion() is not None and self.ros.skill_connected()):
+                self._finish("action", job, "ABORTED")
+                return True, motion_receipt(reply), None
+            self._latch_motion(job, "STOP_UNCONFIRMED")
+            return False, motion_receipt(reply), "STOP_UNCONFIRMED"
+
+    def _supports_named(self, kind):
+        method = "SelectDanceType" if kind == "dance" else "PlayMotion"
+        return (isinstance(self.rpc, HttpRpc) and {method, MOTION_STOPS[method]} <= self.rpc.routes.keys()
+                and bool({"GetAction", "ActionStatus"} & self.rpc.routes.keys()))
+
+    def _resolve_native(self, kind, logical, data):
+        # Bind a show to this bridge lifetime and re-read the native list before
+        # the usual telemetry / clearance checks. Never accept a supplied name or path.
+        if (kind not in resource_inventory.NAMED or not self._supports_named(kind)
+                or data.get("resource_id") != self.inventory_instance + ":" + logical
+                or data.get("clearance_tier") != "standard" or data.get("require_clearance_2m") is not True):
+            raise BridgeError(409, "RESOURCE_UNMAPPED")
+        try:
+            matches = [item["name"] for item in resource_inventory.named(self._call, kind, self.resources)
+                       if item["key"] == logical and item["eligible"]]
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            logging.exception("native resource recheck failed")
+            raise BridgeError(502, "INVENTORY_UNAVAILABLE") from exc
+        if len(matches) != 1:
+            raise BridgeError(409, "RESOURCE_CHANGED")
+        return matches[0]
+
     def _action(self, data, expression):
         cmd = text(data.get("cmd_id"))
         kind = "expression" if expression else text(data.get("kind"))
@@ -2085,11 +2540,15 @@ class Bridge:
             # The driver verifies stationary telemetry. Never turn this hold
             # into a motion, even if a deployment accidentally maps it.
             raise BridgeError(409, "RESOURCE_UNMAPPED")
-        resource = self.resources.get(kind, {}).get(str(logical))
+        synced = isinstance(logical, str) and logical.startswith("sync_")
+        if synced and kind == "dance" and logical.startswith("sync_work_"):
+            return self._play_work(data, logical, cmd)
+        resource = (self._resolve_native(kind, logical, data) if synced
+                    else self.resources.get(kind, {}).get(str(logical)))
         if (type(resource) not in (str, int) or not str(resource).strip()
                 or type(resource) is int and not 0 < resource < 2**32
                 or not expression and str(resource).strip() in ("161", "162")
-                or data.get("resource_id") is not None and (
+                or not synced and data.get("resource_id") is not None and (
                     type(data["resource_id"]) is not type(resource) or data["resource_id"] != resource)):
             raise BridgeError(409, "RESOURCE_UNMAPPED")
         http = isinstance(self.rpc, HttpRpc)
@@ -2190,6 +2649,8 @@ class Bridge:
                 if self._last_action and self._last_action[0] == cmd:
                     return dict(ok=True, cmd_id=cmd, status=self._last_action[1], error=None)
                 raise BridgeError(404, "ACTION_NOT_FOUND")
+            if isinstance(job, MotionJob) and job.interrupted:
+                raise BridgeError(409, "STOP_UNCONFIRMED")
             if job.pending or job.interrupted:
                 raise BridgeError(409, "TASK_PENDING" if job.pending else "INTERRUPTED")
             if isinstance(job, MotionJob) and job.method == ros_rpc.SEND_MOTION_COMMAND:
@@ -2204,8 +2665,9 @@ class Bridge:
                 # dispatch() already checked the lease, safety and completion.
                 # Neither GetAction nor the unrelated motion player supplies
                 # playback evidence for MotionControlMotionService.
+                matched = job.seen_running and (not job.skill or job.skill.running)
                 return dict(ok=True, cmd_id=cmd, status="STARTED", error=None,
-                            reply={"info": {"resource_matched": job.seen_running}})
+                            reply={"info": {"resource_matched": matched}})
         http = isinstance(self.rpc, HttpRpc)
         if http and "ActionStatus" not in self.rpc.routes:
             if isinstance(job, EmoticonJob):
@@ -2283,6 +2745,12 @@ class Bridge:
 
                 if path == "/api/v1/health":
                     return 200, self.health()
+                if path == "/api/v1/resources":
+                    require(not query)
+                    return 200, self._inventory()
+                if path == "/api/v1/maps":
+                    require(set(query) <= {"map_id"})
+                    return 200, self._read_maps(param("map_id") if query else None)
                 if path == "/api/v1/telemetry":
                     return 200, self.telemetry(force_fresh=param("fresh", "0") == "1")
                 if path == "/api/v1/clearance":

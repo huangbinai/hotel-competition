@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from hotel_bot.config import ROOT, Settings
 from hotel_bot.db import CN_TZ
+from hotel_bot.robot.backend import MockRobotBackend
 from hotel_bot.web.app import create_app
 
 
@@ -22,6 +23,7 @@ def _make_settings(tmp_path: Path) -> Settings:
         root=tmp_path,
         mock=True,
         voice_enabled=False,
+        llm_warmup=False,
         llm_api_key="test-key",
         llm_base_url="http://127.0.0.1:9999",
         llm_model="test-model",
@@ -65,10 +67,13 @@ def test_manual_tts_broadcast_and_guards(tmp_path: Path) -> None:
             app.state.state.release_task("nav:test")
 
 
-def test_schedule_static_fallback_busy_deferral_and_pause(tmp_path: Path) -> None:
+def test_schedule_static_fallback_busy_deferral_and_pause(tmp_path: Path, monkeypatch) -> None:
+    # Exercise the supervision policy without opening an HDU connection.
+    backend = MockRobotBackend()
+    monkeypatch.setattr("hotel_bot.web.app.HduHttpBackend", lambda *args, **kwargs: backend)
     app = create_app(_make_settings(tmp_path), mock=False, enable_voice=False)
     with TestClient(app) as client:
-        # Mock mode off so real supervision gate is active; mock backend still handles hardware calls.
+        assert app.state.backend is backend and not app.state.mock
         created = client.post(
             "/api/programs",
             json={
@@ -83,7 +88,8 @@ def test_schedule_static_fallback_busy_deferral_and_pause(tmp_path: Path) -> Non
         )
         assert created.status_code == 200
         prog = created.json()["program"]
-        now = datetime(2026, 12, 30, 10, 0, 0, tzinfo=CN_TZ)
+        # PATCH checks the wall clock, so the single occurrence must still be in the future.
+        now = datetime.now(CN_TZ).replace(microsecond=0)
         due = now + timedelta(minutes=10)
         res = app.state.workflows.schedule_program(
             program_id=prog["program_id"],

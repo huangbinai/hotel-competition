@@ -15,6 +15,16 @@ export interface RobotTelemetry {
   battery_pct?: number | Array<number | null> | null
   charging?: boolean | null
   estop?: boolean | null
+  hardware_estop?: boolean | null
+  estop_latched?: boolean
+  motion_stop_unconfirmed?: boolean
+  motion_lock_reason?: string | null
+  action_receipt?: { cmd_id: string; status: string }
+  is_dancing?: boolean
+  motion_running?: boolean
+  motion_paused?: boolean
+  stationary?: boolean
+  motion_free?: boolean
   mode?: string
   active_mode?: string
   localization_ok?: boolean
@@ -36,13 +46,47 @@ export interface RobotStatusPayload {
   detail?: string
 }
 
+export interface MotionSafety {
+  ok: boolean
+  code: string | null
+  detail: string
+  battery_min_pct: number | null
+  battery_threshold_pct: number
+}
+
+export interface CheckinPreemption {
+  confirm_preempt: true
+  owner_id: string
+  motion_revision: string
+}
+
+export type GuidanceReceipt = 'pending' | 'awaiting' | 'running' | 'completed' | 'interrupted' | 'failed'
+  | 'disabled' | 'clearance_blocked' | 'clearance_unknown' | 'skipped' | 'timeout' | 'unconfirmed'
+export interface LiftGuidance {
+  destination: string
+  lang: 'zh' | 'en' | 'ja' | 'ko'
+  auto_return: boolean
+  arrived: boolean
+  speech: GuidanceReceipt
+  gesture: GuidanceReceipt
+  name?: string
+  floor?: number
+  prompt?: string
+}
+
 export interface ActiveTask {
+  session_id?: string
+  checkin_version?: number
+  privacy_hold?: boolean
+  step?: string
+  started_at?: string
   kind?: string
   owner_id?: string
   phase?: string
   hold_id?: string | null
   pause_reason?: string | null
   paused_returning?: boolean
+  auto_return?: boolean
   resume_authority?: 'voice' | 'dashboard' | 'staff_takeover' | 'expired' | 'none' | null
   voice_remaining_sec?: number
   ending_route?: boolean
@@ -52,9 +96,17 @@ export interface ActiveTask {
   task_id?: string | number
   poi_id?: string
   target_poi?: string
+  custom_label?: string
+  target_x?: number
+  target_y?: number
+  target_yaw?: number
+  map_id?: string | null
+  waypoint_id?: string | null
+  arrival_task?: WaypointReceipt | null
   dining_id?: string | null
   dining_name?: string
   dining_floor?: number
+  lift_guidance?: LiftGuidance | null
   program_id?: string
   name?: string
   step_index?: number
@@ -104,6 +156,8 @@ export interface DialogueStats {
 }
 
 export interface ReplenishmentAlert {
+  advance_qty?: number
+  after_advance_qty?: number | null
   incoming_qty?: number
   overdue_qty?: number
   next_eta?: string | null
@@ -189,6 +243,8 @@ export interface DashboardSummary {
 export type ResolutionCode = 'handled_onsite' | 'false_alarm' | 'guest_assisted' | 'other'
 
 export interface AlertRecord {
+  checkin_linked?: boolean
+  checkin_task_id?: number | null
   id: number
   ts: string
   level: string
@@ -210,6 +266,8 @@ export interface PoiItem {
   is_origin?: boolean
   colocated_with?: string
   guide_name_zh?: string
+  voice_triggers?: string[]
+  guide_targets?: string[]
 }
 
 export interface DiningVenue {
@@ -222,9 +280,51 @@ export interface DiningVenue {
 export interface CatalogItem {
   id: string
   label: string
+  arrival_clearance_m?: number
   kind?: string
   duration_sec?: number
   clearance_m: number
+  program_only?: boolean
+  package?: boolean
+}
+
+export interface RobotResource {
+  key: string
+  name: string
+  kind: 'dance' | 'skill' | 'offring_work' | 'action' | 'motion' | 'emoticon' | 'audio'
+  status: 'mapped' | 'approved' | 'pending' | 'listed'
+  source: 'firmware' | 'native' | 'default' | 'custom' | 'linkcraft' | 'linksoul' | 'unknown'
+  seconds: number | null
+  aliases: string[]
+  resource_id?: number
+  tracks?: Record<string, number>
+  whole_body?: boolean
+  interruptible?: boolean
+  style?: string
+  change?: 'added' | 'updated' | null
+  simulation?: boolean
+  package?: {
+    check: 'verified' | 'missing' | 'invalid' | 'mismatch' | 'unsupported' | 'reader_unavailable'
+    player: boolean
+    feedback: boolean
+    motion_ms?: number
+    audio_ms?: number
+    audio_start_ms?: number
+    dof?: number
+  }
+}
+
+export interface RobotLibrary {
+  items: RobotResource[]
+  current: boolean
+  mock: boolean
+  revision: string
+  missing: string[]
+  synced_at: string | null
+  error: string
+  added?: number
+  removed?: number
+  changed?: number
 }
 
 export interface HeadScreenAsset {
@@ -363,6 +463,7 @@ export interface PmsTask {
     | 'overdue_followup'
     | 'consumables_replenish'
     | 'maintenance_check'
+    | 'checkin_help'
     | 'custom'
     | string
   room_no?: string | null
@@ -371,7 +472,7 @@ export interface PmsTask {
   priority: 'urgent' | 'high' | 'normal' | string
   status: 'pending' | 'dispatched' | 'in_progress' | 'completed' | 'cancelled' | string
   assignee_type?: string
-  origin?: 'auto' | 'manual'
+  origin?: 'auto' | 'manual' | 'checkin'
   is_exception?: boolean
   title: string
   detail?: string
@@ -390,6 +491,7 @@ export interface ScenarioPlanDay {
 }
 
 export interface ReplenishmentOrder {
+  advance_plan?: ConsumableForecast['advance_plan']
   item: string
   label_zh?: string
   unit?: string
@@ -435,6 +537,16 @@ export interface ConsumableForecast {
   reorder_point?: number
   par_gap?: number
   projected_end_stock?: number
+  projected_daily_stock?: number[]
+  minimum_stock?: number
+  stockout_date?: string | null
+  advance_plan?: {
+    advance_qty: number
+    order_qty: number
+    moves: { from_date: string; to_date: string; quantity: number }[]
+    incoming_daily: number[]
+    projected_daily_stock: number[]
+  } | null
   below_safety?: boolean
   below_reorder?: boolean
   reorder_triggered?: boolean
@@ -457,6 +569,46 @@ export interface ConsumableForecast {
     pre_arrival: number
   }
   status: 'ok' | 'reorder' | 'shortage'
+}
+
+export interface InventoryHistory {
+  simulation?: boolean
+  item: string
+  source_revision: string
+  revision: number
+  days: number
+  daily: {
+    day: string
+    occupied?: number
+    stock: number | null
+    safety: number | null
+    received: number
+    issued: number
+    turnover: number
+    adjustment: number
+    moves: number
+  }[]
+}
+
+export interface ForecastValidation {
+  simulation?: boolean
+  item: string
+  source_revision: string
+  example: boolean
+  days: number
+  start: string
+  end: string
+  matched_days: number
+  all_baseline: { days: number; wape: number | null; mae: number | null }
+  baseline: { wape: number | null; mae: number | null }
+  calibrated: { wape: number | null; mae: number | null }
+  daily: {
+    day: string
+    baseline: number | null
+    calibrated: number | null
+    issued: number | null
+    status: 'ready' | 'warming' | 'disabled' | 'no_snapshot' | 'unrecorded' | 'unsealed' | 'excluded'
+  }[]
 }
 
 export interface PmsStats {
@@ -511,6 +663,12 @@ export interface CatalogPreview {
 }
 
 export interface PmsOverview {
+  simulation_supported?: boolean
+  simulation?: { days: number; start: string; end: string; occupied: number }
+  task_horizon_days?: number
+  validation_supported?: boolean
+  inventory_history_supported?: boolean
+  validation_example?: boolean
   catalog_supported?: boolean
   catalog?: CatalogItemRow[]
   catalog_columns?: string[]
@@ -586,6 +744,9 @@ export type TrackTrigger = 'time' | 'speech_start' | 'speech_end' | 'motion_end'
 
 export interface ProgramItem {
   type: ProgramItemType | string
+  wait_mode?: 'required' | 'optional'
+  wait_role?: 'stage' | 'host' | 'photo' | 'safety'
+  handoff_role?: 'host'
   layers?: ProgramItem[]
   label?: string
   duration_sec?: number
@@ -600,6 +761,7 @@ export interface ProgramItem {
   prompt_sec?: number
   speech_sec?: number
   motion_sec?: number
+  motion_label?: string
   screen_delay_sec?: number
   speech_delay_sec?: number
   motion_delay_sec?: number
@@ -623,6 +785,10 @@ export interface ProgramDraft {
 
 export interface ProgramPlan extends ProgramDraft {
   duration_sec: number
+  static_duration_sec?: number
+  fallback_duration_sec?: number
+  static_items?: ProgramItem[]
+  diagnostics?: { step_number: number; code: string; message: string }[]
   has_motion: boolean
   has_wait: boolean
 }
@@ -648,6 +814,31 @@ export interface ProgramLive extends ActiveTask {
   transitioning?: boolean
   awaiting_completion?: boolean
   last_result?: ProgramStepResult
+  current_line?: string
+  next_line?: string
+  step_remaining_sec?: number
+  wait_elapsed_sec?: number
+  wait_mode?: ProgramItem['wait_mode']
+  wait_role?: ProgramItem['wait_role']
+  photo_next?: boolean
+  mock?: boolean
+  handoff?: { step_number: number; label: string; in_sec: number }
+}
+
+export type ProgramCues = Pick<ProgramLive, 'name' | 'status' | 'step_number' | 'total_steps' | 'step_label' |
+  'step_type' | 'next_label' | 'current_line' | 'next_line' | 'remaining_sec' | 'step_remaining_sec' |
+  'wait_elapsed_sec' | 'wait_mode' | 'wait_role' | 'static_mode' | 'photo_next' | 'mock' | 'handoff' |
+  'transitioning' | 'countdown_left'>
+
+export interface ProgramPreflight {
+  ok: boolean
+  detail?: string
+  ready: boolean
+  mock: boolean
+  static_mode: boolean
+  revision: number
+  needs_supervision: boolean
+  checks: { key: string; title: string; ok: boolean; required: boolean; detail: string }[]
 }
 
 export interface SchedulerStatus {
@@ -710,6 +901,8 @@ export interface ProgramSchedule {
   supervised: boolean
   fallback_static?: boolean
   busy_wait_sec?: number
+  buffer_sec?: number
+  reserved_sec?: number
   waiting_for_idle?: boolean
 }
 
@@ -720,6 +913,16 @@ export interface ProgramStepResult {
   elapsed_sec: number
   detail: string
   channels?: Record<string, string>
+  step_type?: string
+  planned_sec?: number
+  run_elapsed_sec?: number
+  run_total_sec?: number
+  mock?: boolean
+  delta_sec?: number | null
+  static_mode?: boolean
+  revision?: number
+  wait_mode?: ProgramItem['wait_mode']
+  wait_role?: ProgramItem['wait_role']
 }
 
 export interface ProgramRun {
@@ -732,7 +935,37 @@ export interface ProgramRun {
   steps?: ProgramStepResult[]
 }
 
+export type CheckinMode = 'quick' | 'assisted'
+export interface CheckinSettings {
+  default_mode: CheckinMode
+  quick_sec: number
+  assisted_sec: number
+  revision: number
+}
+
+export interface CheckinAttention {
+  alert_id: number
+  task_id: number | null
+  lang: string
+  help_label: string
+  requested_at: string
+}
+
 export interface CheckinSession {
+  mode?: CheckinMode
+  quiet_hold?: boolean
+  return_on_end?: boolean
+  idle_sec?: number
+  remaining_sec?: number | null
+  version: number
+  task_id?: number | null
+  task_status?: PmsTask['status'] | null
+  alert_id?: number | null
+  privacy_hold?: boolean
+  stop_unconfirmed?: boolean
+  prompt?: string
+  prompt_unconfirmed?: boolean
+  help_label?: string
   session_id: string
   guest_label: string
   lang: string
@@ -742,16 +975,193 @@ export interface CheckinSession {
   updated_at: string
 }
 
+export interface CheckinResponse {
+  ok: boolean
+  session?: CheckinSession
+  prompt?: string
+  spoken?: boolean
+  error?: string
+  detail?: string
+}
+
 export interface ActionResponse {
   ok: boolean
   error?: string
   detail?: string
   paused?: boolean
   returning_origin?: boolean
+  stopped?: boolean
+  stop_unconfirmed?: boolean
+  return_error?: string
   route_retained?: boolean
   resume_stage?: 'preflight' | 'rejected' | 'taken_over' | 'unconfirmed' | 'changed' | 'ended'
   min_obstacle_m?: number | null
   [key: string]: unknown
+}
+
+export interface MapPoint {
+  x: number
+  y: number
+}
+
+export interface MapChoice {
+  map_id: string
+  map_name: string
+  source: string
+  active: boolean
+  available: boolean
+}
+
+export interface MapSelection {
+  map_id: string
+  map_revision: string
+}
+
+export interface WaypointArrival {
+  speech: string
+  lang: 'zh' | 'en' | 'ja' | 'ko'
+  expression: string
+  gesture: string
+}
+
+export interface WaypointReceipt {
+  speech: GuidanceReceipt
+  expression: 'pending' | 'shown' | 'deferred' | 'disabled' | 'interrupted' | 'failed' | 'unconfirmed'
+  gesture: GuidanceReceipt
+  map_id?: string
+  waypoint_id?: string | null
+  observed_at?: string
+}
+
+export interface MapWaypointInput extends MapPoint {
+  name: string
+  yaw: number
+  note: string
+  enabled: boolean
+  arrival?: WaypointArrival | null
+}
+
+export interface MapWaypoint {
+  id: string
+  map_id: string
+  source: 'builtin' | 'custom'
+  poi_id: string
+  native_id?: number | null
+  name: string
+  x: number
+  y: number
+  yaw: number
+  category: string
+  note: string
+  enabled: boolean
+  overridden: boolean
+  arrival?: WaypointArrival | null
+}
+
+export interface MapZone {
+  id: string
+  map_id: string
+  source: 'builtin' | 'custom'
+  native_id?: number | null
+  name: string
+  zone_type: 'wall' | 'forbidden'
+  points: MapPoint[]
+  enabled: boolean
+  overridden: boolean
+}
+
+export interface MapWorkspace extends MapSelection {
+  ok: boolean
+  active_map_id: string | null
+  hotel_catalog_available?: boolean
+  welcome_origin_available?: boolean
+  controller_unconfirmed?: boolean
+  topology_confirmed?: boolean
+  disabled_pois?: string[]
+  map_name: string
+  source: 'live_hdu' | 'backup_bundle' | 'fallback' | string
+  image_url: string
+  width: number
+  height: number
+  resolution: number
+  origin: [number, number, number]
+  content_bounds: { min_u: number; min_v: number; max_u: number; max_v: number }
+  safety_margin_m: number
+  waypoints: MapWaypoint[]
+  zones: MapZone[]
+  has_overrides: boolean
+  capabilities?: {
+    editable: boolean
+    controller_wall_sync: boolean
+    pose_navigation: boolean
+    waypoint_live_effect: boolean
+    virtual_wall_v2_intercept: boolean
+    topology_export: boolean
+  }
+}
+
+export interface MapCheckResult {
+  map_id?: string
+  map_revision?: string
+  allowed: boolean
+  code: string
+  reason: string
+  x: number
+  y: number
+  yaw?: number
+  zone_id?: string
+  distance_m?: number | null
+  preview_path?: MapPoint[]
+}
+
+export interface GotoPosePayload extends MapSelection {
+  x: number
+  y: number
+  yaw: number
+  label?: string
+  waypoint_id?: string
+  hold_id?: string
+  auto_return?: boolean
+  lang?: string
+  motion_revision: string
+}
+
+export function mapSelection(ws: MapSelection): MapSelection {
+  return { map_id: ws.map_id, map_revision: ws.map_revision }
+}
+
+function editQuery(ws: MapSelection) {
+  return `?${new URLSearchParams({ map_id: ws.map_id, revision: ws.map_revision })}`
+}
+
+export type FloorScenario = 'guest_floor' | 'staff_authorized' | 'unauthorized' | 'lift_timeout'
+  | 'guest_stop' | 'unknown_stop' | 'door_denied' | 'door_timeout'
+export type FloorPolicy = 'allow' | 'guide' | 'no_stop' | 'authorized' | 'deny'
+export interface FloorCheckStep {
+  stage: 'policy' | 'access' | 'lift' | 'board' | 'arrival' | 'door'
+  status: 'passed' | 'blocked' | 'timeout' | 'skipped' | 'info'
+  detail: string
+}
+export interface FloorZone {
+  key: 'lobby' | 'meeting' | 'dining' | 'rooms' | 'staff'
+  name: string
+  floors: string
+  policy: FloorPolicy
+}
+export interface FloorRecord {
+  id: number
+  ts: string
+  scenario: FloorScenario | 'manual'
+  role: 'guest' | 'staff'
+  floor: string | null
+  authorized: boolean
+  zone: string
+  policy: FloorPolicy
+  decision: 'allowed' | 'blocked' | 'guide' | 'handoff'
+  reason: string
+  steps?: FloorCheckStep[]
+  simulated: true
+  hardware_commands: 0
 }
 
 function extractErrorMessage(status: number, raw: string): string {
@@ -794,15 +1204,15 @@ export function formatApiError(err: unknown): string {
 
 // Bound both connection and body reads. Aborting the browser cannot revoke a
 // command already accepted by FastAPI. Only a fresh state read may follow it.
-async function robotRequest<T>(url: string, init?: RequestInit): Promise<T> {
+async function robotRequest<T>(url: string, init?: RequestInit, readTimeoutMs = 3500): Promise<T> {
   const controller = new AbortController()
-  const write = init?.method === 'POST'
+  const write = !!init?.method && init.method !== 'GET'
   let timer: number | undefined
   const deadline = new Promise<never>((_, reject) => {
     timer = window.setTimeout(() => {
       reject(new Error(write ? '请求超时，后台可能仍在执行，正在核实状态' : '读取机器人状态超时'))
       controller.abort()
-    }, write ? 7000 : 3500)
+    }, write ? 7000 : readTimeoutMs)
   })
   try {
     return await Promise.race([req<T>(url, { ...init, cache: 'no-store', signal: controller.signal }), deadline])
@@ -813,9 +1223,9 @@ async function robotRequest<T>(url: string, init?: RequestInit): Promise<T> {
 
 // A half-open connection must not leave the operator waiting indefinitely.
 // A timed-out command may already have arrived, so never retry a write here.
-async function directorRequest<T>(url: string, init?: RequestInit): Promise<T> {
+async function directorRequest<T>(url: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
   const controller = new AbortController()
-  const timeout = window.setTimeout(() => controller.abort(), init?.method === 'POST' ? 5000 : 3000)
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs ?? (init?.method === 'POST' ? 5000 : 3000))
   try {
     return await req<T>(url, { ...init, signal: controller.signal })
   } catch (err) {
@@ -837,19 +1247,21 @@ function pmsWrite<T>(path: string, revision: string, data?: unknown, method = 'P
 
 export const api = {
   getHealth: () => robotRequest<HealthStatus>('/api/health'),
-  getState: () => robotRequest<Record<string, unknown>>('/api/state', { headers: { 'X-Dashboard-Page': dashboardPage } }),
+  getState: (readId: number) => robotRequest<Record<string, unknown>>('/api/state', {
+    headers: { 'X-Dashboard-Page': dashboardPage, 'X-Dashboard-Read': String(readId) }
+  }),
   getDashboardSummary: () => robotRequest<DashboardSummary>('/api/dashboard/summary'),
   getAlerts: (unacknowledgedOnly = false, limit = 50) =>
     robotRequest<{ count: number; unacked_count: number; alerts: AlertRecord[] }>(
       `/api/alerts?unacknowledged_only=${unacknowledgedOnly ? 'true' : 'false'}&limit=${limit}`
     ),
   ackAlert: (alertId: number) =>
-    req<{ ok: boolean; alert?: AlertRecord; error?: string; detail?: string }>(
+    robotRequest<{ ok: boolean; alert?: AlertRecord; error?: string; detail?: string }>(
       `/api/alerts/${alertId}/ack`,
       { method: 'POST' }
     ),
   resolveAlert: (alertId: number, resolutionCode: ResolutionCode) =>
-    req<{ ok: boolean; alert?: AlertRecord; error?: string; detail?: string }>(
+    robotRequest<{ ok: boolean; alert?: AlertRecord; error?: string; detail?: string }>(
       `/api/alerts/${alertId}/resolve`,
       {
         method: 'POST',
@@ -861,7 +1273,7 @@ export const api = {
       method: 'POST'
     }),
   getCatalog: () =>
-    req<{ pois: PoiItem[]; dining?: DiningVenue[]; gestures: CatalogItem[]; dances: CatalogItem[]; head_screen: HeadScreenAsset[] }>(
+    robotRequest<{ pois: PoiItem[]; dining?: DiningVenue[]; gestures: CatalogItem[]; dances: CatalogItem[]; program_only?: CatalogItem[]; head_screen: HeadScreenAsset[] }>(
       '/api/catalog'
     ),
   getLogs: (limit = 100, level?: string) =>
@@ -888,16 +1300,65 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ reason, motion_revision })
     }),
-  gotoPoi: (poi_id: string, motion_revision: string, lang = 'zh') =>
+  gotoPoi: (poi_id: string, motion_revision: string, lang = 'zh', route?: Partial<MapSelection> & { hold_id?: string }) =>
     robotRequest<ActionResponse>('/api/robot/goto', {
       method: 'POST',
-      body: JSON.stringify({ poi_id, lang, motion_revision })
+      body: JSON.stringify({ poi_id, lang, motion_revision, ...route })
     }),
-  gotoDining: (dining_id: string, motion_revision: string, lang = 'zh') =>
+  gotoDining: (dining_id: string, motion_revision: string, lang = 'zh', route?: Partial<MapSelection> & { hold_id?: string }) =>
     robotRequest<ActionResponse>('/api/robot/goto-dining', {
       method: 'POST',
-      body: JSON.stringify({ dining_id, lang, motion_revision })
+      body: JSON.stringify({ dining_id, lang, motion_revision, ...route })
     }),
+  gotoPose: (payload: GotoPosePayload) =>
+    robotRequest<ActionResponse>('/api/robot/goto-pose', {
+      method: 'POST',
+      body: JSON.stringify({ lang: 'zh', ...payload })
+    }),
+  // The first read can include a compressed floor plan and grid construction.
+  // This budget applies to map reads only, never motion or live state checks.
+  getRobotMaps: () => robotRequest<{ ok: boolean; active_map_id: string | null; maps: MapChoice[]; notice?: string }>(
+    '/api/map/list', undefined, 10000),
+  getMapWorkspace: (mapId?: string) =>
+    robotRequest<MapWorkspace>(mapId ? `/api/map/workspace?map_id=${encodeURIComponent(mapId)}` : '/api/map/workspace',
+      undefined, 20000),
+  checkMapPoint: (x: number, y: number, ws: MapSelection, yaw?: number) =>
+    req<MapCheckResult>('/api/map/check-point', {
+      method: 'POST',
+      body: JSON.stringify({ x, y, yaw, ...mapSelection(ws) })
+    }),
+  createMapWaypoint: (body: MapWaypointInput, ws: MapSelection) =>
+    req<{ ok: boolean; waypoint: MapWaypoint; workspace: MapWorkspace }>(`/api/map/waypoints${editQuery(ws)}`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  updateMapWaypoint: (id: string, body: Partial<MapWaypointInput>, ws: MapSelection) =>
+    req<{ ok: boolean; waypoint: MapWaypoint; workspace: MapWorkspace }>(`/api/map/waypoints/${encodeURIComponent(id)}${editQuery(ws)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body)
+    }),
+  deleteMapWaypoint: (id: string, ws: MapSelection) =>
+    req<{ ok: boolean; workspace: MapWorkspace }>(`/api/map/waypoints/${encodeURIComponent(id)}${editQuery(ws)}`, {
+      method: 'DELETE'
+    }),
+  createMapZone: (body: { name: string; zone_type: 'wall' | 'forbidden'; points: MapPoint[]; enabled?: boolean }, ws: MapSelection) =>
+    req<{ ok: boolean; zone: MapZone; workspace: MapWorkspace }>(`/api/map/zones${editQuery(ws)}`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  updateMapZone: (id: string, body: { name?: string; zone_type?: 'wall' | 'forbidden'; points?: MapPoint[]; enabled?: boolean }, ws: MapSelection) =>
+    req<{ ok: boolean; zone: MapZone; workspace: MapWorkspace }>(`/api/map/zones/${encodeURIComponent(id)}${editQuery(ws)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body)
+    }),
+  deleteMapZone: (id: string, ws: MapSelection) =>
+    req<{ ok: boolean; workspace: MapWorkspace }>(`/api/map/zones/${encodeURIComponent(id)}${editQuery(ws)}`, {
+      method: 'DELETE'
+    }),
+  resetMapWorkspace: (ws: MapSelection) =>
+    req<MapWorkspace>(`/api/map/reset${editQuery(ws)}`, { method: 'POST' }),
+  exportMapTopology: (ws: MapSelection) =>
+    req<{ map_id: string; map_name: string; source: string; topology_info: unknown[] }>(`/api/map/export-topology${editQuery(ws)}`),
   cancelNav: (owner_id: string, return_origin: boolean, motion_revision: string, hold_id?: string | null, lang = 'zh') =>
     robotRequest<ActionResponse>('/api/robot/cancel', {
       method: 'POST',
@@ -914,10 +1375,12 @@ export const api = {
       body: JSON.stringify({ hold_id, motion_revision })
     }),
   performAction: (gesture_id: string, lang = 'zh', supervised = false) =>
-    req<ActionResponse>('/api/robot/action', {
+    robotRequest<ActionResponse>('/api/robot/action', {
       method: 'POST',
       body: JSON.stringify({ gesture_id, lang, supervised })
     }),
+  getActionReceipt: (cmd: string) => robotRequest<ActionResponse>(
+    `/api/robot/action/status?cmd_id=${encodeURIComponent(cmd)}`),
   broadcastTts: (body: { text: string; lang: string; asset_id?: string }) =>
     req<TtsBroadcastResponse>('/api/robot/tts', {
       method: 'POST',
@@ -933,9 +1396,10 @@ export const api = {
       body: JSON.stringify({ asset_id, ...(repeat !== undefined ? { repeat } : {}) })
     }),
   getHeadScreenAssets: () => req<{ assets: HeadScreenAsset[]; last_asset_id: string }>('/api/head-screen/assets'),
-  getWhitelist: () => req<{ guest_floors: string[]; staff_floors: string[] }>('/api/whitelist/floors'),
+  getWhitelist: () =>
+    robotRequest<{ guest_floors: string[]; staff_floors: string[]; zones: FloorZone[] }>('/api/whitelist/floors'),
   updateWhitelist: (guest_floors: string[], staff_floors: string[]) =>
-    req<{ ok: boolean; guest_floors: string[]; staff_floors: string[]; error?: string; detail?: string }>(
+    robotRequest<{ ok: boolean; guest_floors: string[]; staff_floors: string[]; error?: string; detail?: string }>(
       '/api/whitelist/floors',
       {
         method: 'PUT',
@@ -943,10 +1407,13 @@ export const api = {
       }
     ),
   checkFloor: (role: string, floor: string) =>
-    req<{ ok: boolean; error?: string; detail?: string; allowed: string[] }>('/api/robot/floor-check', {
+    robotRequest<{ ok: boolean; error?: string; detail?: string; allowed: string[]; record: FloorRecord }>('/api/robot/floor-check', {
       method: 'POST',
       body: JSON.stringify({ role, floor })
     }),
+  simulateFloor: (scenario: FloorScenario) =>
+    robotRequest<FloorRecord>('/api/floor-access/simulate', { method: 'POST', body: JSON.stringify({ scenario }) }),
+  getFloorRecords: () => robotRequest<{ records: FloorRecord[] }>('/api/floor-access/records'),
   testDialogue: (text: string, session_id = 'web-debug') =>
     req<DialogueTurnResult>('/api/dialogue/test', {
       method: 'POST',
@@ -954,6 +1421,10 @@ export const api = {
     }),
   getDialogueTurns: (limit = 40) =>
     req<{ count: number; turns: Array<Record<string, unknown>> }>(`/api/dialogue/turns?limit=${limit}`),
+  getRobotLibrary: () => robotRequest<RobotLibrary>('/api/programs/resources'),
+  syncRobotLibrary: () => directorRequest<RobotLibrary>('/api/programs/resources/sync', { method: 'POST' }, 16000),
+  reviewRobotResource: (body: { key: string; revision: string; approve: boolean; compatible: boolean; supervised_test: boolean }) =>
+    robotRequest<RobotLibrary>('/api/programs/resources/review', { method: 'POST', body: JSON.stringify(body) }),
   getPrograms: () => req<{ programs: ProgramRecord[]; templates?: ProgramRecord[]; ai_available?: boolean }>('/api/programs'),
   getRehearsalTemplates: (signal: AbortSignal) =>
     req<{ templates: ProgramRecord[] }>('/api/programs/templates', { signal }),
@@ -999,7 +1470,7 @@ export const api = {
       { method: 'DELETE' }
     ),
   startProgram: (program_id: string, revision?: number, supervised = false, static_mode = false) =>
-    req<ActionResponse>(`/api/programs/${encodeURIComponent(program_id)}/start`, {
+    directorRequest<ActionResponse>(`/api/programs/${encodeURIComponent(program_id)}/start`, {
       method: 'POST', body: JSON.stringify({ revision, supervised, static_mode })
     }),
   stopProgram: (owner_id?: string) =>
@@ -1007,6 +1478,9 @@ export const api = {
       method: 'POST', body: JSON.stringify({ owner_id })
     }),
   getProgramLive: () => directorRequest<{ active: ProgramLive | null }>('/api/programs/live'),
+  getProgramCues: () => directorRequest<{ active: ProgramCues | null }>('/api/programs/cues'),
+  getProgramPreflight: (program: ProgramRecord, staticMode: boolean) =>
+    directorRequest<ProgramPreflight>(`/api/programs/${encodeURIComponent(program.program_id)}/preflight?revision=${program.revision}&static_mode=${staticMode}`, undefined, 10000),
   controlProgram: (action: string, live: ProgramLive) =>
     directorRequest<ActionResponse>('/api/programs/control', {
       method: 'POST', body: JSON.stringify({ action, owner_id: live.owner_id, version: live.version })
@@ -1019,6 +1493,7 @@ export const api = {
     cron_expr?: string
     fallback_static?: boolean
     busy_wait_sec?: number
+    buffer_sec?: number
   }) =>
     req<{ ok: boolean; schedule: ProgramSchedule }>('/api/programs/schedules', {
       method: 'POST', body: JSON.stringify(body)
@@ -1037,36 +1512,60 @@ export const api = {
       method: 'POST', body: JSON.stringify({ next_run_at: row.next_run_at, revision: row.revision })
     }),
   getProgramRuns: () => req<{ runs: ProgramRun[] }>('/api/programs/runs'),
-  getCheckinSessions: () => req<{ sessions: CheckinSession[] }>('/api/checkin/sessions'),
-  startCheckin: (guest_label: string, lang = 'zh') =>
-    req<{ ok: boolean; session?: CheckinSession; prompt?: string; error?: string; detail?: string }>(
+  getCheckinSessions: () => robotRequest<{ sessions: CheckinSession[]; settings?: CheckinSettings }>('/api/checkin/sessions'),
+  saveCheckinSettings: (settings: CheckinSettings) =>
+    robotRequest<{ ok: boolean; settings: CheckinSettings; detail?: string }>('/api/checkin/settings', {
+      method: 'PUT', body: JSON.stringify(settings)
+    }),
+  startCheckin: (guest_label: string, lang = 'zh', preemption?: CheckinPreemption, mode?: CheckinMode) =>
+    robotRequest<CheckinResponse>(
       '/api/checkin/sessions',
       {
         method: 'POST',
-        body: JSON.stringify({ guest_label, lang })
+        body: JSON.stringify({ guest_label, lang, mode, ...preemption })
       }
     ),
-  stepCheckin: (session_id: string) =>
-    req<{ ok: boolean; session?: CheckinSession; prompt?: string; error?: string; detail?: string }>(
-      `/api/checkin/sessions/${encodeURIComponent(session_id)}/step`,
-      { method: 'POST' }
-    ),
-  handoffCheckin: (session_id: string, reason = '前台协助处理') =>
-    req<{ ok: boolean; session?: CheckinSession; error?: string; detail?: string }>(
-      `/api/checkin/sessions/${encodeURIComponent(session_id)}/handoff`,
-      { method: 'POST', body: JSON.stringify({ reason }) }
-    ),
-  cancelCheckin: (session_id: string) =>
-    req<{ ok: boolean; session?: CheckinSession; error?: string; detail?: string }>(
-      `/api/checkin/sessions/${encodeURIComponent(session_id)}/cancel`,
-      { method: 'POST' }
-    ),
+  checkinCommand: (session: CheckinSession, command: 'step' | 'repeat' | 'handoff' | 'cancel' | 'release-privacy' | 'guide'
+      | 'face_start' | 'card_taken' | 'stay' | 'quick',
+    options: { confirmed?: boolean; motion_revision?: string; reason?: string } = {}) =>
+    {
+      const assist = ['face_start', 'card_taken', 'stay', 'quick'].includes(command)
+      return robotRequest<CheckinResponse>(
+        `/api/checkin/sessions/${encodeURIComponent(session.session_id)}/${assist ? 'assist' : command}`,
+        { method: 'POST', body: JSON.stringify({ version: session.version, ...(assist ? { command } : {}), ...options }) }
+      )
+    },
   getPmsOverview: (horizonDays?: number) =>
     req<PmsOverview>(
       horizonDays
         ? `/api/pms/overview?horizon_days=${encodeURIComponent(String(horizonDays))}`
         : '/api/pms/overview',
       { cache: 'no-store' }
+    ),
+  getSupplySimulation: (horizon: number) =>
+    req<PmsOverview>(`/api/pms/simulation?horizon_days=${horizon}`, { cache: 'no-store' }),
+  getSimulationHistory: (item: string, days: number, revision: string) =>
+    req<InventoryHistory>(`/api/pms/simulation/${encodeURIComponent(item)}/history?days=${days}`,
+      { cache: 'no-store', headers: { 'X-Pms-Revision': revision } }),
+  getSimulationValidation: (item: string, days: number, revision: string) =>
+    req<ForecastValidation>(`/api/pms/simulation/${encodeURIComponent(item)}/validation?days=${days}`,
+      { cache: 'no-store', headers: { 'X-Pms-Revision': revision } }),
+  exportSupplySimulation: async (revision: string) => {
+    const response = await fetch('/api/pms/simulation/export.csv', {
+      cache: 'no-store', headers: { 'X-Pms-Revision': revision }
+    })
+    if (!response.ok) throw new Error(extractErrorMessage(response.status, await response.text()))
+    return response.blob()
+  },
+  getInventoryHistory: (item: string, days: number, revision: string) =>
+    req<InventoryHistory>(
+      `/api/pms/inventory/${encodeURIComponent(item)}/history?days=${days}`,
+      { cache: 'no-store', headers: { 'X-Pms-Revision': revision } }
+    ),
+  getForecastValidation: (item: string, days: number, example: boolean, revision: string) =>
+    req<ForecastValidation>(
+      `/api/pms/forecast/${encodeURIComponent(item)}/validation?days=${days}&example=${example}`,
+      { cache: 'no-store', headers: { 'X-Pms-Revision': revision } }
     ),
   getPmsRules: () => req<{ source_revision: string; rules: PmsOpsRules }>('/api/pms/rules', { cache: 'no-store' }),
   updatePmsRules: (rules: PmsOpsRules, revision: string) =>

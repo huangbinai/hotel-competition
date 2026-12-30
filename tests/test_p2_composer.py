@@ -166,15 +166,82 @@ def test_concurrent_generation_does_not_double_submit():
 
 def test_all_templates_compile_and_all_static_variants_are_inert():
     presets = builtins()
-    assert len(presets) == 4
+    assert len(presets) == 5
     assert {"banquet", "festival", "lobby_activity", "wedding"} == {p["theme"] for p in presets}
     for preset in presets:
         assert preset["builtin"] and preset["is_template"] and compile_record(preset) == preset
         CATALOG.check(preset)
         assert all(not static_step(step).get("gesture_id") for step in preset["items"])
     assert {p["program_id"] for p in presets} == {
-        "preset_wedding_wishes", "preset_annual_gala", "preset_festival", "preset_lobby",
+        "preset_wedding_wishes", "preset_annual_gala", "preset_festival", "preset_lobby", "preset_nanhu_wedding",
     }
+
+
+def test_ai_may_propose_checked_static_lines_but_not_skippable_waits():
+    scene = {**WELCOME["items"][0], "static_text": "请把掌声送给新人。"}
+    plan = parse_draft(json.dumps({**WELCOME, "items": [scene, {"type": "wait", "wait_role": "photo"}]}), CATALOG)
+    assert plan["static_items"][0]["text"] == scene["static_text"]
+    assert plan["items"][1]["wait_mode"] == "required"
+    with pytest.raises(ValueError, match="不允许"):
+        parse_draft(json.dumps({**WELCOME, "items": [{"type": "wait", "wait_mode": "optional"}]}), CATALOG)
+    with pytest.raises(ValueError, match="个人信息"):
+        parse_draft(json.dumps({**WELCOME, "items": [{**scene, "static_text": "联系 13812345678"}]}), CATALOG)
+
+
+def test_refinement_keeps_required_handoffs_and_never_flattens_tracks():
+    calls = []
+
+    def model(prompt):
+        calls.append(prompt)
+        return json.dumps({**WELCOME, "items": WELCOME["items"][:1]})
+
+    composer = ProgramComposer(SimpleNamespace(draft_program_json=model), MOCK_ROBOT)
+    with pytest.raises(ValueError, match="关键确认"):
+        composer.refine(WELCOME, "让开场词更温暖")
+    assert len(calls) == 1
+    grouped = {**WELCOME, "items": [{"type": "parallel", "layers": [
+        {"type": "speech", "text": "第一句"}, {"type": "speech", "text": "第二句", "speech_delay_sec": 3},
+    ]}]}
+    with pytest.raises(ValueError, match="并行片段"):
+        composer.refine(grouped, "改为更轻松的语气")
+    assert len(calls) == 1
+
+
+def test_cue_and_preflight_http_are_read_only_and_commands_use_the_exact_live_owner(tmp_path):
+    shutil.copytree(ROOT / "config", tmp_path / "config")
+    app = create_app(Settings(root=tmp_path, mock=True, voice_enabled=False, llm_warmup=False))
+    with TestClient(app) as client:
+        wf, backend = app.state.workflows, app.state.backend
+        draft = wf.store_generated(next(p for p in builtins() if p["program_id"] == "preset_annual_gala"))
+        assert client.get(f"/api/programs/{draft['program_id']}/preflight?revision=1").json()["error"] == "REVIEW_REQUIRED"
+        show = wf.create_program(name="演出", items=[{"type": "wait"}, {"type": "speech", "text": "接下来请看大屏。"}])
+        path = "/api/programs/" + show["program_id"]
+        assert client.get(path + "/preflight").status_code == 422
+        read = client.get(path + "/preflight?revision=1")
+        assert read.headers["cache-control"] == "no-store" and read.json()["ready"]
+        assert client.get("/api/programs/cues").json() == {"active": None}
+        assert not backend.commands
+        acquired, _ = wf.state.acquire_task({"kind": "nav"}, 90, owner_id="guest-route")
+        assert acquired
+        assert not client.get(path + "/preflight?revision=1").json()["ready"]
+        assert client.post(path + "/start", json={"revision": 1}).json()["error"] == "TASK_BUSY"
+        assert wf.state.get_active_task()["owner_id"] == "guest-route"
+        wf.state.release_task("guest-route")
+        assert client.post(path + "/start", json={"revision": 1}).json()["ok"]
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and (wf.program_status() or {}).get("status") != "waiting":
+            time.sleep(0.005)
+        cue = client.get("/api/programs/cues")
+        assert cue.headers["cache-control"] == "no-store"
+        assert "接下来请看大屏" in cue.json()["active"]["next_line"]
+        assert not ({"owner_id", "controls", "version", "detail", "run_id", "last_result"} & cue.json()["active"].keys())
+        assert client.post("/api/programs/cues", json={"action": "confirm"}).status_code == 405
+        current = client.get("/api/programs/live").json()["active"]
+        blocked = client.post("/api/programs/control", json={
+            "action": "skip", "owner_id": current["owner_id"], "version": current["version"],
+        }).json()
+        assert blocked["error"] == "INVALID_CONTROL" and not backend.commands
+        assert wf.stop_program(current["owner_id"])["ok"]
 
 
 def test_regrouping_an_unreviewed_draft_still_requires_review(tmp_path):
@@ -206,7 +273,7 @@ def test_generation_requires_an_explicit_one_time_review_on_the_exact_saved_revi
     with TestClient(app) as client:
         post = lambda endpoint, **data: client.post("/api/programs" + endpoint, json=data)
         library = client.get("/api/programs").json()
-        assert len(library["programs"]) == 4 and len(library["templates"]) == 4 and library["ai_available"]
+        assert len(library["programs"]) == 4 and len(library["templates"]) == 5 and library["ai_available"]
         assert post("/generate", brief="婚宴来宾 13812345678").status_code == 400 and not calls
         draft = post("/generate", brief="婚宴两步迎宾").json()["program"]
         assert draft["review_state"] == "pending" and draft["revision"] == 1 and calls[0][1] == []

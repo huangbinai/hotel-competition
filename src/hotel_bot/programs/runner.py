@@ -14,7 +14,7 @@ from ..robot.backend import RobotBackendError
 from ..robot.service import RobotService
 from ..state import TaskPriority
 from .composer import Resources
-from .plan import has_motion, layers_of, static_step
+from .plan import has_motion, layers_of, static_step, track_windows
 from .playback import CueError, Interrupted, Playback, SAFETY_ERRORS
 
 
@@ -22,17 +22,24 @@ logger = logging.getLogger(__name__)
 COMMANDS = {
     "running": {"pause", "skip", "replay"},
     "paused": {"resume", "skip", "replay"},
-    "waiting": {"confirm", "skip"},
+    "waiting": {"confirm"},
     "blocked": {"retry", "skip"},
     "failed": {"retry", "skip"},
 }
 STATIC_ERRORS = {"CLEARANCE_BLOCKED", "CLEARANCE_UNAVAILABLE"}
 
 
+def _lines(item: dict[str, Any]) -> list[str]:
+    if item["type"] == "countdown_photo":
+        return [item["prompt_text"]] if item.get("prompt_text") else []
+    parts = sorted((s for s in layers_of(item) if s.get("text")), key=lambda s: track_windows(s)["speech"][0])
+    return [s["text"] for s in parts]
+
+
 class ProgramRun:
     def __init__(
         self, robot: RobotService, program: dict[str, Any], *, mock_limit: float, schedule_id: str | None,
-        static_mode: bool = False, auto_static_on_clearance: bool = False,
+        static_mode: bool = False, auto_static_on_clearance: bool = False, only_if_idle: bool = False,
     ) -> None:
         self.robot = robot
         self.state = robot.state
@@ -43,6 +50,7 @@ class ProgramRun:
         self.pid = program["program_id"]
         self.owner = f"program:{self.pid}:{uuid4().hex[:12]}"
         self.schedule_id = schedule_id
+        self.only_if_idle = only_if_idle or schedule_id is not None
         self.mock_limit = mock_limit if self.state.mock else None
         self.thread = threading.Thread(target=self._run, name=f"hotel-prog-{self.pid}", daemon=True)
         self._condition = threading.Condition()
@@ -61,6 +69,7 @@ class ProgramRun:
             self._set_static()
         self._skipped = False
         self._steps: list[dict[str, Any]] = []
+        self._started = time.monotonic()
         self._run_id = 0
         self._warning = False
         self._may_have_output = False
@@ -84,7 +93,7 @@ class ProgramRun:
         try:
             acquired, blocking = self.state.acquire_task(
                 payload, TaskPriority.PROGRAM, owner_id=self.owner, on_preempt=self.request_stop,
-                reason=f"program_started:{self.pid}", only_if_idle=self.schedule_id is not None,
+                reason=f"program_started:{self.pid}", only_if_idle=self.only_if_idle,
             )
         except Exception:
             # AppState installs the owner before persisting the first event.
@@ -137,6 +146,8 @@ class ProgramRun:
         if self._phase == "inventory_failed":
             return ["retry"]
         allowed = set(COMMANDS.get(self._phase, set()))
+        if self._phase == "waiting" and self.items[self._index].get("wait_mode") == "optional":
+            allowed.add("skip")
         if self._phase == "blocked" and self._error in STATIC_ERRORS:
             allowed.add("static")
         return sorted(allowed)
@@ -161,7 +172,9 @@ class ProgramRun:
                 "run_id": self._run_id, "status": phase, "version": self._version, "controls": self._allowed(),
                 "step_index": self._index, "step_number": self._index + 1, "step_label": item["label"],
                 "step_type": item["type"], "next_label": following[0]["label"] if following else "",
+                "wait_mode": item.get("wait_mode"), "wait_role": item.get("wait_role"),
                 "step_duration_sec": item["estimated_sec"], "countdown_left": None, "static_mode": self._static,
+                "speech_index": 0,
                 "duration_sec": self._duration(),
                 "remaining_sec": round(sum(s["estimated_sec"] for s in following) + item["estimated_sec"], 2),
                 "progress_pct": round(100 * self._index / len(self.items), 1),
@@ -175,6 +188,7 @@ class ProgramRun:
             info = self.state.get_active_task()
             if not info or info.get("owner_id") != self.owner:
                 return None
+            elapsed = 0.0
             if self._phase == "running":
                 duration = info["step_duration_sec"]
                 elapsed = max(0, time.monotonic() - self._cue_start)
@@ -184,6 +198,27 @@ class ProgramRun:
                 info["remaining_sec"] = round(max(0, info["remaining_sec"] - min(duration, elapsed)), 1)
                 info["awaiting_completion"] = bool(duration and elapsed > duration + 0.75)
                 info["progress_pct"] = round(100 * (self._index + fraction) / len(self.items), 1)
+            # Script text belongs only to live reads, never to the task event log.
+            index = info.get("step_index")
+            if index is not None and 0 <= index < len(self.items):
+                item = self.items[index]
+                following = self.items[index + 1:]
+                lines = _lines(item)
+                position = info.get("speech_index", 0)
+                info["current_line"] = lines[position] if position < len(lines) else ""
+                info["next_line"] = (lines[position + 1] if position + 1 < len(lines)
+                                     else next((later[0] for s in following if (later := _lines(s))), ""))
+                info["wait_elapsed_sec"] = int(time.monotonic() - self._cue_start) if self._phase == "waiting" else 0
+                info["step_remaining_sec"] = round(max(0, item["estimated_sec"] - elapsed), 1)
+                info["photo_next"] = bool(following and following[0]["type"] == "countdown_photo")
+                until = info["step_remaining_sec"]
+                for pos, cue in enumerate(following, index + 2):
+                    if (cue["type"] in ("wait", "countdown_photo")
+                            or any(part.get("handoff_role") == "host" for part in layers_of(cue))):
+                        info["handoff"] = {"step_number": pos, "label": cue["label"], "in_sec": round(until, 1)}
+                        break
+                    until += cue["estimated_sec"]
+            info["mock"] = self.mock_limit is not None
             if self._stop or self._command or self._phase == "transition":
                 info["controls"] = []
                 info["transitioning"] = True
@@ -223,10 +258,18 @@ class ProgramRun:
     ) -> None:
         inventory = "inventory" in channels
         step = self.original[self._index]
+        planned = 0 if inventory else self.items[self._index]["estimated_sec"]
+        elapsed = round(time.monotonic() - started, 2)
         result = {
             "step_number": self._index + 1, "step_type": "inventory" if inventory else step["type"],
             "label": "演出前素材核对" if inventory else step["label"], "status": status,
-            "started_at": started_at, "elapsed_sec": round(time.monotonic() - started, 2),
+            "started_at": started_at, "elapsed_sec": elapsed, "planned_sec": planned,
+            "run_elapsed_sec": round(time.monotonic() - self._started, 2),
+            "mock": self.mock_limit is not None, "revision": self.plan["revision"],
+            "wait_mode": step.get("wait_mode"), "wait_role": step.get("wait_role"),
+            "delta_sec": round(elapsed - planned, 2) if (
+                self.mock_limit is None and planned and status in ("completed", "static")
+            ) else None,
             "error": error.code if error else "", "detail": error.detail if error else "",
             "channels": dict(channels), "static_mode": self._static,
         }
@@ -242,10 +285,8 @@ class ProgramRun:
             self._warning = False
 
     def _verify_inventory(self) -> None:
-        if self.plan["review_state"] != "approved" or self.state.mock:
-            return
-        # Re-check hardware after a reconnect, scheduled delay or static
-        # substitution. Missing inventory can be retried, never skipped.
+        # Re-check selected assets on the worker in both live and mock modes so
+        # execution stays aligned with preflight and approval checks.
         while True:
             self._ensure_owner()
             started_at, started = now_iso(), time.monotonic()
@@ -319,15 +360,21 @@ class ProgramRun:
                         error = error or CueError("SCREEN_RESET_FAILED", "中断后头屏未能恢复，请核对后重试")
                         command = ""
             if error and (not command or error.code in SAFETY_ERRORS):
+                if error.code == "STOP_UNCONFIRMED":
+                    self.abort_error = error.detail
+                    self.state.set_motion_paused(True, error.detail)
+                    self.db.record_alert("CRITICAL", "PROGRAM_STOP_UNCONFIRMED", f"第 {self._index + 1} 步 · {error.detail}")
+                    self._save_step(started_at, started, "failed", playback.details, error)
+                    raise Interrupted(error.detail)
                 if error.code in STATIC_ERRORS and self._auto_static_on_clearance and not self._static:
                     self.db.record_alert(
                         "WARN",
                         f"PROGRAM_{error.code}_STATIC",
                         f"第 {self._index + 1} 步 · {error.detail}，已按排期策略自动降级为静态演出",
                     )
+                    self._save_step(started_at, started, "degraded", playback.details, error)
                     self._set_static()
                     self._verify_inventory()
-                    self._save_step(started_at, started, "degraded", playback.details, error)
                     continue
                 phase = "blocked" if error.code in SAFETY_ERRORS else "failed"
                 self._save_step(started_at, started, phase, playback.details, error)
@@ -349,13 +396,17 @@ class ProgramRun:
                     self._verify_inventory()
                 if command != "skip":
                     continue
+                started_at, started = now_iso(), time.monotonic()
+                playback.details = {}
             self._may_have_output = False
             if command == "pause":
                 self._save_step(started_at, started, "paused", playback.details)
                 self._phase_change("paused")
                 command = self._take_command(wait=True)
-                if command != "skip":
+                if command == "resume":
                     continue
+                started_at, started = now_iso(), time.monotonic()
+                playback.details = {}
             if command == "replay":
                 self._save_step(started_at, started, "replayed", playback.details)
                 continue
@@ -375,7 +426,7 @@ class ProgramRun:
             if self._skipped:
                 status, detail = "partial", "演出已结束，含人工跳过的环节"
             elif self._static:
-                status, detail = "degraded", "演出已以静态模式结束"
+                status, detail = "degraded", "演出已按静态模式完成"
         except Interrupted:
             status, detail = "stopped", self._reason or "演出已中止"
         except CueError as exc:
@@ -402,6 +453,10 @@ class ProgramRun:
                 status, detail = "failed", "停止或恢复头屏异常，请现场确认"
             finally:
                 try:
+                    if self._steps:
+                        # Paused or blocked runs may end long after the last
+                        # playback receipt. Keep that elapsed time separate.
+                        self._steps[-1] = {**self._steps[-1], "run_total_sec": round(time.monotonic() - self._started, 2)}
                     self.db.update_program_run(self._run_id, self._steps, status, detail)
                 except Exception:
                     logger.exception("program_result_persist_failed run_id=%s", self._run_id)

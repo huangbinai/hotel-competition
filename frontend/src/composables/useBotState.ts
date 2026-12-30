@@ -1,4 +1,4 @@
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, type InjectionKey } from 'vue'
 import {
   api,
   formatApiError,
@@ -6,6 +6,7 @@ import {
   type AlertRecord,
   type DashboardSummary,
   type HealthStatus,
+  type MotionSafety,
   type ResolutionCode,
   type RobotStatusPayload,
   type RobotTelemetry
@@ -15,7 +16,22 @@ const health = ref<HealthStatus | null>(null)
 const snapshot = reactive<Record<string, unknown>>({})
 const summary = ref<DashboardSummary | null>(null)
 const alerts = ref<AlertRecord[]>([])
+// The state read often finishes before the alert history after a stop. Both
+// the dispatch panel and the drawer must be able to locate that same record.
+const dashboardAlerts = computed(() => {
+  const open: AlertRecord[] = Array.isArray(snapshot.open_alerts) ? snapshot.open_alerts : []
+  const byId = new Map(alerts.value.map(item => [item.id, item]))
+  for (const item of open) {
+    const existing = byId.get(item.id)
+    if (!existing || (!existing.resolved && !existing.acknowledged && item.acknowledged)) byId.set(item.id, item)
+  }
+  return [...byId.values()]
+})
 const alertsNotice = ref('')
+const unackedCount = ref<number | null>(null)
+let alertRead = 0
+export const openAlertKey: InjectionKey<(id: number) => void> = Symbol('openAlert')
+export const openEstopKey: InjectionKey<() => void> = Symbol('openEstop')
 const wsConnected = ref(false)
 const refreshing = ref(false)
 const lastUpdatedAt = ref('')
@@ -23,11 +39,13 @@ const toastMessage = ref('')
 const toastTone = ref<'info' | 'warn' | 'error'>('info')
 const programEvent = ref<{ id: number; name: string; payload: Record<string, unknown> } | null>(null)
 const pmsEvent = ref(0)
+const checkinEvent = ref(0)
 let taskEpoch = 0
 let refreshEpoch = 0
 let stateRead = 0
-let readingState = false
+const readingState = ref(false)
 const stateAt = ref<number | null>(null)
+const receivedAt = ref<number | null>(null)
 const clockMs = ref(Date.now())
 const sendingMotion = ref(false)
 const sendingBrake = ref(false)
@@ -57,11 +75,16 @@ export function showToast(message: string, tone: 'info' | 'warn' | 'error' = 'in
 }
 
 export async function refreshAlerts(silent = true) {
+  const ticket = ++alertRead
   try {
     const res = await api.getAlerts(false, 50)
-    alerts.value = Array.isArray(res.alerts) ? res.alerts : []
+    if (ticket !== alertRead) return
+    if (!Array.isArray(res.alerts)) throw new Error('告警数据不完整')
+    alerts.value = res.alerts
+    unackedCount.value = Number.isInteger(res.unacked_count) && res.unacked_count >= 0 ? res.unacked_count : null
     alertsNotice.value = ''
   } catch (err) {
+    if (ticket !== alertRead) return
     alertsNotice.value = `告警列表暂时无法更新：${formatApiError(err)}`
     if (!silent) {
       showToast(alertsNotice.value, 'error')
@@ -80,9 +103,9 @@ export async function refreshNavigation(): Promise<boolean> {
   const ticket = ++stateRead
   const before = taskEpoch
   const sent = Date.now()
-  readingState = true
+  readingState.value = true
   try {
-    const state = await api.getState()
+    const state = await api.getState(ticket)
     if (ticket !== stateRead || before !== taskEpoch) return false
     if (!state || typeof state !== 'object' || !('active_task' in state)) {
       invalidateMotion()
@@ -90,19 +113,28 @@ export async function refreshNavigation(): Promise<boolean> {
     }
     // Both telemetry objects must belong to this response. Older dashboard
     // charts and an omitted field cannot stand in for a current safety reading.
-    Object.assign(snapshot, { robot_status: null, robot_telemetry: null }, state)
+    Object.assign(snapshot, {
+      robot_status: null, robot_telemetry: null, motion_safety: null, privacy_session_id: null, privacy_stop_unconfirmed: false,
+      observed_at: null, recent_dispatches: null, last_waypoint_arrival: null, open_alerts: null, unacked_alerts_count: null,
+      checkin_attention: [], pms_summary: null,
+      ...state
+    })
+    const count = state.unacked_alerts_count
+    if (typeof count === 'number' && Number.isInteger(count) && count >= 0) unackedCount.value = count
     clockMs.value = Date.now()
+    receivedAt.value = clockMs.value
     stateAt.value = typeof state.motion_revision === 'string' && state.motion_revision.length > 0
       && typeof state.motion_paused === 'boolean' && typeof state.dashboard_motion_pending === 'boolean'
       && typeof (state.robot_status as RobotStatusPayload | undefined)?.online === 'boolean'
       && (state.active_task === null || typeof state.active_task === 'object') ? sent : null
     if (document.visibilityState === 'hidden') stateAt.value = null
+    if (stateAt.value !== null) lastUpdatedAt.value = nowStamp()
     return stateAt.value !== null
   } catch {
     if (ticket === stateRead && before === taskEpoch) invalidateMotion()
     return false
   } finally {
-    if (ticket === stateRead) readingState = false
+    if (ticket === stateRead) readingState.value = false
   }
 }
 
@@ -110,11 +142,11 @@ export async function refreshAll(silent = false) {
   const ticket = ++refreshEpoch
   refreshing.value = true
   try {
-    const [h, s, sumRes, alRes] = await Promise.allSettled([
+    const [h, s, sumRes] = await Promise.allSettled([
       api.getHealth(),
       refreshNavigation(),
       api.getDashboardSummary(),
-      api.getAlerts(false, 50)
+      refreshAlerts(true)
     ])
     if (ticket !== refreshEpoch) return
     if (h.status === 'fulfilled') {
@@ -123,14 +155,12 @@ export async function refreshAll(silent = false) {
     if (sumRes.status === 'fulfilled' && sumRes.value && typeof sumRes.value === 'object') {
       summary.value = sumRes.value
     }
-    if (alRes.status === 'fulfilled' && alRes.value) {
-      alerts.value = Array.isArray(alRes.value.alerts) ? alRes.value.alerts : []
-      alertsNotice.value = ''
-    }
     if (h.status === 'rejected' && (s.status === 'rejected' || !s.value)) {
       throw h.reason
     }
-    lastUpdatedAt.value = nowStamp()
+    if (!silent && s.status === 'fulfilled' && !s.value && !stateFresh.value) {
+      showToast('未能核实机器人状态，请检查连接后重试', 'warn')
+    }
   } catch (err) {
     if (!silent) {
       showToast(`刷新状态失败: ${formatApiError(err)}`, 'error')
@@ -191,13 +221,20 @@ function connectWs() {
         const msg = JSON.parse(ev.data) as { type: string; data: Record<string, unknown> }
         if (msg.type === 'snapshot' && msg.data && typeof msg.data === 'object') {
           invalidateMotion()
-          Object.assign(snapshot, msg.data)
-          lastUpdatedAt.value = nowStamp()
+          Object.assign(snapshot, { motion_safety: null }, msg.data)
           void refreshNavigation()
         } else if (msg.type === 'event') {
           const event = msg.data
           const payload = (event.payload || {}) as Record<string, unknown>
-          if (event.category === 'pms' || event.name === 'demo_reset') pmsEvent.value++
+          if (event.category === 'pms' || event.name === 'demo_reset' || event.name === 'ticket_updated') pmsEvent.value++
+          if (event.category === 'checkin' || event.name === 'demo_reset') checkinEvent.value++
+          if (event.category === 'nav' && event.name === 'returned_origin' && payload.status === 'SUCCEEDED'
+              && payload.poi_id === 'welcome_origin' && activeTask.value?.phase === 'RETURNING_ORIGIN'
+              && activeTask.value.lift_guidance?.arrived === true && Number.isInteger(payload.task_id)
+              && activeTask.value.task_id === payload.task_id
+              && (!toastMessage.value || toastTone.value === 'info')) {
+            showToast('机器人已返回迎宾点', 'info')
+          }
           if (event.name === 'active_task_changed') {
             invalidateMotion()
             snapshot.active_task = payload.active_task ?? null
@@ -246,8 +283,13 @@ const robotStatus = computed<RobotStatusPayload>(() => {
   return (snapshot.robot_status as RobotStatusPayload | undefined) ?? {}
 })
 
+// A lower-level disconnect must win over the bridge's successful HTTP reply.
+const disconnected = computed(() => robotStatus.value.online === false ||
+  robotStatus.value.health?.online === false || robotStatus.value.telemetry?.online === false ||
+  (snapshot.robot_telemetry as RobotTelemetry | null)?.online === false)
 const robotTelemetry = computed<RobotTelemetry>(() => {
   const fromSnap = (snapshot.robot_telemetry as RobotTelemetry | undefined) ?? {}
+  if (disconnected.value) return {}
   const fromStatus = robotStatus.value.telemetry ?? {}
   if ('robot_status' in snapshot) return { ...fromStatus, ...fromSnap }
   const fromSummary = summary.value?.robot
@@ -264,19 +306,13 @@ const robotTelemetry = computed<RobotTelemetry>(() => {
 })
 
 export function parseBatteryPct(raw: unknown): number | null {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return Math.round(raw)
-  }
-  if (Array.isArray(raw)) {
-    const valid = raw.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
-    if (valid.length > 0) {
-      return Math.round(valid.reduce((sum, n) => sum + n, 0) / valid.length)
-    }
-  }
-  return null
+  const values = Array.isArray(raw) ? raw : [raw]
+  if (!values.length || !values.every(v => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100)) return null
+  return Math.min(...values)
 }
 
-const batteryPct = computed<number | null>(() => parseBatteryPct(robotTelemetry.value.battery_pct))
+const motionSafety = computed(() => snapshot.motion_safety as MotionSafety | null | undefined)
+const batteryPct = computed(() => parseBatteryPct(robotTelemetry.value.battery_pct))
 
 const activeTask = computed<ActiveTask | null>(() => {
   const raw = 'active_task' in snapshot ? snapshot.active_task : summary.value?.robot.active_task
@@ -292,16 +328,76 @@ const motionPauseReason = computed(() =>
 const voiceMuted = computed(() =>
   Boolean(health.value?.proactive_muted ?? summary.value?.robot.proactive_muted ?? snapshot.proactive_muted)
 )
-const estopActive = computed(() => Boolean(robotTelemetry.value.estop))
+const safetyReadings = computed(() => [robotStatus.value.telemetry, snapshot.robot_telemetry as RobotTelemetry | null])
+const estopActive = computed(() => robotTelemetry.value.estop === true || robotStatus.value.health?.estop_latched === true ||
+  safetyReadings.value.some(t => t?.estop === true || t?.hardware_estop === true || t?.estop_latched === true))
+const actionStopUnconfirmed = computed(() => safetyReadings.value.some(t =>
+  t?.motion_stop_unconfirmed === true || t?.action_receipt?.status === 'STOP_UNCONFIRMED' ||
+  (estopActive.value && (t?.is_dancing === true || t?.motion_running === true ||
+    t?.motion_paused === true || t?.stationary === false))) ||
+  (estopActive.value && !!robotStatus.value.health?.active_action_cmd_id))
+const emergencyMessage = computed(() => {
+  if (actionStopUnconfirmed.value) return '动作停止尚未确认。请保持距离，必要时立即使用硬件急停，不要重试或解锁。'
+  if (safetyReadings.value.some(t => t?.hardware_estop === true)) return '硬件急停已触发。请现场确认停稳并排除风险。'
+  const tel = robotTelemetry.value
+  if (tel.hardware_estop === false && (tel.estop_latched || robotStatus.value.health?.estop_latched)) {
+    const reason = tel.motion_lock_reason === 'MOTION_MODE_UNAVAILABLE' ? '未取得运控模式。' : ''
+    return `软件安全锁已触发。${reason}请现场确认停稳并核查原因，保持锁定直至风险排除。`
+  }
+  return '当前处于安全急停锁定状态，请现场确认停稳、排除风险后再解除。'
+})
 const robotOnline = computed(() =>
-  Boolean(robotStatus.value.online ?? health.value?.robot_online ?? summary.value?.robot.online)
+  !disconnected.value && (robotStatus.value.online ?? health.value?.robot_online ?? summary.value?.robot.online) === true
 )
 
-const motionKnown = computed(() => stateAt.value !== null && clockMs.value >= stateAt.value &&
-  clockMs.value - stateAt.value < 20000 && robotOnline.value)
-const motionRevision = computed(() => motionKnown.value ? String(snapshot.motion_revision || '') : '')
+const stateFresh = computed(() => stateAt.value !== null && clockMs.value >= stateAt.value &&
+  clockMs.value - stateAt.value < 20000)
+const motionKnown = computed(() => stateFresh.value && robotOnline.value)
+// A pending refresh replaces this tab's one-use view. Braking stays available.
+const motionRevision = computed(() => !readingState.value && motionKnown.value ? String(snapshot.motion_revision || '') : '')
+const taskElapsed = computed(() => {
+  const start = activeTask.value?.started_at
+  const observed = snapshot.observed_at
+  if (!motionKnown.value || !receivedAt.value || !start || typeof observed !== 'string') return null
+  const elapsed = Date.parse(observed) - Date.parse(start) + Math.max(0, clockMs.value - receivedAt.value)
+  return Number.isFinite(elapsed) && elapsed >= 0 ? Math.floor(elapsed / 1000) : null
+})
 const motionPending = computed(() => Boolean(snapshot.dashboard_motion_pending) || sendingMotion.value || sendingBrake.value)
-const canReleaseLock = computed(() => motionKnown.value && !motionPending.value &&
+const stopPhase = computed(() => activeTask.value?.kind === 'nav' ? activeTask.value.phase : '')
+const stopUnconfirmed = computed(() => stopPhase.value === 'STOP_UNCONFIRMED' || !!snapshot.privacy_stop_unconfirmed)
+// The synchronous stop request can outlast a screen refresh. Show that we are
+// awaiting confirmation without changing the reported phase or implying a stop.
+const confirmingStop = computed(() => stopPhase.value === 'GUEST_STOPPING' ||
+  (sendingBrake.value && activeTask.value?.kind === 'nav' && stopPhase.value !== 'STOP_UNCONFIRMED' &&
+    !estopActive.value && !motionPaused.value))
+const motionBlock = computed(() => {
+  if (actionStopUnconfirmed.value) return '动作停止尚未确认，请立即现场核实'
+  if (stopPhase.value === 'STOP_UNCONFIRMED') return '停车未确认，请立即现场核实'
+  if (confirmingStop.value) return '正在确认停车，请保持距离'
+  if (estopActive.value) return '安全急停锁定'
+  if (snapshot.privacy_stop_unconfirmed) return '核验期间停车未确认，请立即现场核实'
+  if (motionPaused.value) return '全局暂停移动'
+  if (snapshot.privacy_session_id) return '入住隐私核验中，禁止运动'
+  if (disconnected.value) return '机器人暂未连接'
+  if (!motionKnown.value || !motionRevision.value) return '状态待核实'
+  const safety = motionSafety.value
+  if (safety?.ok !== true) return safety?.detail || '安全状态待核实'
+  const tel = robotTelemetry.value
+  if (('ok' in tel && tel.ok !== true) || ('online' in tel && tel.online !== true) ||
+      tel.error || tel.estop !== false) return '遥测或急停状态待核实'
+  if (tel.charging !== false) return tel.charging ? '充电中，暂不可派发' : '充电状态待核实'
+  if (tel.localization_ok !== true) return '机器人定位未就绪'
+  if (String(tel.pose?.floor || '').trim().toUpperCase() !== '1F') return '仅可在 1F 带路，请核实楼层'
+  // Check even a contradictory/partial response conservatively. The threshold comes from RobotService.
+  const pct = batteryPct.value
+  if (pct === null || pct < 0 || pct > 100 || !Number.isFinite(safety.battery_threshold_pct)
+      || safety.battery_threshold_pct <= 0 || safety.battery_min_pct !== pct) return '电量待核实'
+  if (pct < safety.battery_threshold_pct) return `最低电量 ${pct}%，暂不可派发`
+  if (motionPending.value) return '正在处理操作，请勿重复派发'
+  return ''
+})
+const canReleaseLock = computed(() => !!motionRevision.value && !motionPending.value &&
+  !actionStopUnconfirmed.value && !safetyReadings.value.some(t => t?.hardware_estop === true) &&
   !['GUEST_STOPPING', 'STOP_UNCONFIRMED'].includes(activeTask.value?.phase || ''))
 const voiceRemaining = computed(() => {
   if (stateAt.value === null || !motionKnown.value || activeTask.value?.resume_authority !== 'voice') return 0
@@ -316,6 +412,8 @@ function visibilityChanged() {
 }
 
 const unackedAlertsCount = computed(() => {
+  if (unackedCount.value !== null) return unackedCount.value
+  if (typeof snapshot.unacked_alerts_count === 'number') return snapshot.unacked_alerts_count
   if (alerts.value.length > 0) {
     return alerts.value.filter((a) => !a.acknowledged && !a.resolved).length
   }
@@ -323,7 +421,7 @@ const unackedAlertsCount = computed(() => {
     return summary.value.unacked_alerts_count
   }
   const open = snapshot.open_alerts
-  return Array.isArray(open) ? open.length : 0
+  return Array.isArray(open) ? open.filter(a => !a.acknowledged && !a.resolved).length : 0
 })
 
 export function useBotState() {
@@ -334,8 +432,13 @@ export function useBotState() {
     document.addEventListener('visibilitychange', visibilityChanged)
     clockTimer = window.setInterval(() => {
       clockMs.value = Date.now()
-      if (document.visibilityState === 'hidden' || readingState || sendingBrake.value) return
-      const pending = motionPending.value || ['STARTING', 'GUEST_STOPPING', 'GUEST_RESUMING'].includes(activeTask.value?.phase || '')
+      if (document.visibilityState === 'hidden' || readingState.value || sendingBrake.value) return
+      const task = activeTask.value
+      // The two independent device replies can arrive between navigation phase changes.
+      const awaitingGuidance = (task?.lift_guidance || task?.arrival_task) && ['ARRIVED', 'SPEAKING_ARRIVAL'].includes(task.phase || '')
+      const pending = motionPending.value || awaitingGuidance || actionStopUnconfirmed.value ||
+        !!robotStatus.value.health?.active_action_cmd_id ||
+        ['STARTING', 'GUEST_STOPPING', 'GUEST_RESUMING'].includes(task?.phase || '')
       if (pending && (stateAt.value === null || clockMs.value - stateAt.value >= 2000)) void refreshNavigation()
     }, 1000)
     pollTimer = window.setInterval(() => {
@@ -348,7 +451,7 @@ export function useBotState() {
     health,
     snapshot,
     summary,
-    alerts,
+    alerts: dashboardAlerts,
     alertsNotice,
     unackedAlertsCount,
     robotStatus,
@@ -357,10 +460,17 @@ export function useBotState() {
     activeTask,
     programEvent,
     pmsEvent,
+    checkinEvent,
     motionPaused,
     motionKnown,
+    stateFresh,
+    motionSafety,
+    motionBlock,
+    taskElapsed,
     motionRevision,
     motionPending,
+    confirmingStop,
+    stopUnconfirmed,
     canReleaseLock,
     sendingMotion,
     sendingBrake,
@@ -370,6 +480,8 @@ export function useBotState() {
     motionPauseReason,
     voiceMuted,
     estopActive,
+    emergencyMessage,
+    actionStopUnconfirmed,
     robotOnline,
     wsConnected,
     refreshing,
@@ -388,12 +500,13 @@ export function useBotState() {
 export function __resetBotStateForTests() {
   refreshEpoch++
   stateRead++
-  readingState = false
+  readingState.value = false
   invalidateMotion()
   sendingMotion.value = sendingBrake.value = false
   window.clearInterval(clockTimer)
   document.removeEventListener('visibilitychange', visibilityChanged)
   programEvent.value = null
+  checkinEvent.value = 0
   window.clearTimeout(reconnectTimer)
   window.clearTimeout(debounceRefreshTimer)
   window.clearTimeout(toastTimer)
@@ -406,6 +519,9 @@ export function __resetBotStateForTests() {
   health.value = null
   summary.value = null
   alerts.value = []
+  alertRead++
+  unackedCount.value = null
+  receivedAt.value = null
   alertsNotice.value = ''
   for (const key of Object.keys(snapshot)) {
     delete snapshot[key]

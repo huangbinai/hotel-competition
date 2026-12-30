@@ -13,11 +13,12 @@ import pytest
 
 from hotel_bot.db import CN_TZ, Database
 from hotel_bot.programs.composer import Resources
-from hotel_bot.programs.plan import compile_plan, compile_record, static_step
+from hotel_bot.programs.plan import DANCES, GESTURES, SCREENS, compile_plan, compile_record, static_step
+from hotel_bot.programs.templates import builtins
 from p2_handoff_fixture import handoff_plan
 from hotel_bot.robot.backend import MockRobotBackend, RobotBackendError
 from hotel_bot.robot.head_screen import HeadScreenCoordinator, HeadScreenPriority
-from hotel_bot.robot.service import RobotService
+from hotel_bot.robot.service import PHOTO_CLIPS, RobotService
 from hotel_bot.state import AppState
 from hotel_bot.workflows import WorkflowManager
 
@@ -36,6 +37,19 @@ def stage():
         wf.shutdown()
         bot.shutdown()
         db.close()
+
+
+@pytest.fixture
+def clock_stage(stage, monkeypatch):
+    """Uncompressed execution tests need the same advertised inventory as the HTTP bridge."""
+    wf, be = stage
+    health = be.health
+    monkeypatch.setattr(be, "health", lambda: {**health(), "program_resources": {
+        "action": sorted(GESTURES), "dance": sorted(DANCES)}})
+    monkeypatch.setattr(be, "head_screen_status", lambda: {
+        "connected": True, "available_assets": sorted(SCREENS | set(PHOTO_CLIPS.values()))})
+    wf.state.mock = False
+    return stage
 
 
 def until(fn, timeout=2):
@@ -63,6 +77,282 @@ def finished(wf):
 
 def press(wf, row, action):
     return wf.control_program(action=action, owner_id=row["owner_id"], version=row["version"])
+
+
+@pytest.mark.parametrize("static", [False, True])
+def test_competition_show_keeps_both_required_handoffs_and_does_not_leak_control(stage, static):
+    wf, be = stage
+    preset = next(p for p in builtins() if p["program_id"] == "preset_nanhu_wedding")
+    assert (preset["duration_sec"], preset["static_duration_sec"]) == (59.6, 39.6)
+    assert not preset["diagnostics"]
+    show = wf.create_program(name=preset["name"], items=preset["items"])
+    pid = show["program_id"]
+    check = wf.preflight_program(pid, revision=1, static_mode=static)
+    assert check["ready"] and check["mock"] and not be.commands
+    assert wf.start_program(pid, revision=1, static_mode=static)["ok"]
+    for step, role in [(2, "safety"), (6, "photo")]:
+        wait = at(wf, "waiting", step)
+        assert wait["controls"] == ["confirm"] and wait["wait_role"] == role
+        assert wait["wait_mode"] == "required" and wait["wait_elapsed_sec"] >= 0
+        cues = wf.program_cues()
+        assert not ({"controls", "owner_id", "run_id", "version", "last_result", "detail"} & set(cues))
+        assert cues["photo_next"] == (step == 6)
+        if step == 2:
+            assert ("掌声在哪里" if static else "我来比心") in cues["next_line"]
+            assert not any(c["cmd"] == "play_action" for c in be.commands)
+            assert cues["handoff"]["step_number"] == 6
+        assert press(wf, wait, "skip")["error"] == "INVALID_CONTROL"
+        assert wf.program_status()["step_number"] == step
+        assert press(wf, wait, "confirm")["ok"]
+    result = finished(wf)
+    assert result["status"] == ("degraded" if static else "completed")
+    assert len(result["steps"]) == 9
+    assert all(s["mock"] and s["delta_sec"] is None and s["revision"] == 1 for s in result["steps"])
+    assert [s["step_number"] for s in result["steps"] if s["wait_mode"]] == [2, 6]
+    assert [s["step_number"] for s in result["steps"] if s["channels"].get("motion") == "omitted"] == (
+        [3, 4] if static else [])
+    assert sum(c["cmd"] == "play_action" for c in be.commands) == (0 if static else 2)
+    assert result["steps"][-1]["run_elapsed_sec"] >= result["steps"][-1]["elapsed_sec"]
+    until(lambda: wf.program_cues() is None)
+
+
+def test_old_wait_is_required_and_only_explicit_optional_hold_can_be_skipped(stage):
+    wf, be = stage
+    start(wf, [{"type": "wait"}, {"type": "wait", "wait_mode": "optional"}, {"type": "wait"}])
+    first = at(wf, "waiting", 1)
+    assert not press(wf, first, "skip")["ok"] and not be.commands
+    assert press(wf, first, "confirm")["ok"]
+    second = at(wf, "waiting", 2)
+    assert "skip" in second["controls"] and press(wf, second, "skip")["ok"]
+    last = at(wf, "waiting", 3)
+    assert not press(wf, second, "confirm")["ok"] and last["controls"] == ["confirm"]
+    assert press(wf, last, "confirm")["ok"]
+    assert finished(wf)["status"] == "partial"
+
+
+@pytest.mark.parametrize("invalid", [{"wait_mode": False}, {"wait_mode": "invalid"}, {"wait_role": "admin"},
+                                     {"wait_role": "safety", "wait_mode": "optional"}])
+def test_invalid_waits_are_rejected(invalid):
+    with pytest.raises(ValueError):
+        compile_plan("示例", [{"type": "wait", **invalid}])
+
+
+@pytest.mark.parametrize("distance", [1.99, -1, float("nan"), float("inf"), True])
+def test_preflight_never_turns_unknown_or_short_clearance_into_a_permit(stage, monkeypatch, distance):
+    wf, be = stage
+    pid = wf.create_program(name="净空测试", items=[{"type": "gesture", "gesture_id": "hand_heart"}])["program_id"]
+    monkeypatch.setattr(be, "clearance", lambda radius: {"ok": True, "clearance_ok": True, "min_obstacle_m": distance})
+    assert wf.preflight_program(pid, revision=2)["error"] == "STALE_PROGRAM"
+    assert not wf.preflight_program(pid, revision=1)["ready"]
+    assert wf.preflight_program(pid, revision=1, static_mode=True)["ready"]
+    be.mock_telemetry["estop"] = True
+    assert not wf.preflight_program(pid, revision=1, static_mode=True)["ready"]
+    assert not be.commands and not wf.state.get_active_task() and not wf.list_runs()
+
+
+def test_readiness_changes_and_motion_is_rechecked_after_inspection(stage):
+    wf, be = stage
+    pid = wf.create_program(name="复核", items=[{"type": "gesture", "gesture_id": "wave_hands"}])["program_id"]
+    be.mock_min_obstacle_m = 2.0
+    assert wf.preflight_program(pid, revision=1)["ready"]
+    be.mock_telemetry["charging"] = True
+    assert not wf.preflight_program(pid, revision=1)["ready"]
+    be.mock_telemetry["charging"] = False
+    be.mock_telemetry["pose"]["floor"] = "2F"
+    assert not wf.preflight_program(pid, revision=1)["ready"]
+    be.mock_telemetry["pose"]["floor"] = "1F"
+    assert wf.preflight_program(pid, revision=1)["ready"]
+    be.mock_min_obstacle_m = 0.8
+    assert wf.start_program(pid, revision=1)["ok"]
+    assert at(wf, "blocked")["error"] == "CLEARANCE_BLOCKED"
+    assert not any(c["cmd"] == "play_action" for c in be.commands)
+
+
+def test_program_edits_during_inventory_read_do_not_lock_or_certify_new_version(stage, monkeypatch):
+    wf, be = stage
+    pid = wf.create_program(name="预检", items=[{"type": "wait"}])["program_id"]
+    entered, release = threading.Event(), threading.Event()
+    real = Resources.for_robot
+
+    def read(robot):
+        entered.set()
+        assert release.wait(2)
+        return real(robot)
+
+    monkeypatch.setattr(Resources, "for_robot", read)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(wf.preflight_program, pid, revision=1)
+        assert entered.wait(1)
+        try:
+            assert wf.update_program(pid, revision=1, name="新版", items=[{"type": "wait"}])
+        finally:
+            release.set()
+        assert pending.result()["error"] == "STALE_PROGRAM"
+    assert not be.commands
+
+
+def test_compiler_flags_wrong_static_lines_missing_photographer_and_dead_air():
+    plan = compile_plan("晚宴", [{"type": "scene", "gesture_id": "hand_heart", "text": "我来比心"},
+                                {"type": "expression", "expression_id": "smile", "duration_sec": 9},
+                                {"type": "countdown_photo", "gesture_id": ""}])
+    assert {r["code"] for r in plan["diagnostics"]} == {"STAGE_READY", "STATIC_LINE", "LONG_HOLD", "PHOTO_READY"}
+
+
+def test_different_roles_are_not_mistaken_for_photography_or_motion_clearance():
+    plan = compile_plan("现场交接", [
+        {"type": "wait", "wait_role": "host"}, {"type": "gesture", "gesture_id": "hand_heart"},
+        {"type": "wait", "wait_role": "safety"}, {"type": "countdown_photo", "gesture_id": ""},
+    ])
+    assert {"STAGE_READY", "PHOTO_READY"} <= {r["code"] for r in plan["diagnostics"]}
+    assert all(not show["diagnostics"] for show in builtins())
+
+
+@pytest.mark.parametrize("static,remaining", [(False, 21.0), (True, 3.8)])
+def test_gala_handoff_is_the_host_entrance_not_the_start_of_the_dance(stage, static, remaining):
+    wf, _ = stage
+    gala = next(p for p in builtins() if p["program_id"] == "preset_annual_gala")
+    plan = wf.create_program(name=gala["name"], items=gala["items"])
+    assert wf.start_program(plan["program_id"], static_mode=static)["ok"]
+    hold = at(wf, "waiting", 3)
+    assert hold["handoff"] == {"step_number": 5, "label": "请主持人登场", "in_sec": remaining}
+    assert not press(wf, hold, "skip")["ok"]
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_manual_dashboard_and_schedule_recheck_inventory_after_preflight(stage, monkeypatch, scheduled):
+    wf, be = stage
+    program = wf.create_program(name="手编节目", items=[{"type": "expression", "expression_id": "smile"}])
+    pid = program["program_id"]
+    wf.state.mock = False  # Keep the in-memory backend. Only exercise the real inventory path.
+    assets = ["hotel_expr_smile"]
+    monkeypatch.setattr(be, "head_screen_status", lambda: {"connected": True, "available_assets": list(assets)})
+    assert wf.preflight_program(pid, revision=1)["ready"]
+    assets.clear()
+    if scheduled:
+        now = datetime(2026, 12, 15, 12, tzinfo=CN_TZ)
+        assert wf.schedule_program(program_id=pid, delay_sec=1, now=now)["ok"]
+        assert wf.tick_schedules(now + timedelta(seconds=1))[0]["result"]["ok"]
+    else:
+        assert wf.start_program(pid, revision=1, only_if_idle=True)["ok"]
+    failed = at(wf, "inventory_failed")
+    assert failed["controls"] == ["retry"] and not be.commands
+    assert not press(wf, failed, "skip")["ok"]
+    assert wf.stop_program()["ok"] and not be.commands
+
+
+def test_auto_static_receipt_tracks_original_attempt_then_substitution(stage):
+    wf, be = stage
+    be.mock_min_obstacle_m = 1.5
+    plan = wf.create_program(name="动态转静态", items=[
+        {"type": "dance", "gesture_id": "solo_dance_01", "static_text": "请大家一起鼓掌！"},
+    ])
+    assert wf.start_program(plan["program_id"], auto_static_on_clearance=True)["ok"]
+    first, second = finished(wf)["steps"]
+    assert (first["status"], first["static_mode"], first["planned_sec"]) == ("degraded", False, plan["duration_sec"])
+    assert (second["status"], second["static_mode"], second["planned_sec"]) == (
+        "static", True, plan["static_duration_sec"])
+    assert not any(c["cmd"] == "play_action" for c in be.commands)
+
+
+def test_replay_from_pause_has_its_own_receipt_instead_of_reusing_previous_attempt(stage):
+    wf, _ = stage
+    wf._mock_max_step_sec = 1
+    start(wf, [{"type": "expression", "expression_id": "smile", "duration_sec": 5}])
+    assert press(wf, at(wf, "running"), "pause")["ok"]
+    assert press(wf, at(wf, "paused"), "replay")["ok"]
+    assert press(wf, at(wf, "running"), "skip")["ok"]
+    paused, replayed, skipped = finished(wf)["steps"]
+    assert [paused["status"], replayed["status"], skipped["status"]] == ["paused", "replayed", "skipped"]
+    assert not replayed["channels"] and replayed["elapsed_sec"] <= replayed["run_elapsed_sec"]
+
+
+def test_shutter_clears_before_a_long_pose_finishes_and_stop_includes_pause_time(stage):
+    wf, _ = stage
+    wf._mock_max_step_sec = 1.0
+    start(wf, [{"type": "countdown_photo", "countdown_sec": 1, "prompt_text": "", "gesture_id": "photo_pose"}])
+    until(lambda: (wf.program_cues() or {}).get("countdown_left") == 1)
+    until(lambda: (wf.program_cues() or {}).get("countdown_left") == 0)
+    assert press(wf, at(wf, "running"), "pause")["ok"]
+    at(wf, "paused")
+    time.sleep(0.06)
+    assert wf.stop_program()["ok"]
+    last = finished(wf)["steps"][-1]
+    assert last["status"] == "paused" and last["run_total_sec"] >= last["run_elapsed_sec"] + 0.04
+
+
+@pytest.mark.parametrize("pattern,conflict", [
+    ("0,30,31 9 * * *", True), ("0,59 0,23 * * *", True),
+    ("0,59 0,23 * * 1", False), ("0,30,32 9 * * *", False),
+])
+def test_uneven_recurrence_checks_later_gaps_and_midnight(stage, pattern, conflict):
+    wf, _ = stage
+    now = datetime(2026, 12, 15, 8, tzinfo=CN_TZ)
+    result = wf.schedule_program(program_id="prog_lobby_solo_dance", now=now, cron_expr=pattern, buffer_sec=60)
+    assert result["ok"] is not conflict
+    if conflict:
+        assert result["error"] == "SCHEDULE_CONFLICT"
+
+
+def test_schedule_preserves_optional_buffer_and_longer_fallback_on_resume(stage):
+    wf, be = stage
+    now = datetime(2026, 12, 20, 12, tzinfo=CN_TZ)
+    due = now + timedelta(minutes=5)
+    pid = wf.create_program(name="跨场", items=[
+        {"type": "wait", "label": "调灯光"}, {"type": "gesture", "gesture_id": "hand_heart", "static_text": "喜" * 50}
+    ])["program_id"]
+    assert wf.schedule_program(program_id=pid, delay_sec=50, buffer_sec=-1)["error"] == "INVALID_BUFFER"
+    result = wf.schedule_program(program_id=pid, now=now, run_at=due.isoformat(), buffer_sec=50, fallback_static=True)
+    sid = result["schedule"]["schedule_id"]
+    row = wf.list_schedules()[0]
+    assert row["duration_sec"] == 5 and row["reserved_sec"] == 61.7 and row["buffer_sec"] == 50
+    other = dict(program_id="prog_lobby_solo_dance", now=now, run_at=(due + timedelta(seconds=60)).isoformat())
+    assert wf.schedule_program(**other)["error"] == "SCHEDULE_CONFLICT"
+    assert wf.update_schedule(sid, enabled=False, now=now)["ok"]
+    assert wf.schedule_program(**other)["ok"]
+    assert wf.update_schedule(sid, enabled=True, now=now)["error"] == "SCHEDULE_CONFLICT"
+    assert not be.commands
+
+
+def test_midshow_degradation_can_run_longer_than_either_complete_version(stage):
+    wf, _ = stage
+    show = wf.create_program(name="混合", items=[
+        {"type": "dance", "gesture_id": "solo_dance_01"},
+        {"type": "gesture", "gesture_id": "hand_heart", "static_text": "喜" * 50},
+    ])
+    assert show["fallback_duration_sec"] == 32.7 > max(show["duration_sec"], show["static_duration_sec"])
+    args = dict(program_id=show["program_id"], cron_expr="* * * * *", buffer_sec=30)
+    assert wf.schedule_program(**args, fallback_static=True)["error"] == "SCHEDULE_CONFLICT"
+    sid = wf.schedule_program(**args, fallback_static=False)["schedule"]["schedule_id"]
+    assert wf.update_schedule(sid, fallback_static=True)["error"] == "SCHEDULE_CONFLICT"
+
+
+def test_prompter_uses_playback_order_and_never_publishes_script_in_task_events(stage):
+    wf, be = stage
+    wf._mock_max_step_sec = 1.2
+    start(wf, [
+        parallel({"type": "speech", "text": "第二句话。", "speech_delay_sec": 2},
+                 {"type": "speech", "text": "第一句话。"},
+                 {"type": "expression", "expression_id": "smile", "duration_sec": 4}),
+        {"type": "speech", "text": "交给司仪。"},
+    ])
+    first = at(wf, "running", 1)
+    assert (first["current_line"], first["next_line"]) == ("第一句话。", "第二句话。")
+    until(lambda: any(c.get("text") == "第二句话。" for c in be.commands))
+    until(lambda: (wf.program_cues() or {}).get("current_line") == "第二句话。")
+    assert wf.program_cues()["next_line"] == "交给司仪。"
+    task = wf.state.get_active_task()
+    assert task["speech_index"] == 1
+    assert "current_line" not in task and "next_line" not in task and "第二句话" not in str(task)
+
+
+def test_legacy_pending_wait_cannot_be_copied_to_manual_after_wait_migration(stage):
+    wf, _ = stage
+    items = compile_plan("原稿", [{"type": "wait"}, {"type": "speech", "text": "各位好。"}])["items"]
+    items[0].pop("wait_mode")
+    items[0].pop("wait_role")
+    wf.db.upsert_program(program_id="draft_legacy", name="旧版待确认", theme="custom", description="",
+                         items=items, review_state="pending")
+    assert wf.create_program(name="副本", items=items)["review_state"] == "pending"
 
 
 def start(wf, items):
@@ -259,9 +549,8 @@ def test_preflight_retries_inventory_without_sending_or_aborting_commands(stage,
     assert not be.commands
 
 
-def test_delayed_first_number_aborts_before_pose_instead_of_catching_up(stage, monkeypatch):
-    wf, be = stage
-    wf.state.mock = False  # Use the real countdown clock with an in-memory audio endpoint.
+def test_delayed_first_number_aborts_before_pose_instead_of_catching_up(clock_stage, monkeypatch):
+    wf, be = clock_stage
     heard = []
 
     def start_speaking(text, **_):
@@ -487,11 +776,10 @@ def test_timed_screen_releases_only_program_layer_while_speech_is_playing(stage,
     assert finished(wf)["status"] == "completed"
 
 
-def test_pause_clears_timed_screen_and_discards_pending_linked_motion(stage, monkeypatch):
-    wf, be = stage
+def test_pause_clears_timed_screen_and_discards_pending_linked_motion(clock_stage, monkeypatch):
+    wf, be = clock_stage
     monkeypatch.setattr(be, "play_tts", lambda *a, **kw: {"ok": True, "trace_id": "voice", "status": "PLAYING"})
     monkeypatch.setattr(be, "tts_status", lambda key: {"ok": True, "trace_id": key, "tts_status": "PLAYING"})
-    wf.state.mock = False  # Keep the in-memory robot, use an uncompressed 10-second screen.
     program = wf.create_program(name="动作前暂停", items=[
         {"type": "scene", "text": "欢迎", "gesture_id": "wave_hands", "motion_trigger": "speech_end",
          "screen_end": "timed", "duration_sec": 10, "expression_id": "smile"}, {"type": "wait"},
@@ -544,9 +832,8 @@ def test_delayed_motion_rechecks_clearance_and_can_be_cancelled(stage, monkeypat
     assert not any(c["cmd"] == "play_action" for c in be.commands)
 
 
-def test_stop_during_empty_lead_in_cancels_pending_outputs(stage):
-    wf, be = stage
-    wf.state.mock = False  # Real clock, in-memory command recorder only.
+def test_stop_during_empty_lead_in_cancels_pending_outputs(clock_stage):
+    wf, be = clock_stage
     prog = wf.create_program(name="错峰", items=[{"type": "scene", "text": "欢迎", "speech_delay_sec": 5,
                                                    "gesture_id": "wave_hands", "motion_delay_sec": 10}])
     assert wf.start_program(prog["program_id"], revision=1, supervised=True)["ok"]
@@ -1044,9 +1331,8 @@ def test_exception_while_stopping_latches_pause_and_keeps_a_history_entry(stage,
     assert not any(c["cmd"] == "play_action" for c in be.commands)
 
 
-def test_simulated_real_mode_requires_exact_revision_and_single_occurrence_supervision(stage):
-    wf, be = stage
-    wf.state.mock = False  # Backend remains a local in-memory command recorder.
+def test_simulated_real_mode_requires_exact_revision_and_single_occurrence_supervision(clock_stage):
+    wf, be = clock_stage
     pid = "prog_lobby_solo_dance"
     assert wf.start_program(pid, supervised=True)["error"] == "SUPERVISION_REQUIRED"
     assert wf.start_program(pid, revision=1)["error"] == "SUPERVISION_REQUIRED"

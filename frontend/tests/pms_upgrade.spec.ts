@@ -479,7 +479,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     expect(wrapper.get('.tile').text()).toContain('1509')
     expect(wrapper.get('[data-testid="floor-22"]').attributes('disabled')).toBeDefined()
     await wrapper.get('[aria-label="搜索房号或房型"]').setValue('2201')
-    await wrapper.get('[data-testid="toggle-exceptions-detail"]').trigger('click')
+    await wrapper.get('[data-testid="pms-exceptions-trigger"]').trigger('click')
     const inspect = wrapper.get('[data-testid="exception-overdue_checkout-1502"]').findAll('button').find(b => b.text() === '查看房态')
     await inspect!.trigger('click')
     expect(wrapper.get('[data-testid="room-actions"]').text()).toContain('1502')
@@ -498,9 +498,10 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     await flushPromises()
     await wrapper.get('[data-testid="pms-tab-bookings"]').trigger('click')
     const click = (name: string) => wrapper.findAll('button').find(button => button.text().startsWith(name))!.trigger('click')
-    expect(wrapper.get('form').isVisible()).toBe(false)
+    expect(wrapper.find('form[data-testid="booking-modal-form"]').exists()).toBe(false)
     await click('新建预订')
-    expect(wrapper.get('form').isVisible()).toBe(true)
+    expect(wrapper.find('form[data-testid="booking-modal-form"]').exists()).toBe(true)
+    await wrapper.get('dialog button[aria-label="关闭新建预订"]').trigger('click')
     expect(wrapper.findAll('.booking-table tbody tr')).toHaveLength(10)
     await click('下一页')
     await click('下一页')
@@ -532,6 +533,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     const toggle = vi.fn((_url: string, _init?: RequestInit) => mockJsonResponse({ active: false }) as unknown as Response)
     vi.stubGlobal('fetch', makeFetchMock({ '/api/pms/catalog/import': change, '/api/pms/catalog/pad/active': toggle }))
     const wrapper = mount(InventoryPanel, { props: { view, disabled: false } })
+    await wrapper.get('[data-testid="supply-more-menu"]').trigger('click')
     await wrapper.get('[data-testid="catalog-add"]').trigger('click')
     for (const [i, value] of ['pad', '化妆棉', '包', 8].entries()) await wrapper.get(`[aria-label="${columns[i]}"]`).setValue(value)
     await wrapper.get('form').trigger('submit')
@@ -544,6 +546,8 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     expect(JSON.parse(String(change.mock.calls[1][1]?.body)).token).toBe('preview-token')
     expect(wrapper.emitted('changed')).toHaveLength(1)
     await wrapper.setProps({ view: { ...view, catalog: [item] } })
+    await wrapper.get('[data-testid="supply-more-menu"]').trigger('click')
+    await wrapper.get('[data-testid="catalog-list"]').trigger('click')
     await wrapper.get('[data-testid="catalog-toggle-pad"]').trigger('click')
     expect(toggle).not.toHaveBeenCalled()
     await wrapper.get('[data-testid="catalog-toggle-confirm"]').trigger('click')
@@ -573,13 +577,14 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     const wrapper = mount(PmsView)
     await flushPromises()
 
-    const banner = wrapper.get('[data-testid="pms-exceptions-banner"]')
-    expect(banner.text()).toContain('高优先级运营异常（2）')
-    expect(banner.text()).toContain('超时未退')
-    expect(banner.text()).toContain('抢房风险')
-    await banner.get('[data-testid="toggle-exceptions-detail"]').trigger('click')
-    expect(banner.text()).toContain('1502')
-    expect(banner.text()).toContain('1509')
+    await wrapper.get('[data-testid="pms-exceptions-trigger"]').trigger('click')
+    const drawer = wrapper.get('[data-testid="pms-exceptions-drawer"]')
+    expect(drawer.text()).toContain('高优先级运营异常')
+    expect(drawer.text()).toContain('超时未退')
+    expect(drawer.text()).toContain('抢房风险')
+    expect(drawer.text()).toContain('1502')
+    expect(drawer.text()).toContain('1509')
+    await drawer.get('button[aria-label="关闭高优先级运营异常"]').trigger('click')
 
     // 4 core room status KPIs
     const metricsText = wrapper.find('[aria-label="核心房态统计"]').text()
@@ -599,13 +604,15 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     await wrapper.findAll('.filter').find(b => b.text().includes('预离'))!.trigger('click')
     expect(wrapper.findAll('.tile').map(t => t.attributes('data-testid'))).toEqual(['room-1502'])
 
-    // Quick action: click 立即退房 on overdue 1502 (banner already expanded above)
+    // Quick action: open exceptions drawer and click 立即退房 on overdue 1502
+    await wrapper.get('[data-testid="pms-exceptions-trigger"]').trigger('click')
     const overdueCard = wrapper.get('[data-testid="exception-overdue_checkout-1502"]')
     await overdueCard.findAll('button').find(b => b.text().trim() === '立即退房')!.trigger('click')
     await flushPromises()
     expect(checkoutSpy).toHaveBeenCalledTimes(1)
 
     // Quick action: 确认已清洁 on dirty rush room 1509
+    await wrapper.get('[data-testid="pms-exceptions-trigger"]').trigger('click')
     const rushCard = wrapper.get('[data-testid="exception-rush_room-1509"]')
     await rushCard.findAll('button').find(b => b.text().trim() === '确认已清洁')!.trigger('click')
     await flushPromises()
@@ -624,7 +631,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     vi.stubGlobal('fetch', fetch)
     const wrapper = mount(PmsView)
     await flushPromises()
-    expect(wrapper.text()).toContain('全店演示 · 225 间')
+    expect(wrapper.text()).toContain('225 间客房')
     expect(wrapper.find('[aria-label="房态数据源"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="open-external-config"]').exists()).toBe(false)
     expect(wrapper.text()).not.toMatch(/精简演示|外部 PMS|切换全部看板/)
@@ -656,8 +663,9 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     const panel = wrapper.get('[data-testid="pms-tasks-panel"]')
     expect(panel.text()).toContain('1509 室加急抢房清理')
     await panel.get('[data-testid="expand-task-21"]').trigger('click')
-    expect(panel.text()).toContain('饮用水(瓶) ×2')
-    expect(panel.text()).toContain('牙具(套) ×2')
+    const drawer = wrapper.get('[data-testid="task-detail-drawer"]')
+    expect(drawer.text()).toContain('饮用水(瓶) ×2')
+    expect(drawer.text()).toContain('牙具(套) ×2')
 
     expect(panel.text()).not.toContain('机器人')
     expect(panel.find('[data-testid^="dispatch-robot-"]').exists()).toBe(false)
@@ -682,6 +690,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     const wrapper = mount(PmsView)
     await flushPromises()
     await wrapper.get('[data-testid="pms-tab-tasks"]').trigger('click')
+    await wrapper.get('[data-testid="expand-task-22"]').trigger('click')
     await wrapper.get('[data-testid="start-task-22"]').trigger('click')
     await flushPromises()
     expect(start).toHaveBeenCalledOnce()
@@ -770,14 +779,19 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
       props: { view, disabled: false, horizonDays: 3 }
     })
 
-    // 3-scenario cards + per-item scenario_demand
-    const text = wrapper.text()
-    expect(text).toContain('续住 1')
-    expect(text).toContain('翻房 1')
-    expect(text).toContain('预抵 2')
-    expect(text).toContain('续住 12 · 翻房 14 · 预抵 6')
-    expect(text).toContain('退房扣减')
-    expect(text).toContain('补货单 #22')
+    // Open room demand basis dialog via more menu
+    await wrapper.get('[data-testid="supply-more-menu"]').trigger('click')
+    await wrapper.findAll('[role="menuitem"]').find(b => b.text().includes('房态需求依据'))!.trigger('click')
+    expect(wrapper.get('dialog').text()).toContain('续住 1')
+    expect(wrapper.get('dialog').text()).toContain('翻房 1')
+    expect(wrapper.get('dialog').text()).toContain('预抵 2')
+    await wrapper.get('dialog button[aria-label="关闭房态需求依据"]').trigger('click')
+
+    // Open ledger dialog via more menu
+    await wrapper.get('[data-testid="supply-more-menu"]').trigger('click')
+    await wrapper.findAll('[role="menuitem"]').find(b => b.text().includes('最近库存流水'))!.trigger('click')
+    expect(wrapper.get('[data-testid="inventory-ledger-dialog"]').text()).toContain('退房扣减')
+    await wrapper.get('dialog button[aria-label="关闭最近库存流水"]').trigger('click')
 
     // 3/5/7 horizon selector emits horizonChange
     expect(wrapper.get('[data-testid="horizon-selector"]').text()).toContain('3 天')
@@ -785,8 +799,14 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     await wrapper.get('[data-testid="horizon-7"]').trigger('click')
     expect(wrapper.emitted('horizonChange')).toEqual([[5], [7]])
 
+    // Open water detail drawer for scenario demand, linked task and management actions
+    await wrapper.get('[data-testid="inspect-water"]').trigger('click')
+    const drawer = wrapper.get('[data-testid="supply-detail-drawer"]')
+    expect(drawer.text()).toContain('续住 12 · 翻房 14 · 预抵 6')
+    expect(drawer.text()).toContain('补货单 #22')
+
     // Linked replenishment badge emits openTasks
-    await wrapper.findAll('button').find(b => b.text().includes('补货单 #22'))!.trigger('click')
+    await drawer.findAll('button').find(b => b.text().includes('补货单 #22'))!.trigger('click')
     expect(wrapper.emitted('openTasks')).toHaveLength(1)
 
     // Par / reorder settings editor + client validation
@@ -824,6 +844,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     const wrapper = mount(PmsView)
     await flushPromises()
     await wrapper.get('[data-testid="pms-tab-bookings"]').trigger('click')
+    await wrapper.get('[data-testid="toggle-booking-form"]').trigger('click')
     await wrapper.get('[aria-label="选择房号"]').setValue('1501')
     await wrapper.get('input[placeholder*="脱敏称呼"]').setValue('宾客')
     await wrapper.get('[data-testid="guest-count"]').setValue('3')
@@ -832,6 +853,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     expect(create).toHaveBeenCalledOnce()
     expect(JSON.parse(String(create.mock.calls[0][1]?.body))).toMatchObject({ guest_count: 3, room_no: '1501' })
     expect(wrapper.get('[data-testid="booking-100"]').text()).toContain('3 人')
+    await wrapper.get('[data-testid="toggle-booking-form"]').trigger('click')
     expect((wrapper.get('[data-testid="guest-count"]').element as HTMLInputElement).value).toBe('')
     wrapper.unmount()
   })
@@ -846,6 +868,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     const save = vi.fn((_url: string, _init?: RequestInit) => mockJsonResponse({ ok: true }) as unknown as Response)
     vi.stubGlobal('fetch', makeFetchMock({ '/api/pms/inventory/water': save }))
     const wrapper = mount(InventoryPanel, { props: { view, disabled: false } })
+    await wrapper.get('[data-testid="inspect-water"]').trigger('click')
     expect(wrapper.get('[data-testid="ewma-water"]').text()).toContain('×1.50')
     await wrapper.get('[data-testid="ewma-water"]').trigger('click')
     expect(wrapper.get('form').text()).toContain('3 日需求 46')
@@ -866,6 +889,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     const create = vi.fn((_url: string, _init?: RequestInit) => mockJsonResponse({ ok: true }) as unknown as Response)
     vi.stubGlobal('fetch', makeFetchMock({ '/api/pms/purchases': create }))
     const wrapper = mount(InventoryPanel, { props: { view, disabled: false } })
+    await wrapper.get('[data-testid="inspect-water"]').trigger('click')
     await wrapper.get('[data-testid="order-water"]').trigger('click')
     await flushPromises()
     const editor = wrapper.get('[data-testid="purchase-editor"]')
@@ -929,6 +953,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
   it('blocks an open purchase draft after the inventory revision changes', async () => {
     const view = makeRichOverview({ purchases: [] })
     const wrapper = mount(InventoryPanel, { props: { view, disabled: false } })
+    await wrapper.get('[data-testid="inspect-water"]').trigger('click')
     await wrapper.get('[data-testid="order-water"]').trigger('click')
     await flushPromises()
     const updated = structuredClone(view)
@@ -947,6 +972,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     const save = vi.fn((_url: string, _init?: RequestInit) => mockJsonResponse({ ok: true }) as unknown as Response)
     vi.stubGlobal('fetch', makeFetchMock({ '/api/pms/inventory/water': save }))
     const wrapper = mount(InventoryPanel, { props: { view, disabled: false } })
+    await wrapper.get('[data-testid="inspect-water"]').trigger('click')
     await wrapper.get('[aria-label="管理饮用水库存"]').trigger('click')
     await wrapper.findAll('button').find(b => b.text() === '单外到货')!.trigger('click')
     expect(wrapper.get('form').text()).toContain('此次入库不冲减待收的 7 瓶')
@@ -1002,5 +1028,48 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     expect(exc).toContain('抢房风险 1 间')
     assertCleanPublicText(dash.text())
     dash.unmount()
+  })
+
+  it('clamps task pagination back to page 1 when filtered total shrinks below current page', async () => {
+    let total = 51
+    const baseTask = {
+      source_mode: 'embedded_sqlite', task_type: 'manual_note', priority: 'normal',
+      status: 'pending', assignee_type: 'front_desk', origin: 'manual',
+      is_exception: false, created_at: '2026-12-29T00:00:00Z', updated_at: '2026-12-29T00:00:00Z',
+      payload: {}
+    }
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/pms/overview': () => mockJsonResponse(makeRichOverview({
+        stats: {
+          total_rooms: 20, available_clean: 10, available_dirty: 0, occupied: 10, out_of_order: 0,
+          arrivals_today: 0, departures_today: 0, open_tasks: 60, task_count: 60,
+          overdue_checkouts: 0, active_conflicts: 0, low_stock_items: 0
+        } as PmsOverview['stats']
+      })),
+      '/api/pms/tasks': (url: string) => {
+        const parsed = new URL(url, 'http://localhost')
+        const offset = Number(parsed.searchParams.get('offset') || '0')
+        const rows = offset >= total ? [] : [{ ...baseTask, id: offset + 1, title: `任务 ${offset + 1}`, detail: '详情' }]
+        return mockJsonResponse({ tasks: rows, total, source_revision: makeRichOverview().source_revision })
+      }
+    }))
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/pms', component: PmsView }]
+    })
+    await router.push('/pms?tab=tasks')
+    await router.isReady()
+    const wrapper = mount(PmsView, { global: { plugins: [router] } })
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === '下一页')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('第 2 / 2 页')
+    total = 50
+    await wrapper.get('[data-testid="pms-tab-forecast"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="pms-tab-tasks"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('第 2 / 1 页')
+    wrapper.unmount()
   })
 })

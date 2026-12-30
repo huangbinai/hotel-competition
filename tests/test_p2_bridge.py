@@ -133,6 +133,11 @@ def test_real_http_bridge_uses_active_trace_budget_and_synchronized_screen(wire_
         {"type": "countdown_photo", "prompt_text": "看镜头", "countdown_sec": 3, "gesture_id": ""},
     ])
     assert wf.start_program(program["program_id"])["ok"]
+    wait_for(lambda: (wf.program_status() or {}).get("status") == "inventory_failed")
+    live = wf.program_status()
+    assert live["controls"] == ["retry"] and not screen.played and not rpc.spoken_at
+    screen.status = lambda: {"connected": True, "available_assets": [PHOTO_CLIPS[3], "hotel_expr_neutral"]}
+    assert wf.control_program(action="retry", owner_id=live["owner_id"], version=live["version"])["ok"]
     wait_for(lambda: wf.program_status() is None, timeout=6)
     history = wf.list_runs()[0]
     assert history["status"] == "completed", history

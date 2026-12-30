@@ -373,6 +373,7 @@ def deploy(
     port: int = 8080,
     bridge_port: int = BRIDGE_PORT_REQUIRED,
     rpc_routes: Path | None = None,
+    keep_remote_config: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     target = _validate_host(host)
@@ -397,6 +398,7 @@ def deploy(
         "app_unit": APP_UNIT,
         "bridge_port": bridge_port,
         "app_port": port,
+        "keep_remote_config": keep_remote_config,
         "auto_start_on_boot": True,
         "dry_run": dry_run,
         "health_endpoints": {
@@ -461,40 +463,43 @@ def deploy(
     _ssh(target, pyz_install_cmd, stdin_bytes=pyz_bytes)
 
     secrets_seen: list[str] = []
-    env_path = ROOT / ".env"
-    bindings = ROOT / "runtime" / "bindings-hotel.json"
-    if env_path.is_file():
-        print("[2/5] Syncing standalone .env, bridge token, and bindings (chmod 600 via stdin, values never echoed) ...")
-        remote_env = build_remote_env_text(
-            env_path.read_text(encoding="utf-8"),
-            bridge_port=bridge_port,
-            has_bindings=bindings.is_file(),
-        )
-        secrets_seen.extend(extract_env_secrets(remote_env))
-        token_val = extract_bridge_token(remote_env)
-        if token_val and token_val not in secrets_seen:
-            secrets_seen.append(token_val)
-        _ssh(
-            target,
-            _atomic_private_write_cmd(".env"),
-            stdin_bytes=remote_env.encode("utf-8"),
-            secrets=tuple(secrets_seen),
-        )
-        if token_val:
+    if keep_remote_config:
+        print("[2/5] Keeping existing remote .env, .bridge-token, and runtime/bindings-hotel.json ...")
+    else:
+        env_path = ROOT / ".env"
+        bindings = ROOT / "runtime" / "bindings-hotel.json"
+        if env_path.is_file():
+            print("[2/5] Syncing standalone .env, bridge token, and bindings (chmod 600 via stdin, values never echoed) ...")
+            remote_env = build_remote_env_text(
+                env_path.read_text(encoding="utf-8"),
+                bridge_port=bridge_port,
+                has_bindings=bindings.is_file(),
+            )
+            secrets_seen.extend(extract_env_secrets(remote_env))
+            token_val = extract_bridge_token(remote_env)
+            if token_val and token_val not in secrets_seen:
+                secrets_seen.append(token_val)
             _ssh(
                 target,
-                _atomic_private_write_cmd(".bridge-token"),
-                stdin_bytes=(token_val + "\n").encode("utf-8"),
+                _atomic_private_write_cmd(".env"),
+                stdin_bytes=remote_env.encode("utf-8"),
                 secrets=tuple(secrets_seen),
             )
-        else:
-            _ssh(target, f"rm -f ~/{REMOTE_DIR}/.bridge-token")
-    if bindings.is_file():
-        _ssh(
-            target,
-            _atomic_private_write_cmd("runtime/bindings-hotel.json"),
-            stdin_bytes=bindings.read_bytes(),
-        )
+            if token_val:
+                _ssh(
+                    target,
+                    _atomic_private_write_cmd(".bridge-token"),
+                    stdin_bytes=(token_val + "\n").encode("utf-8"),
+                    secrets=tuple(secrets_seen),
+                )
+            else:
+                _ssh(target, f"rm -f ~/{REMOTE_DIR}/.bridge-token")
+        if bindings.is_file():
+            _ssh(
+                target,
+                _atomic_private_write_cmd("runtime/bindings-hotel.json"),
+                stdin_bytes=bindings.read_bytes(),
+            )
     if rpc_routes_bytes is not None:
         _ssh(
             target,
@@ -561,6 +566,7 @@ def main(argv: list[str] | None = None) -> int:
     p_dep.add_argument("--port", type=int, default=8080)
     p_dep.add_argument("--bridge-port", type=int, default=BRIDGE_PORT_REQUIRED)
     p_dep.add_argument("--rpc-routes", type=Path, default=None, help="Optional local rpc_routes.json to upload to HDU.")
+    p_dep.add_argument("--keep-remote-config", action="store_true", help="Keep remote .env, .bridge-token, and bindings-hotel.json untouched.")
     p_dep.add_argument("--dry-run", action="store_true")
     p_dep.add_argument("--json", action="store_true")
     for act in ("status", "restart", "stop", "logs"):
@@ -572,6 +578,7 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             bridge_port=args.bridge_port,
             rpc_routes=args.rpc_routes,
+            keep_remote_config=args.keep_remote_config,
             dry_run=args.dry_run,
         )
         if args.json:

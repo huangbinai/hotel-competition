@@ -13,12 +13,13 @@ import json
 import logging
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import threading
 import time
 from typing import Any, Callable
 from uuid import uuid4
 
+from ..checkin import is_kiosk_stop
 from ..config import Settings
 from .engine import DialogueEngine
 from .privacy import private_text
@@ -33,6 +34,7 @@ class _RouteContext:
     owner: str
     revision: str
     captured_at: float = field(compare=False)
+    checkin: bool = False
 
 
 _ECHO_PUNCT_RE = re.compile(r"[\s.,!?;:'\"`~\-\(\)\[\]{}。，！？；：、…—·《》「」『』]+")
@@ -124,6 +126,9 @@ class LinkSoulAdapter:
         self._return_pause_handler: Callable[[str], dict[str, Any]] | None = None
         self._chat_activity_observer: Callable[[bool], None] | None = None
         self._active_asr_sessions: dict[tuple[str, str], list[Any]] = {}
+        self._asr_lock = threading.RLock()
+        self._finishing_checkin_audio: dict[object, str] = {}
+        self._checkin_audio_reply: tuple[str, str, object] | None = None
         self._greet_signal_seen = False
 
         robot_svc = getattr(engine, "robot_service", None)
@@ -199,7 +204,8 @@ class LinkSoulAdapter:
             generation = self._turn_generation
         active = self.engine.state.get_active_task() or {}
         return _RouteContext(generation, str(active.get("owner_id") or ""),
-                             self.engine.state.motion_revision, self._clock())
+                             self.engine.state.motion_revision, self._clock(),
+                             active.get("kind") == "checkin" or bool(self.engine.state.privacy_session_id))
 
     def _current_capture(self, captured: _RouteContext) -> bool:
         return captured == self._route_context() and 0 <= self._clock() - captured.captured_at < 60
@@ -236,7 +242,7 @@ class LinkSoulAdapter:
 
     def _send_stop_reply(self, result: Any, event_id: str, response: Any, cleaned: str,
                          report_asr: bool, item_id_factory: Callable[[], str] | None,
-                         current: Callable[[], bool]) -> str:
+                         current: Callable[[], bool], offer_delivery: object | None = None) -> str:
         """Merge duplicates on the service round, not the most recent SDK event.
 
         For a pending stop keep a single SDK item open. The completion callback
@@ -314,53 +320,64 @@ class LinkSoulAdapter:
                 self._feedback_round = token
                 self._feedback_item = (response, event_id, item_id)
             pending = outcome.get("error") == "GUEST_STOPPING" and future is not None
-            if pending and future.done() and not urgent:
-                text = self.engine.stop_reply(result.intent, result.lang, future.result())
-                pending = False
-            else:
-                text = result.reply.strip()
-            if not valid():
-                return
-            self._remember_speech(text)
-            _emit_llm_delta(response, event_id, item_id, text)
-            if not pending:
-                if valid():
-                    _emit_llm_item_done(response, event_id, item_id)
-                if valid():
-                    _emit_llm_done(response, event_id)
-                if token:
-                    self._feedback_final = token
-                    self._feedback_item = None
-                return
+            accepted = True
 
-            def finish() -> None:
-                if not valid() or self._feedback_final == token:
+            def finish(final: dict[str, Any], *, delayed: bool = False) -> None:
+                if not valid() or (token and self._feedback_final == token):
                     return
-                final = future.result()
-                message = self.engine.stop_reply(result.intent, result.lang, final)
+                message = (self.engine.stop_reply(result.intent, result.lang, final, offer_change=current())
+                           if delayed or result.intent == "stop_hold" and token else result.reply.strip())
                 if not valid():
                     return
                 self._remember_speech(message)
-                _emit_llm_delta(response, event_id, item_id, message)
-                if valid():
-                    _emit_llm_item_done(response, event_id, item_id)
-                if valid():
-                    _emit_llm_done(response, event_id)
-                self._feedback_final = token
-                self._feedback_item = None
-                logger.info("voice_stop_feedback intent=%s ok=%s", result.intent, final.get("ok"))
+                delivered = _emit_llm_delta(response, event_id, item_id, message) and accepted
+                if not valid():
+                    return
+                delivered = _emit_llm_item_done(response, event_id, item_id) and delivered
+                if not valid():
+                    return
+                delivered = _emit_llm_done(response, event_id) and delivered
+                if not delivered:
+                    logger.warning("voice_safety_output_rejected intent=%s", result.intent)
+                    fallback()
+                    return
+                if token:
+                    self._feedback_final = token
+                    self._feedback_item = None
+                    if offer_delivery is not None and current() and valid() and result.intent == "stop_hold":
+                        self.engine.mark_change_delivered(offer_delivery, message)
+                if delayed:
+                    logger.info("voice_stop_feedback intent=%s ok=%s", result.intent, final.get("ok"))
 
-            future.add_done_callback(lambda _: self._safety_output(finish, fallback=fallback))
+            if not pending:
+                finish(outcome)
+            elif future.done() and not urgent:
+                finish(future.result(), delayed=True)
+            elif valid():
+                text = result.reply.strip()
+                self._remember_speech(text)
+                accepted = _emit_llm_delta(response, event_id, item_id, text)
+                future.add_done_callback(lambda done: self._safety_output(
+                    lambda: finish(done.result(), delayed=True), fallback=fallback,
+                ))
 
         self._safety_output(send, fallback=fallback)
         return "replied"
 
     def is_voice_busy(self) -> bool:
-        """Return True ONLY when LinkSoul itself is processing a turn or actively speaking."""
+        """Include kiosk speech still being recognized, before the dialogue turn starts."""
         if self._is_tts_actively_playing():
             return True
         with self._state_lock:
-            return bool(self._turn_in_progress) or (self._clock() < self._linksoul_busy_until)
+            if self._turn_in_progress or self._clock() < self._linksoul_busy_until:
+                return True
+        with self._asr_lock:
+            if not self._finishing_checkin_audio and not self._active_asr_sessions:
+                return False
+            revision = self.engine.state.motion_revision
+            return revision in self._finishing_checkin_audio.values() or any(
+                entry[3].checkin and entry[3].revision == revision for entry in self._active_asr_sessions.values()
+            )
 
     def is_nav_departure_cue_only(self) -> bool:
         """Return True when the active/recent LinkSoul utterance is only a successful nav departure cue."""
@@ -435,11 +452,11 @@ class LinkSoulAdapter:
                 logger.debug("voice_moving_checker_failed")
         return False
 
-    def _is_tts_actively_playing(self) -> bool:
+    def _is_tts_actively_playing(self, *, require_guard: bool = False) -> bool:
         with self._state_lock:
             if self.tts_state != "playing":
                 return False
-            if not self.ignore_while_speaking:
+            if not require_guard and not self.ignore_while_speaking:
                 self.tts_state = "interrupted"
                 self.tts_state_updated_at = self._clock()
                 return False
@@ -468,6 +485,15 @@ class LinkSoulAdapter:
             return True
         with self._state_lock:
             return self._clock() < self._tts_echo_guard_until
+
+    def _capture_overlaps_speech(self, context: _RouteContext) -> bool:
+        """The kiosk prompts quote commands. Overlap cannot authorize a step or a departure."""
+        if self._is_tts_actively_playing(require_guard=context.checkin):
+            return True
+        if not context.checkin:
+            return False
+        with self._state_lock:
+            return self._clock() < max(self._tts_echo_guard_until, self._external_tts_guard_until)
 
     def handle_state(self, agent_id: str, event_id: str, state_name: str, state_value: Any) -> None:
         """Update TTS echo guard and pose awareness from LinkSoul on_state callbacks."""
@@ -503,6 +529,13 @@ class LinkSoulAdapter:
                             # ("我在呢") and failed TTS only need a 0.15s tail so immediate requests aren't dropped.
                             tail_sec = 0.15 if tts_state == "failed" else (1.0 if is_bot_reply else 0.15)
                             self._tts_echo_guard_until = now + tail_sec
+                    if tts_state in ("failed", "interrupted") and self.engine.checkin:
+                        with self._state_lock:
+                            reply = self._checkin_audio_reply
+                        if reply and reply[:2] == (agent_id, event_id):
+                            self.engine.checkin.invalidate_checkin_offer(failed_delivery=reply[2])
+                        elif not reply or not event_id:
+                            self.engine.checkin.invalidate_checkin_offer()
                     notify_fn = getattr(
                         getattr(self.engine, "robot_service", None),
                         "notify_external_tts_activity",
@@ -534,6 +567,10 @@ class LinkSoulAdapter:
                     self._last_pose = (float(px), float(py), now)
         else:
             logger.debug("voice_state name=%s", state_name)
+
+    def _moving_change(self, text: str, mode: str) -> bool:
+        return (mode in ("outbound", "returning", "return_paused")
+                and bool(self.engine.fast_channel.change_command(text, outbound=mode == "outbound")))
 
     def process_text_event(
         self,
@@ -568,6 +605,36 @@ class LinkSoulAdapter:
         nav_mode = self._get_nav_mode()
         control = self.engine.fast_channel.navigation_control(cleaned, active=self._has_active_nav(nav_mode))
         urgent = self.engine.fast_channel.is_emergency(cleaned)
+        change = not urgent and self._moving_change(cleaned, nav_mode)
+        explicit_brake = control == "stop_hold"
+        if change:
+            if captured_route is not None and not self._current_capture(captured_route):
+                if not explicit_brake:
+                    return "ignored_superseded"
+                brake_only = True
+            control = "stop_hold"
+        if control == "cancel_return" and self.engine.state.proactive_muted:
+            brake_only = True
+        context = self._route_context()
+        private_turn = bool((captured_route and captured_route.checkin) or context.checkin or (
+            self.engine.checkin and not context.owner
+            and self.engine.checkin.is_kiosk_follow_up(agent_id, cleaned, context.revision)
+        ))
+        companion = private_turn and not urgent
+        transcript = "自助入住陪护" if private_turn else cleaned
+        if companion and context.checkin and is_kiosk_stop(cleaned):
+            # Bare "stop" normally interrupts speech. At a kiosk it must also
+            # veto the pending return, even if the audio is partial or muted.
+            capture = captured_route or context
+            revoked = self.engine.state.veto_checkin_return(capture.revision)
+            if revoked:
+                captured_route = replace(capture, revision=revoked)
+                self.engine.state.publish_event("checkin", "return_cancelled", {})
+            control = None
+        if companion and control != "stop_speech":
+            # During stationary assistance "wait" is a conversation turn, not
+            # a route brake. Require a current, final, non-echo transcript.
+            control = None
         if brake_only and not urgent:
             if control not in ("stop_hold", "wake_hold", "cancel_return", "end_here") or not self._has_active_nav(nav_mode):
                 logger.info("voice_partial_ignored mode=%s", nav_mode)
@@ -588,9 +655,14 @@ class LinkSoulAdapter:
                 control, brake_only = "stop_hold", True
             captured_route = captured_route or self._route_context()
         guarded = self.is_speaking_or_echo_guard() or captured_during_tts
-        command = self.engine.fast_channel.waiting_command(cleaned) if nav_mode == "waiting_guest" else cleaned
+        command = cleaned if priority_stop else self.engine.fast_channel.escort_command(
+            cleaned, waiting=nav_mode == "waiting_guest",
+        )
         explicit_guide = not priority_stop and not resuming and self.engine.fast_channel.is_explicit_guide_command(command)
-        confirmation = not priority_stop and not resuming and self.engine.fast_channel.is_guide_confirmation(cleaned)
+        confirmation = not priority_stop and not resuming and (
+            self.engine.fast_channel.is_guide_confirmation(cleaned)
+            or self.engine.fast_channel.redirect_answer(cleaned) == "yes"
+        )
         if (confirmation and not explicit_guide and nav_mode == "returning"
                 and not self.engine.fast_channel.is_valid_return_interception(cleaned)):
             # Acknowledgements from passers-by aren't actionable confirmation events.
@@ -599,7 +671,10 @@ class LinkSoulAdapter:
             with self._state_lock:
                 previous = _ECHO_PUNCT_RE.sub("", self._last_reply_text).casefold()
             heard = _ECHO_PUNCT_RE.sub("", cleaned).casefold()
-            may_depart = resuming or explicit_guide or confirmation or (control == "cancel_return" and nav_mode != "waiting_guest")
+            may_depart = resuming or explicit_guide or confirmation or change or (
+                control == "cancel_return" and (nav_mode != "waiting_guest"
+                                                or self.engine.fast_channel.can_return_from_voice_wait(cleaned))
+            )
             if (heard and (heard == previous or (may_depart and heard in previous))) or (
                 urgent and self._looks_like_echo(cleaned)
             ):
@@ -608,12 +683,15 @@ class LinkSoulAdapter:
         with self._state_lock:
             # Never discard a brake or rescue because
             # the SDK reused an earlier event id, even within the same conversation.
-            if not urgent and (resuming or control in ("cancel_return", "end_here") or explicit_guide or confirmation) and event_id:
+            if not urgent and (companion or change or resuming or control in ("cancel_return", "end_here") or explicit_guide or confirmation) and event_id:
                 now = self._clock()
-                key = (agent_id, event_id, control or "guide")
+                # Do not consume the same confirmation again after arrival changes the task kind.
+                key = (agent_id, event_id, "guide" if companion or change else control or "guide")
                 stale = captured_route is not None and captured_route.generation != self._turn_generation
                 if stale or key in self._control_events:
-                    if control != "end_here":
+                    # A repeated destination alone must not brake the next leg.
+                    # A compound request that explicitly says stop can still brake.
+                    if control != "end_here" and not (change and explicit_brake):
                         return "ignored_superseded" if stale else "ignored_duplicate"
                     control, brake_only = "stop_hold", True
                 else:
@@ -642,9 +720,12 @@ class LinkSoulAdapter:
                 if self.engine.state.proactive_muted:
                     logger.info("voice_request_muted event_id=%s", event_id)
                     return "ignored_muted"
-                if self.is_speaking_or_echo_guard() or (captured_during_tts and self.ignore_while_speaking):
+                if (self.is_speaking_or_echo_guard() or (captured_during_tts and (companion or self.ignore_while_speaking))
+                        or (companion and self._capture_overlaps_speech(captured_route))):
                     exempt_echo = resuming and nav_mode in ("waiting_guest", "return_paused", "idle")
-                    if explicit_guide:
+                    if companion:
+                        exempt_echo = False
+                    elif explicit_guide:
                         exempt_echo = not self._is_same_target_echo(command)
                     elif nav_mode == "waiting_guest" and not resuming:
                         # Allow a guest to ask a question immediately after either kind of stop.
@@ -687,7 +768,7 @@ class LinkSoulAdapter:
                         after = self._route_context()
                         if after.owner == captured_route.owner and self._get_nav_mode() == "return_paused":
                             captured_route = after
-                elif nav_mode == "idle":
+                elif nav_mode == "idle" and not companion:
                     with self._state_lock:
                         pose_moving = self._clock() < self._moving_until
                     if pose_moving:
@@ -697,20 +778,24 @@ class LinkSoulAdapter:
             with self._state_lock:
                 self._turn_in_progress += 1
                 self._last_reply_was_nav_cue = False
+            offer_delivery = object()
             try:
                 result = None
                 if priority_stop:
                     logger.info("voice_priority_control_received mode=%s intent=%s", nav_mode, "emergency" if urgent else control)
                     result = self.engine.handle_text(agent_id, cleaned, brake_only=brake_only, async_stop=True,
-                                                     captured_revision=captured_route.revision if captured_route else None)
+                                                     captured_revision=captured_route.revision if captured_route else None,
+                                                     checkin_capture=private_turn, change_brake=change,
+                                                     offer_delivery=offer_delivery)
                     logger.info("voice_priority_control_handled intent=%s elapsed_ms=%.1f ok=%s",
                                 result.intent, result.elapsed_ms, all(r.get("ok") for r in result.tool_results))
-                    return self._send_stop_reply(result, event_id, response, cleaned, report_asr, item_id_factory, current)
+                    return self._send_stop_reply(result, event_id, response, transcript, report_asr, item_id_factory,
+                                                 current, offer_delivery)
                 item_id = item_id_factory() if callable(item_id_factory) else uuid4().hex
                 with self._output_lock:
                     if not current():
                         return "ignored_superseded"
-                    if report_asr and hasattr(response, "on_asr_final") and response.on_asr_final(event_id, cleaned) is False:
+                    if report_asr and hasattr(response, "on_asr_final") and response.on_asr_final(event_id, transcript) is False:
                         return "ignored_asr_final"
                     if not current():
                         return "ignored_superseded"
@@ -719,6 +804,9 @@ class LinkSoulAdapter:
                     # Stop speech immediately without triggering a new long utterance.
                     now = self._clock()
                     self.engine.fast_channel.pop_pending_guide(agent_id, now=now)
+                    self.engine.discard_change()
+                    if companion and self.engine.checkin:
+                        self.engine.checkin.invalidate_checkin_offer()
                     with self._state_lock:
                         self.tts_state = "interrupted"
                         self.tts_state_updated_at = now
@@ -736,13 +824,16 @@ class LinkSoulAdapter:
                             emitted_chunks.append(chunk)
                             accepted = _emit_llm_delta(response, event_id, item_id, chunk) and accepted
 
-                offer_delivery = object()
                 if result is None:
                     if not current() or not self._current_capture(captured_route):
                         return "ignored_superseded"
+                    if companion:
+                        with self._state_lock:
+                            self._checkin_audio_reply = (agent_id, event_id, offer_delivery)
                     result = self.engine.handle_text(agent_id, cleaned, on_delta=_emit, is_current=current,
                                                      captured_revision=captured_route.revision,
                                                      offer_delivery=offer_delivery,
+                                                     checkin_capture=private_turn,
                                                      captured_at=captured_route.captured_at)
                 if not current():
                     return "ignored_superseded"
@@ -769,12 +860,22 @@ class LinkSoulAdapter:
                     accepted = _emit_llm_done(response, event_id) and accepted
                     if current():
                         self._remember_speech(result.reply, navigation=is_nav_cue)
-                        if result.intent == "guide_offer":
+                        if companion and not accepted and self.engine.checkin:
+                            self.engine.checkin.invalidate_checkin_offer(failed_delivery=offer_delivery)
+                            logger.warning("voice_checkin_reply_rejected")
+                            return "error"
+                        if result.intent == "checkin_elevator_offer":
+                            if self.engine.checkin:
+                                self.engine.checkin.mark_checkin_offer_delivered(offer_delivery)
+                        if result.intent in ("guide_offer", "redirect_offer"):
                             if not accepted:
                                 logger.warning("voice_guide_offer_rejected")
                                 return "error"
                             if self._current_capture(captured_route):
-                                self.engine.fast_channel.mark_offer_delivered(agent_id, offer_delivery, now=self._clock())
+                                if result.intent == "redirect_offer":
+                                    self.engine.mark_change_delivered(offer_delivery, result.reply)
+                                else:
+                                    self.engine.fast_channel.mark_offer_delivered(agent_id, offer_delivery, now=self._clock())
 
                 is_farewell = (
                     self.engine.fast_channel.is_farewell_only(cleaned)
@@ -784,6 +885,8 @@ class LinkSoulAdapter:
                 return "replied"
             except Exception:
                 logger.exception("voice_dispatch_failed event_id=%s", event_id)
+                if companion and self.engine.checkin:
+                    self.engine.checkin.invalidate_checkin_offer(failed_delivery=offer_delivery)
                 return "error"
             finally:
                 with self._state_lock:
@@ -922,16 +1025,23 @@ class LinkSoulAdapter:
         if self.engine.fast_channel.is_noise_text(normalized):
             logger.info("voice_audio_noise_rejected_after_norm event_id=%s", event_id)
             return "ignored_noise"
-        priority = self.engine.fast_channel.is_emergency(normalized) or self.engine.fast_channel.navigation_control(
-            normalized, active=self._has_active_nav(),
-        ) in ("stop_hold", "wake_hold", "cancel_return", "end_here")
+        nav_mode = self._get_nav_mode()
+        priority = (self.engine.fast_channel.is_emergency(normalized) or self._moving_change(normalized, nav_mode)
+                    or self.engine.fast_channel.navigation_control(
+                        normalized, active=self._has_active_nav(nav_mode),
+                    ) in ("stop_hold", "wake_hold", "cancel_return", "end_here"))
         if captured_route is None:
             captured_route = self._route_context()
         if final_confirmed and not priority and hasattr(response, "on_asr_final"):
             with self._output_lock:
                 if not self._current_capture(captured_route):
                     return "ignored_superseded"
-                if response.on_asr_final(event_id, normalized) is False:
+                private = captured_route.checkin or (
+                    self.engine.checkin and not captured_route.owner
+                    and self.engine.checkin.is_kiosk_follow_up(agent_id, normalized, captured_route.revision)
+                )
+                transcript = "自助入住陪护" if private else normalized
+                if response.on_asr_final(event_id, transcript) is False:
                     return "ignored_asr_final"
         logger.info("voice_audio_commit asr_ms=%.1f", asr_ms)
         return self.process_text_event(
@@ -973,7 +1083,7 @@ class LinkSoulAdapter:
             def __init__(self, sdk_ref: Any) -> None:
                 if base_cls is not object:
                     super().__init__(sdk_ref)
-                self._lock = threading.Lock()
+                self._lock = adapter._asr_lock
 
             def _gc_locked(self) -> list[Any]:
                 now = adapter._clock()
@@ -987,11 +1097,13 @@ class LinkSoulAdapter:
 
             def on_request(self, agent_id, event_id, flag, buf, param, response):
                 key = (agent_id, event_id)
+                finishing = None
                 try:
                     sr = extract_sample_rate(param, default=16000)
                     if flag == 0:
                         init_bytes = len(buf) if buf else 0
-                        captured = adapter._is_tts_actively_playing()
+                        route = adapter._route_context()
+                        captured = adapter._capture_overlaps_speech(route)
                         prev = None
                         reused = False
                         with self._lock:
@@ -999,14 +1111,14 @@ class LinkSoulAdapter:
                             existing = adapter._active_asr_sessions.get(key)
                             if existing is not None and init_bytes == 0 and existing[1].total_bytes > 0:
                                 existing[0] = adapter._clock()
-                                existing[2] = captured
+                                existing[2] = captured or (existing[3].checkin and existing[2])
                                 sess = existing[1]
                                 reused = True
                             else:
                                 prev = adapter._active_asr_sessions.pop(key, None)
                                 sess = asr.create_session(sample_rate=sr)
                                 adapter._active_asr_sessions[key] = [
-                                    adapter._clock(), sess, captured, adapter._route_context(),
+                                    adapter._clock(), sess, captured, route,
                                 ]
                         for old in stale:
                             old.abort()
@@ -1047,12 +1159,13 @@ class LinkSoulAdapter:
                             if entry is None:
                                 sess = asr.create_session(sample_rate=sr)
                                 sess.start()
-                                captured = adapter._is_tts_actively_playing()
+                                route = adapter._route_context()
+                                captured = adapter._capture_overlaps_speech(route)
                                 adapter._active_asr_sessions[key] = [
-                                    adapter._clock(), sess, captured, adapter._route_context(),
+                                    adapter._clock(), sess, captured, route,
                                 ]
                             else:
-                                if adapter._is_tts_actively_playing():
+                                if adapter._capture_overlaps_speech(entry[3]):
                                     entry[2] = True
                                 sess = entry[1]
                         sess.append(buf)
@@ -1061,20 +1174,25 @@ class LinkSoulAdapter:
                     if flag == 2:
                         with self._lock:
                             entry = adapter._active_asr_sessions.pop(key, None)
+                            captured_route = entry[3] if entry is not None else adapter._route_context()
+                            if captured_route.checkin:
+                                finishing = object()
+                                adapter._finishing_checkin_audio[finishing] = captured_route.revision
                         if entry is not None:
                             sess = entry[1]
                             started_captured = bool(entry[2])
-                            captured_route = entry[3]
                         else:
                             sess = asr.create_session(sample_rate=sr)
-                            started_captured = adapter._is_tts_actively_playing()
-                            captured_route = adapter._route_context()
+                            started_captured = adapter._capture_overlaps_speech(captured_route)
+                        if captured_route.checkin and buf:
+                            started_captured |= adapter._capture_overlaps_speech(captured_route)
                         try:
                             raw_text, asr_ms, total_bytes = sess.finish(final_chunk=buf)
                         except Exception:
                             sess.abort()
                             raise
-                        captured = adapter._resolve_commit_captured(started_captured, raw_text)
+                        captured = (started_captured if captured_route.checkin
+                                    else adapter._resolve_commit_captured(started_captured, raw_text))
                         confirmed = getattr(sess, "final_confirmed", False) is True
                         # The global motion lock also permits a stationary microphone check on site.
                         if adapter._has_active_nav() or adapter.engine.state.motion_paused:
@@ -1102,6 +1220,10 @@ class LinkSoulAdapter:
                             broken[1].abort()
                         except Exception:
                             logger.exception("voice_broken_session_abort_failed event_id=%s", event_id)
+                finally:
+                    if finishing is not None:
+                        with self._lock:
+                            adapter._finishing_checkin_audio.pop(finishing, None)
 
             def on_face_info(self, agent_id, event_id, param):
                 return None
@@ -1244,12 +1366,15 @@ class LinkSoulAdapter:
             return False
 
     def stop(self) -> None:
-        for entry in list(self._active_asr_sessions.values()):
+        with self._asr_lock:
+            sessions = list(self._active_asr_sessions.values())
+            self._active_asr_sessions.clear()
+            self._finishing_checkin_audio.clear()
+        for entry in sessions:
             try:
                 entry[1].abort()
             except Exception:
-                pass
-        self._active_asr_sessions.clear()
+                logger.exception("voice_shutdown_session_abort_failed")
 
         sdk = self._sdk
         self._sdk = None

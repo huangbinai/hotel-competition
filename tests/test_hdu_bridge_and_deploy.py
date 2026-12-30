@@ -373,7 +373,7 @@ def test_package_bridge_builds_reproducible_pyz_with_resource_map_and_runs_offli
 
     with zipfile.ZipFile(pyz1) as zf:
         names = set(zf.namelist())
-        assert names == {"__main__.py", "hdu_bridge.py", "ros_rpc.py", "hfa_face.py", "resource_map.json"}
+        assert names == {"__main__.py", "hdu_bridge.py", "ros_rpc.py", "hfa_face.py", "resource_inventory.py", "linkcraft.py", "resource_map.json"}
         for name in names:
             assert b"\r\n" not in zf.read(name)
 

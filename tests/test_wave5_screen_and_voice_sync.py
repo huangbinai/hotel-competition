@@ -211,11 +211,12 @@ def test_program_and_checkin_head_screen_lifecycle_and_tts_preemption() -> None:
         assert robot.last_head_screen == "hotel_expr_welcome"
         assert backend.commands[-1]["cmd"] == "play_tts" and backend.commands[-1]["is_interrupted"] is True
 
-        # Advance through scan_id -> face_verify -> take_card -> completed
+        # Confirm the two guest-reported milestones and end without elevator guidance.
         assert wf.advance_checkin(sid)["session"]["step"] == "scan_id"
         assert wf.advance_checkin(sid)["session"]["step"] == "face_verify"
-        assert wf.advance_checkin(sid)["session"]["step"] == "take_card"
-        done_res = wf.advance_checkin(sid)
+        assert wf.advance_checkin(sid, confirmed=True)["session"]["step"] == "take_card"
+        assert wf.advance_checkin(sid, confirmed=True)["session"]["step"] == "elevator_offer"
+        done_res = wf.cancel_checkin(sid)
         assert done_res["session"]["step"] == "completed"
         assert robot.last_head_screen == "hotel_expr_happy"
         # All check-in TTS calls pass is_interrupted=True
@@ -233,7 +234,7 @@ def test_program_and_checkin_head_screen_lifecycle_and_tts_preemption() -> None:
         wf.cancel_checkin(sid3)
         assert robot.last_head_screen == "hotel_expr_neutral"
 
-        # Timeout clears "checkin" source -> neutral and uses is_interrupted=True for timeout prompt
+        # Quiet expiry clears only the companion screen and never interrupts a guest.
         backend.commands.clear()
         chk4 = wf.start_checkin("王女士", "zh")
         sid4 = chk4["session"]["session_id"]
@@ -241,7 +242,7 @@ def test_program_and_checkin_head_screen_lifecycle_and_tts_preemption() -> None:
         expired = wf.check_checkin_timeouts()
         assert sid4 in expired
         assert robot.last_head_screen == "hotel_expr_neutral"
-        assert any(c["cmd"] == "play_tts" and c["is_interrupted"] is True and "超时" in c["text"] for c in backend.commands)
+        assert [c["text"] for c in backend.commands if c["cmd"] == "play_tts"] == [chk4["prompt"]]
     finally:
         wf.shutdown()
         robot.shutdown()

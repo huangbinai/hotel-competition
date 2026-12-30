@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 import sqlite3
 
 from ..db import Database
+from .errors import PmsValidationError
 
 EWMA_ALPHA = 0.30
 EWMA_MIN_DAYS = 3
+
+
+def next_factor(planned: int, issued: int, previous: float | None) -> float:
+    ratio = max(0.5, min(1.5, issued / planned))
+    return ratio if previous is None else EWMA_ALPHA * ratio + (1 - EWMA_ALPHA) * previous
 
 
 def record_usage(conn: sqlite3.Connection, source: str, day: str, item: str, planned: int,
@@ -29,14 +35,21 @@ def seal_usage(db: Database, source: str, today: date) -> None:
             "SELECT * FROM pms_daily_usage WHERE source_mode=? AND sealed=0 AND day<? ORDER BY day",
             (source, today.isoformat()),
         ).fetchall()
+        factors: dict[str, float | None] = {}
         for row in days:
             if not row["excluded"] and row["planned"] > 0 and row["issued"] > 0:
-                ratio = max(0.5, min(1.5, row["issued"] / row["planned"]))
+                item = row["item"]
+                if item not in factors:
+                    current = conn.execute("SELECT ewma_samples,ewma_factor FROM pms_inventory WHERE item=?",
+                                           (item,)).fetchone()
+                    if current is None:
+                        raise ValueError(f"Missing inventory for usage item {item}")
+                    factors[item] = current["ewma_factor"] if current["ewma_samples"] else None
+                factors[item] = next_factor(row["planned"], row["issued"], factors[item])
                 conn.execute(
-                    "UPDATE pms_inventory SET ewma_factor=CASE WHEN ewma_samples=0 THEN ? "
-                    "ELSE ? * ? + (1 - ?) * ewma_factor END, ewma_samples=ewma_samples+1, "
+                    "UPDATE pms_inventory SET ewma_factor=?, ewma_samples=ewma_samples+1, "
                     "ewma_last_day=?, revision=revision+1 WHERE item=?",
-                    (ratio, EWMA_ALPHA, ratio, EWMA_ALPHA, row["day"], row["item"]),
+                    (factors[item], row["day"], item),
                 )
             conn.execute("UPDATE pms_daily_usage SET sealed=1 WHERE source_mode=? AND day=? AND item=?",
                          (source, row["day"], row["item"]))
@@ -70,3 +83,49 @@ def list_purchases(db: Database, source: str, today: date, *, history: bool = Fa
                 "ORDER BY updated_at DESC,id DESC LIMIT 30", (source,),
             ).fetchall())
         return [purchase_view(row, today.isoformat()) for row in orders]
+
+
+def inventory_history(conn: sqlite3.Connection, item: str, today: date, days: int, *,
+                      simulation: bool = False) -> dict:
+    """Reconstruct balances from the full local ledger, including quiet days after a known balance."""
+    if days not in (7, 14, 30) and not (simulation and days == 90):
+        raise PmsValidationError("INVALID_WINDOW", "请选择近 7、14、30 或 90 天" if simulation else "请选择近 7、14 或 30 天")
+    current = conn.execute("SELECT stock,safety,revision FROM pms_inventory WHERE item=? AND active=1",
+                           (item,)).fetchone()
+    if not current:
+        raise PmsValidationError("UNKNOWN_ITEM", "找不到该耗材", http_status=404)
+    start = today - timedelta(days=days - 1)
+    anchor = conn.execute(
+        "SELECT stock_after,safety_after FROM pms_inventory_moves WHERE item=? AND ts<? "
+        "ORDER BY ts DESC,id DESC LIMIT 1", (item, start.isoformat()),
+    ).fetchone()
+    # All inventory writes use now_iso() in Beijing time. Order ties by the ledger sequence.
+    moves = conn.execute(
+        "SELECT ts,operation,stock_before,stock_after,safety_after FROM pms_inventory_moves "
+        "WHERE item=? AND ts>=? AND ts<? ORDER BY ts,id",
+        (item, start.isoformat(), (today + timedelta(days=1)).isoformat()),
+    )
+    balance, safety = tuple(anchor) if anchor else (None, None)
+    next_move = next(moves, None)
+    daily = []
+    for index in range(days):
+        day = (start + timedelta(days=index)).isoformat()
+        row = {"day": day, "received": 0, "issued": 0, "turnover": 0, "adjustment": 0, "moves": 0}
+        while next_move and next_move["ts"][:10] == day:
+            balance, safety = next_move["stock_after"], next_move["safety_after"]
+            delta = balance - next_move["stock_before"]
+            operation = next_move["operation"]
+            if operation == "receive":
+                row["received"] += delta
+            elif operation == "issue":
+                row["issued"] -= delta
+            elif operation == "checkout_deduct":
+                row["turnover"] -= delta
+            else:
+                row["adjustment"] += delta
+            row["moves"] += 1
+            next_move = next(moves, None)
+        if day == today.isoformat():
+            balance, safety = current["stock"], current["safety"]
+        daily.append({**row, "stock": balance, "safety": safety})
+    return {"item": item, "revision": current["revision"], "days": days, "daily": daily}

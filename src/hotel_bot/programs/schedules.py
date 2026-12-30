@@ -105,10 +105,32 @@ def next_time(schedule: dict[str, Any], start: datetime) -> datetime | None:
     return next(occurrences(schedule, start, start + timedelta(days=366 * 8)), None)
 
 
+def repeats_too_soon(schedule: dict[str, Any], first: datetime, reserved_sec: float) -> bool:
+    """Compare all gaps in the daily pattern, including midnight on adjacent eligible dates."""
+    if not schedule.get("cron_expr") or reserved_sec <= 60:
+        return False
+    minutes, hours, dom, months, dow = parse_cron_expression(schedule["cron_expr"])
+    slots = [h * 60 + m for h in sorted(hours) for m in sorted(minutes)]
+    if any((b - a) * 60 < reserved_sec for a, b in zip(slots, slots[1:])):
+        return True
+    # Shows plus their buffer are under 24 hours. Only consecutive days
+    # can overlap the final and initial slots.
+    if (1440 + slots[0] - slots[-1]) * 60 >= reserved_sec:
+        return False
+    previous = True
+    for offset in range(1, 366 * 8):
+        day = first + timedelta(days=offset)
+        eligible = day.month in months and day.day in dom and (day.weekday() + 1) % 7 in dow
+        if previous and eligible:
+            return True
+        previous = eligible
+    return False
+
+
 def overlaps(left: dict[str, Any], right: dict[str, Any], now: datetime) -> bool:
     """Exact for one-shot, daily and weekly, including overnight and far-future one-shots."""
-    length_a = timedelta(seconds=max(1, left["duration_sec"]))
-    length_b = timedelta(seconds=max(1, right["duration_sec"]))
+    length_a = timedelta(seconds=max(1, left.get("reserved_sec", left["duration_sec"])))
+    length_b = timedelta(seconds=max(1, right.get("reserved_sec", right["duration_sec"])))
     if left.get("run_at") or right.get("run_at"):
         instant = _parse_iso_dt(left.get("run_at") or right["run_at"])
         start, end = instant - length_a - length_b, instant + length_a + length_b

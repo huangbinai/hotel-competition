@@ -109,6 +109,7 @@ onBeforeUnmount(() => {
       <span v-if="model === 'loading'" class="loading">载入模型…</span>
       <div v-if="model === 'unavailable'" class="no-model"><UserRound />当前浏览器无法显示 3D</div>
       <div v-if="motion && !sampled" class="timing-only">缺少动作轨迹，仅预览时长
+        <span v-if="large">{{ formatGestureName(motion) }} · {{ (motionProgress ?? 0) < 0.2 ? '开始' : (motionProgress ?? 0) < 0.8 ? '进行中' : '即将交接' }} {{ Math.round((motionProgress ?? 0) * 100) }}%</span>
         <progress :value="motionProgress ?? 0" max="1" aria-label="动作时间进度" />
       </div>
       <div v-if="model === 'ready'" class="view-tools">

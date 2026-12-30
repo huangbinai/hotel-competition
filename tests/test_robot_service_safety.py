@@ -131,7 +131,10 @@ def test_priority_mutex_preemption_and_polite_rejection(robot_env) -> None:
     assert any(c["cmd"] == "cancel_nav" and c["task_id"] == nav["task_id"] for c in backend.commands)
     assert svc.goto_poi("front_desk")["error"] == "TASK_BUSY"
 
-    # P2 Program preempts P3 Check-in and blocks lower priorities
+    # Even a P2 show must wait for the quiet kiosk guard to end.
+    assert wf.start_program("prog_lobby_solo_dance")["error"] == "TASK_BUSY"
+    assert state.get_active_task()["session_id"] == chk["session"]["session_id"]
+    assert wf.cancel_checkin(chk["session"]["session_id"])["ok"]
     prog = wf.start_program("prog_lobby_solo_dance")
     assert prog["ok"] is True and state.get_active_task()["kind"] == "program"
     assert wf.start_checkin("李女士", "zh")["error"] == "TASK_BUSY"

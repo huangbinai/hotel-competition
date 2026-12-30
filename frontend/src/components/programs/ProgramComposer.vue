@@ -11,6 +11,7 @@ import {
 import { formatGestureName, formatThemeLabel, LANG_LABELS } from '@/data/hotelCatalog'
 import { clockText, screenLabel, stepMeta } from './steps'
 import { layersOf, triggerText } from './tracks'
+import ProgramDiagnostics from './ProgramDiagnostics.vue'
 
 const props = defineProps<{ available: boolean }>()
 const emit = defineEmits<{
@@ -86,6 +87,8 @@ const stepCount = ref<number | undefined>(undefined)
 
 const inventory = ref<ComposerResources | null>(null)
 const draft = ref<ProgramRecord | null>(null)
+const previous = ref<ProgramRecord>()
+const targetAtGeneration = ref<number>()
 const refineText = ref('')
 const refineCount = ref(0)
 const busy = ref(false)
@@ -159,6 +162,8 @@ async function generate() {
       throw new Error('未收到可供审核的草稿，请刷新节目库核对')
     }
     draft.value = result.program
+    previous.value = undefined
+    targetAtGeneration.value = targetDuration.value
     refineCount.value = 0
     refineText.value = ''
   } catch (err) {
@@ -184,6 +189,7 @@ async function refine(instructionOverride?: string) {
     if (!result.ok || result.program?.review_state !== 'pending') {
       throw new Error('未收到微调后的草稿，请重试')
     }
+    previous.value = draft.value
     draft.value = result.program
     refineCount.value += 1
     if (!instructionOverride) refineText.value = ''
@@ -408,6 +414,7 @@ onMounted(async () => {
             </div>
           </div>
 
+          <ProgramDiagnostics class="mt-3" :plan="draft" :target="targetAtGeneration" :previous="previous" />
           <p v-if="draft.has_motion" class="mt-3 flex items-center gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-900">
             <ShieldAlert class="h-4 w-4 shrink-0" />
             <span>含肢体动作，真机开演前需确认 2m 净空、现场监护与硬件急停。</span>

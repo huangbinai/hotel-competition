@@ -12,7 +12,8 @@ export type Track = typeof tracks[number]['key']
 export type Clip = { track: Track; start: number; length: number; title: string; detail: string; transition?: boolean; layer?: number }
 export const layersOf = (s: ProgramItem): ProgramItem[] => s.type === 'parallel' ? s.layers || [] : [s]
 export const layerAt = (s: ProgramItem, n = 0): ProgramItem => s.layers?.[n] ?? s
-export const canLayer = (s?: ProgramItem) => !!s && s.type !== 'wait' && s.type !== 'countdown_photo'
+export const canLayer = (s?: ProgramItem) => !!s && s.type !== 'wait' && s.type !== 'countdown_photo' &&
+  !layersOf(s).some(part => part.gesture_id?.startsWith('sync_work_'))
 export const itemCount = (items: ProgramItem[]) => items.reduce((total, s) => total + layersOf(s).length, 0)
 export function groupOf(parts: ProgramItem[], label?: string): ProgramItem {
   if (parts.length === 1) return parts[0]

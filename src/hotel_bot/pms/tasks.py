@@ -480,6 +480,10 @@ def _desired_tasks(rooms: list[dict], bookings: list[dict], forecast_rows: list[
             title = f"{row['label_zh']}补货（建议 {qty} {row['unit']}）" if qty else f"{row['label_zh']}待收货"
             detail = (f"现存 {row['stock']} {row['unit']}，触发点 {row['reorder_point']}，"
                       f"安全库存 {row['safety']}，基准库存 {row['par_level']}")
+            if advance := row.get("advance_plan"):
+                title = f"{row['label_zh']}补货（优先协调提前到货）"
+                detail += (f"。若可提前 {advance['advance_qty']} {row['unit']}，需另购 "
+                           f"{advance['order_qty']} {row['unit']}。维持原交期需另购 {qty} {row['unit']}")
             if row["in_transit_qty"]:
                 detail += f"。待收 {row['in_transit_qty']}，预测期内可抵 {row['incoming_qty']}"
                 if row["next_eta"]:

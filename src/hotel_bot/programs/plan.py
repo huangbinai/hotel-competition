@@ -7,6 +7,7 @@ import re
 import unicodedata
 from typing import Any
 
+from ..robot.library import NATIVE_KEY, WORK_KEY
 from ..robot.service import (
     ARRIVAL_GESTURE_META, DANCE_CATALOG, GESTURE_CATALOG, GESTURE_RESOURCES,
     HEAD_SCREEN_CATALOG, PHOTO_CLIPS,
@@ -23,6 +24,7 @@ DANCES = {d["id"] for d in DANCE_CATALOG}
 SCREENS = {a["asset_id"] for a in HEAD_SCREEN_CATALOG if a["group"] != "安全警示"}
 EXPRESSIONS = {a.removeprefix("hotel_expr_"): a for a in SCREENS if a.startswith("hotel_expr_")}
 LANGUAGES = ("zh", "en", "ja", "ko")
+WAIT_ROLES = ("stage", "host", "photo", "safety")
 MAX_STEPS = 60
 MAX_SECONDS = 3600
 
@@ -156,7 +158,7 @@ def _parallel(label: str, layers: list[dict[str, Any]]) -> dict[str, Any]:
             "estimated_sec": max(s["estimated_sec"] for s in layers)}
 
 
-def _compile_parallel(raw: dict[str, Any]) -> dict[str, Any]:
+def _compile_parallel(raw: dict[str, Any], native: dict[str, dict]) -> dict[str, Any]:
     layers = raw.get("layers")
     if not isinstance(layers, list) or not 2 <= len(layers) <= MAX_STEPS:
         raise ValueError("并行环节需包含 2 至 60 个片段")
@@ -168,7 +170,9 @@ def _compile_parallel(raw: dict[str, Any]) -> dict[str, Any]:
         ) or "layers" in layer:
             raise ValueError("人工确认、合影和并行组不能嵌入并行环节")
         try:
-            compiled.append(_compile_step(layer))
+            compiled.append(_compile_step(layer, native))
+            if WORK_KEY.fullmatch(compiled[-1].get("gesture_id", "")):
+                raise ValueError("灵创作品自带动作与音频，请单独放在舞蹈环节")
         except ValueError as exc:
             raise ValueError(f"片段 {i} · {exc}") from exc
     result = _parallel(label, compiled)
@@ -180,7 +184,7 @@ def _compile_parallel(raw: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _compile_step(raw: dict[str, Any]) -> dict[str, Any]:
+def _compile_step(raw: dict[str, Any], native: dict[str, dict] | None = None) -> dict[str, Any]:
     # Wave 2 stored editable properties inside params. Never pass arbitrary
     # input, hardware IDs or nested parameters through to the action backend.
     params = raw.get("params") or {}
@@ -192,6 +196,10 @@ def _compile_step(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("未知环节类型")
     label = safe_text(data.get("label") or ITEM_LABELS[kind], "环节标题", 64, required=True)
     step: dict[str, Any] = {"type": kind, "label": label}
+    if "handoff_role" in data:
+        if kind not in ("speech", "scene") or data["handoff_role"] != "host":
+            raise ValueError("只有播报与同步演出可标记司仪交接")
+        step["handoff_role"] = "host"
     if data.get("static_text") and kind in ("scene", "speech", "dance", "gesture"):
         step["static_text"] = safe_text(data["static_text"], "静态演出台词", 500)
     duration = number(data.get("duration_sec", 0.0), 0, 600, "环节时长")
@@ -207,8 +215,15 @@ def _compile_step(raw: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("人工确认和合影倒计时不支持自定义触发或画面结束方式")
     if kind == "wait":
-        step["duration_sec"] = 0
-        step["estimated_sec"] = 0
+        # Legacy cues include stage and clearance checks. Only an explicit
+        # operator choice may turn one into a skippable hold.
+        mode = data.get("wait_mode", "required")
+        role = data.get("wait_role", "stage")
+        if mode not in ("required", "optional") or role not in WAIT_ROLES:
+            raise ValueError("请选择有效的确认方式和现场配合人员")
+        if mode == "optional" and role == "safety":
+            raise ValueError("现场监护确认不能设置为普通等待")
+        step.update(wait_mode=mode, wait_role=role, duration_sec=0, estimated_sec=0)
         return step
     # Offsets are local to one cue. A photo owns its own prompt/count/pose
     # timing, and a manual wait is never part of a seekable time interval.
@@ -257,11 +272,20 @@ def _compile_step(raw: dict[str, Any]) -> dict[str, Any]:
             gid = "photo_pose"
         if not isinstance(gid, str):
             raise ValueError("动作编号无效")
+        if WORK_KEY.fullmatch(gid) and (kind != "dance" or any(
+            data.get(k) for k in ("text", "asset_id", "expression_id", "audio_id")
+        )):
+            raise ValueError("灵创作品须独立播放，不能叠加其他轨道")
         allowed = DANCES if kind == "dance" else (DANCES | GESTURES if kind == "scene" else GESTURES)
         if gid or kind in ("gesture", "dance"):
-            if gid not in allowed or gid not in GESTURE_RESOURCES:
+            extra = (native or {}).get(gid)
+            if extra and kind in ("scene", "dance" if extra["kind"] == "dance" else "gesture"):
+                step.update(gesture_id=gid, motion_sec=extra["seconds"],
+                            motion_label=safe_text(extra["name"], "资源名称", 64, required=True))
+            elif gid not in allowed or gid not in GESTURE_RESOURCES:
                 raise ValueError("动作未收录或类别不匹配")
-            step.update(gesture_id=gid, motion_sec=MOTION_SECONDS[gid])
+            else:
+                step.update(gesture_id=gid, motion_sec=MOTION_SECONDS[gid])
             if kind == "countdown_photo":
                 estimate = step["motion_sec"]
             else:
@@ -298,7 +322,8 @@ def _compile_step(raw: dict[str, Any]) -> dict[str, Any]:
     return step
 
 
-def compile_plan(name: str, items: list[dict[str, Any]], theme: str = "custom", description: str = "") -> dict[str, Any]:
+def compile_plan(name: str, items: list[dict[str, Any]], theme: str = "custom", description: str = "",
+                 *, native: dict[str, dict] | None = None) -> dict[str, Any]:
     title = safe_text(name, "节目名称", 80, required=True)
     if not isinstance(items, list) or not 1 <= len(items) <= MAX_STEPS:
         raise ValueError(f"节目须包含 1 到 {MAX_STEPS} 个环节")
@@ -310,7 +335,7 @@ def compile_plan(name: str, items: list[dict[str, Any]], theme: str = "custom", 
                 raise ValueError("环节格式无效")
             if raw.get("type") != "parallel" and "layers" in raw:
                 raise ValueError("只有并行环节可以包含子片段")
-            step = _compile_parallel(raw) if raw.get("type") == "parallel" else _compile_step(raw)
+            step = _compile_parallel(raw, native or {}) if raw.get("type") == "parallel" else _compile_step(raw, native)
             count += len(layers_of(step))
             if count > MAX_STEPS:
                 raise ValueError("含并行内容在内最多 60 个环节")
@@ -320,18 +345,73 @@ def compile_plan(name: str, items: list[dict[str, Any]], theme: str = "custom", 
     total = round(sum(s["estimated_sec"] for s in steps), 2)
     if total > MAX_SECONDS:
         raise ValueError("预计演出时长超过 60 分钟，请分段编排")
-    if any(map(has_motion, steps)) and sum(static_step(s)["estimated_sec"] for s in steps) > MAX_SECONDS:
+    fallback = [static_step(s) for s in steps]
+    static_total = round(sum(s["estimated_sec"] for s in fallback), 2)
+    if static_total > MAX_SECONDS:
         raise ValueError("静态演出时长超过 60 分钟，请分段编排")
+    # A clearance fallback can also start midway through a performance.
+    # Budget a normal prefix plus the static suffix at each possible switch.
+    prefix, suffix, longest = 0.0, static_total, max(total, static_total)
+    for step, alternative in zip(steps, fallback):
+        if has_motion(step):
+            longest = max(longest, prefix + suffix)
+        prefix += step["estimated_sec"]
+        suffix -= alternative["estimated_sec"]
     return {
         "name": title, "theme": safe_text(theme, "节目主题", 40) or "custom",
         "description": safe_text(description, "节目说明", 400), "items": steps,
         "duration_sec": total, "has_motion": any(map(has_motion, steps)),
         "has_wait": any(s["type"] == "wait" for s in steps),
+        "static_items": fallback if steps != fallback else [], "static_duration_sec": static_total,
+        "fallback_duration_sec": round(longest, 2),
+        "diagnostics": diagnose(steps, fallback),
     }
 
 
+def diagnose(steps: list[dict[str, Any]], fallback: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Editorial advice only. These checks never grant approval or a motion permit."""
+    findings = []
+    for i, (cue, backup) in enumerate(zip(steps, fallback), 1):
+        def advise(code: str, text: str) -> None:
+            findings.append({"step_number": i, "code": code, "message": text})
+
+        previous = steps[i - 2] if i > 1 else {}
+        confirmed = previous.get("type") == "wait" and previous.get("wait_mode") == "required"
+        if cue["type"] == "countdown_photo" and not (confirmed and previous.get("wait_role") == "photo"):
+            advise("PHOTO_READY", "合影前可加入摄影师确认，留出构图和停稳时间。")
+        if (has_motion(cue) and (i == 1 or not has_motion(previous))
+                and not (confirmed and previous.get("wait_role") == "safety")):
+            advise("STAGE_READY", "动作前可加入监护确认，核对两米净空和现场站位。")
+        if cue["type"] == "wait":
+            continue
+        parts = layers_of(backup)
+        text = " ".join(p.get("text") or p.get("prompt_text", "") for p in parts)
+        if re.search(r"跳(?:一支|一段)?舞|献舞|舞蹈|快闪|太极|鞠躬|比心|挥手", text):
+            advise("STATIC_LINE", "静态版台词仍提到动作，请核对并填写备用词。")
+        if has_motion(cue) and not text.strip() and cue["type"] != "countdown_photo":
+            advise("STATIC_SILENCE", "静态替代只有画面，可加一句互动台词。")
+        if backup["estimated_sec"] >= 8 and not text.strip() and cue["type"] != "countdown_photo":
+            advise("LONG_HOLD", "静态版连续静默至少 8 秒，请核对画面停留或安排接话。")
+    return findings
+
+
 def compile_record(record: dict[str, Any]) -> dict[str, Any]:
-    plan = compile_plan(record["name"], record["items"], record["theme"], record["description"])
+    # Preserve local edits and the static fallback if a resource was withdrawn.
+    # Only saved, previously compiled records may supply this display metadata.
+    native = {}
+    for step in record["items"] if isinstance(record["items"], list) else []:
+        if not isinstance(step, dict):
+            continue
+        for layer in step["layers"] if isinstance(step.get("layers"), list) else [step]:
+            key = layer.get("gesture_id") if isinstance(layer, dict) else None
+            match = NATIVE_KEY.fullmatch(key) if isinstance(key, str) else None
+            if match:
+                native[key] = dict(kind=match[1], name=layer.get("motion_label"),
+                                   seconds=number(layer.get("motion_sec"), 0.000001, 65, "动作时长"))
+            elif isinstance(key, str) and WORK_KEY.fullmatch(key):
+                native[key] = dict(kind="dance", name=layer.get("motion_label"),
+                                   seconds=number(layer.get("motion_sec"), 0.001, 65, "作品时长"))
+    plan = compile_plan(record["name"], record["items"], record["theme"], record["description"], native=native)
     return {**{k: v for k, v in record.items() if k != "items_json"}, **plan}
 
 

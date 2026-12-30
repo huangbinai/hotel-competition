@@ -13,10 +13,11 @@ from ..db import Database
 from ..robot.backend import RobotBackendError
 from ..robot.service import RobotService
 from ..state import AppState
-from .plan import compile_plan, compile_record, number, safe_text, static_step
+from .plan import compile_plan, compile_record, number, safe_text
 from .composer import Resources
+from .preflight import inspect_program
 from .runner import ProgramRun
-from .schedules import _parse_iso_dt, hotel_time, next_time, overlaps, parse_cron_expression, stamp
+from .schedules import _parse_iso_dt, hotel_time, next_time, overlaps, parse_cron_expression, repeats_too_soon, stamp
 
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,13 @@ SUPERVISION_WINDOW_SEC = 600
 
 def denied(code: str, detail: str) -> dict[str, Any]:
     return {"ok": False, "error": code, "detail": detail}
+
+
+def reserved_seconds(plan: dict[str, Any], fallback: bool, buffer_sec: int) -> float:
+    length = plan.get("duration_sec", 0)
+    if fallback and plan.get("has_motion"):
+        length = plan.get("fallback_duration_sec", length)
+    return round(length + buffer_sec, 2)
 
 
 class ProgramManager:
@@ -84,9 +92,15 @@ class ProgramManager:
                 layers = step.get("layers") if step.get("type") == "parallel" else [step]
                 if not isinstance(layers, list) or not all(isinstance(s, dict) for s in layers):
                     return None
-                parts.extend({k: v for k, v in layer.items()
-                              if k not in ("label", "speech_sec", "motion_sec", "estimated_sec", "prompt_sec")}
-                             for layer in layers)
+                for layer in layers:
+                    # Old pending drafts have no wait metadata. A change of
+                    # operator role must not turn an unreviewed copy into a manual show.
+                    if layer.get("type") == "wait":
+                        parts.append({"type": "wait"})
+                    else:
+                        parts.append({k: v for k, v in layer.items()
+                                      if k not in ("label", "speech_sec", "motion_sec", "estimated_sec", "prompt_sec",
+                                                   "handoff_role")})
             return parts
         target = content(plan["items"])
         return any(row["review_state"] == "pending" and isinstance(row.get("items"), list)
@@ -105,8 +119,7 @@ class ProgramManager:
                 self._reviews.pop(next(iter(self._reviews)))
             token = uuid4().hex
             self._reviews[token] = (program_id, revision, now + 900)
-            fallback = [static_step(item) for item in plan["items"]] if plan["has_motion"] else []
-            return {"ok": True, "program": plan, "preview_id": token, "static_items": fallback}
+            return {"ok": True, "program": plan, "preview_id": token, "static_items": plan["static_items"]}
 
     def confirm_review(self, program_id: str, *, revision: int, preview_id: str, confirmed: bool) -> dict[str, Any]:
         if confirmed is not True:
@@ -147,7 +160,7 @@ class ProgramManager:
         self, *, name: str, items: list[dict[str, Any]], theme: str = "custom", description: str = "",
         is_template: bool = False, revision: int | None = None,
     ) -> dict[str, Any]:
-        plan = compile_plan(name, items, theme, description)
+        plan = compile_plan(name, items, theme, description, native=self.robot.library.available())
         with self._lock:
             review = "pending" if self._copies_unreviewed(plan) else "manual"
             if review == "pending" and is_template:
@@ -170,7 +183,7 @@ class ProgramManager:
                 raise ValueError("演出进行中，请复制为副本或结束后编辑")
             if self._scheduled(program_id):
                 raise ValueError("此节目有待执行排期，请先取消排期或另存副本")
-            plan = compile_plan(name, items, theme, description)
+            plan = compile_plan(name, items, theme, description, native=self.robot.library.available())
             review = "pending" if old["review_state"] != "manual" or self._copies_unreviewed(plan) else "manual"
             if review == "pending" and (is_template or revision != old["revision"]):
                 raise ValueError("AI 节目须在当前版本中编辑并重新预览确认")
@@ -209,10 +222,23 @@ class ProgramManager:
         except ValueError as exc:
             return denied("INVALID_PROGRAM", str(exc))
 
+    def preflight_program(self, program_id: str, *, revision: int, static_mode: bool = False) -> dict[str, Any]:
+        plan = self._playable(program_id)
+        if "error" in plan:
+            return plan
+        if plan["revision"] != revision:
+            return denied("STALE_PROGRAM", "节目内容已变化，请刷新后重新核对")
+        # Device reads must never block stop, cancellation or another operator's edit.
+        report = inspect_program(self.robot, plan, static_mode)
+        current = self.db.get_program(program_id)
+        if not current or current["revision"] != revision:
+            return denied("STALE_PROGRAM", "检查期间节目发生变化，请刷新后重新核对")
+        return report
+
     def start_program(
         self, program_id: str, *, supervised: bool = False, revision: int | None = None,
         schedule_id: str | None = None, static_mode: bool = False,
-        auto_static_on_clearance: bool = False,
+        auto_static_on_clearance: bool = False, only_if_idle: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             plan = self._playable(program_id)
@@ -220,6 +246,10 @@ class ProgramManager:
                 return plan
             if self._closing or self.state.motion_paused:
                 return denied("MOTION_PAUSED", self.state.motion_pause_reason or "看板已暂停运动")
+            if self.state.privacy_session_id:
+                return denied("CHECKIN_PRIVACY", "核验静候中，现场确认结束前不能开始演出")
+            if self.state.checkin_waiting:
+                return denied("TASK_BUSY", "自助入住静候中，请先结束陪护再开始演出")
             if revision is not None and plan["revision"] != revision:
                 return denied("STALE_PROGRAM", "节目内容已变化，请重新预览")
             if not self.state.mock and plan["has_motion"] and not static_mode and (supervised is not True or revision != plan["revision"]):
@@ -229,7 +259,8 @@ class ProgramManager:
             if schedule_id and self.state.get_active_task():
                 return denied("TASK_BUSY", "机器人正在服务其他宾客，已跳过本场排期")
             run = ProgramRun(self.robot, plan, mock_limit=self._mock_max_step_sec, schedule_id=schedule_id,
-                             static_mode=static_mode, auto_static_on_clearance=auto_static_on_clearance)
+                             static_mode=static_mode, auto_static_on_clearance=auto_static_on_clearance,
+                             only_if_idle=only_if_idle)
             result = run.start()
             if result["ok"]:
                 self._run = run
@@ -238,6 +269,20 @@ class ProgramManager:
     def program_status(self) -> dict[str, Any] | None:
         run = self._run
         return run.snapshot() if run else None
+
+    def program_cues(self) -> dict[str, Any] | None:
+        info = self.program_status()
+        if not info:
+            return None
+        # Only these fields belong on an auxiliary display. Never forward control
+        # tokens, device state, the operator's event history or arbitrary errors.
+        keys = ("name", "status", "step_number", "total_steps", "step_label", "step_type", "next_label",
+                "current_line", "next_line", "remaining_sec", "step_remaining_sec", "handoff", "wait_mode",
+                "wait_role", "wait_elapsed_sec", "static_mode", "photo_next", "mock", "transitioning")
+        cues = {key: info[key] for key in keys if key in info}
+        if info["status"] == "running" and not info.get("transitioning") and info.get("step_type") == "countdown_photo":
+            cues["countdown_left"] = info.get("countdown_left")
+        return cues
 
     def control_program(self, *, action: str, owner_id: str, version: int) -> dict[str, Any]:
         run = self._run
@@ -275,9 +320,11 @@ class ProgramManager:
     def schedule_program(
         self, *, program_id: str, run_at: str | None = None, delay_sec: float | None = None,
         cron_expr: str | None = None, now: datetime | None = None, require_future: bool = False,
-        revision: int | None = None, fallback_static: bool = False, busy_wait_sec: int = 120,
+        revision: int | None = None, fallback_static: bool = False, busy_wait_sec: int = 120, buffer_sec: int = 0,
     ) -> dict[str, Any]:
         current = hotel_time(now)
+        if type(buffer_sec) is not int or not 0 <= buffer_sec <= 1800:
+            return denied("INVALID_BUFFER", "现场等待与转场预留需为 0 到 1800 秒的整数")
         if not 0 <= int(busy_wait_sec) <= 300:
             return denied("INVALID_BUSY_WAIT", "忙碌顺延时间需在 0 到 300 秒之间")
         if sum((bool(run_at), delay_sec is not None, bool(cron_expr))) != 1:
@@ -306,17 +353,15 @@ class ProgramManager:
                 return plan
             if revision is not None and revision != plan["revision"]:
                 return denied("STALE_PROGRAM", "节目内容已变化，请重新核对后安排演出")
-            candidate = {**spec, "duration_sec": plan["duration_sec"]}
-            if cron_expr:
-                following = next_time(spec, due + timedelta(seconds=1))
-                if following and (following - due).total_seconds() < plan["duration_sec"]:
-                    return denied("SCHEDULE_CONFLICT", "重复间隔短于节目时长")
+            candidate = {**spec, "duration_sec": reserved_seconds(plan, fallback_static, buffer_sec)}
+            if repeats_too_soon(spec, due, candidate["duration_sec"]):
+                return denied("SCHEDULE_CONFLICT", "重复间隔短于节目与转场预留时间")
             for existing in self.list_schedules():
                 if existing["enabled"] and overlaps(candidate, existing, current):
                     return denied("SCHEDULE_CONFLICT", f"与《{existing['program_name']}》的演出时段重叠，请调整时间")
             record = self.db.upsert_program_schedule(
                 schedule_id=f"sched_{uuid4().hex[:12]}", program_id=program_id, **spec, next_run_at=stamp(due),
-                fallback_static=bool(fallback_static), busy_wait_sec=int(busy_wait_sec),
+                fallback_static=bool(fallback_static), busy_wait_sec=int(busy_wait_sec), buffer_sec=buffer_sec,
             )
         self.state.publish_event("program", "schedule_created", {"schedule_id": record["schedule_id"]})
         return {"ok": True, "schedule": record}
@@ -340,7 +385,8 @@ class ProgramManager:
                 return denied("SCHEDULE_NOT_FOUND", "排期不存在")
             next_due: str | None = None
             update_next = False
-            if enabled is True and not row["enabled"]:
+            resuming = enabled is True and not row["enabled"]
+            if resuming or (row["enabled"] and enabled is not False and fallback_static is True and not row["fallback_static"]):
                 plan = self._playable(row["program_id"])
                 if "error" in plan:
                     return plan
@@ -354,12 +400,17 @@ class ProgramManager:
                     due = next_time(row, current.replace(second=0, microsecond=0) + timedelta(minutes=1))
                     if due is None:
                         return denied("INVALID_CRON", "排期没有有效日期")
-                candidate = {**row, "duration_sec": plan["duration_sec"]}
+                fallback = row["fallback_static"] if fallback_static is None else fallback_static
+                reserved = reserved_seconds(plan, fallback, row.get("buffer_sec", 0))
+                candidate = {**row, "duration_sec": reserved, "reserved_sec": reserved}
+                if repeats_too_soon(row, due, reserved):
+                    return denied("SCHEDULE_CONFLICT", "重复间隔短于节目与转场预留时间")
                 for other in rows:
                     if other["schedule_id"] != schedule_id and other["enabled"] and overlaps(candidate, other, current):
                         return denied("SCHEDULE_CONFLICT", f"与《{other['program_name']}》的演出时段重叠，请调整时间")
-                next_due = stamp(due)
-                update_next = True
+                if resuming:
+                    next_due = stamp(due)
+                    update_next = True
             if enabled is False:
                 self._supervision.pop(schedule_id, None)
                 self._deferred_schedules.pop(schedule_id, None)
@@ -403,6 +454,7 @@ class ProgramManager:
                         row.update(enabled=False, last_status="missed", last_detail="旧排期格式无效，请重新安排")
                 row.update(
                     program_name=plan.get("name", "已删除节目"), duration_sec=plan.get("duration_sec", 0),
+                    reserved_sec=reserved_seconds(plan, row.get("fallback_static", False), row.get("buffer_sec", 0)),
                     has_wait=plan.get("has_wait", False), revision=plan.get("revision"),
                     has_motion=bool(plan.get("has_motion", False)),
                     needs_supervision=bool(not self.state.mock and plan.get("has_motion")),

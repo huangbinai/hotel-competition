@@ -20,6 +20,7 @@ from hotel_bot.dialogue.models import ToolCall
 from hotel_bot.dialogue.slow_channel import SlowChannel
 from hotel_bot.robot.backend import MockRobotBackend, RobotBackendError
 from hotel_bot.robot.service import RobotService
+from conftest import open_fast_memory_db, shared_asr_corrector, shared_pois, shared_settings
 from hotel_bot.state import AppState
 
 
@@ -104,10 +105,9 @@ def _build_env(
     return_chat_farewell_sec: float = 0.06,
     return_chat_max_hold_sec: float = 2.0,
 ):
-    settings = Settings.load()
-    pois = settings.load_pois()["pois"]
-    db = Database(":memory:")
-    db.open()
+    settings = shared_settings()
+    pois = shared_pois()
+    db = open_fast_memory_db()
     state = AppState(db, pois=pois, mock=True)
     be = backend if backend is not None else MockRobotBackend()
     robot = RobotService(
@@ -125,7 +125,7 @@ def _build_env(
     )
     fast = FastChannel.from_files(settings.fast_intents_path, settings.pois_path)
     slow = SlowChannel.from_settings(settings, llm_caller=llm_caller)
-    corrector = AsrCorrector.from_file(settings.asr_corrections_path)
+    corrector = shared_asr_corrector()
     clk = clock or time.monotonic
     engine = DialogueEngine(
         fast_channel=fast,

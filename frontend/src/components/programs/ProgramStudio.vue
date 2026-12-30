@@ -4,6 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { THEME_OPTIONS } from '@/data/hotelCatalog'
 import { api, formatApiError, type CatalogItem, type HeadScreenAsset, type ProgramDraft, type ProgramItem, type ProgramItemType, type ProgramPlan, type ProgramRecord } from '@/services/api'
 import ProgramInspector from './ProgramInspector.vue'
+import ProgramDiagnostics from './ProgramDiagnostics.vue'
 import ProgramRehearsal from './ProgramRehearsal.vue'
 import RobotPreview from './RobotPreview.vue'
 import { clockText, draftOf, newDraft, newStep, stepMeta, stepTypes } from './steps'
@@ -139,7 +140,10 @@ function patchPart(patch: Partial<ProgramItem>, typingKey = '', strict = false) 
     return true
   }
   const updated = { ...part.value, ...patch }
-  if ('gesture_id' in patch) delete updated.motion_sec
+  if ('gesture_id' in patch) {
+    delete updated.motion_sec
+    delete updated.motion_label
+  }
   if ('text' in patch || 'lang' in patch) delete updated.speech_sec
   if ('prompt_text' in patch || 'lang' in patch) delete updated.prompt_sec
   const items = [...draft.value.items]
@@ -184,6 +188,10 @@ function appendLayer(i: number, addition: ProgramItem, at: number) {
 function add(type: ProgramItemType | 'copy', target = index.value, offset = seconds.value, dropped = false) {
   if (full.value || saving.value) return
   const items = draft.value.items
+  if (type !== 'copy' && (dropped || placement.value === 'parallel') && items[target]?.gesture_id?.startsWith('sync_work_')) {
+    inform('灵创作品自带动作和音频，请在作品前后添加独立环节。')
+    return
+  }
   if (type !== 'copy' && (dropped || placement.value === 'parallel') && canLayer(items[target]) && canLayer(newStep(type))) {
     appendLayer(target, newStep(type), offset)
     return
@@ -276,7 +284,7 @@ function transfer(from: number, clip: Clip, to: number, offset: number) {
   if (from === to || saving.value || clip.transition) return
   const items = [...draft.value.items]
   if (items.slice(Math.min(from, to), Math.max(from, to) + 1).some(s => !canLayer(s))) {
-    inform('不能跨过人工确认或联动合影。'); return
+    inform('不能跨过人工确认、联动合影或灵创整包。'); return
   }
   const addition = isolatedClip(items[from], clip.layer ?? 0, clip.track, offset)
   if (clip.track === 'screen' && addition.type === 'scene' && addition.asset_id && addition.expression_id) {
@@ -468,6 +476,8 @@ defineExpose({ canLeave })
       {{ error || warning }}
       <button v-if="error && editingId && !isReviewed" class="p2-btn" :disabled="saving" @click="save('copy')">保存为新副本</button>
     </div>
+    <ProgramDiagnostics v-if="preview && (preview.diagnostics?.length || preview.static_items?.length)" :plan="preview"
+      class="border-b border-nanhu-border px-3 py-2" selectable @select="seekTo($event)" />
     <fieldset :disabled="saving" class="p2-columns min-w-0">
       <aside class="p2-library min-w-0 space-y-2.5 p-3">
         <div class="flex gap-1 rounded-lg bg-nanhu-mist p-1">

@@ -27,7 +27,7 @@ const form = reactive<PmsTaskCreatePayload>({
 })
 
 const departments = Object.entries(PMS_DEPARTMENT_LABELS) as Array<[PmsTaskCreatePayload['assignee_type'], string]>
-const types = Object.entries(PMS_TASK_TYPE_LABELS)
+const types = Object.entries(PMS_TASK_TYPE_LABELS).filter(([key]) => key !== 'checkin_help')
 
 watch(
   () => props.open,

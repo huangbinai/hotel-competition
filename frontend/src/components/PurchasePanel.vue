@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { ChevronDown, X } from 'lucide-vue-next'
+import { Truck, X } from 'lucide-vue-next'
+import SupplyDialog from './SupplyDialog.vue'
 import { api, formatApiError, type ConsumableForecast, type PmsOverview, type PurchaseOrder } from '@/services/api'
 import { projectSupply } from '@/services/supplyPreview'
 import { showToast } from '@/composables/useBotState'
@@ -27,7 +28,7 @@ const stale = computed(() => {
   if (!d) return false
   const latest = rows.value[d.row.item]
   return !latest || d.day !== props.view.business_date || latest.revision !== d.row.revision ||
-    latest.daily_demand.some((n, i) => n !== d.row.daily_demand[i]) ||
+    latest.daily_demand.length !== d.row.daily_demand.length || latest.daily_demand.some((n, i) => n !== d.row.daily_demand[i]) ||
     (d.order && !openOrders.value.some(p => p.id === d.order?.id && p.revision === d.order.revision))
 })
 const preview = computed(() => {
@@ -50,25 +51,25 @@ const preview = computed(() => {
 function close() {
   draft.value = null
   error.value = ''
+  expanded.value = false
+  filter.value = ''
 }
-async function review(item: string) {
+function review(item: string) {
   emit('opening')
   close()
   expanded.value = true
   filter.value = item
-  await nextTick()
-  panel.value?.scrollIntoView?.({ block: 'nearest' })
 }
 async function edit(action: Action, row: ConsumableForecast, order?: PurchaseOrder) {
   if (props.disabled || saving.value) return
-  await review(row.item)
+  review(row.item)
   draft.value = {
     action, row, order, day: props.view.business_date,
-    quantity: order?.remaining ?? (row.recommended_order_qty || ''),
+    quantity: order?.remaining ?? ((row.advance_plan?.order_qty ?? row.recommended_order_qty) || ''),
     eta: order && !order.overdue ? order.eta : props.view.business_date
   }
   await nextTick()
-  panel.value?.scrollIntoView?.({ block: 'start' })
+  panel.value?.querySelector<HTMLInputElement>('form input')?.focus()
 }
 defineExpose({ close, review, register: (row: ConsumableForecast) => edit('create', row) })
 
@@ -102,26 +103,26 @@ async function save() {
 </script>
 
 <template>
-  <section ref="panel" class="scroll-mt-20 rounded-xl border border-nanhu-border bg-white p-3 text-xs" aria-label="在途采购">
-    <div class="flex flex-wrap items-center gap-2">
-      <button class="flex items-center gap-1 font-semibold text-nanhu-jade" :aria-expanded="expanded" :disabled="saving"
-        data-testid="purchase-toggle" @click="expanded = !expanded">
-        <ChevronDown class="h-4 w-4 transition" :class="{ '-rotate-90': !expanded }" />
-        在途采购 · {{ openOrders.length }} 单
-      </button>
-      <b v-if="overdue" class="rounded bg-nanhu-cinnabar-wash px-2 py-1 text-nanhu-cinnabar">逾期 {{ overdue }} 单，未抵扣需求</b>
-      <span class="text-nanhu-ink-muted">仅按预计到货日抵扣，实际收货后入库</span>
-      <button v-if="expanded && filter" class="ml-auto text-nanhu-jade hover:underline" @click="filter = ''">查看全部采购</button>
-    </div>
-    <div v-if="expanded" class="mt-3 space-y-2">
-      <form v-if="draft && preview" class="space-y-2 rounded-lg bg-nanhu-paper p-3" data-testid="purchase-editor" @submit.prevent="save">
+  <section class="text-xs" aria-label="在途采购">
+    <button class="action" :aria-expanded="expanded" :disabled="saving" data-testid="purchase-toggle" @click="review('')">
+      <Truck />在途采购 {{ openOrders.length }}
+      <b v-if="overdue" class="text-nanhu-cinnabar">逾期 {{ overdue }} 单</b>
+    </button>
+    <SupplyDialog v-if="expanded" :wide="!!shown.length" :busy="saving" :title="`在途采购 · ${openOrders.length} 单`" @close="close">
+    <div ref="panel" class="space-y-3">
+      <div class="flex flex-wrap items-center gap-2 text-xs text-nanhu-ink-muted">
+        <span>预计到货当日抵扣需求，实际收货后入库。</span>
+        <button v-if="filter" class="ml-auto text-nanhu-jade hover:underline" @click="filter = ''">查看全部采购</button>
+      </div>
+      <form v-if="draft && preview" class="space-y-3 rounded-lg bg-nanhu-paper p-4" data-testid="purchase-editor" @submit.prevent="save">
         <div class="flex items-center justify-between">
           <b>{{ draft.row.label_zh }} · {{ actions[draft.action] }} <template v-if="draft.order">#{{ draft.order.id }}</template></b>
-          <button type="button" aria-label="关闭采购编辑" :disabled="saving" @click="close"><X class="h-4 w-4" /></button>
+          <button type="button" aria-label="关闭采购编辑" :disabled="saving" @click="draft = null; error = ''"><X class="h-4 w-4" /></button>
         </div>
         <p v-if="draft.action === 'create'">仅记录已下单的采购，不会向供应商发送订单。已有 {{ draft.row.in_transit_qty ?? 0 }} {{ draft.row.unit }} 待收，请先核对。</p>
+        <p v-if="draft.row.advance_plan && draft.action === 'create'" class="leading-5 text-amber-800">若原单可提前 {{ draft.row.advance_plan.advance_qty }} {{ draft.row.unit }}，只需另购 {{ draft.row.advance_plan.order_qty }} {{ draft.row.unit }}。请先核对交期，避免重复采购。</p>
         <p v-if="draft.action === 'cancel'" class="text-nanhu-cinnabar">确认取消剩余 {{ draft.order?.remaining }} {{ draft.row.unit }}？已收货部分保留。</p>
-        <div class="flex flex-wrap items-end gap-3">
+        <div class="purchase-fields flex flex-wrap items-end gap-3">
           <label v-if="draft.action === 'create' || draft.action === 'receive'">{{ draft.order ? '本次实收量' : '在途数量' }}（{{ draft.row.unit }}）
             <input v-model.number="draft.quantity" data-testid="purchase-quantity" type="number" min="1" step="1" :max="draft.order?.remaining ?? 1000000" required />
           </label>
@@ -137,6 +138,11 @@ async function save() {
         </p>
         <p v-if="stale || error" role="alert" class="text-nanhu-cinnabar">{{ stale ? '采购、库存或需求已变化，请重新选择后核对。' : error }}</p>
       </form>
+      <div v-if="!draft && filter && rows[filter]?.advance_plan" class="space-y-1 rounded-lg bg-nanhu-mist p-3 text-[13px] leading-5" data-testid="purchase-advance">
+        <b>先核对供应商可提前的数量</b>
+        <p v-for="m in rows[filter].advance_plan!.moves" :key="m.from_date + m.to_date">{{ m.from_date }} 原定到货中，建议提前 {{ m.quantity }} {{ rows[filter].unit }} 至 {{ m.to_date }}。</p>
+        <p class="text-xs text-nanhu-ink-muted">「改期」会调整整笔未收余量。拆批交付时，按实际到货量分次登记收货。</p>
+      </div>
       <div v-for="p in shown" :key="p.id" :data-testid="`purchase-${p.id}`" class="flex flex-wrap items-center gap-2 border-t border-nanhu-border pt-2">
         <b>#{{ p.id }} · {{ rows[p.item]?.label_zh }}</b>
         <span :class="p.overdue ? 'font-semibold text-nanhu-cinnabar' : 'text-nanhu-ink-muted'">{{ p.overdue ? '已逾期' : '预计' }} {{ p.eta }}</span>
@@ -156,5 +162,11 @@ async function save() {
         </p>
       </details>
     </div>
+    </SupplyDialog>
   </section>
 </template>
+
+<style scoped>
+.purchase-fields label { flex:1 1 130px; }
+.purchase-fields input { width:100%; }
+</style>

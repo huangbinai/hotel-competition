@@ -19,7 +19,7 @@ hotel-competition/
 
 - **AI 端到端负责开发、验证、启停与部署**：用户无需手动敲命令。
 - **开发期本机验证**：
-  - 后端：`$env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -v`（< 3s 全绿）
+  - 后端（按测试金字塔分层）：`pytest -m unit`（纯单测）、`pytest -m integration`（集成）、`pytest -m e2e`（端到端），全量 `$env:PYTHONPATH="src"; .\.venv\Scripts\python.exe -m pytest -q`
   - 前端：`frontend/` 下 `npm test` 与 `npm run build`
 - **一键部署到机器人 HDU（用户级 systemd 开机自启）**：`.\.venv\Scripts\python.exe hdu_bridge\deploy_hdu.py --host a3u-hotel deploy`（支持 `--dry-run`）。
 

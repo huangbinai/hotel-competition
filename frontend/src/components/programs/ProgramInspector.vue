@@ -16,6 +16,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ patch: [value: Partial<ProgramItem>, typingKey?: string]; track: [key: Track]; remove: [] }>()
 const scene = computed(() => props.step.type === 'scene')
+const work = computed(() => props.step.gesture_id?.startsWith('sync_work_'))
 const photo = computed(() => props.step.type === 'countdown_photo')
 const ordinary = computed(() => !photo.value && props.step.type !== 'wait')
 const active = computed(() => tracks.find(t => t.key === props.track)!)
@@ -29,7 +30,12 @@ const canRemove = computed(() => scene.value && (!missing.value || !!followers.v
   tracks.some(t => t.key !== props.track && hasTrack(props.step, t.key)))
 const screens = computed(() => props.screens.filter(item => item.group !== '安全警示'))
 const expressions = computed(() => screens.value.filter(item => item.asset_id.startsWith('hotel_expr_')))
+const danceOptions = computed(() => props.dances.filter(item => !item.package ||
+  (props.step.type === 'dance' && !props.group?.layers)))
 const text = (event: Event) => (event.target as HTMLInputElement).value
+function changeRole(role: string) {
+  emit('patch', { wait_role: role as ProgramItem['wait_role'], ...(role === 'safety' ? { wait_mode: 'required' as const } : {}) })
+}
 function input(key: string, event: Event, numeric = false) {
   const value = text(event)
   emit('patch', { [key]: numeric && value !== '' ? Number(value) : value }, key)
@@ -60,17 +66,35 @@ function setScreenEnd(event: Event) {
     </div>
     <textarea v-if="step.type === 'wait'" class="w-full rounded-lg border border-nanhu-border p-2 text-sm font-semibold"
       aria-label="环节名称" rows="2" :value="step.label" maxlength="64" @input="input('label', $event)" />
+    <label v-if="scene || step.type === 'speech'" class="flex items-center gap-2 text-xs text-nanhu-ink-muted">
+      <input type="checkbox" class="accent-nanhu-jade" :checked="step.handoff_role === 'host'"
+        @change="emit('patch', { handoff_role: ($event.target as HTMLInputElement).checked ? 'host' : undefined })" />
+      本环节开始时交还司仪（只提示，不暂停）
+    </label>
     <div v-if="ordinary" class="flex gap-1 rounded-lg bg-nanhu-paper p-1" aria-label="编辑轨道">
       <button v-for="t in tracks" :key="t.key" type="button" :data-track="t.key" :aria-pressed="track === t.key" :aria-label="`编辑${t.name}轨`"
-        class="flex flex-1 items-center justify-center gap-1 rounded-md py-1.5 text-xs font-semibold"
+        :disabled="work && t.key !== 'motion'"
+        class="flex flex-1 items-center justify-center gap-1 rounded-md py-1.5 text-xs font-semibold disabled:opacity-40"
         :class="track !== t.key && 'text-nanhu-ink-muted hover:bg-white/70'" @click="emit('track', t.key)">
         <component :is="t.icon" class="h-3.5 w-3.5" />{{ t.name }}<Plus v-if="!hasTrack(group ?? step,t.key)" class="h-3 w-3" />
       </button>
     </div>
-    <p v-if="step.type === 'wait'" class="rounded-lg bg-nanhu-gold-wash/50 p-3 text-xs leading-5 text-nanhu-gold-dark">
-      把现场要确认的事项写在环节名称里。演出会停在这一步，等导演确认后继续。10 分钟内未操作将结束本场。
-    </p>
-    <div v-if="missing && !scene" class="rounded-lg bg-nanhu-paper p-3 text-xs leading-5 text-nanhu-ink-muted">
+    <div v-if="step.type === 'wait'" class="space-y-2 rounded-lg bg-nanhu-gold-wash/50 p-3 text-xs leading-5 text-nanhu-gold-dark">
+      <label class="p2-field">配合人员
+        <select :value="step.wait_role || 'stage'" @change="changeRole(text($event))">
+          <option value="stage">现场人员</option><option value="host">司仪</option>
+          <option value="photo">摄影师</option><option value="safety">监护员</option>
+        </select>
+      </label>
+      <label class="p2-field">等待方式
+        <select :value="step.wait_mode || 'required'" :disabled="step.wait_role === 'safety'"
+          @change="emit('patch', { wait_mode: text($event) === 'optional' ? 'optional' : 'required' })">
+          <option value="required">必需确认 · 不可跳过</option><option value="optional">普通等待 · 可跳过</option>
+        </select>
+      </label>
+      <p>写明现场要核对的事项。{{ step.wait_mode === 'optional' ? '导演可以跳过本步。' : '导演确认后才能继续。' }}10 分钟未操作将结束本场。</p>
+    </div>
+    <div v-if="missing && !scene && !work" class="rounded-lg bg-nanhu-paper p-3 text-xs leading-5 text-nanhu-ink-muted">
       <p>本环节还没有{{ active.name }}片段。添加后可单独调整开始时间。</p>
       <button class="p2-btn mt-2" @click="emit('patch', addTrack(step, track))"><Plus />添加{{ active.name }}片段</button>
     </div>
@@ -137,14 +161,20 @@ function setScreenEnd(event: Event) {
       {{ photo ? '合影姿势' : step.type === 'dance' ? '舞蹈曲目' : scene ? '同步动作' : '礼仪手势' }}
       <select :value="step.gesture_id || ''" @change="emit('patch', scene && !text($event) && canRemove ? removeTrack(estimate,'motion') : { gesture_id: text($event) })">
         <option v-if="scene || photo" value="">不执行肢体动作</option>
+        <option v-if="step.gesture_id && ![...gestures, ...dances].some(item => item.id === step.gesture_id)" :value="step.gesture_id" disabled>
+          {{ step.motion_label || '原动作' }} · 不可用，请重新核验或替换
+        </option>
         <optgroup v-if="step.type !== 'dance'" label="礼仪与指引">
-          <option v-for="item in gestures" :key="item.id" :value="item.id">{{ item.label }} · {{ motionSource(item.id) }}</option>
+          <option v-for="item in gestures.filter(g => !photo || !g.program_only)" :key="item.id" :value="item.id">{{ item.label }} · {{ motionSource(item.id) }}</option>
         </optgroup>
         <optgroup v-if="scene || step.type === 'dance'" label="舞蹈">
-          <option v-for="item in dances" :key="item.id" :value="item.id">{{ item.label }} · {{ item.duration_sec }} 秒 · {{ motionSource(item.id) }}</option>
+          <option v-for="item in danceOptions" :key="item.id" :value="item.id">{{ item.label }} · {{ item.duration_sec }} 秒 · {{ item.package ? '灵创整包' : motionSource(item.id) }}</option>
         </optgroup>
       </select>
     </label>
+    <p v-if="work" class="rounded-lg bg-nanhu-mist p-2 text-xs text-nanhu-jade">
+      灵创整包自带动作和音频，须独立播放。预览只展示时长，真机按会话回执确认结束。
+    </p>
     <template v-if="ordinary && !missing">
       <div class="track-note">
         <p v-if="linked"><Link2 />预计第 {{ +trackStart(estimate, track).toFixed(2) }} 秒开始，演出时等{{ trigger === 'speech_start' ? '开口' : trigger === 'speech_end' ? '播报结束' : '动作结束' }}回执。</p>

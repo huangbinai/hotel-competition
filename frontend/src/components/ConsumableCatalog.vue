@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Download, Plus, Upload, X } from 'lucide-vue-next'
+import { Download, List, Plus, Upload } from 'lucide-vue-next'
+import SupplyDialog from './SupplyDialog.vue'
 import { showToast } from '@/composables/useBotState'
 import { api, formatApiError, type CatalogItemRow, type CatalogPreview, type CatalogValues } from '@/services/api'
 
-const props = defineProps<{ items: CatalogItemRow[]; columns: string[]; revision: string; disabled: boolean }>()
+const props = defineProps<{ items: CatalogItemRow[]; columns: string[]; revision: string; disabled: boolean; hideTriggers?: boolean }>()
 const emit = defineEmits<{ changed: [] }>()
 type Mode = 'list' | 'add' | 'import' | ''
 const mode = ref<Mode>('')
@@ -28,6 +29,7 @@ function open(next: Mode) {
   error.value = fileName.value = content.value = filter.value = ''
   draft.value = ['', '', '', 0, 0, 0, 0, 0, 1, 0]
 }
+defineExpose({ open })
 function csv(rows: unknown[][]) {
   return [props.columns, ...rows].map(row =>
     row.map(cell => `"${String(cell ?? '').replaceAll('"', '""')}"`).join(',')).join('\r\n')
@@ -94,21 +96,15 @@ async function setActive(row: CatalogItemRow) {
 </script>
 
 <template>
-  <section class="space-y-3 text-xs" aria-label="客房耗材目录">
-    <div class="flex flex-wrap items-center gap-2">
-      <div class="mr-auto">
-        <h2 class="text-sm font-semibold text-nanhu-ink">客房耗材 · {{ active.length }} 项启用</h2>
-        <p class="mt-1 text-nanhu-ink-muted">初始清单参考酒店资料编制，预设库存和定额仅供演示。</p>
-      </div>
-      <button class="action" :disabled="busy" data-testid="catalog-list" @click="open(mode === 'list' ? '' : 'list')">目录与来源</button>
+  <section class="flex flex-wrap items-center gap-2 text-xs" aria-label="客房耗材目录">
+    <template v-if="!hideTriggers">
+      <button class="action" :disabled="busy" data-testid="catalog-list" @click="open('list')"><List />目录与来源</button>
       <button class="action" :disabled="locked" data-testid="catalog-import" @click="open('import')"><Upload />导入 CSV</button>
-      <button class="action primary" :disabled="locked" data-testid="catalog-add" @click="open('add')"><Plus />新增耗材</button>
-    </div>
-    <div v-if="mode" class="space-y-3 rounded-xl border border-nanhu-border bg-nanhu-paper p-3 sm:p-4">
-      <div class="flex items-center justify-between">
-        <b class="text-sm">{{ mode === 'list' ? '目录与来源' : mode === 'add' ? '新增客房耗材' : '导入客房耗材' }}</b>
-        <button aria-label="关闭耗材目录" class="p-1" :disabled="busy" @click="open('')"><X class="h-4 w-4" /></button>
-      </div>
+      <button class="action" :disabled="locked" data-testid="catalog-add" @click="open('add')"><Plus />新增耗材</button>
+    </template>
+    <SupplyDialog v-if="mode" wide :busy="busy" @close="open('')"
+      :title="mode === 'list' ? `目录与来源 · ${active.length} 项启用` : mode === 'add' ? '新增客房耗材' : '导入客房耗材'">
+      <div class="space-y-3">
       <template v-if="mode === 'list'">
         <p class="leading-5 text-nanhu-ink-muted">酒店 FAQ 明列 7 类用品。饮用水、纸巾、咖啡和茶参考相关服务，包装与配额待核实。洗发露、沐浴露仅用于演示。停用后保留库存和流水，停止预测、扣减和补货提醒。</p>
         <div class="flex flex-wrap gap-2">
@@ -172,6 +168,7 @@ async function setActive(row: CatalogItemRow) {
         </div>
       </div>
       <p v-if="error" role="alert" class="text-nanhu-cinnabar">{{ error }}</p>
-    </div>
+      </div>
+    </SupplyDialog>
   </section>
 </template>

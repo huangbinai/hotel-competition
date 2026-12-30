@@ -30,6 +30,7 @@ from hotel_bot.robot.service import (
     RobotService,
 )
 from hotel_bot.state import AppState
+from hotel_bot.workflows import WorkflowManager
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -753,6 +754,139 @@ def braking_loopback():
         server.server_close()
         thread.join(1)
         bridge.close()
+
+
+@pytest.mark.parametrize("fresh_stop", [True, False])
+def test_http_kiosk_handoff_and_privacy_require_fresh_wheel_feedback(braking_loopback, monkeypatch, fresh_stop):
+    """Exercise the application and bridge wire format using only synthetic loopback RPCs."""
+    rpc, _, backend, svc, state, db = braking_loopback
+    svc._bindings["self_checkin"] = {
+        **VALID_GOAL_FRONT_DESK,
+        "target": {**VALID_GOAL_FRONT_DESK["target"], "id": 901},
+        "payload": {**VALID_GOAL_FRONT_DESK["payload"], "target_id": 901},
+    }
+    svc._bindings["elevator"] = {
+        "map_id": VALID_GOAL_FRONT_DESK["map_id"], "floor": "1F",
+        "target": {"source": "elevator_entrance", "x": 1.2, "y": -0.8, "yaw": 0.15},
+        "path": "/rpc/aimdk.protocol.PncService/PlanningNaviToPose2D",
+        "payload": {"map_id": VALID_GOAL_FRONT_DESK["map_id"],
+                    "pose": {"position": {"x": 1.2, "y": -0.8}, "angle": 0.15}, "ackerman_mode": False},
+    }
+    svc.auto_monitor = True
+    svc.nav_poll_interval_sec = 0.01
+    svc.return_dwell_sec = 0.01
+    rpc.pnc_state = "PncServiceState_SUCCESS"
+    wf = WorkflowManager(db, svc, state)
+
+    def turn(words):
+        return wf.checkin_voice(state.get_active_task(), "guest", words, "zh", revision=state.motion_revision)
+
+    def navigation_calls():
+        return [method for method, _ in rpc.calls if method in hdu_bridge.PNC_GOALS]
+
+    try:
+        arrival = svc.goto_poi("self_checkin", auto_return=True, voice_session="guest")
+        assert arrival["ok"]
+        assert _wait_until(lambda: any(method == "PlayTTS" for method, _ in rpc.calls))
+        assert state.get_active_task()["step"] == "welcome_kiosk"
+        assert backend.health()["active_pnc_task_id"] is None
+        assert navigation_calls() == ["PlanningNaviToGoal"]
+        assert not any(method == hdu_bridge.SKILLPILOT_MOTION_METHOD for method, _ in rpc.calls)
+        assert turn("请分步讲解")["session"]["step"] == "scan_id"
+        if not fresh_stop:
+            call = rpc.call
+
+            def cached(method, payload):
+                result = call(method, payload)
+                if method == "Telemetry":
+                    result["cached"] = True
+                return result
+
+            monkeypatch.setattr(rpc, "call", cached)
+        face = turn("准备刷脸")
+        assert face["privacy_hold"] and state.privacy_session_id
+        assert not svc.goto_poi("elevator")["ok"]
+        if not fresh_stop:
+            assert face["error"] == "STOP_UNCONFIRMED" and state.motion_paused
+            assert turn("刷脸结束了")["privacy_hold"]
+            assert navigation_calls() == ["PlanningNaviToGoal"]
+            return
+        assert face["ok"] and not turn("刷脸结束了")["privacy_hold"]
+        assert turn("房卡拿到了")["session"]["step"] == "elevator_offer"
+        assert navigation_calls() == ["PlanningNaviToGoal"]
+        svc.auto_monitor = False
+        rpc.pnc_state = "PncServiceState_RUNNING"
+        assert turn("请带我去电梯口")["navigation"]["ok"]
+        assert navigation_calls() == ["PlanningNaviToGoal", "PlanningNaviToPose2D"]
+        assert svc.cancel_nav(return_origin=False)["ok"]
+    finally:
+        wf.shutdown()
+
+
+@pytest.mark.parametrize("scenario", ["timeout", "decline", "stale_scan", "blocked_scan", "map_changed", "estop"])
+def test_http_kiosk_return_requires_verified_playback_and_fresh_clearance(braking_loopback, scenario, monkeypatch):
+    """Check the exact wire goals without a physical controller, kiosk or external speech service."""
+    rpc, bridge, _, svc, state, db = braking_loopback
+    for point, native_id in (("self_checkin", 901), ("welcome_origin", 902)):
+        svc._bindings[point] = {
+            **VALID_GOAL_FRONT_DESK,
+            "target": {**VALID_GOAL_FRONT_DESK["target"], "id": native_id},
+            "payload": {**VALID_GOAL_FRONT_DESK["payload"], "target_id": native_id},
+        }
+    now = [100.0]
+    svc.auto_monitor = True
+    svc.nav_poll_interval_sec = 0.01
+    svc.arrival_tts_poll_interval_sec = 0.02
+    rpc.pnc_state = "PncServiceState_SUCCESS"
+    rpc.tts_status_reply = {"header": {"code": 0}, "tts_status": "TTSStatusType_End"}
+    wf = WorkflowManager(db, svc, state, clock=lambda: now[0])
+
+    def goals():
+        return [body["target_id"] for name, body in rpc.calls if name in hdu_bridge.PNC_GOALS]
+
+    try:
+        assert svc.goto_poi("self_checkin", auto_return=True, voice_session="guest")["ok"]
+        assert _wait_until(lambda: any(name == "PlayTTS" for name, _ in rpc.calls))
+        bridge.clock.advance(800)
+        assert _wait_until(lambda: wf.list_checkin_sessions()[0]["remaining_sec"] == 15)
+        session = wf.list_checkin_sessions()[0]
+        assert session["return_on_end"] and not session["prompt_unconfirmed"] and goals() == [901]
+        # Advance the bridge's independent controller polling window as well as the workflow clock.
+        bridge.clock.advance(hdu_bridge.POLL_MS)
+        if scenario in ("map_changed", "estop"):
+            call = rpc.call
+
+            def changed(method, payload):
+                reply = call(method, payload)
+                if method == "Telemetry":
+                    reply.update({"map_id": "changed"} if scenario == "map_changed" else {"estop": True})
+                return reply
+
+            monkeypatch.setattr(rpc, "call", changed)
+        if scenario != "stale_scan":
+            distance = 1.95 if scenario == "blocked_scan" else 3.0
+            bridge.sensor.update("scan", SimpleNamespace(ranges=[distance]), source="/scan")
+        if scenario == "decline":
+            result = wf.checkin_voice(state.get_active_task(), "guest", "你先去忙吧", "zh",
+                                      revision=state.motion_revision)
+            assert result["return_started"]
+        else:
+            now[0] += 15
+            assert wf.list_checkin_sessions()[0]["remaining_sec"] == 0 and goals() == [901]
+            assert wf.check_checkin_timeouts() == [session["session_id"]]
+        assert _wait_until(lambda: state.get_active_task() is None)
+        if scenario in ("timeout", "decline"):
+            assert goals() == [901, 902]
+            assert any(e["name"] == "returned_origin" for e in db.list_events())
+        else:
+            assert goals() == [901]
+            assert any(e["name"] == "return_blocked" for e in db.list_events())
+        assert not any(name in (hdu_bridge.SKILLPILOT_MOTION_METHOD, "PlayMotion", "ActionCancel")
+                       for name, _ in rpc.calls)
+        assert sum(name == "PlayTTS" for name, _ in rpc.calls) == 1
+        assert not wf.check_checkin_timeouts()
+    finally:
+        wf.shutdown()
 
 
 @pytest.mark.parametrize("same_map", [True, False])

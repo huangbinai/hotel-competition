@@ -25,6 +25,304 @@ def navigation_client(tmp_path):
         yield client, app.state.robot
 
 
+def test_shortcut_status_is_read_only_scoped_and_does_not_report_interrupt_as_stop(navigation_client, monkeypatch):
+    from hotel_bot.robot.backend import RobotBackendError
+
+    client, robot = navigation_client
+    url = "/api/robot/action/status"
+    assert client.get(url, params={"cmd_id": "../action"}).status_code == 422
+    assert client.get(url, params={"cmd_id": "a" * 16}).json()["error"] == "ACTION_NOT_FOUND"
+    started = client.post("/api/robot/action", json={"gesture_id": "simple_action_dance"}).json()
+    assert started["ok"]
+    cmd = started["cmd_id"]
+    writes = list(robot.backend.commands)
+
+    def read():
+        response = client.get(url, params={"cmd_id": cmd})
+        assert response.headers["cache-control"] == "no-store"
+        return response.json()
+
+    assert read() == {"ok": True, "cmd_id": cmd, "status": "COMPLETED"}
+    monkeypatch.setattr(robot.backend, "action_status", lambda key: dict(
+        ok=True, cmd_id="different", status="COMPLETED", reply={"session_id": "private"}))
+    assert read() == {"ok": False, "error": "ACTION_STATUS_UNAVAILABLE"}
+    for code in ("TASK_PENDING", "POLL_RATE_LIMITED", "INTERRUPTED", "STOP_UNCONFIRMED"):
+        def unavailable(key, error=code):
+            assert key == cmd
+            raise RobotBackendError(error)
+
+        monkeypatch.setattr(robot.backend, "action_status", unavailable)
+        if code in ("TASK_PENDING", "POLL_RATE_LIMITED"):
+            assert read() == {"ok": True, "cmd_id": cmd, "status": "PENDING"}
+        else:
+            assert read() == {"ok": False, "cmd_id": cmd, "error": "STOP_UNCONFIRMED"}
+    assert robot.backend.commands == writes
+
+
+@pytest.mark.parametrize("patch, expected", [
+    ({"battery_pct": [14, 86]}, "LOW_BATTERY"),
+    ({"battery_pct": [15, 86]}, None),
+    ({"battery_pct": []}, "TELEMETRY_UNAVAILABLE"),
+    ({"battery_pct": 101}, "TELEMETRY_UNAVAILABLE"),
+    ({"battery_pct": [85, None]}, "TELEMETRY_UNAVAILABLE"),
+    ({"battery_pct": [85, 101]}, "TELEMETRY_UNAVAILABLE"),
+    ({"battery_pct": [False, 85]}, "TELEMETRY_UNAVAILABLE"),
+    ({"battery_pct": [-1, 85]}, "TELEMETRY_UNAVAILABLE"),
+    ({"charging": True}, "ROBOT_CHARGING"),
+    ({"estop": True}, "ESTOP_ACTIVE"),
+    ({"online": False}, "ROBOT_OFFLINE"),
+    ({"online": False, "estop": True}, "ESTOP_ACTIVE"),
+    ({"error": "SENSOR_FAULT"}, "TELEMETRY_UNAVAILABLE"),
+    ({"ok": None}, "TELEMETRY_UNAVAILABLE"),
+    ({"pose": {"floor": "2F"}}, "NON_1F_FLOOR"),
+    ({"localization_ok": None}, "LOCALIZATION_UNAVAILABLE"),
+])
+def test_dispatch_safety_matches_preflight_and_reads_are_side_effect_free(navigation_client, patch, expected):
+    client, robot = navigation_client
+    robot.backend.mock_telemetry.update(patch)
+    before = robot.db.list_alerts()
+    state = client.get("/api/state").json()
+    safety = state["motion_safety"]
+    assert safety["code"] == expected and safety["ok"] is (expected is None)
+    assert safety["battery_threshold_pct"] == 15
+    if "online" in patch:
+        assert state["robot_status"]["online"] is False
+    if expected == "TELEMETRY_UNAVAILABLE" and "battery_pct" in patch:
+        assert safety["battery_min_pct"] is None
+    elif isinstance(patch.get("battery_pct"), list) and patch["battery_pct"]:
+        assert safety["battery_min_pct"] == min(patch["battery_pct"])
+    assert robot.db.list_alerts() == before
+    result = client.post("/api/robot/goto", json={
+        "poi_id": "front_desk", "motion_revision": state["motion_revision"],
+    }).json()
+    assert result.get("error") == expected
+    assert bool([c for c in robot.backend.commands if c["cmd"] == "navigate"]) is (expected is None)
+
+
+def test_privacy_stop_fault_remains_visible_independently_of_the_global_lock(navigation_client):
+    client, robot = navigation_client
+    robot.state.set_privacy_session("checkin-test", stop_unconfirmed=True)
+    for paused in (True, False):
+        if not paused:
+            robot.state.set_motion_paused(False)
+        state = client.get("/api/state").json()
+        assert state["motion_paused"] is paused
+        assert state["privacy_stop_unconfirmed"] and not state["motion_safety"]["ok"]
+        assert state["motion_safety"]["code"] == "CHECKIN_STOP_UNCONFIRMED"
+        result = client.post("/api/robot/goto", json={
+            "poi_id": "front_desk", "motion_revision": state["motion_revision"],
+        }).json()
+        assert not result["ok"]
+    assert not any(c["cmd"] == "navigate" for c in robot.backend.commands)
+
+
+def test_checkin_preemption_requires_current_explicit_confirmation(navigation_client):
+    client, robot = navigation_client
+    nav = robot.goto_poi("front_desk")
+    endpoint = "/api/checkin/sessions"
+    previous = {s["session_id"] for s in client.get(endpoint).json()["sessions"]}
+    assert client.post(endpoint, json={}).json()["error"] == "CONFIRM_REQUIRED"
+    assert client.post(endpoint, json={"confirm_preempt": "true"}).status_code == 422
+
+    def confirmation():
+        return {"confirm_preempt": True, "owner_id": nav["owner_id"],
+                "motion_revision": client.get("/api/state").json()["motion_revision"]}
+
+    stale = confirmation()
+    bad = {**confirmation(), "owner_id": "old-route"}
+    assert client.post(endpoint, json=bad).json()["error"] == "NAV_CHANGED"
+    assert client.post(endpoint, json=stale).json()["error"] == "NAV_CHANGED"
+    assert robot.state.get_active_task()["owner_id"] == nav["owner_id"]
+    valid = confirmation()
+    assert client.post(endpoint, json=valid).json()["ok"]
+    assert robot.state.get_active_task()["kind"] == "checkin"
+    assert not client.post(endpoint, json=valid).json()["ok"]
+    added = [s for s in client.get(endpoint).json()["sessions"] if s["session_id"] not in previous]
+    assert [s["session_id"] for s in added] == [robot.state.get_active_task()["session_id"]]
+
+
+def test_failed_stop_never_transfers_ownership_to_checkin(navigation_client):
+    client, robot = navigation_client
+    nav = robot.goto_poi("front_desk")
+    robot.backend.mock_telemetry["stationary"] = False
+    robot.nav_stop_timeout_sec = 0.12
+    result = client.post("/api/checkin/sessions", json={
+        "confirm_preempt": True, "owner_id": nav["owner_id"],
+        "motion_revision": client.get("/api/state").json()["motion_revision"],
+    }).json()
+    assert not result["ok"]
+    state = client.get("/api/state").json()
+    assert state["active_task"]["owner_id"] == nav["owner_id"]
+    assert state["motion_safety"]["code"] == "STOP_UNCONFIRMED"
+    robot.backend.mock_telemetry["stationary"] = True
+
+
+def test_checkin_confirmation_cannot_replace_retained_route(navigation_client):
+    client, robot = navigation_client
+    nav = robot.goto_poi("front_desk")
+    stale = client.get("/api/state").json()["motion_revision"]
+    assert client.post("/api/robot/nav/pause", json={"owner_id": nav["owner_id"]}).json()["ok"]
+    for rev in (stale, client.get("/api/state").json()["motion_revision"]):
+        assert not client.post("/api/checkin/sessions", json={
+            "confirm_preempt": True, "owner_id": nav["owner_id"], "motion_revision": rev,
+        }).json()["ok"]
+    assert robot.state.get_active_task()["phase"] == "WAITING_GUEST"
+
+
+def test_floor_rules_validate_both_roles_before_writing(navigation_client):
+    client, _ = navigation_client
+    url = "/api/whitelist/floors"
+    original = client.get(url).json()
+    for invalid in ([], ["0F"], ["2F,3F"], ["*"]):
+        assert client.put(url, json={"guest_floors": ["7F"], "staff_floors": invalid}).status_code == 422
+        assert client.get(url).json() == original
+    updated = client.put(url, json={"guest_floors": ["2f", "2F"], "staff_floors": ["13F"]}).json()
+    assert updated["guest_floors"] == ["1F", "2F"] and updated["staff_floors"] == ["1F", "13F"]
+    assert client.post("/api/robot/floor-check", json={"role": "guest", "floor": "13F"}).json()["ok"] is False
+    assert client.get("/api/state").json()["motion_safety"]["ok"]
+
+
+def test_floor_scenarios_are_offline_and_leave_live_navigation_and_whitelists_alone(navigation_client):
+    client, robot = navigation_client
+    url = "/api/floor-access/simulate"
+    saved = client.get("/api/whitelist/floors").json()
+    assert [(z["floors"], z["policy"]) for z in saved["zones"]] == [
+        ("1F", "allow"), ("2F", "guide"), ("12–13F", "guide"), ("14–22F", "no_stop"), ("待配置", "authorized"),
+    ]
+    assert client.get("/api/floor-access/records").json() == {"records": []}
+    assert robot.goto_poi("front_desk")["ok"]
+    active = robot.state.get_active_task()
+    before = list(robot.backend.commands)
+    records = []
+    for scenario, auth, decision, policy in (
+        ("guest_floor", True, "blocked", "no_stop"),
+        ("staff_authorized", True, "allowed", "authorized"),
+        ("unauthorized", False, "blocked", "authorized"),
+        ("lift_timeout", True, "handoff", "authorized"),
+        ("guest_stop", True, "blocked", "authorized"),
+        ("unknown_stop", True, "blocked", "authorized"),
+        ("door_denied", True, "blocked", "authorized"),
+        ("door_timeout", True, "handoff", "authorized"),
+    ):
+        response = client.post(url, json={"scenario": scenario})
+        assert response.status_code == 200
+        record = response.json()
+        assert record["scenario"] == scenario and record["authorized"] is auth
+        assert record["decision"] == decision and record["policy"] == policy and record["reason"]
+        assert record["floor"] == ("18F" if scenario == "guest_floor" else None)
+        assert record["hardware_commands"] == 0 and record["simulated"] is True
+        steps = record["steps"]
+        assert steps[0]["stage"] == "policy" and all(step["detail"] for step in steps)
+        outcomes = {step["stage"]: step["status"] for step in steps}
+        if scenario == "guest_floor":
+            assert outcomes == {"policy": "blocked", "lift": "skipped", "door": "skipped"}
+        elif scenario == "unauthorized":
+            assert outcomes == {"policy": "passed", "access": "blocked", "lift": "skipped", "door": "skipped"}
+        elif scenario == "lift_timeout":
+            assert outcomes == {"policy": "passed", "access": "passed", "lift": "timeout", "door": "skipped"}
+        else:
+            assert list(outcomes) == ["policy", "access", "lift", "board", "arrival", "door"]
+            assert all(outcomes[key] == "passed" for key in ("policy", "access", "lift", "board"))
+            if scenario in ("guest_stop", "unknown_stop"):
+                assert outcomes["arrival"] == "blocked" and outcomes["door"] == "skipped"
+                assert "出梯" in record["reason"]
+            else:
+                assert outcomes["arrival"] == "passed"
+                assert outcomes["door"] == {
+                    "staff_authorized": "passed", "door_denied": "blocked", "door_timeout": "timeout",
+                }[scenario]
+        records.append(record)
+    for body in ({"scenario": "unknown"}, {"scenario": "staff_authorized", "floor": "18F"},
+                 {"scenario": "manual"}, {"scenario": "lift_timeout", "execute": True}):
+        assert client.post(url, json=body).status_code == 422
+    assert client.get("/api/whitelist/floors").json() == saved
+    assert client.get("/api/floor-access/records").json()["records"] == records[::-1]
+    assert client.get("/api/floor-access/records?limit=2").json()["records"] == records[::-1][:2]
+    assert client.get("/api/floor-access/records?limit=101").status_code == 422
+    assert robot.backend.commands == before and robot.state.get_active_task() == active
+
+
+def test_manual_floor_history_separates_personal_access_from_robot_policy(navigation_client):
+    client, robot = navigation_client
+    rules = "/api/whitelist/floors"
+    levels = {"1F": "allowed", "2F": "guide", "12F": "guide", "13F": "guide",
+              "14F": "blocked", "18F": "blocked", "22F": "blocked", "23F": "blocked", "B1": "blocked"}
+    assert client.put(rules, json={"guest_floors": ["1F"], "staff_floors": list(levels)}).json()["ok"]
+    before = list(robot.backend.commands)
+    for floor, expected in levels.items():
+        body = {"role": "staff", "floor": floor.lower()}
+        check = client.post("/api/robot/floor-check", json=body).json()
+        row = check["record"]
+        assert check["ok"] and row["authorized"] and row["decision"] == expected
+        assert row["role"] == "staff" and row["floor"] == floor and row["scenario"] == "manual"
+        if floor in ("B1", "23F"):
+            assert row["policy"] == "deny" and row["zone"] == "未配置区域"
+    denied = client.post("/api/robot/floor-check", json={"role": "guest", "floor": "13F"}).json()
+    assert not denied["ok"] and not denied["record"]["authorized"]
+    assert denied["record"]["decision"] == "blocked" and denied["error"] == "WHITELIST_BLOCKED"
+    assert denied["record"]["steps"][0]["status"] == "info" and "1F" in denied["record"]["reason"]
+    assert client.put(rules, json={"guest_floors": ["13F"], "staff_floors": ["1F"]}).json()["ok"]
+    assert client.post("/api/robot/floor-check", json={"role": "guest", "floor": "13F"}).json()["record"]["decision"] == "guide"
+    history = client.get("/api/floor-access/records").json()["records"]
+    assert len(history) == len(levels) + 2 and history[1] == denied["record"]
+    assert robot.backend.commands == before and robot.state.get_active_task() is None
+    robot.backend.mock_telemetry["pose"]["floor"] = "18F"
+    assert robot.goto_poi("elevator")["error"] == "NON_1F_FLOOR"
+    assert robot.backend.commands == before
+
+
+def test_recent_dispatches_use_accepted_logical_destinations_only(navigation_client):
+    client, robot = navigation_client
+
+    def read():
+        return client.get("/api/state").json()
+
+    assert read()["recent_dispatches"] == []
+    assert robot.goto_poi("charging_station")["error"] == "OPS_ONLY_POI"
+    robot.backend.mock_telemetry["battery_pct"] = [13, 85]
+    assert robot.goto_poi("front_desk")["error"] == "LOW_BATTERY"
+    assert read()["recent_dispatches"] == []
+    robot.backend.mock_telemetry["battery_pct"] = 80
+    first = robot.goto_poi("front_desk", voice_session="test-voice")
+    assert first["ok"]
+    one = read()
+    assert one["observed_at"] >= one["active_task"]["started_at"]
+    assert [row["destination_id"] for row in one["recent_dispatches"]] == ["front_desk"]
+    hold = robot.pause_nav(owner_id=first["owner_id"], reason="dashboard")
+    assert robot.resume_nav(hold["hold_id"])["ok"]
+    assert read()["recent_dispatches"] == one["recent_dispatches"]
+    assert robot.cancel_nav(return_origin=False, owner_id=first["owner_id"])["ok"]
+    for point in ["yunhe", "vip_12", "yunhe"]:
+        result = client.post("/api/robot/goto-dining", json={
+            "dining_id": point, "motion_revision": read()["motion_revision"],
+        }).json()
+        assert result["ok"]
+        assert robot.cancel_nav(return_origin=False, owner_id=result["owner_id"])["ok"]
+    recent = read()["recent_dispatches"]
+    assert [row["destination_id"] for row in recent] == ["yunhe", "vip_12", "front_desk"]
+    assert all(set(row) == {"destination_id", "dispatched_at"} for row in recent)
+    recent[0]["destination_id"] = "changed"
+    assert read()["recent_dispatches"][0]["destination_id"] == "yunhe"
+    assert client.post("/api/demo/reset").json()["ok"]
+    assert read()["recent_dispatches"] == []
+
+
+def test_unconfirmed_idle_checkin_cannot_race_new_navigation(navigation_client, monkeypatch):
+    client, robot = navigation_client
+    manager = client.app.state.workflows
+    original = manager.start_checkin
+
+    def delayed(*args, **kwargs):
+        assert robot.goto_poi("front_desk")["ok"]
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "start_checkin", delayed)
+    result = client.post("/api/checkin/sessions", json={}).json()
+    assert result["error"] == "TASK_BUSY"
+    assert robot.state.get_active_task()["phase"] == "NAVIGATING"
+    assert all(item["cmd"] != "cancel_nav" for item in robot.backend.commands)
+
+
 def test_dashboard_dining_uses_the_voice_catalog_and_only_the_corridor_stop(navigation_client):
     client, robot = navigation_client
     catalog = client.get("/api/catalog").json()
@@ -45,13 +343,50 @@ def test_dashboard_dining_uses_the_voice_catalog_and_only_the_corridor_stop(navi
         assert client.post("/api/robot/goto-dining", json=body).json()["error"] == "NAV_CHANGED"
         task = client.get("/api/state").json()["active_task"]
         assert task["target_poi"] == "elevator"
+        guide = task.get("lift_guidance")
+        if v["key"] == "lobby_bar":
+            assert guide is None
+        else:
+            assert guide["destination"] == v["key"]
+            assert (guide["name"], guide["floor"]) == (v["name"], v["floor"])
+            assert guide["speech"] == guide["gesture"] == "pending" and not guide["arrived"]
+            assert "乘电梯" in guide["prompt"] and "prompt" not in robot.state.get_active_task()["lift_guidance"]
         if v["key"] == "restaurant":
             assert task["poi_id"] == "restaurant" and not task.get("dining_id")
+            assert (task["dining_name"], task["dining_floor"]) == (v["name"], v["floor"])
         else:
             assert task["poi_id"] == "elevator"
             assert (task["dining_id"], task["dining_name"], task["dining_floor"]) == (v["key"], v["name"], v["floor"])
         assert client.post("/api/robot/cancel", json={"owner_id": task["owner_id"], "return_origin": False}).json()["ok"]
     assert [c["poi_id"] for c in robot.backend.commands if c["cmd"] == "navigate"] == ["elevator"] * len(venues)
+
+
+@pytest.mark.parametrize("lang", ["zh", "en", "ja", "ko"])
+@pytest.mark.parametrize("direct", [True, False], ids=["corridor", "upstairs"])
+def test_lift_template_matches_spoken_directions_without_private_context(navigation_client, lang, direct):
+    client, robot = navigation_client
+    endpoint, target = ("goto", {"poi_id": "elevator"}) if direct else ("goto-dining", {"dining_id": "yunhe"})
+    sent = client.post("/api/robot/" + endpoint, json={
+        **target, "lang": lang, "motion_revision": client.get("/api/state").json()["motion_revision"],
+    }).json()
+    assert sent["ok"]
+    response = client.get("/api/state")
+    assert response.headers["cache-control"] == "no-store"
+    guide = response.json()["active_task"]["lift_guidance"]
+    assert guide["lang"] == lang and guide["destination"] == ("elevator" if direct else "yunhe")
+    keys = {"destination", "lang", "auto_return", "arrived", "speech", "gesture", "prompt"}
+    assert set(guide) == (keys if direct else keys | {"name", "floor"})
+    if not direct:
+        assert guide["floor"] == 12
+    robot.backend.complete_nav(sent["task_id"])
+    deadline = time.monotonic() + 3
+    while robot.navigation_mode() != "dwelling":
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    spoken, = [c for c in robot.backend.commands if c["cmd"] == "play_tts"]
+    assert (spoken["text"], spoken["lang"]) == (guide["prompt"], lang)
+    assert "prompt" not in robot.state.get_active_task()["lift_guidance"]
+    assert [c["poi_id"] for c in robot.backend.commands if c["cmd"] == "navigate"] == ["elevator"]
 
 
 def test_dashboard_dining_rejects_unknown_unavailable_and_unsafe_routes(navigation_client):
@@ -109,8 +444,13 @@ def test_dashboard_dining_keeps_the_arrival_prompt_after_pause(navigation_client
         time.sleep(0.01)
     spoken, = [c["text"] for c in robot.backend.commands if c["cmd"] == "play_tts"]
     assert all(word in spoken for word in expected)
+    guide = client.get("/api/state").json()["active_task"].get("lift_guidance")
     if key == "lobby_bar":
         assert "乘梯" not in spoken and "右转" not in spoken
+        assert guide is None
+    else:
+        assert guide["arrived"] and guide["speech"] == guide["gesture"] == "completed"
+        assert guide["prompt"] == spoken and guide["destination"] == key
     assert [c["action_id"] for c in robot.backend.commands if c["cmd"] == "play_mcap"] == ["point_front"]
     assert command("goto-dining", dining_id="yunhe")["error"] == "TASK_BUSY"
     assert len(robot.backend.nav_states) == 2

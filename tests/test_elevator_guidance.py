@@ -34,8 +34,8 @@ def guide(tmp_path):
     }
     path = tmp_path / "bindings.json"
     path.write_text(json.dumps({"map_id": "123", "pois": {"elevator": goal}}), encoding="utf-8")
-    db = Database(":memory:")
-    db.open()
+    from conftest import open_fast_memory_db, shared_asr_corrector
+    db = open_fast_memory_db()
     state = AppState(db, pois=pois, mock=True)
     backend = MockRobotBackend()
     robot = RobotService(
@@ -47,7 +47,7 @@ def guide(tmp_path):
         slow_channel=SlowChannel.from_settings(
             cfg, llm_caller=lambda *_: ("", [ToolCall("guide_tour", {"poi_ids": ["elevator", "restaurant"]})], 0),
         ),
-        asr_corrector=AsrCorrector.from_file(cfg.asr_corrections_path),
+        asr_corrector=shared_asr_corrector(),
         robot_service=robot, state=state, db=db,
     )
     try:

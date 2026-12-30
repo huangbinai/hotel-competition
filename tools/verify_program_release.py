@@ -22,6 +22,7 @@ from src.hotel_bot.programs.plan import SCREENS
 
 
 ROOT = Path(__file__).resolve().parents[1]
+COVER_NAMES = ("wedding", "gala", "festival", "welcome")
 
 
 def verify_clip(media: bytes, seconds: int) -> int:
@@ -51,6 +52,10 @@ def verify_preview(tar: tarfile.TarFile) -> int:
 
     for name in ("MulanPSL-2.0.txt", "three-LICENSE.txt", "NOTICE.txt"):
         read("robot-preview/" + name)
+    for name in COVER_NAMES:
+        cover = read(f"program-covers/hotel_banner_{name}.webp")
+        if cover[:4] != b"RIFF" or cover[8:12] != b"WEBP" or int.from_bytes(cover[4:8], "little") + 8 != len(cover):
+            raise ValueError(f"Invalid program cover: {name}")
     glb = read("robot-preview/a3-ultra.glb")
     magic, version, size, chunk_size, chunk_type = struct.unpack_from("<4sIII4s", glb)
     if (magic, version, size, chunk_type) != (b"glTF", 2, len(glb), b"JSON"):
@@ -110,7 +115,7 @@ def verify_release() -> None:
                 raise ValueError(f"Rebuild frontend before packaging {rel}")
             frames += verify_clip(packed, seconds)
     print(f"Verified bridge, {len(members)} bundle entries, {len(modules)} program modules, A3 Ultra GLB, "
-          f"{previews} screen videos and 10 countdown clips ({frames} frames).")
+          f"{len(COVER_NAMES)} program covers, {previews} screen videos and 10 countdown clips ({frames} frames).")
 
 
 if __name__ == "__main__":

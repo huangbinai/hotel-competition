@@ -36,6 +36,7 @@ const {
   motionKnown,
   motionPending,
   estopActive,
+  actionStopUnconfirmed,
   robotOnline,
   refreshAll
 } = useBotState()
@@ -54,10 +55,13 @@ const floor = computed(() => String(robotTelemetry.value.pose?.floor || '楼层�
 const robotStatusText = computed(() => {
   if (!health.value && !summary.value) return '连接中'
   if (estopActive.value) return '安全急停'
+  if (actionStopUnconfirmed.value) return '动作停止未确认'
   if (!robotOnline.value) return '暂未连接'
   if (['GUEST_STOPPING', 'STOP_UNCONFIRMED'].includes(activeTask.value?.phase || '')) return formatRobotMode(activeTask.value?.phase)
+  if (snapshot.privacy_stop_unconfirmed) return formatRobotMode('STOP_UNCONFIRMED')
   if (motionPaused.value) return '移动已暂停'
   if (!motionKnown.value) return '正在核实机器人状态'
+  if (snapshot.privacy_session_id) return formatRobotMode('CHECKIN_PRIVACY')
   const task = activeTask.value
   if (task?.kind === 'nav') {
     if (task.phase === 'WAITING_GUEST' && task.paused_returning) return '返航暂停 · 等待客人'
@@ -155,9 +159,9 @@ onMounted(() => {
             <span
               class="h-2.5 w-2.5 shrink-0 rounded-full"
               :class="
-                estopActive
+                estopActive || actionStopUnconfirmed || snapshot.privacy_stop_unconfirmed
                   ? 'bg-red-400'
-                  : !robotOnline || motionPaused
+                  : !robotOnline || motionPaused || snapshot.privacy_session_id
                     ? 'bg-amber-300'
                     : 'bg-emerald-300'
               "
@@ -406,7 +410,7 @@ onMounted(() => {
               </RouterLink>
             </div>
 
-            <RouterLink v-if="pmsSummary?.overdue_purchases" to="/pms" class="block rounded-lg bg-nanhu-cinnabar-wash px-3 py-1.5 text-xs text-nanhu-cinnabar">
+            <RouterLink v-if="pmsSummary?.overdue_purchases" to="/pms?tab=forecast" class="block rounded-lg bg-nanhu-cinnabar-wash px-3 py-1.5 text-xs text-nanhu-cinnabar">
               {{ pmsSummary.overdue_purchases }} 单采购逾期，请核对到货或改期
             </RouterLink>
             <div v-if="!replenishmentAlerts.length" class="flex items-center gap-2 rounded-lg bg-emerald-50/70 px-3 py-1.5 text-xs text-emerald-800">
@@ -414,23 +418,25 @@ onMounted(() => {
               未来 {{ pmsSummary?.horizon_days ?? 3 }} 日暂无新增补货需求
             </div>
             <div v-else class="flex flex-wrap gap-1.5">
-              <span
+              <RouterLink
                 v-for="item in replenishmentAlerts.slice(0, 3)"
                 :key="item.item"
-                class="inline-flex items-center gap-1 rounded-lg border border-nanhu-border bg-white px-2 py-1 text-[11px] tabular-nums"
+                :to="{ path: '/pms', query: { tab: 'forecast', item: item.item } }"
+                class="inline-flex items-center gap-1 rounded-lg border border-nanhu-border bg-white px-2 py-1 text-[11px] tabular-nums hover:border-nanhu-jade"
               >
                 <AlertTriangle
                   class="h-3 w-3 shrink-0"
                   :class="item.level === 'urgent' ? 'text-nanhu-cinnabar' : 'text-amber-600'"
                 />
                 <span class="font-medium text-nanhu-ink">{{ item.label_zh }}</span>
-                <strong class="text-nanhu-cinnabar">+{{ item.suggested }}{{ item.unit }}</strong>
-                <span v-if="item.incoming_qty" class="text-nanhu-ink-muted">已计在途 {{ item.incoming_qty }}</span>
-              </span>
-              <span v-if="shortageCount > 3" class="inline-flex items-center gap-1 rounded-lg bg-nanhu-paper px-2 py-1 text-[11px] text-nanhu-ink-muted">
+                <strong v-if="item.advance_qty" class="text-amber-800">提前 {{ item.advance_qty }} · 另购 {{ item.after_advance_qty }}{{ item.unit }}</strong>
+                <strong v-else class="text-nanhu-cinnabar">+{{ item.suggested }}{{ item.unit }}</strong>
+                <span v-if="item.incoming_qty && !item.advance_qty" class="text-nanhu-ink-muted">已计在途 {{ item.incoming_qty }}</span>
+              </RouterLink>
+              <RouterLink v-if="shortageCount > 3" to="/pms?tab=forecast" class="inline-flex items-center gap-1 rounded-lg bg-nanhu-paper px-2 py-1 text-[11px] text-nanhu-ink-muted">
                 <PackageCheck class="h-3 w-3 text-nanhu-jade" />
                 共 {{ shortageCount }} 项
-              </span>
+              </RouterLink>
             </div>
           </div>
 

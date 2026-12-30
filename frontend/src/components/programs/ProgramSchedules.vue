@@ -18,6 +18,7 @@ const frequency = ref<'once' | 'daily' | 'weekly'>('once')
 const weekdays = ref([6])
 const fallbackStatic = ref(true)
 const busyWaitSec = ref(120)
+const bufferSec = ref(0)
 const days = ['日', '一', '二', '三', '四', '五', '六']
 const dayOrder = [1, 2, 3, 4, 5, 6, 0]
 const expanded = ref(false)
@@ -30,6 +31,12 @@ let epoch = 0
 
 const available = computed(() => props.programs.filter(p => !p.is_template && !p.invalid && p.review_state !== 'pending'))
 const selectedProgram = computed(() => available.value.find(p => p.program_id === selected.value))
+const reserved = computed(() => {
+  const show = selectedProgram.value
+  if (!show) return 0
+  return Math.ceil((fallbackStatic.value && show.has_motion ? show.fallback_duration_sec ?? show.duration_sec :
+    show.duration_sec) + bufferSec.value)
+})
 const outdated = computed(() => selectedProgram.value && selectedProgram.value.revision !== revision.value)
 const upcoming = computed(() => rows.value.filter(s => s.enabled).sort((a, b) => String(a.next_run_at).localeCompare(String(b.next_run_at))))
 const pausedRows = computed(() => rows.value.filter(s => !s.enabled && s.last_status !== 'missed' && !(s.run_at && s.last_fired_at)))
@@ -89,6 +96,7 @@ function open(id = '') {
   revision.value = selectedProgram.value?.revision
   fallbackStatic.value = true
   busyWaitSec.value = 120
+  bufferSec.value = selectedProgram.value?.has_wait ? 60 : 0
   const [d, t] = beijing(Date.now() + 15 * 60000).split('T')
   date.value = d
   time.value = t
@@ -116,6 +124,7 @@ async function submit() {
       revision: revision.value,
       fallback_static: fallbackStatic.value,
       busy_wait_sec: busyWaitSec.value,
+      ...(bufferSec.value ? { buffer_sec: bufferSec.value } : {}),
       ...(frequency.value === 'once'
         ? { run_at: `${date.value}T${time.value}:00+08:00` }
         : { cron_expr: `${minute} ${hour} * * ${repeat}` })
@@ -211,7 +220,7 @@ defineExpose({
       </div>
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-[2fr_1fr_1.4fr_1fr]">
         <label class="p2-field">选择节目
-          <select v-model="selected" required @change="revision = selectedProgram?.revision">
+          <select v-model="selected" required @change="revision = selectedProgram?.revision; bufferSec = selectedProgram?.has_wait ? 60 : 0">
             <option v-for="p in available" :key="p.program_id" :value="p.program_id">{{ p.name }}</option>
           </select>
         </label>
@@ -244,6 +253,14 @@ defineExpose({
             <option :value="0">忙碌即跳过</option>
           </select>
         </label>
+      </div>
+      <div class="flex flex-wrap items-end gap-3">
+        <label class="p2-field">现场等待与转场预留
+          <select v-model.number="bufferSec">
+            <option v-for="n in [0,30,60,120,300,600,900,1800]" :key="n" :value="n">{{ n ? `${n} 秒` : '不预留' }}</option>
+          </select>
+        </label>
+        <p class="max-w-lg text-xs leading-5 text-nanhu-ink-muted">冲突检查按约 {{ reserved }} 秒计算。预留只影响排期占位，不会自动确认、延长演出或强行结束。</p>
       </div>
       <p v-if="selectedProgram?.has_motion && !health?.mock" class="text-xs leading-5 text-amber-900">
         本节目含动作。每次开场前 10 分钟内须现场确认监护，重启服务后需再次确认。{{ fallbackStatic ? '若未确认将自动降级为静态演出。' : '未确认将跳过该场。' }}
@@ -280,7 +297,7 @@ defineExpose({
               <span v-if="row.busy_wait_sec" class="rounded-full bg-nanhu-mist px-2 py-0.5 text-[10px] font-medium text-nanhu-jade">顺延 {{ Math.round((row.busy_wait_sec || 0) / 60) || row.busy_wait_sec }} {{ (row.busy_wait_sec || 0) >= 60 ? '分' : '秒' }}</span>
               <span v-if="row.waiting_for_idle" class="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">等待空闲中…</span>
             </div>
-            <p class="mt-1 text-xs text-nanhu-ink-muted">{{ recurrence(row) }} · 下次 {{ format(row.next_run_at) }}{{ row.has_wait ? ' · 需要司仪确认' : '' }}</p>
+            <p class="mt-1 text-xs text-nanhu-ink-muted">{{ recurrence(row) }} · 下次 {{ format(row.next_run_at) }}{{ row.has_wait ? ' · 需要现场确认' : '' }}{{ row.buffer_sec ? ` · 预留 ${row.buffer_sec} 秒` : '' }}</p>
           </div>
         </div>
         <div class="flex flex-wrap items-center gap-2">

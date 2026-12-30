@@ -9,6 +9,40 @@ from .bom import arrival_supplement, catalog_bom
 from .supply import EWMA_ALPHA, EWMA_MIN_DAYS
 
 
+def _advance_plan(days: list[str], daily: list[int], incoming: list[int], *,
+                  stock: int, safety: int, extra: int) -> dict | None:
+    """Try splitting scheduled deliveries, with any unavoidable new stock arriving today.
+
+    Draw the latest delivery first so that advancing a batch never creates a second
+    avoidable gap at its old date. A moved unit is removed from that date immediately.
+    """
+    revised = incoming.copy()
+    balance = stock + extra
+    moves = []
+    closing = []
+    for i, need in enumerate(daily):
+        balance += revised[i] - need
+        for j in range(len(days) - 1, i, -1):
+            if balance >= safety:
+                break
+            qty = min(safety - balance, revised[j])
+            if qty:
+                revised[j] -= qty
+                revised[i] += qty
+                balance += qty
+                moves.append({"from_date": days[j], "to_date": days[i], "quantity": qty})
+        closing.append(balance)
+    if not moves:
+        return None
+    return {
+        "advance_qty": sum(move["quantity"] for move in moves),
+        "order_qty": extra,
+        "moves": moves,
+        "incoming_daily": revised,
+        "projected_daily_stock": closing,
+    }
+
+
 def _supply_plan(days: list[str], daily: list[int], orders: list[dict], *,
                  stock: int, safety: int, par_level: int, reorder_point: int) -> dict:
     # A later delivery can restore the closing balance, but cannot erase an earlier shortfall.
@@ -19,10 +53,12 @@ def _supply_plan(days: list[str], daily: list[int], orders: list[dict], *,
     incoming = [scheduled.get(day, 0) for day in days]
     overdue = sum(qty for eta, qty in scheduled.items() if eta < days[0])
     balance = stock
+    closing = []
     gap = 0
     shortage_date = None
     for day, need, delivery in zip(days, daily, incoming, strict=True):
         balance += delivery - need
+        closing.append(balance)
         if balance < safety:
             shortage_date = shortage_date or day
             gap = max(gap, safety - balance)
@@ -31,6 +67,13 @@ def _supply_plan(days: list[str], daily: list[int], orders: list[dict], *,
     par_gap = max(0, par_level - available)
     reorder_gap = max(0, reorder_point + 1 - available) if reorder_point > 0 else 0
     triggered = gap > 0 or reorder_gap > 0
+    recommended = max(gap, par_gap, reorder_gap) if triggered else 0
+    # Reordering is still required if even moving all in-period deliveries to day one
+    # cannot cover final demand, or the stock position still hits the reorder point.
+    final_gap = max(0, safety - balance)
+    extra = max(final_gap, par_gap, reorder_gap) if final_gap or reorder_gap else 0
+    advance = (_advance_plan(days, daily, incoming, stock=stock, safety=safety, extra=extra)
+               if gap > extra else None)
     if gap:
         reason = "below_safety" if stock < safety else "projected_shortage"
     else:
@@ -42,9 +85,13 @@ def _supply_plan(days: list[str], daily: list[int], orders: list[dict], *,
         "overdue_qty": overdue,
         "next_eta": min((eta for eta in scheduled if eta >= days[0]), default=None),
         "projected_end_stock": balance,
+        "projected_daily_stock": closing,
+        "minimum_stock": min(closing),
+        "stockout_date": next((day for day, qty in zip(days, closing, strict=True) if qty < 0), None),
+        "advance_plan": advance,
         "par_gap": par_gap,
         "replenish_qty": gap,
-        "recommended_order_qty": max(gap, par_gap, reorder_gap) if triggered else 0,
+        "recommended_order_qty": recommended,
         "reorder_triggered": triggered,
         "trigger_reason": reason,
         "status": "shortage" if gap else ("reorder" if triggered else "ok"),

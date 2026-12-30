@@ -177,10 +177,14 @@ def _resolve_active_mode(state: AppState, telemetry: dict[str, Any], active_task
         return "ESTOP"
     if active_task and active_task.get("phase") in ("GUEST_STOPPING", "STOP_UNCONFIRMED"):
         return str(active_task["phase"])
+    if state.unconfirmed_privacy_session:
+        return "STOP_UNCONFIRMED"
     if telemetry.get("charging") is True:
         return "RECHARGING"
     if state.motion_paused:
         return "PAUSED"
+    if state.privacy_session_id:
+        return "CHECKIN_PRIVACY"
     if active_task:
         kind = str(active_task.get("kind") or "")
         if kind == "program":
@@ -334,6 +338,8 @@ def build_dashboard_summary(
             "safety": int(f["safety"]),
             "demand_3d": int(f["demand_3d"]),
             "suggested": int(f.get("recommended_order_qty", f["replenish_qty"])),
+            "advance_qty": (f.get("advance_plan") or {}).get("advance_qty", 0),
+            "after_advance_qty": (f.get("advance_plan") or {}).get("order_qty"),
             "incoming_qty": f.get("incoming_qty", 0),
             "overdue_qty": f.get("overdue_qty", 0),
             "next_eta": f.get("next_eta"),
@@ -684,8 +690,8 @@ def seed_mock_showcase(
         # Seed 1 mild unacknowledged sample alert 11 minutes ago (strictly <= current).
         db.record_alert(
             "WARN",
-            "CHECKIN_HANDOFF",
-            "自助入住机护照核验提醒：外宾证件建议由一楼前台人工协助办理",
+            "CHECKIN_DOCUMENT_TIP",
+            "演示提醒 · 如需护照核验协助，请联系一楼前台",
             ts=_ago(11),
         )
     logger.info("mock_showcase_seeded turns=%d", len(_DEMO_DIALOGUE_TURNS))

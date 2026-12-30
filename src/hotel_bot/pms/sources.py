@@ -39,6 +39,9 @@ from .adapter import (
 )
 from .bom import arrival_guests, valid_guest_count
 from .tasks import apply_checkout_deduction
+from .validation import validation_report
+from .supply import inventory_history
+from .simulation import SupplySimulation
 
 logger = logging.getLogger(__name__)
 _TOKEN_ASCII_RE = re.compile(r"^[!-~]{1,2048}$")
@@ -565,7 +568,7 @@ class _PmsSession:
 
 
 class FullHotelPms(_PmsSession):
-    """Dashboard PMS. Only the full-hotel ledger is opened, in either robot mode."""
+    """The operational dashboard always uses the full-hotel ledger. Simulations have separate storage."""
 
     def __init__(self, cfg: Settings, state: Any) -> None:
         self._demo = DemoPmsAdapter(
@@ -574,6 +577,68 @@ class FullHotelPms(_PmsSession):
             default_horizon_days=cfg.pms_forecast_horizon_days,
         )
         super().__init__(self._demo, cfg, state)
+        self._simulation = SupplySimulation(cfg.runtime_dir) if state.mock else None
+        self._simulation_date: date | None = None
+
+    def close(self) -> None:
+        super().close()
+        if self._simulation:
+            self._simulation.close()
+
+    def _simulation_for(self, today: date) -> SupplySimulation:
+        if not self._state.mock or not self._simulation:
+            raise PmsValidationError("SIMULATION_DISABLED", "仅模拟模式可查看每日模拟", http_status=403)
+        if self._simulation_date != today:
+            self._simulation.advance(today)
+            self._simulation_date = today
+        return self._simulation
+
+    @contextmanager
+    def daily_simulation(self) -> Iterator[tuple[SupplySimulation, date]]:
+        with self._lock:
+            today = hotel_today()
+            yield self._simulation_for(today), today
+
+    def reconcile_due(self, now: datetime | None = None, *, force: bool = False) -> bool:
+        current = (now or datetime.now(CN_TZ)).astimezone(CN_TZ)
+        changed = super().reconcile_due(current, force=force)
+        # After the first visit, continue even with all browsers closed. A failed catch-up
+        # can retry at the next tick independently of the operational reconciliation.
+        with self._lock:
+            if (self._simulation and self._state.mock and self._simulation_date != current.date()
+                    and self._simulation.path.exists()):
+                try:
+                    self._simulation_for(current.date())
+                except Exception:
+                    logger.exception("Daily supply simulation failed, will retry")
+        return changed
+
+    def checkin_task(self, session_id: str, detail: str, task_id: int | None) -> dict:
+        """Use the same local staff ledger and reset lock as the front desk dashboard."""
+        with self._lock:
+            db, mode = self._demo.db, self._demo.mode
+            if task_id is not None:
+                existing = db.get_pms_task(mode, task_id)
+                if existing and existing["idempotency_key"] == f"checkin:{session_id}":
+                    return existing
+            return db.ensure_checkin_task(mode, session_id, detail)
+
+    def _describe(self, data: dict) -> dict:
+        return {**super()._describe(data), "validation_supported": True, "validation_example": bool(self._state.mock),
+                "inventory_history_supported": True, "simulation_supported": bool(self._state.mock)}
+
+    def stock_history(self, item: str, *, days: int, expected: str | None = None) -> dict:
+        with self._lock, self._demo.db.transaction() as conn:
+            self._check(expected)
+            data = inventory_history(conn, item, hotel_today(), days)
+            return {**data, "source_revision": self._revision}
+
+    def validate_forecast(self, item: str, *, days: int, example: bool, expected: str | None = None) -> dict:
+        with self._lock, self._demo.db.transaction() as conn:
+            self._check(expected)
+            report = validation_report(conn, self._demo.mode, item, hotel_today(), days=days, example=example,
+                                       allow_example=bool(self._state.mock))
+            return {**report, "source_revision": self._revision}
 
     def reset_demo(self) -> None:
         if not self._state.mock:

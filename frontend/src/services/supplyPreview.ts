@@ -1,5 +1,20 @@
 import type { ConsumableForecast } from './api'
 
+export function stockSeries(f: ConsumableForecast) {
+  if (f.projected_daily_stock?.length === f.daily_demand?.length && f.projected_daily_stock) {
+    return f.projected_daily_stock
+  }
+  let balance = f.stock
+  return (f.daily_demand ?? []).map((qty, i) => {
+    balance += (f.incoming_daily?.[i] ?? 0) - qty
+    return balance
+  })
+}
+
+export function orderQty(f: ConsumableForecast) {
+  return f.recommended_order_qty ?? f.replenish_qty
+}
+
 // Keep the earliest gap even if a later delivery restores the closing balance.
 export function projectSupply(f: ConsumableForecast, daily: number[], incoming: number[], stock: number,
   safety = f.safety, par = f.par_level ?? 0, reorder = f.reorder_point ?? 0) {

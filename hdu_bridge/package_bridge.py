@@ -1,4 +1,4 @@
-"""Build a reproducible stdlib-only HDU zipapp and SHA256SUMS in an output directory."""
+"""Build the HDU zipapp and SHA256SUMS. LinkCraft inspection uses optional host PyYAML."""
 
 import argparse
 import hashlib
@@ -7,7 +7,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ENTRY = b"from hdu_bridge import main\nraise SystemExit(main())\n"
-PACKAGE_FILES = ("hdu_bridge.py", "ros_rpc.py", "hfa_face.py", "resource_map.json")
+PACKAGE_FILES = ("hdu_bridge.py", "ros_rpc.py", "hfa_face.py", "resource_inventory.py", "linkcraft.py", "resource_map.json")
 
 
 def build(directory):

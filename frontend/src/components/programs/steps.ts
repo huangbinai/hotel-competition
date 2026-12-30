@@ -28,7 +28,7 @@ export function newStep(type: ProgramItemType): ProgramItem {
     dance: { gesture_id: 'simple_action_dance' },
     countdown_photo: { countdown_sec: 3, lang: 'zh', prompt_text: '请各位来宾看向镜头，保持微笑。', gesture_id: 'photo_pose' },
     scene: { text: '欢迎各位来宾！', lang: 'zh', asset_id: 'hotel_banner_welcome', expression_id: 'welcome', expression_delay_sec: 1.5, duration_sec: 3 },
-    wait: { label: '请司仪确认现场就绪' }
+    wait: { label: '请司仪确认现场就绪', wait_mode: 'required', wait_role: 'host' }
   }
   return { type, label: kinds[type].name, ...initial[type] }
 }
@@ -58,8 +58,23 @@ export function clockText(seconds: number) {
 }
 
 export function stepChipLabel(step: ProgramItem) {
+  if (step.type === 'wait') return `${waitRoles[step.wait_role || 'stage']}${step.wait_mode === 'optional' ? '等待' : '确认'}`
   if (step.layers) return `并行 × ${step.layers.length}`
   const raw = String(step.label || '').trim()
-  if (raw && raw.length <= 7) return raw
+  if (raw) {
+    const chars = Array.from(raw)
+    return chars.length <= 9 ? raw : `${chars.slice(0, 8).join('')}…`
+  }
   return step.type === 'gesture' ? formatGestureName(step.gesture_id) : stepMeta(step.type).short
+}
+
+export const waitRoles = { stage: '现场人员', host: '司仪', photo: '摄影师', safety: '监护员' }
+
+export function cueLine(step?: ProgramItem) {
+  if (!step) return ''
+  return (step.layers ?? [step]).map(part => part.text || part.prompt_text).filter(Boolean).join(' ')
+}
+
+export function timingDelta(delta: number) {
+  return Math.abs(delta) < 0.005 ? '时间相同' : `${delta < 0 ? '提前' : '延后'} ${+Math.abs(delta).toFixed(2)} 秒`
 }

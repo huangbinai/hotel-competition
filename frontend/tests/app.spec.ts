@@ -136,6 +136,7 @@ const defaultAlerts = {
 
 function navigationState(task: unknown = null, revision = 'revision-1') {
   return {
+    motion_safety: { ok: true, code: null, detail: '', battery_min_pct: 82, battery_threshold_pct: 15 },
     motion_revision: revision, dashboard_motion_pending: false, motion_paused: false,
     active_task: task, robot_telemetry: { ...defaultSummary.robot, pose: { floor: '1F' } },
     robot_status: { online: true, telemetry: defaultSummary.robot }
@@ -297,7 +298,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
 
     const text = wrapper.text()
     expect(text).toContain('嘉兴南湖雷迪森酒店')
-    expect(text).toContain('84%')
+    expect(text).toContain('82%')
     expect(text).toContain('宾客高频咨询需求排行')
     expect(text).toContain('四语接待分布与评价转化')
     expect(text).toContain('四语语音首响达标')
@@ -338,11 +339,13 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
 
     expect(wrapper.text().toLowerCase()).not.toContain('vip')
     expect(wrapper.text()).not.toContain('贵宾')
-    expect(wrapper.text()).toContain('房态与预订')
+    expect(wrapper.text()).toContain('房态与业务')
 
     await wrapper.find('[data-testid="pms-tab-bookings"]').trigger('click')
     await flushPromises()
+    await wrapper.get('[data-testid="toggle-booking-form"]').trigger('click')
     expect(wrapper.find('input[placeholder="单号（选填）"]').exists()).toBe(true)
+    await wrapper.get('dialog button[aria-label="关闭新建预订"]').trigger('click')
 
     expect(wrapper.text()).not.toContain('手动召至前台')
 
@@ -365,9 +368,9 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     vi.stubGlobal('fetch', makeFetchMock({ '/api/pms/overview': () => view }))
     const wrapper = mount(PmsView)
     await flushPromises()
-    expect(wrapper.text()).toContain('全店演示 · 225 间')
-    expect(wrapper.text()).toContain('客房位于 14–22 层')
-    expect(wrapper.text()).toContain('演示按每层 25 间排布，房号、房型分布和订单均为模拟')
+    expect(wrapper.text()).toContain('225 间客房')
+    expect(wrapper.text()).toContain('营业日')
+    expect(wrapper.text()).not.toContain('演示按每层 25 间排布')
     wrapper.unmount()
   })
 
@@ -393,8 +396,10 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await wrapper.findAll('.filter').find(b => b.text().includes('维修'))!.trigger('click')
     expect(wrapper.findAll('.tile')).toHaveLength(1)
     await wrapper.get('[data-testid="pms-tab-bookings"]').trigger('click')
+    await wrapper.get('[data-testid="toggle-booking-form"]').trigger('click')
     expect(wrapper.get('[aria-label="选择房号"]').text()).not.toContain('1601')
     expect(wrapper.findAll('input[type="date"]').map(i => (i.element as HTMLInputElement).value)).toEqual(['2026-12-28', '2026-12-29'])
+    await wrapper.get('dialog button[aria-label="关闭新建预订"]').trigger('click')
     await wrapper.findAll('button').find(b => b.text() === '取消预订')!.trigger('click')
     expect(cancel).not.toHaveBeenCalled()
     await wrapper.findAll('button').find(b => b.text() === '确认取消')!.trigger('click')
@@ -415,6 +420,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     const wrapper = mount(PmsView)
     await flushPromises()
     await wrapper.get('[data-testid="pms-tab-bookings"]').trigger('click')
+    await wrapper.get('[data-testid="toggle-booking-form"]').trigger('click')
     const room = wrapper.get('[aria-label="选择房号"]')
     await room.setValue('1501')
     await wrapper.get('input[placeholder*="脱敏称呼"]').setValue('宾客')
@@ -449,6 +455,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     const wrapper = mount(PmsView)
     await flushPromises()
     await wrapper.get('[data-testid="pms-tab-forecast"]').trigger('click')
+    await wrapper.get('[data-testid="inspect-water"]').trigger('click')
     await wrapper.get('[aria-label="管理饮用水库存"]').trigger('click')
     await wrapper.get('[data-testid="stock-quantity"]').setValue('24')
     expect(wrapper.get('form').text()).toContain('仍需补货 52')
@@ -457,7 +464,9 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await flushPromises()
     expect(receive).toHaveBeenCalledTimes(1)
     expect(wrapper.get('[data-testid="inventory-water"]').text()).toContain('+52')
-    expect(wrapper.get('details').text()).toContain('20 → 44')
+    await wrapper.get('[data-testid="supply-more-menu"]').trigger('click')
+    await wrapper.findAll('[role="menuitem"]').find(b => b.text().includes('最近库存流水'))!.trigger('click')
+    expect(wrapper.get('[data-testid="inventory-ledger-dialog"]').text()).toContain('20 → 44')
     wrapper.unmount()
   })
 
@@ -471,7 +480,11 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
 
     expect(wrapper.text().toLowerCase()).not.toContain('vip')
     expect(wrapper.text()).not.toContain('贵宾')
+    expect(wrapper.find('[data-testid="dispatch-tab-whitelist"]').attributes('aria-selected')).toBe('false')
+
+    await wrapper.find('[data-testid="dispatch-tab-whitelist"]').trigger('click')
     expect(wrapper.find('[data-testid="dispatch-tab-whitelist"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('[data-testid="dispatch-drawer-whitelist"]').exists()).toBe(true)
 
     await wrapper.find('[data-testid="dispatch-tab-checkin"]').trigger('click')
     expect(wrapper.find('[data-testid="dispatch-tab-checkin"]').attributes('aria-selected')).toBe('true')
@@ -536,7 +549,10 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
       })
     )
 
-    expect(parseBatteryPct([80, 90])).toBe(85)
+    expect(parseBatteryPct([80, 90])).toBe(80)
+    for (const invalid of [[85, null], [85, 101], [85, NaN], [85, false], [-1, 85], []]) {
+      expect(parseBatteryPct(invalid)).toBeNull()
+    }
     expect(formatHumanEvent({ id: 1, ts: '2026-12-27T09:05:00+08:00', category: 'pms', name: 'booking_cancelled', payload: { room_no: '1501' } })?.title).toBe('取消预订')
 
     const router = makeRouter()
@@ -563,6 +579,215 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     const returnMatches = wrapper.text().match(/返回运营总览/g) ?? []
     expect(returnMatches).toHaveLength(1)
 
+    wrapper.unmount()
+  })
+
+  it('honors an explicit telemetry disconnect even if the bridge responds, and keeps an emergency stop visible', async () => {
+    const state = navigationState()
+    vi.stubGlobal('fetch', makeFetchMock({ '/api/state': () => ({
+      ...state, robot_telemetry: { ...state.robot_telemetry, online: false, estop: true }
+    }) }))
+    const router = makeRouter()
+    await router.push('/dispatch')
+    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('A3-Ultra 离线')
+    expect(wrapper.text()).not.toContain('最低 82%')
+    expect(wrapper.text()).toContain('安全急停锁定')
+    expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[aria-label="解除急停"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="global-motion-lock"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('keeps unlock disabled if a software latch fires while a dance is still running', async () => {
+    const state = navigationState()
+    const guard = { estop: true, estop_latched: true, hardware_estop: false, is_dancing: true,
+      motion_stop_unconfirmed: true, motion_lock_reason: 'MOTION_MODE_UNAVAILABLE' }
+    vi.stubGlobal('fetch', makeFetchMock({ '/api/state': () => ({
+      ...state, robot_telemetry: { ...state.robot_telemetry, ...guard }
+    }) }))
+    const router = makeRouter()
+    await router.push('/dispatch')
+    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('动作停止尚未确认')
+    expect(wrapper.text()).not.toContain('硬件急停已触发')
+    expect(wrapper.get('[aria-label="解除急停"]').attributes('disabled')).toBeDefined()
+    guard.is_dancing = false
+    guard.motion_stop_unconfirmed = false
+    await refreshNavigation()
+    await flushPromises()
+    expect(wrapper.text()).toContain('软件安全锁已触发')
+    expect(wrapper.text()).toContain('未取得运控模式')
+    guard.hardware_estop = true
+    await refreshNavigation()
+    await flushPromises()
+    expect(wrapper.text()).toContain('硬件急停已触发')
+    expect(wrapper.get('[aria-label="解除急停"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('waits for a matching terminal receipt before reporting a quick dance as complete', async () => {
+    const state = navigationState()
+    const cmd = 'deadbeef01234567'
+    const receipt = { cmd_id: cmd, status: 'STARTED' }
+    const send = vi.fn(() => ({ ok: true, status: 'STARTED', cmd_id: cmd }))
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/programs/live': () => ({ active: null }),
+      '/api/robot/action': send,
+      '/api/state': () => ({ ...state, robot_telemetry: { ...state.robot_telemetry, action_receipt: { ...receipt } } })
+    }))
+    const router = makeRouter()
+    await router.push('/programs')
+    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+    await flushPromises()
+    await wrapper.get('[data-testid="programs-tab-actions"]').trigger('click')
+    const dance = wrapper.findAll('button').find(b => b.text().includes('活力独舞'))!
+    await dance.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('正在等待完成回执')
+    expect(dance.attributes('disabled')).toBeDefined()
+    receipt.status = 'COMPLETED'
+    receipt.cmd_id = 'deadbeef01234568'
+    await refreshNavigation()
+    await flushPromises()
+    expect(wrapper.text()).toContain('正在等待完成回执')
+    receipt.cmd_id = cmd
+    await refreshNavigation()
+    await flushPromises()
+    expect(wrapper.text()).toContain('已收到「活力独舞」完成回执')
+    expect(wrapper.text()).not.toContain('正在等待完成回执')
+    expect(send).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('keeps a shortcut blocked on a legacy interrupt before telemetry catches up and reads only the original command', async () => {
+    vi.useFakeTimers()
+    const state = navigationState()
+    const cmd = 'deadbeef01234567'
+    const send = vi.fn(() => ({ ok: true, status: 'STARTED', cmd_id: cmd }))
+    const read = vi.fn((_url: string, _init?: RequestInit) => ({ ok: false, cmd_id: cmd, error: 'STOP_UNCONFIRMED' }))
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/programs/live': () => ({ active: null }),
+      '/api/robot/action/status': read,
+      '/api/robot/action': send,
+      '/api/state': () => state
+    }))
+    const router = makeRouter()
+    await router.push('/programs')
+    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+    await flushPromises()
+    await wrapper.get('[data-testid="programs-tab-actions"]').trigger('click')
+    const dance = wrapper.findAll('button').find(b => b.text().includes('活力独舞'))!
+    await dance.trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1300)
+    expect(wrapper.text()).toContain('动作停止尚未确认')
+    expect(dance.attributes('disabled')).toBeDefined()
+    await vi.advanceTimersByTimeAsync(75000)
+    expect(dance.attributes('disabled')).toBeDefined()
+    const before = read.mock.calls.length
+    await wrapper.findAll('button').find(b => b.text().includes('仅查询原动作回执'))!.trigger('click')
+    await vi.advanceTimersByTimeAsync(1300)
+    expect(read).toHaveBeenCalledTimes(before + 1)
+    expect(read.mock.calls.every(([url, init]) => url.endsWith(`?cmd_id=${cmd}`) && (init?.method || 'GET') === 'GET')).toBe(true)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).not.toContain('已收到「活力独舞」完成回执')
+    wrapper.unmount()
+  })
+
+  it('does not refresh the robot timestamp or report cached telemetry as current when the state read fails', async () => {
+    let unavailable = false
+    vi.stubGlobal('fetch', makeFetchMock({ '/api/state': () => {
+      if (unavailable) throw new Error('unavailable')
+      return navigationState()
+    } }))
+    const router = makeRouter()
+    await router.push('/dispatch')
+    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('A3-Ultra 在线')
+    expect(wrapper.text()).toContain('最低 82%')
+    expect(wrapper.text()).toContain('更新于')
+    unavailable = true
+    await wrapper.get('[aria-label="刷新数据"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('A3-Ultra 状态待核实')
+    expect(wrapper.text()).not.toContain('最低 82%')
+    expect(wrapper.text()).not.toContain('更新于')
+    expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="global-motion-lock"]').attributes('disabled')).toBeUndefined()
+    unavailable = false
+    await wrapper.get('[data-testid="nav-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('A3-Ultra 在线')
+    expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('surfaces an unconfirmed check-in stop in the header and task panel even after a global unlock', async () => {
+    let paused = true
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/state': () => ({
+        ...navigationState(), privacy_session_id: 'checkin', privacy_stop_unconfirmed: true, motion_paused: paused
+      })
+    }))
+    const router = makeRouter()
+    await router.push('/dispatch')
+    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+    await flushPromises()
+    for (paused of [true, false]) {
+      await refreshNavigation()
+      await flushPromises()
+      expect(wrapper.get('header').text()).toContain('停车未确认')
+      expect(wrapper.get('[data-testid="task-status"]').attributes('data-tone')).toBe('danger')
+      expect(wrapper.text()).toContain('核验期间停车未确认')
+      expect(wrapper.text()).toContain('必要时使用硬件急停')
+      expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.find('[data-testid="guide-wait-toggle"]').exists()).toBe(false)
+    }
+    wrapper.unmount()
+  })
+
+  it('shows a pending stop immediately, keeps an unconfirmed stop red during retry and never infers a full stop', async () => {
+    let phase = 'NAVIGATING'
+    let finish!: (value: { ok: boolean }) => void
+    const pause = vi.fn(() => new Promise<{ ok: boolean }>(resolve => { finish = resolve }))
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/state': () => navigationState({ kind: 'nav', phase, owner_id: 'route', poi_id: 'front_desk' }),
+      '/api/robot/nav/pause': pause
+    }))
+    const router = makeRouter()
+    await router.push('/dispatch')
+    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+    await flushPromises()
+    const status = () => wrapper.get('[data-testid="task-status"]')
+    const brake = () => wrapper.get('[data-testid="guide-wait-toggle"]')
+    expect(status().text()).toContain('带路引导中')
+    await brake().trigger('click')
+    expect(status().attributes('data-tone')).toBe('warning')
+    expect(status().text()).toContain('正在确认停车')
+    expect(status().text()).toContain('必要时使用硬件急停')
+    expect(status().text()).not.toContain('已停稳')
+    expect(wrapper.find('[data-testid="task-progress"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="global-motion-lock"]').attributes('disabled')).toBeUndefined()
+    phase = 'GUEST_STOPPING'
+    await refreshNavigation()
+    expect(status().text()).toContain('正在确认停车')
+    phase = 'STOP_UNCONFIRMED'
+    finish({ ok: false })
+    await flushPromises()
+    expect(brake().text()).toBe('重试停车')
+    await brake().trigger('click')
+    expect(status().attributes('data-tone')).toBe('danger')
+    expect(status().text()).toContain('停车未确认')
+    expect(status().text()).not.toContain('已停稳')
+    phase = 'WAITING_GUEST'
+    finish({ ok: true })
+    await flushPromises()
+    expect(status().text()).toContain('已停稳，等待客人')
+    expect(pause).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 
@@ -643,6 +868,340 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     wrapper.unmount()
   })
 
+  it('excludes operations-only stops and uses the lowest battery and current server threshold', async () => {
+    let battery = 14
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/catalog': () => ({ ...diningCatalog, pois: [...diningCatalog.pois,
+        { poi_id: 'charging_station', name_zh: '充电桩', category: 'transit' },
+        { poi_id: 'service_bay', name_zh: '运维区', category: 'ops' }] }),
+      '/api/state': () => {
+        const state = navigationState()
+        state.robot_telemetry.battery_pct = [battery, 86]
+        return { ...state, motion_safety: { ...state.motion_safety, battery_min_pct: battery, ok: battery >= 15,
+          detail: battery >= 15 ? '' : '机器人电量过低（14%），禁止运动' } }
+      }
+    }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goto-charging_station"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="goto-service_bay"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('14%')
+    expect(wrapper.text()).not.toContain('50%')
+    expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeDefined()
+    battery = 15
+    await refreshNavigation()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('keeps check-in preemption bound to the original route and page, with explicit cancellation', async () => {
+    const post = vi.fn()
+    let owner = 'route-A'
+    let suffix = '-view'
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/state': () => navigationState({ kind: 'nav', phase: 'NAVIGATING', owner_id: owner, poi_id: 'front_desk' }, owner + suffix),
+      '/api/checkin/sessions': (_url, init) => {
+        if (init?.method !== 'POST') return { sessions: [] }
+        post(JSON.parse(String(init.body)))
+        return { ok: true }
+      }
+    }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    await wrapper.get('[data-testid="dispatch-tab-checkin"]').trigger('click')
+    await flushPromises()
+    const start = () => wrapper.get('[data-testid="checkin-start"]').trigger('click')
+    await start()
+    expect(wrapper.get('[role="alertdialog"]').text()).toContain('大堂前台')
+    suffix = '-reauthorized'
+    await refreshNavigation()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="checkin-confirm"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="checkin-review-route"]').trigger('click')
+    expect(wrapper.get('[data-testid="checkin-confirm"]').isVisible()).toBe(true)
+    expect(post).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="checkin-keep"]').trigger('click')
+    expect(post).not.toHaveBeenCalled()
+    await start()
+    owner = 'route-B'
+    await refreshNavigation()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="checkin-confirm"]').exists()).toBe(false)
+    expect(post).not.toHaveBeenCalled()
+    await start()
+    await wrapper.get('[data-testid="checkin-confirm"]').trigger('click')
+    await flushPromises()
+    expect(post).toHaveBeenCalledOnce()
+    expect(post).toHaveBeenCalledWith(expect.objectContaining({ confirm_preempt: true, owner_id: owner, motion_revision: 'route-B-reauthorized' }))
+    wrapper.unmount()
+  })
+
+  it('loads independent tools, never saves unread defaults, and ignores a stale floor check', async () => {
+    let offline = true
+    let finish!: (value: unknown) => void
+    const saved = vi.fn()
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/whitelist/floors': (_url, init) => {
+        if (offline) throw new Error('楼层服务离线')
+        if (init?.method === 'PUT') {
+          const body = JSON.parse(String(init.body))
+          saved(body)
+          return { ok: true, ...body }
+        }
+        return { guest_floors: ['1F'], staff_floors: ['1F', '13F'] }
+      },
+      '/api/checkin/sessions': () => { throw new Error('伴随服务离线') },
+      '/api/robot/floor-check': () => new Promise(resolve => { finish = resolve })
+    }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="dispatch-tab-whitelist"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="save-whitelist"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('楼层服务离线')
+    offline = false
+    await wrapper.get('[data-testid="retry-floor-rules"]').trigger('click')
+    await flushPromises()
+    const save = () => wrapper.get('[data-testid="save-whitelist"]')
+    expect(save().attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="floor-tab-simulation"]').trigger('click')
+    await wrapper.get('[aria-label="目标楼层"]').trigger('keyup.enter')
+    await wrapper.get('[aria-label="核验角色"]').setValue('staff')
+    finish({ ok: true, allowed: ['13F'] })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="floor-result"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="floor-tab-policy"]').trigger('click')
+    await wrapper.get('[data-testid="floor-access"] summary').trigger('click')
+    const input = wrapper.get('[data-testid="guest-floors"]')
+    await input.setValue('非法楼层')
+    expect(save().attributes('disabled')).toBeDefined()
+    await input.setValue('2f， 3F, 2F')
+    await save().trigger('click')
+    await flushPromises()
+    expect(saved).toHaveBeenCalledWith({ guest_floors: ['1F', '2F', '3F'], staff_floors: ['1F', '13F'] })
+    expect(save().attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="dispatch-tab-checkin"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('伴随服务离线')
+    expect(wrapper.find('[data-testid="checkin-start"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('searches the whole catalog, keeps room numbers exact and never dispatches on Enter', async () => {
+    const send = vi.fn()
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/catalog': () => ({ ...diningCatalog, pois: [...diningCatalog.pois,
+        { poi_id: 'restroom', name_zh: '洗手间', name_en: 'Restroom', floor: '1F', category: 'facility', voice_triggers: ['卫生间', 'WC'] }] }),
+      '/api/robot/goto': send
+    }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    const input = wrapper.get('[aria-label="搜索全部目的地"]')
+    const matches = () => wrapper.findAll('[data-testid^="goto-"]').map(b => b.attributes('data-testid'))
+    for (const query of ['卫生间', 'Rest Room', 'ＷＣ']) {
+      await input.setValue(query)
+      expect(matches()).toEqual(['goto-restroom'])
+    }
+    await input.setValue('１ 号包间')
+    expect(matches()).toEqual(['goto-vip_1'])
+    await input.setValue('由拳')
+    await input.trigger('keydown.enter')
+    expect(matches()).toEqual(['goto-vip_12'])
+    expect(send).not.toHaveBeenCalled()
+    await input.setValue('13楼')
+    expect(matches()).toEqual(['goto-restaurant', 'goto-yunding', 'goto-vip_12'])
+    await input.setValue('４号')
+    expect(matches()).toEqual([])
+    expect(wrapper.text()).toContain('没有匹配的目的地')
+    await input.trigger('keydown.esc')
+    expect(matches()).toContain('goto-front_desk')
+    wrapper.unmount()
+  })
+
+  it('keeps favorites by environment and filters deleted and operations-only history', async () => {
+    const key = 'nanhu.dispatch.favorites.v1.mock'
+    localStorage.removeItem(key)
+    let mock = true
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/catalog': () => diningCatalog,
+      '/api/state': () => ({ ...navigationState(), mock, recent_dispatches: [
+        { destination_id: 'vip_12', dispatched_at: '2026-12-29T21:45:02+08:00' },
+        { destination_id: 'charging_station', dispatched_at: '2026-12-29T21:44:02+08:00' },
+        { destination_id: 'missing', dispatched_at: '2026-12-29T21:43:02+08:00' },
+        { destination_id: 'yunhe', dispatched_at: 'invalid' }
+      ] })
+    }))
+    const first = mount(DispatchView)
+    await flushPromises()
+    await first.get('[aria-label="设为常用 · 云禾中餐厅"]').trigger('click')
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual(['yunhe'])
+    first.unmount()
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    const matches = () => wrapper.findAll('[data-testid^="goto-"]').map(b => b.attributes('data-testid'))
+    await wrapper.get('[data-testid="scope-favorites"]').trigger('click')
+    expect(matches()).toEqual(['goto-yunhe'])
+    mock = false
+    await refreshNavigation()
+    expect(matches()).toEqual([])
+    await wrapper.get('[data-testid="scope-recent"]').trigger('click')
+    expect(matches()).toEqual(['goto-vip_12'])
+    expect(wrapper.text()).toContain('12-29 21:45 派发')
+    expect(wrapper.text()).toContain('停靠 · 1F 电梯通道口')
+    wrapper.unmount()
+    localStorage.removeItem(key)
+  })
+
+  it('uses reported route stages and server time, and does not estimate arrivals while held', async () => {
+    vi.useFakeTimers()
+    const task = { kind: 'nav', phase: 'NAVIGATING', owner_id: 'route-1', poi_id: 'front_desk',
+      started_at: '2026-12-29T10:00:00+08:00', tour_index: 1, total_stops: 3 }
+    vi.stubGlobal('fetch', makeFetchMock({ '/api/state': () => ({
+      ...navigationState({ ...task }), observed_at: '2026-12-29T10:01:05+08:00' })
+    }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="task-progress"]').text()).toContain('01:05')
+    expect(wrapper.get('[data-testid="task-progress"]').text()).toContain('第 2/3 站')
+    expect(wrapper.get('[aria-current="step"]').text()).toContain('带路中')
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(wrapper.get('[data-testid="task-progress"]').text()).toContain('01:07')
+    task.phase = 'WAITING_GUEST'
+    await refreshNavigation()
+    expect(wrapper.find('[aria-current="step"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="task-status"]').attributes('data-tone')).toBe('warning')
+    task.phase = 'STOP_UNCONFIRMED'
+    await refreshNavigation()
+    expect(wrapper.get('[data-testid="task-status"]').attributes('data-tone')).toBe('danger')
+    expect(wrapper.find('[data-testid="task-progress"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('links a related alert to its drawer record without turning a closed or unrelated record into an active fault', async () => {
+    const alerts = [
+      { ...defaultAlerts.alerts[0], id: 5, code: 'PMS_INVENTORY' },
+      { ...defaultAlerts.alerts[0], id: 4, code: 'ESTOP_ACTIVE', resolved: true },
+      { ...defaultAlerts.alerts[0], id: 3, code: 'NAV_STALLED', level: 'CRITICAL' }
+    ]
+    vi.stubGlobal('fetch', makeFetchMock({ '/api/alerts': () => ({ alerts, unacked_count: 2 }) }))
+    const router = makeRouter()
+    await router.push('/dispatch')
+    const wrapper = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body })
+    await flushPromises()
+    const linked = wrapper.get('[data-testid="dispatch-alerts"]')
+    expect(linked.findAll('button')).toHaveLength(1)
+    expect(linked.text()).toContain('带路通道持续受阻')
+    await linked.get('button').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="alert-bell-drawer"] article')?.getAttribute('data-alert-id')).toBe('3')
+    expect(document.querySelector('article[data-selected="true"]')?.textContent).toContain('已定位此告警')
+    wrapper.unmount()
+  })
+
+  it('shows a stop alert from the state read in both views when alert history is unavailable', async () => {
+    const warning = { ...defaultAlerts.alerts[0], id: 42, code: 'NAV_STOP_UNCONFIRMED', level: 'CRITICAL' }
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/state': () => ({ ...navigationState(), open_alerts: [warning], unacked_alerts_count: 1 }),
+      '/api/alerts': () => { throw new Error('history unavailable') }
+    }))
+    const router = makeRouter()
+    await router.push('/dispatch')
+    const wrapper = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="dispatch-alerts"]').text()).toContain('记录可能已过期')
+    await wrapper.get('[data-testid="dispatch-alert-42"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('article[data-selected="true"]')?.getAttribute('data-alert-id')).toBe('42')
+    expect(document.querySelector('[data-testid="alert-bell-drawer"]')?.textContent).not.toContain('当前暂无待处置告警')
+    wrapper.unmount()
+  })
+
+  it('keeps catalog failures local and does not advertise dispatch until a destination is available', async () => {
+    let failed = true
+    vi.stubGlobal('fetch', makeFetchMock({ '/api/catalog': () => {
+      if (failed) throw new Error('catalog unavailable')
+      return diningCatalog
+    } }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    const status = () => wrapper.get('[data-testid="task-status"]')
+    expect(status().text()).toContain('暂停派发')
+    expect(status().text()).toContain('目的地目录载入失败')
+    expect(wrapper.get('[data-testid="global-motion-lock"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="dispatch-tab-whitelist"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="guest-floors"]').exists()).toBe(true)
+    failed = false
+    await wrapper.findAll('button').find(b => b.text() === '重新载入')!.trigger('click')
+    await flushPromises()
+    expect(status().text()).toContain('可派发')
+    expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('distinguishes an unavailable dispatch history from a confirmed empty history', async () => {
+    let available = false
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/state': () => ({ ...navigationState(), recent_dispatches: available ? [] : undefined })
+    }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    await wrapper.get('[data-testid="scope-recent"]').trigger('click')
+    expect(wrapper.text()).toContain('最近派发记录待核实')
+    expect(wrapper.text()).not.toContain('暂无已确认的派发记录')
+    available = true
+    await refreshNavigation()
+    expect(wrapper.text()).toContain('暂无已确认的派发记录')
+    wrapper.unmount()
+  })
+
+  it('keeps a stop within reach after scrolling behind the header and never makes the shortcut resume a held route', async () => {
+    let notify!: (records: Partial<IntersectionObserverEntry>[]) => void
+    const disconnect = vi.fn()
+    const original = window.IntersectionObserver
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: typeof notify) { notify = callback }
+      observe() {}
+      disconnect = disconnect
+    })
+    let phase = 'NAVIGATING'
+    const pause = vi.fn(() => { phase = 'WAITING_GUEST'; return { ok: true } })
+    const resume = vi.fn()
+    const motionLock = vi.fn()
+    vi.stubGlobal('fetch', makeFetchMock({
+      '/api/state': () => navigationState({ kind: 'nav', phase, owner_id: 'route', poi_id: 'front_desk',
+        hold_id: phase === 'WAITING_GUEST' ? 'retained' : null }),
+      '/api/robot/nav/pause': pause, '/api/robot/nav/resume': resume, '/api/robot/motion-pause': motionLock
+    }))
+    const router = makeRouter()
+    await router.push('/dispatch')
+    const wrapper = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body })
+    try {
+      await flushPromises()
+      notify([{ isIntersecting: false, boundingClientRect: new DOMRect(0, 66, 320, 1), rootBounds: new DOMRect(0, 68, 320, 600) }])
+      await flushPromises()
+      const shortcuts = () => Array.from(document.querySelectorAll<HTMLButtonElement>('#dispatch-toolbar button'))
+      expect(shortcuts().map(b => b.textContent?.trim())).toContain('暂停带路')
+      shortcuts().find(b => b.textContent?.includes('暂停带路'))!.click()
+      await flushPromises()
+      expect(pause).toHaveBeenCalledOnce()
+      expect(shortcuts()).toHaveLength(1)
+      expect(shortcuts()[0].getAttribute('aria-label')).toBe('查看任务与安全')
+      shortcuts()[0].click()
+      await flushPromises()
+      expect(document.activeElement).toBe(wrapper.get('#dispatch-task').element)
+      expect(motionLock).not.toHaveBeenCalled()
+      expect(pause).toHaveBeenCalledOnce()
+      expect(resume).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      vi.stubGlobal('IntersectionObserver', original)
+    }
+    expect(disconnect).toHaveBeenCalled()
+  })
+
   it('lists each dining destination once and sends only the selected key and current page revision', async () => {
     const send = vi.fn((_url: string, _init?: RequestInit) => ({ ok: true }))
     const gotoPoi = vi.fn()
@@ -709,7 +1268,9 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     vi.stubGlobal('fetch', makeFetchMock({ '/api/catalog': () => diningCatalog, '/api/state': () => navigationState(task) }))
     const wrapper = mount(DispatchView)
     await flushPromises()
-    expect(wrapper.get('[data-testid="nav-target"]').text()).toContain('电梯通道口（12号由拳包厢指引）')
+    expect(wrapper.get('[data-testid="nav-target"]').text()).toContain('宾客目标 · 12号由拳包厢')
+    expect(wrapper.get('[data-testid="nav-target"]').text()).toContain('13F')
+    expect(wrapper.get('[data-testid="nav-stop"]').text()).toBe('实际停靠 · 1F 电梯通道口')
     await wrapper.get('[aria-label="按名称或编号查找包厢"]').setValue('由拳')
     const current = wrapper.findAll('[aria-current="true"]')
     expect(current).toHaveLength(1)
@@ -861,7 +1422,13 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
 
   it.each([
     { motion_paused: true }, { dashboard_motion_pending: true }, { motion_revision: '' },
+    { motion_safety: undefined }, { motion_safety: { ok: false, detail: '安全信息待核实' } },
+    { privacy_session_id: 'held' }, { robot_telemetry: { battery_pct: [14, 86] } },
+    { robot_telemetry: { battery_pct: [82, null] } }, { robot_telemetry: { battery_pct: [82, 101] } },
     { robot_status: { online: false } }, { robot_telemetry: { pose: { floor: '2F' } } },
+    { robot_telemetry: { online: false } }, { robot_telemetry: { error: 'SENSOR_FAULT' } },
+    { robot_telemetry: { ok: null } }, { robot_telemetry: { online: null } },
+    { robot_status: { online: true, health: { online: false }, telemetry: defaultSummary.robot } },
     { robot_status: { online: true }, robot_telemetry: { pose: { floor: '1F' } } },
     { robot_status: { online: true }, robot_telemetry: undefined },
     { robot_telemetry: { estop: true } }, { robot_telemetry: { charging: true } },
@@ -899,7 +1466,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     }))
     const wrapper = mount(DispatchView)
     await flushPromises()
-    expect(wrapper.text()).toContain('共位 · 大堂洗手间')
+    expect(wrapper.text()).toContain('停靠 · 1F 大堂洗手间旁')
     expect(wrapper.text()).toContain('直走至道路尽头后右转')
     await wrapper.get('[data-testid="goto-niandai"]').trigger('click')
     await flushPromises()
@@ -921,7 +1488,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     const wrapper = mount(DispatchView)
     await flushPromises()
     expect(wrapper.text()).toContain('停在走廊入口，向左指引')
-    expect(wrapper.text()).not.toContain('共位 ·')
+    expect(wrapper.text()).not.toContain('共位停靠 ·')
     await wrapper.get('[data-testid="goto-hecheng"]').trigger('click')
     await flushPromises()
     expect(goto).toHaveBeenCalledTimes(1)
@@ -1017,5 +1584,34 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     expect(wrapper2.text()).not.toContain('导览中 · 第 5/5 站')
 
     wrapper2.unmount()
+  })
+
+  it('surfaces actionStopUnconfirmed as critical red status on both AppShell and DashboardView', async () => {
+    __resetBotStateForTests()
+    vi.stubGlobal(
+      'fetch',
+      makeFetchMock({
+        '/api/state': () => ({
+          mock: true,
+          motion_paused: false,
+          proactive_muted: false,
+          active_task: null,
+          robot_telemetry: { estop: false, motion_stop_unconfirmed: true },
+          robot_status: { online: true, telemetry: { ...defaultSummary.robot, estop: false, motion_stop_unconfirmed: true } },
+          open_alerts: [],
+          recent_events: []
+        })
+      })
+    )
+    const router = makeRouter()
+    router.push('/')
+    await router.isReady()
+    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('动作停止未确认')
+    expect(wrapper.text()).not.toContain('大堂待命')
+    const heroDots = wrapper.findAll('.bg-red-400')
+    expect(heroDots.length).toBeGreaterThanOrEqual(1)
+    wrapper.unmount()
   })
 })

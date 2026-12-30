@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { AlertTriangle, Bell, CheckCircle2, ClipboardCheck, X } from 'lucide-vue-next'
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 import {
   formatAlertCode,
   formatDateTime,
@@ -12,6 +13,7 @@ import type { AlertRecord, ResolutionCode } from '@/services/api'
 
 const props = defineProps<{
   open: boolean
+  selectedId?: number | null
   alerts: AlertRecord[]
   busyId: number | null
   notice: string
@@ -25,12 +27,18 @@ const emit = defineEmits<{
 }>()
 
 const drawer = ref<HTMLDialogElement>()
+const list = ref<HTMLDivElement>()
+const orderedAlerts = computed(() => {
+  const selected = props.alerts.find(item => item.id === props.selectedId)
+  return selected ? [selected, ...props.alerts.filter(item => item !== selected)] : props.alerts
+})
 const selectedResolution = reactive<Record<number, ResolutionCode>>({})
 
 watch(
   () => props.open,
   (open) => {
     if (open) {
+      if (list.value) list.value.scrollTop = 0
       if (drawer.value && typeof drawer.value.showModal === 'function' && !drawer.value.open) {
         drawer.value.showModal()
       }
@@ -98,19 +106,21 @@ function severityBadge(level: string): string {
           {{ props.notice }}
         </p>
 
-        <div class="flex-1 space-y-3 overflow-y-auto bg-nanhu-paper/45 p-4">
+        <div ref="list" class="flex-1 space-y-3 overflow-y-auto bg-nanhu-paper/45 p-4">
           <div
             v-if="!props.notice && props.alerts.length === 0"
             class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-nanhu-border bg-white/80 py-14 text-center"
           >
             <CheckCircle2 class="h-10 w-10 text-emerald-600" />
             <p class="mt-3 font-serif text-sm font-semibold text-nanhu-jade">当前暂无待处置告警</p>
-            <p class="mt-1 text-xs text-nanhu-ink-subtle">大堂礼宾与运动安全护航平稳运行中</p>
+            <p class="mt-1 text-xs text-nanhu-ink-subtle">运动状态请以实时任务与安全面板为准</p>
           </div>
 
           <article
-            v-for="alert in props.alerts"
+            v-for="alert in orderedAlerts"
             :key="alert.id"
+            :data-alert-id="alert.id"
+            :data-selected="alert.id === props.selectedId || undefined"
             class="rounded-2xl border p-4 transition"
             :class="
               alert.resolved
@@ -120,6 +130,7 @@ function severityBadge(level: string): string {
                   : 'border-nanhu-cinnabar/35 bg-nanhu-cinnabar-wash/70 shadow-sm'
             "
           >
+            <p v-if="alert.id === props.selectedId" class="mb-2 text-xs font-semibold text-nanhu-jade">来自带路与安全 · 已定位此告警</p>
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5">
                 <span
@@ -149,6 +160,14 @@ function severityBadge(level: string): string {
                 </span>
               </div>
 
+              <div v-else-if="alert.checkin_linked" class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span v-if="alert.checkin_task_id === null" class="font-semibold text-nanhu-cinnabar">工单待同步，请直接联系一楼前台。</span>
+                <span v-else><template v-if="alert.checkin_task_id">工单 #{{ alert.checkin_task_id }} · </template>{{ alert.acknowledged ? '前台已接手，待现场处理' : '等待前台接手' }}</span>
+                <RouterLink v-if="alert.checkin_task_id === null" to="/dispatch?tab=checkin" class="font-semibold text-nanhu-jade underline"
+                  @click="emit('close')">查看陪护与同步状态</RouterLink>
+                <RouterLink v-else to="/pms?tab=tasks&origin=checkin" class="rounded-lg bg-nanhu-jade px-3 py-2 font-semibold text-white"
+                  @click="emit('close')">查看入住求助工单</RouterLink>
+              </div>
               <div v-else class="space-y-2.5">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <span

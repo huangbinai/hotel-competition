@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { AlertTriangle, Check, CircleStop, Pause, Play, Repeat2, RotateCcw, ShieldCheck, SkipForward } from 'lucide-vue-next'
-import { useBotState } from '@/composables/useBotState'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { AlertOctagon, AlertTriangle, Check, CircleStop, Maximize2, Minimize2, Pause, Play, Repeat2, RotateCcw, ShieldCheck, SkipForward } from 'lucide-vue-next'
+import { openEstopKey, useBotState } from '@/composables/useBotState'
 import { api, formatApiError, type ProgramLive } from '@/services/api'
+import { waitRoles } from './steps'
 
 const emit = defineEmits<{ finished: [] }>()
 const { activeTask, showToast, refreshAll, programEvent, health } = useBotState()
@@ -11,6 +12,12 @@ const verifiedIdle = ref(false)
 const directorPanel = ref<HTMLElement>()
 const error = ref('')
 const pending = ref('')
+const expanded = ref(false)
+const openEstop = inject(openEstopKey, undefined)
+function escape(event: KeyboardEvent) {
+  if (event.key === 'Escape' && !document.querySelector('dialog[open]')) expanded.value = false
+}
+watch(() => live.value?.owner_id, () => { expanded.value = false })
 let timer: number
 let epoch = 0
 let lastRequest = 0
@@ -49,7 +56,8 @@ const controls = [
   { key: 'replay', title: '重播本步', icon: Repeat2 },
   { key: 'skip', title: '跳过本步', icon: SkipForward }
 ]
-const options = computed(() => controls.filter(c => live.value?.controls?.includes(c.key)))
+const required = computed(() => live.value?.status === 'waiting' && live.value?.wait_mode !== 'optional')
+const options = computed(() => controls.filter(c => live.value?.controls?.includes(c.key) && !(c.key === 'skip' && required.value)))
 const problem = computed(() => ['blocked', 'failed', 'inventory_failed'].includes(live.value?.status || ''))
 const time = computed(() => {
   const sec = Math.ceil(live.value?.remaining_sec ?? 0)
@@ -84,7 +92,7 @@ async function load() {
 }
 async function control(action: string) {
   const current = live.value
-  if (!current || (pending.value && action !== 'stop') || (error.value && action !== 'stop')) return
+  if (!current || (action === 'skip' && required.value) || (pending.value && action !== 'stop') || (error.value && action !== 'stop')) return
   if (action === 'static' && !window.confirm('从当前环节起仅播放语音和画面，本场不再下发肢体动作。确认继续？')) return
   pending.value = action
   try {
@@ -109,7 +117,12 @@ watch(activeTask, task => {
     loading = false
     if (next.owner_id === live.value?.owner_id && next.version === live.value.version) {
       live.value = { ...live.value, detail: next.detail, countdown_left: next.countdown_left }
-    } else live.value = next
+    } else {
+      live.value = next
+      // Task broadcasts omit script text and elapsed time. Refresh the new
+      // cue immediately without waiting for the next polling interval.
+      if (timer) void load()
+    }
   } else if (live.value) void load()
 }, { immediate: true })
 watch(() => [live.value?.owner_id, live.value?.status], ([owner, status], old) => {
@@ -131,33 +144,45 @@ watch(programEvent, e => {
   }
 })
 onMounted(() => {
+  window.addEventListener('keydown', escape)
   void load()
   timer = window.setInterval(() => {
     if (!loading && Date.now() - lastRequest >= (live.value ? 450 : 4000)) void load()
   }, 500)
 })
-onBeforeUnmount(() => { disposed = true; epoch++; window.clearInterval(timer) })
+onBeforeUnmount(() => { disposed = true; epoch++; window.clearInterval(timer); window.removeEventListener('keydown', escape) })
 defineExpose({ load, verifiedIdle })
 </script>
 
 <template>
-  <section v-if="live" ref="directorPanel" class="nanhu-card space-y-3 p-4 sm:p-5" :class="problem ? 'border-nanhu-cinnabar/50' : 'border-nanhu-jade/30'" data-testid="live-director">
-    <header class="flex flex-wrap items-center justify-between gap-3">
+  <section v-if="live" ref="directorPanel" class="nanhu-card space-y-3 p-4 sm:p-5" :class="[problem ? 'border-nanhu-cinnabar/50' : 'border-nanhu-jade/30', { 'director-expanded': expanded }]" data-testid="live-director">
+    <header class="flex flex-wrap items-center justify-between gap-3 bg-white">
       <div class="min-w-0">
         <p class="mb-1 text-xs font-semibold text-nanhu-gold-dark">现场导演 · {{ !health ? '正在核对运行环境' : health.mock ? '模拟机器人' : '机器人演出' }}{{ live.static_mode ? ' · 纯语音和表情' : '' }}</p>
         <h2 class="panel-heading break-words">{{ live.name }}</h2>
       </div>
-      <button class="p2-btn !border-nanhu-cinnabar !bg-nanhu-cinnabar !text-white" :disabled="pending === 'stop'" @click="control('stop')">
+      <button class="p2-btn !border-nanhu-cinnabar" :class="expanded ? '!text-nanhu-cinnabar' : '!bg-nanhu-cinnabar !text-white'" :disabled="pending === 'stop'" @click="control('stop')">
         <CircleStop />{{ pending === 'stop' ? '正在停止…' : '结束演出' }}
+      </button>
+      <button v-if="expanded && openEstop" type="button" class="p2-btn !border-nanhu-cinnabar !bg-nanhu-cinnabar !text-white" @click="openEstop()">
+        <AlertOctagon />紧急急停
+      </button>
+      <button class="p2-btn" :aria-pressed="expanded" @click="expanded = !expanded">
+        <component :is="expanded ? Minimize2 : Maximize2" />{{ expanded ? '退出全屏' : '全屏导演台' }}
       </button>
     </header>
     <div class="grid gap-3 rounded-xl bg-nanhu-mist/70 p-3 text-sm sm:grid-cols-[1fr_1fr_auto] sm:items-center">
       <div aria-live="polite">
         <p class="mb-1 text-xs font-medium text-nanhu-ink-muted">{{ labels[live.status] || '准备中' }} · {{ live.step_number ? `第 ${live.step_number}/${live.total_steps} 步` : `共 ${live.total_steps} 步` }}</p>
-        <strong class="break-words text-nanhu-jade">{{ live.step_label || '等待就绪' }} <span v-if="live.countdown_left" class="text-xl tabular-nums text-nanhu-gold-dark">{{ live.countdown_left }}</span></strong>
+        <strong class="break-words text-nanhu-jade">{{ live.step_label || '等待就绪' }} <span v-if="!error && !live.transitioning && live.status === 'running' && live.countdown_left" class="text-xl tabular-nums text-nanhu-gold-dark">{{ live.countdown_left }}</span></strong>
       </div>
       <div><p class="mb-1 text-xs text-nanhu-ink-muted">下一环节</p><span class="break-words">{{ live.next_label || (live.status === 'starting' ? '正在检查节目' : '演出收尾') }}</span></div>
       <div><p class="mb-1 text-xs text-nanhu-ink-muted">预计剩余 · 不含等待</p><span class="text-lg font-semibold tabular-nums text-nanhu-jade">{{ time }}</span></div>
+    </div>
+    <div v-if="!error && !live.transitioning" class="space-y-2 break-words text-sm">
+      <p v-if="live.current_line" class="director-line font-medium text-nanhu-jade"><span class="mr-2 text-xs text-nanhu-ink-muted">本步台词</span>{{ live.current_line }}</p>
+      <p v-if="live.next_line" class="director-next text-nanhu-ink-muted">下一句 · {{ live.next_line }}</p>
+      <p v-if="live.handoff && live.status === 'running'" class="text-xs text-nanhu-gold-dark">约 {{ Math.ceil(live.handoff.in_sec) }} 秒后 · 第 {{ live.handoff.step_number }} 步 · {{ live.handoff.label }}</p>
     </div>
     <div role="progressbar" aria-label="本场演出进度" :aria-valuenow="live.progress_pct || 0" aria-valuemin="0" aria-valuemax="100" class="h-1.5 overflow-hidden rounded-full bg-nanhu-mist">
       <div class="h-full rounded-full bg-nanhu-jade transition-all" :style="{ width: `${live.progress_pct || 0}%` }"></div>
@@ -171,12 +196,36 @@ defineExpose({ load, verifiedIdle })
       </div>
     </div>
     <p v-else-if="live.status === 'paused'" class="text-xs text-nanhu-ink-muted">本步已中断。确认现场停稳后继续，将从本步开头重新执行。</p>
-    <p v-else-if="live.status === 'waiting'" class="text-sm font-medium text-nanhu-gold-dark">请和现场司仪核对后继续，等待超过 10 分钟将自动结束。</p>
+    <p v-else-if="live.status === 'waiting'" class="director-next text-sm font-medium text-nanhu-gold-dark">{{ waitRoles[live.wait_role || 'stage'] }} · {{ required ? '必需确认，不可跳过' : '普通等待，可跳过。跳过后立即进入下一步，并记录为跳过' }} · {{ live.wait_elapsed_sec == null ? '正在同步等待时间' : `已等 ${live.wait_elapsed_sec} 秒` }}，10 分钟未操作将结束本场。</p>
     <p v-else-if="live.awaiting_completion" class="text-sm font-medium text-nanhu-gold-dark">本步已超过预计时长，正在等待设备完成回执。</p>
     <div class="flex flex-wrap gap-2">
       <button v-for="cmd in options" :key="cmd.key" class="p2-btn" :class="{ primary: ['confirm','retry','resume'].includes(cmd.key) }"
         :disabled="Boolean(error || pending || live.transitioning)" @click="control(cmd.key)"><component :is="cmd.icon" />{{ cmd.title }}</button>
     </div>
+    <div class="flex flex-wrap gap-4 text-xs text-nanhu-jade">
+      <a href="/programs/cues/host" target="_blank" rel="noopener" class="hover:underline">司仪提词屏 ↗</a>
+      <a href="/programs/cues/photo" target="_blank" rel="noopener" class="hover:underline">摄影提示屏 ↗</a>
+    </div>
   </section>
   <p v-else-if="error" class="rounded-xl bg-amber-50 p-3 text-xs text-amber-900" role="alert">{{ error }}</p>
 </template>
+
+<style scoped>
+.director-expanded {
+  position: fixed; inset: 0; z-index: 40; overflow: auto; overscroll-behavior: contain;
+  padding: clamp(1rem, 4vw, 5rem); border-radius: 0; background: white;
+}
+.director-expanded header { position: sticky; top: 0; z-index: 1; padding-block: .75rem; }
+.director-expanded header > div { flex: 1 1 15rem; }
+.director-expanded .panel-heading, .director-expanded strong { font-size: clamp(1.4rem, 2.6vw, 2.6rem); line-height: 1.35; }
+.director-expanded .director-line { font-size: clamp(1.7rem, 3.7vw, 4rem); line-height: 1.5; margin-block: 1.25rem; }
+.director-expanded .director-next { font-size: clamp(1rem, 2vw, 1.75rem); line-height: 1.5; }
+.director-expanded .p2-btn { min-height: 3.25rem; padding-inline: 1.2rem; font-size: 1rem; }
+.director-expanded .grid > div { min-width: 0; }
+.director-expanded .grid span { font-size: clamp(1.1rem, 2vw, 1.8rem); line-height: 1.4; }
+@media (max-width: 640px) {
+  .director-expanded header { gap: .4rem; }
+  .director-expanded header > div { flex-basis: 100%; }
+  .director-expanded header .p2-btn { font-size: .85rem; min-height: 2.8rem; padding-inline: .55rem; }
+}
+</style>

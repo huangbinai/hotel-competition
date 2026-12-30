@@ -202,6 +202,7 @@ export const CORE_ROOM_STATUS_LABELS: Record<string, string> = {
 }
 
 export const PMS_TASK_TYPE_LABELS: Record<string, string> = {
+  checkin_help: '入住求助',
   turnover_clean: '退房翻房清洁',
   pre_arrival_prep: '预抵客房准备',
   rush_turnover: '抢房加急翻房',
@@ -238,9 +239,16 @@ export function formatHeadScreenName(assetId: unknown): string {
   return HEAD_SCREEN_LABELS[key] || '曲面头屏画面'
 }
 
+let programResourceLabels = new Map<string, string>()
+
+export function setProgramResourceLabels(items: { id: string; label: string }[]) {
+  programResourceLabels = new Map(items.map(item => [item.id, item.label]))
+}
+
 export function formatGestureName(gestureId: unknown): string {
   const key = String(gestureId || '').trim()
   if (!key) return '礼仪动作'
+  if (key.startsWith('sync_')) return programResourceLabels.get(key) || '待重新核验的动作'
   return GESTURE_LABELS[key] || '礼仪互动'
 }
 
@@ -279,6 +287,8 @@ export function formatRobotMode(mode: string | null | undefined): string {
       return '盛典演出中'
     case 'CHECKIN_GUIDE':
       return '入住陪护中'
+    case 'CHECKIN_PRIVACY':
+      return '入住隐私锁定'
     case 'ELEVATOR_ESCORT':
       return '乘梯指引中'
     case 'PAUSED':
@@ -318,12 +328,22 @@ export function formatAlertCode(code: string | null | undefined): string {
   const map: Record<string, string> = {
     ESTOP_TRIGGERED: '安全急停已触发',
     ESTOP_ACTIVE: '急停锁定状态',
-    CHECKIN_HANDOFF: '自助入住人工接手',
+    CHECKIN_HANDOFF: '自助入住求助',
+    CHECKIN_DOCUMENT_TIP: '入住证件提示',
+    CHECKIN_STOP_UNCONFIRMED: '核验前停车未确认',
     FRONT_DESK_ASSIST: '前台礼宾协助请求',
     CLEARANCE_BLOCKED: '2 米安全净空拦截',
     WHITELIST_BLOCKED: '楼层乘梯权限拦截',
     LOW_BATTERY: '机器人电量提醒',
     NAV_FAILED: '大堂带路遇阻',
+    NAV_STALLED: '带路通道持续受阻',
+    NAV_PATH_BLOCKED: '带路通道受阻',
+    NAV_LEG_TIMEOUT: '带路超时',
+    NAV_CANCEL_FAILED: '结束带路时停车未确认',
+    NAV_RETURN_DENIED: '返航复检或下发未通过',
+    NAV_MAP_CHANGED: '地图或停靠点已变更，请重新确认路线',
+    ARRIVAL_ACTION_UNCONFIRMED: '到点动作结束未确认，已取消返航',
+    TOUR_STOP_DENIED: '导览点位复检未通过',
     NAV_STOP_UNCONFIRMED: '导航停车未确认，请立即现场核实',
     ROBOT_OFFLINE: '设备连接中断',
     GUEST_ASSIST_NEEDED: '宾客请求人工协助'
@@ -364,12 +384,13 @@ export interface HumanEventView {
   statusClass: string
 }
 
-const CHECKIN_STEP_ZH: Record<string, string> = {
-  welcome_kiosk: '抵达自助入住机',
-  scan_id: '引导读取身份证',
-  face_verify: '静候隐私核验',
-  take_card: '提示领取房卡',
-  completed: '入住陪护完成'
+export const CHECKIN_STEP_ZH: Record<string, string> = {
+  welcome_kiosk: '询问是否需要陪护',
+  scan_id: '证件读取指引',
+  face_verify: '核验静候',
+  take_card: '取卡指引',
+  elevator_offer: '询问电梯带路',
+  completed: '陪护结束'
 }
 
 const CATEGORY_ZH: Record<string, string> = {
@@ -409,7 +430,7 @@ export function formatHumanEvent(ev: {
   const p = (ev.payload && typeof ev.payload === 'object' ? ev.payload : {}) as Record<string, unknown>
 
   // Suppress purely internal state plumbing events on executive pages.
-  if (name === 'active_task_changed' || name === 'step_started') {
+  if (cat === 'floor_access' || name === 'active_task_changed' || name === 'step_started') {
     return null
   }
 
@@ -612,18 +633,55 @@ export function formatHumanEvent(ev: {
       title = '开启自助入住陪护'
       summary = `${LANG_LABELS[String(p.lang || 'zh')] || '中文'}伴随引导`
       setStatus('started')
+    } else if (name === 'settings_changed') {
+      title = '已更新自助入住默认设置'
+      summary = `快速引导 ${p.quick_sec} 秒 · 按需陪护 ${p.assisted_sec} 秒，下次生效`
+      setStatus('completed')
+    } else if (name === 'waiting') {
+      title = '自助入住原地静候'
+      const outcome = p.privacy_hold ? '仍保持隐私运动锁' : p.return_on_end ? '复检通过后返回迎宾点' : '原地结束'
+      summary = `无交互 ${p.idle_sec} 秒后${outcome}`
+      setStatus('running')
     } else if (name === 'step_changed') {
       const stepZh = CHECKIN_STEP_ZH[String(p.step || '')] || '推进下一环节'
       title = '自助入住进度更新'
-      summary = stepZh
+      summary = p.return_pending ? '已结束陪护，正在核对返航状态' : stepZh
       setStatus(p.status === 'completed' ? 'completed' : 'running')
     } else if (name === 'handoff') {
       title = '自助入住转前台人工'
-      summary = typeof p.reason === 'string' && p.reason ? p.reason : '已通知前台专员接手'
+      summary = typeof p.reason === 'string' && p.reason ? p.reason : '等待前台接手'
       setStatus('blocked')
+    } else if (name === 'ticket_updated') {
+      title = `入住求助工单 #${p.task_id}`
+      summary = p.task_status === 'completed' ? '前台已处理' : p.task_status === 'in_progress' ? '前台已接手' : '等待前台接手'
+      setStatus(p.task_status === 'completed' ? 'completed' : 'running')
+    } else if (name === 'privacy_released') {
+      title = '现场确认核验结束'
+      summary = '隐私运动锁已解除，其他安全限制仍生效'
+      setStatus('completed')
+    } else if (name === 'prompt_unconfirmed') {
+      title = '入住陪护语音未确认播完'
+      summary = '请现场说明，必要时重播'
+      setStatus('blocked')
+    } else if (name === 'timed_out') {
+      title = '自助入住陪护超时'
+      summary = p.privacy_hold ? '仍保持隐私运动锁，待现场确认' : p.return_pending ? '已结束陪护，正在核对返航状态' : '已结束陪护，未自动返航'
+      setStatus('cancelled')
+    } else if (name === 'return_started') {
+      title = '入住陪护结束，返回迎宾点'
+      summary = `${p.trigger === 'declined' ? '宾客谢绝陪护' : '等候结束'} · 已派发返航任务 #${p.task_id}`
+      setStatus('running')
+    } else if (name === 'return_blocked') {
+      title = '入住陪护结束，返航未确认'
+      summary = p.code === 'NAV_CHANGED' ? '任务或安全状态已变化，未重试' : '请核对当前任务和现场安全状态，系统不会自动重试'
+      setStatus('blocked')
+    } else if (name === 'return_cancelled') {
+      title = '已取消本次入住陪护的自动返航'
+      summary = '收到停止指令，结束陪护后留在原地'
+      setStatus('cancelled')
     } else if (name === 'cancelled') {
       title = '结束自助入住陪护'
-      summary = '会话已礼貌结束'
+      summary = p.privacy_hold ? '仍保持隐私运动锁，待现场确认' : p.return_pending ? '已结束陪护，正在核对返航状态' : '会话已结束'
       setStatus('cancelled')
     } else {
       title = '自助入住伴随'
@@ -643,12 +701,12 @@ export function formatHumanEvent(ev: {
       summary = '机器人恢复大堂待命状态'
       setStatus('completed')
     } else if (name === 'whitelist_updated') {
-      title = '楼层通行权限已更新'
-      summary = '宾客与员工乘梯白名单已同步'
+      title = '人员楼层白名单已更新'
+      summary = '已保存宾客与员工的模拟核验规则，机器人仍限于 1F'
       setStatus('completed')
     } else if (name === 'floor_access_blocked') {
       const roleZh = p.role === 'staff' ? '员工' : '宾客'
-      title = '乘梯权限拦截'
+      title = '人员白名单模拟拦截'
       summary = `${roleZh}访问 ${String(p.floor || '')} 未在授权范围内`
       setStatus('blocked')
     } else if (name === 'goto_denied' || name === 'gesture_denied') {

@@ -27,9 +27,8 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (id.includes('node_modules/three/build/three.core.js')) return 'three-core'
-          if (id.includes('node_modules/echarts') || id.includes('node_modules/zrender')) {
-            return 'echarts'
-          }
+          if (id.includes('node_modules/zrender/')) return 'zrender'
+          if (id.includes('node_modules/echarts/')) return 'echarts'
         }
       }
     }

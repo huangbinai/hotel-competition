@@ -106,8 +106,10 @@ SEED_PROGRAMS: list[dict[str, Any]] = [
         "description": "大堂快闪迎宾：热情迎宾屏 + 挥手致意 + 活力独舞",
         "items": [
             {"type": "head_screen", "label": "热情迎宾表情", "asset_id": "hotel_expr_welcome", "duration_sec": 0.5},
-            {"type": "gesture", "label": "挥手致意", "gesture_id": "wave_hands", "duration_sec": 0.8},
-            {"type": "dance", "label": "活力独舞", "gesture_id": "solo_dance_01", "duration_sec": 1.2},
+            {"type": "gesture", "label": "挥手致意", "gesture_id": "wave_hands", "duration_sec": 0.8,
+             "static_text": "欢迎光临嘉兴南湖雷迪森酒店！"},
+            {"type": "dance", "label": "活力独舞", "gesture_id": "solo_dance_01", "duration_sec": 1.2,
+             "static_text": "愿您在南湖畔度过一段轻松愉快的时光！"},
         ],
     },
 ]
@@ -178,6 +180,11 @@ class Database:
         conn = self._require()
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS robot_catalog_snapshot (
+                mode TEXT PRIMARY KEY,
+                snapshot TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts TEXT NOT NULL,
@@ -218,6 +225,37 @@ class Database:
                 role TEXT PRIMARY KEY,
                 floors_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS map_waypoints (
+                map_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                poi_id TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                yaw REAL NOT NULL DEFAULT 0.0,
+                category TEXT NOT NULL DEFAULT 'custom',
+                note TEXT NOT NULL DEFAULT '',
+                arrival_json TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (map_id, id)
+            );
+
+            CREATE TABLE IF NOT EXISTS map_zones (
+                map_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                name TEXT NOT NULL,
+                zone_type TEXT NOT NULL,
+                points_json TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (map_id, id)
             );
 
             CREATE TABLE IF NOT EXISTS pms_bookings (
@@ -263,6 +301,15 @@ class Database:
                 PRIMARY KEY (source_mode, day, item)
             );
             CREATE INDEX IF NOT EXISTS pms_unsealed_usage ON pms_daily_usage(source_mode, day) WHERE sealed=0;
+            CREATE TABLE IF NOT EXISTS pms_forecast_history (
+                source_mode TEXT NOT NULL,
+                day TEXT NOT NULL,
+                item TEXT NOT NULL REFERENCES pms_inventory(item),
+                baseline INTEGER NOT NULL,
+                calibrated INTEGER,
+                stage TEXT NOT NULL CHECK (stage IN ('ready','warming','disabled')),
+                PRIMARY KEY (source_mode, day, item)
+            );
             CREATE TABLE IF NOT EXISTS pms_purchases (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 source_mode TEXT NOT NULL,
@@ -288,6 +335,7 @@ class Database:
                 bias_before INTEGER NOT NULL,
                 bias_after INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS pms_item_moves ON pms_inventory_moves(item, ts, id);
             CREATE TABLE IF NOT EXISTS pms_tasks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 source_mode TEXT NOT NULL,
@@ -374,6 +422,7 @@ class Database:
             );
             """
         )
+        self._init_checkin_settings()
         ts = now_iso()
         legacy_deductions = "cleared_on" not in {r["name"] for r in conn.execute("PRAGMA table_info(pms_checkout_deductions)")}
         pre_inventory_cols = {row["name"] for row in conn.execute("PRAGMA table_info(pms_inventory)")}
@@ -393,6 +442,16 @@ class Database:
                 "ewma_last_day": "TEXT",
             },
             "pms_inventory_moves": {"purchase_id": "INTEGER"},
+            "map_waypoints": {"arrival_json": "TEXT"},
+            "checkin_sessions": {
+                "version": "INTEGER NOT NULL DEFAULT 1",
+                "privacy_hold": "INTEGER NOT NULL DEFAULT 0",
+                "stop_unconfirmed": "INTEGER NOT NULL DEFAULT 0",
+                "help_reason": "TEXT",
+                "alert_id": "INTEGER",
+                "task_id": "INTEGER",
+                "task_status": "TEXT",
+            },
             "pms_tasks": {
                 "active_key": "TEXT",
                 "origin": "TEXT NOT NULL DEFAULT 'auto'",
@@ -416,6 +475,7 @@ class Database:
                 "last_detail": "TEXT",
                 "fallback_static": "INTEGER NOT NULL DEFAULT 0",
                 "busy_wait_sec": "INTEGER NOT NULL DEFAULT 120",
+                "buffer_sec": "INTEGER NOT NULL DEFAULT 0",
             },
         }.items():
             columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -424,6 +484,8 @@ class Database:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS pms_active_task ON pms_tasks(source_mode, active_key) "
                      "WHERE active_key IS NOT NULL")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS checkin_alert ON checkin_sessions(alert_id) "
+                     "WHERE alert_id IS NOT NULL")
         conn.execute("CREATE INDEX IF NOT EXISTS pms_deduction_cycle ON pms_checkout_deductions(source_mode, cleared_on)")
         if legacy_deductions:
             # Earlier ledgers only recorded the requested BOM. Do not replay historical issues.
@@ -630,6 +692,8 @@ class Database:
         d = dict(row)
         d["acknowledged"] = bool(d.get("acknowledged"))
         d["resolved"] = bool(d.get("resolved"))
+        if "checkin_linked" in d:
+            d["checkin_linked"] = bool(d["checkin_linked"])
         return d
 
     def record_alert(self, level: str, code: str, message: str, *, ts: str | None = None) -> int:
@@ -702,7 +766,10 @@ class Database:
             clauses.append("resolved = 0")
         if unacknowledged_only:
             clauses.append("acknowledged = 0 AND resolved = 0")
-        sql = "SELECT * FROM alerts"
+        sql = (
+            "SELECT alerts.*, c.alert_id IS NOT NULL AS checkin_linked, c.task_id AS checkin_task_id "
+            "FROM alerts LEFT JOIN checkin_sessions c ON c.alert_id=alerts.id AND c.status='handoff'"
+        )
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY resolved ASC, acknowledged ASC, id DESC LIMIT ?"
@@ -735,7 +802,7 @@ class Database:
                 """,
                 (role, json.dumps(normalized), now_iso()),
             )
-            self._conn.commit()  # type: ignore[union-attr]
+            self._maybe_commit()
         return normalized
 
     # --- PMS rooms / bookings / inventory ---
@@ -1042,7 +1109,8 @@ class Database:
         params.extend((max(1, min(limit, 500)), max(0, offset)))
         sql = (
             f"SELECT * FROM pms_tasks WHERE {where} "
-            "ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'dispatched' THEN 1 WHEN 'in_progress' THEN 2 "
+            "ORDER BY CASE WHEN origin='checkin' AND status IN ('dispatched','in_progress') THEN 0 ELSE 1 END, "
+            "CASE status WHEN 'pending' THEN 0 WHEN 'dispatched' THEN 1 WHEN 'in_progress' THEN 2 "
             "WHEN 'completed' THEN 3 ELSE 4 END, "
             "CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, "
             "id DESC LIMIT ? OFFSET ?"
@@ -1110,6 +1178,25 @@ class Database:
                 (source_mode, task_id),
             ).fetchone()
         return self._pms_task_row(row) if row else None
+
+    def ensure_checkin_task(self, source_mode: str, session_id: str, detail: str) -> dict[str, Any]:
+        """The same assistance request can be replayed across two ledger commits or a restart."""
+        key = f"checkin:{session_id}"
+        ts = now_iso()
+        with self.transaction(immediate=True) as conn:
+            conn.execute(
+                "INSERT INTO pms_tasks (source_mode,idempotency_key,task_type,priority,status,assignee_type,"
+                "title,detail,payload_json,origin,is_exception,created_at,updated_at) "
+                "VALUES (?,?,'checkin_help','urgent','dispatched','front_desk',?,?,?,'checkin',1,?,?) "
+                "ON CONFLICT(idempotency_key) DO NOTHING",
+                (source_mode, key, "一楼自助入住机 · 现场协助", detail,
+                 json.dumps({"checkin_session": session_id}), ts, ts),
+            )
+            row = conn.execute("SELECT * FROM pms_tasks WHERE source_mode=? AND idempotency_key=?",
+                               (source_mode, key)).fetchone()
+            if row is None:
+                row = conn.execute("SELECT * FROM pms_tasks WHERE idempotency_key=?", (key,)).fetchone()
+        return self._pms_task_row(row)
 
     def pms_task_summary(self, source_mode: str) -> tuple[int, int, dict[str, dict[str, Any]]]:
         with self._lock:
@@ -1241,6 +1328,58 @@ class Database:
 
     # --- Check-in companion sessions ---
 
+    def _init_checkin_settings(self) -> None:
+        """SQLite needs a table rebuild to lower the old 20-second CHECK constraint."""
+        with self.transaction(immediate=True) as conn:
+            old = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='checkin_settings'").fetchone()
+            migrate = old and "quick_sec between 20 and 60" in " ".join(old["sql"].lower().split())
+            if migrate:
+                conn.execute("ALTER TABLE checkin_settings RENAME TO checkin_settings_legacy")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS checkin_settings (
+                    id INTEGER PRIMARY KEY CHECK (id=1),
+                    default_mode TEXT NOT NULL CHECK (default_mode IN ('quick', 'assisted')),
+                    quick_sec INTEGER NOT NULL CHECK (quick_sec BETWEEN 15 AND 60),
+                    assisted_sec INTEGER NOT NULL CHECK (assisted_sec BETWEEN 45 AND 120 AND assisted_sec > quick_sec),
+                    revision INTEGER NOT NULL
+                )
+            """)
+            if migrate:
+                conn.execute("INSERT INTO checkin_settings SELECT id,default_mode,quick_sec,assisted_sec,revision "
+                             "FROM checkin_settings_legacy")
+                # Even a deliberate save of the former defaults has a newer revision.
+                conn.execute("UPDATE checkin_settings SET quick_sec=15,assisted_sec=60,revision=revision+1 "
+                             "WHERE revision=1 AND default_mode='quick' AND quick_sec=30 AND assisted_sec=90")
+                conn.execute("DROP TABLE checkin_settings_legacy")
+            conn.execute("INSERT OR IGNORE INTO checkin_settings VALUES (1,'quick',15,60,1)")
+
+    def checkin_settings(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._require().execute(
+                "SELECT default_mode,quick_sec,assisted_sec,revision FROM checkin_settings WHERE id=1"
+            ).fetchone())
+
+    def update_checkin_settings(
+        self, *, default_mode: str, quick_sec: int, assisted_sec: int, revision: int,
+    ) -> dict[str, Any] | None:
+        with self.transaction(immediate=True) as conn:
+            changed = conn.execute(
+                "UPDATE checkin_settings SET default_mode=?,quick_sec=?,assisted_sec=?,revision=revision+1 "
+                "WHERE id=1 AND revision=?", (default_mode, quick_sec, assisted_sec, revision),
+            ).rowcount
+            return self.checkin_settings() if changed else None
+
+    def checkin_attention(self) -> list[dict[str, Any]]:
+        """Unclaimed requests, including delivery failures, independent of the alert history limit."""
+        with self._lock:
+            rows = self._require().execute(
+                "SELECT c.alert_id,c.lang,c.help_reason,c.task_id,a.ts AS requested_at "
+                "FROM checkin_sessions c JOIN alerts a ON a.id=c.alert_id "
+                "WHERE c.status='handoff' AND (c.task_status IS NULL OR c.task_status='dispatched') "
+                "ORDER BY c.alert_id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def upsert_checkin_session(
         self,
         *,
@@ -1250,28 +1389,96 @@ class Database:
         step: str,
         status: str,
         retries: int = 0,
+        privacy_hold: bool = False,
+        stop_unconfirmed: bool = False,
+        help_reason: str | None = None,
+        alert_id: int | None = None,
     ) -> dict[str, Any]:
         ts = now_iso()
         with self._lock:
             self._require().execute(
                 """
-                INSERT INTO checkin_sessions (session_id, guest_label, lang, step, status, retries, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO checkin_sessions
+                    (session_id,guest_label,lang,step,status,retries,updated_at,privacy_hold,stop_unconfirmed,help_reason,alert_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
-                    step=excluded.step, status=excluded.status, retries=excluded.retries, updated_at=excluded.updated_at
+                    step=excluded.step, lang=excluded.lang, status=excluded.status, retries=excluded.retries,
+                    updated_at=excluded.updated_at, privacy_hold=excluded.privacy_hold, version=version+1,
+                    stop_unconfirmed=excluded.stop_unconfirmed, help_reason=excluded.help_reason, alert_id=excluded.alert_id
                 """,
-                (session_id, guest_label, lang, step, status, retries, ts),
+                (session_id, sanitize_guest_label(guest_label), lang, step, status, retries, ts,
+                 int(privacy_hold), int(privacy_hold and stop_unconfirmed), help_reason, alert_id),
             )
             self._maybe_commit()
-        return {
-            "session_id": session_id,
-            "guest_label": guest_label,
-            "lang": lang,
-            "step": step,
-            "status": status,
-            "retries": retries,
-            "updated_at": ts,
-        }
+            return self.get_checkin_session(session_id)
+
+    def recover_checkins(self) -> str | None:
+        """Clean shutdown cancels sessions. An orphan may have lost its last privacy write."""
+        with self.transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE checkin_sessions SET status='cancelled', version=version+1, updated_at=?, "
+                "privacy_hold=1 WHERE status='active'",
+                (now_iso(),),
+            )
+            return self.pending_privacy_session()
+
+    def pending_privacy_session(self) -> str | None:
+        with self._lock:
+            row = self._require().execute(
+                "SELECT session_id FROM checkin_sessions WHERE privacy_hold=1 ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+        return row[0] if row else None
+
+    def release_checkin_privacy(self, session_id: str, version: int) -> bool:
+        with self.transaction(immediate=True) as conn:
+            return conn.execute(
+                "UPDATE checkin_sessions SET privacy_hold=0, stop_unconfirmed=0, version=version+1, updated_at=? "
+                "WHERE session_id=? AND version=? AND status!='active' AND privacy_hold=1",
+                (now_iso(), session_id, version),
+            ).rowcount == 1
+
+    def checkin_alert_pending(self, alert_id: int) -> bool:
+        with self._lock:
+            return self._require().execute(
+                "SELECT 1 FROM checkin_sessions WHERE alert_id=? AND status='handoff' "
+                "AND (task_status IS NULL OR task_status NOT IN ('completed','cancelled'))",
+                (alert_id,),
+            ).fetchone() is not None
+
+    def pending_checkin_requests(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require().execute(
+                "SELECT * FROM checkin_sessions WHERE status='handoff' AND help_reason IS NOT NULL "
+                "AND (task_status IS NULL OR task_status NOT IN ('completed','cancelled'))"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def sync_checkin_task(self, session_id: str, task: dict[str, Any]) -> bool:
+        """Only an actual staff action can acknowledge or resolve the corresponding alert."""
+        if (task.get("idempotency_key") != f"checkin:{session_id}" or task.get("origin") != "checkin"
+                or task.get("task_type") != "checkin_help" or task.get("assignee_type") != "front_desk"
+                or type(task.get("id")) is not int or task["id"] < 1
+                or task.get("status") not in ("dispatched", "in_progress", "completed")):
+            raise ValueError("Unexpected front desk ticket receipt")
+        with self.transaction(immediate=True) as conn:
+            sess = self.get_checkin_session(session_id)
+            if not sess or sess["status"] != "handoff" or sess["task_status"] in ("completed", "cancelled"):
+                return False
+            same_ticket = sess["task_id"] == task["id"]
+            if same_ticket and (sess["task_status"] == task["status"]
+                                or sess["task_status"] == "in_progress" and task["status"] == "dispatched"):
+                return False
+            conn.execute("UPDATE checkin_sessions SET task_id=?,task_status=?,updated_at=? WHERE session_id=?",
+                         (task["id"], task["status"], now_iso(), session_id))
+            if not same_ticket and task["status"] == "dispatched" and sess["task_status"] == "in_progress":
+                # A rebuilt ledger has no staff acceptance for its replacement ticket.
+                conn.execute("UPDATE alerts SET acknowledged=0, acknowledged_at=NULL WHERE id=? AND resolved=0",
+                             (sess["alert_id"],))
+            elif task["status"] == "in_progress":
+                self.ack_alert(sess["alert_id"])
+            elif task["status"] == "completed":
+                self.resolve_alert(sess["alert_id"], "guest_assisted")
+            return True
 
     def get_checkin_session(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1279,15 +1486,21 @@ class Database:
                 "SELECT * FROM checkin_sessions WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
-        return dict(row) if row else None
+        return self._checkin_row(row) if row else None
+
+    @staticmethod
+    def _checkin_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {**dict(row), "privacy_hold": bool(row["privacy_hold"]), "stop_unconfirmed": bool(row["stop_unconfirmed"])}
 
     def list_checkin_sessions(self, limit: int = 30) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._require().execute(
-                "SELECT * FROM checkin_sessions ORDER BY updated_at DESC LIMIT ?",
+                "SELECT * FROM checkin_sessions ORDER BY privacy_hold DESC, status='active' DESC, "
+                "(status='handoff' AND help_reason IS NOT NULL AND COALESCE(task_status,'') NOT IN ('completed','cancelled')) DESC, "
+                "updated_at DESC, rowid DESC LIMIT ?",
                 (max(1, min(limit, 100)),),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [self._checkin_row(row) for row in rows]
 
     # --- Program schedules (one-shot & cron) ---
 
@@ -1304,6 +1517,7 @@ class Database:
         next_run_at: str | None = None,
         fallback_static: bool = False,
         busy_wait_sec: int = 120,
+        buffer_sec: int = 0,
     ) -> dict[str, Any]:
         ts = now_iso()
         with self.transaction() as conn:
@@ -1311,8 +1525,8 @@ class Database:
                 """
                 INSERT INTO program_schedules (
                     schedule_id, program_id, schedule_type, run_at, cron_expr, enabled, last_fired_at,
-                    created_at, next_run_at, fallback_static, busy_wait_sec
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at, next_run_at, fallback_static, busy_wait_sec, buffer_sec
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(schedule_id) DO UPDATE SET
                     program_id=excluded.program_id,
                     schedule_type=excluded.schedule_type,
@@ -1322,12 +1536,14 @@ class Database:
                     last_fired_at=excluded.last_fired_at,
                     next_run_at=excluded.next_run_at,
                     fallback_static=excluded.fallback_static,
-                    busy_wait_sec=excluded.busy_wait_sec
+                    busy_wait_sec=excluded.busy_wait_sec,
+                    buffer_sec=excluded.buffer_sec
                 """,
                 (
                     schedule_id, program_id, schedule_type, run_at, cron_expr,
                     int(bool(enabled)), last_fired_at, ts, next_run_at,
                     int(bool(fallback_static)), max(0, min(300, int(busy_wait_sec))),
+                    max(0, min(1800, int(buffer_sec))),
                 ),
             )
             row = conn.execute(
@@ -1433,6 +1649,7 @@ class Database:
                 "pms_bookings",
                 "pms_inventory_moves",
                 "pms_daily_usage",
+                "pms_forecast_history",
                 "pms_purchases",
                 "pms_tasks",
                 "pms_checkout_deductions",
@@ -1468,3 +1685,218 @@ class Database:
                         ts,
                     ),
                 )
+
+    # --- Map workspace overrides (isolated per map_id, never mutating robot map files) ---
+
+    def list_map_waypoints(self, map_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._require()
+            rows = conn.execute(
+                "SELECT map_id, id, source, poi_id, name, x, y, yaw, category, note, arrival_json, enabled, deleted, updated_at "
+                "FROM map_waypoints WHERE map_id = ? ORDER BY source ASC, id ASC",
+                (str(map_id),),
+            ).fetchall()
+        return [
+            {
+                "map_id": r["map_id"],
+                "id": r["id"],
+                "source": r["source"],
+                "poi_id": r["poi_id"],
+                "name": r["name"],
+                "x": float(r["x"]),
+                "y": float(r["y"]),
+                "yaw": float(r["yaw"]),
+                "category": r["category"],
+                "note": r["note"],
+                "arrival": json.loads(r["arrival_json"]) if r["arrival_json"] else None,
+                "enabled": bool(r["enabled"]),
+                "deleted": bool(r["deleted"]),
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    def get_map_waypoint(self, map_id: str, waypoint_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._require()
+            r = conn.execute(
+                "SELECT map_id, id, source, poi_id, name, x, y, yaw, category, note, arrival_json, enabled, deleted, updated_at "
+                "FROM map_waypoints WHERE map_id = ? AND id = ?",
+                (str(map_id), str(waypoint_id)),
+            ).fetchone()
+        if r is None:
+            return None
+        return {
+            "map_id": r["map_id"],
+            "id": r["id"],
+            "source": r["source"],
+            "poi_id": r["poi_id"],
+            "name": r["name"],
+            "x": float(r["x"]),
+            "y": float(r["y"]),
+            "yaw": float(r["yaw"]),
+            "category": r["category"],
+            "note": r["note"],
+            "arrival": json.loads(r["arrival_json"]) if r["arrival_json"] else None,
+            "enabled": bool(r["enabled"]),
+            "deleted": bool(r["deleted"]),
+            "updated_at": r["updated_at"],
+        }
+
+    def upsert_map_waypoint(self, map_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        ts = now_iso()
+        record = {
+            "map_id": str(map_id),
+            "id": str(data["id"]),
+            "source": str(data.get("source") or "custom"),
+            "poi_id": str(data.get("poi_id") or ""),
+            "name": str(data["name"]),
+            "x": float(data["x"]),
+            "y": float(data["y"]),
+            "yaw": float(data.get("yaw", 0.0)),
+            "category": str(data.get("category") or "custom"),
+            "note": str(data.get("note") or ""),
+            "arrival": data.get("arrival"),
+            "enabled": bool(data.get("enabled", True)),
+            "deleted": bool(data.get("deleted", False)),
+            "updated_at": ts,
+        }
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO map_waypoints (
+                    map_id, id, source, poi_id, name, x, y, yaw, category, note, arrival_json, enabled, deleted, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(map_id, id) DO UPDATE SET
+                    source=excluded.source,
+                    poi_id=excluded.poi_id,
+                    name=excluded.name,
+                    x=excluded.x,
+                    y=excluded.y,
+                    yaw=excluded.yaw,
+                    category=excluded.category,
+                    note=excluded.note,
+                    arrival_json=excluded.arrival_json,
+                    enabled=excluded.enabled,
+                    deleted=excluded.deleted,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    record["map_id"],
+                    record["id"],
+                    record["source"],
+                    record["poi_id"],
+                    record["name"],
+                    record["x"],
+                    record["y"],
+                    record["yaw"],
+                    record["category"],
+                    record["note"],
+                    json.dumps(record["arrival"], ensure_ascii=False) if record["arrival"] is not None else None,
+                    int(record["enabled"]),
+                    int(record["deleted"]),
+                    record["updated_at"],
+                ),
+            )
+        return record
+
+    def list_map_zones(self, map_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._require()
+            rows = conn.execute(
+                "SELECT map_id, id, source, name, zone_type, points_json, enabled, deleted, updated_at "
+                "FROM map_zones WHERE map_id = ? ORDER BY source ASC, id ASC",
+                (str(map_id),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                pts = json.loads(r["points_json"])
+            except ValueError:
+                pts = []
+            out.append({
+                "map_id": r["map_id"],
+                "id": r["id"],
+                "source": r["source"],
+                "name": r["name"],
+                "zone_type": r["zone_type"],
+                "points": pts if isinstance(pts, list) else [],
+                "enabled": bool(r["enabled"]),
+                "deleted": bool(r["deleted"]),
+                "updated_at": r["updated_at"],
+            })
+        return out
+
+    def get_map_zone(self, map_id: str, zone_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._require()
+            r = conn.execute(
+                "SELECT map_id, id, source, name, zone_type, points_json, enabled, deleted, updated_at "
+                "FROM map_zones WHERE map_id = ? AND id = ?",
+                (str(map_id), str(zone_id)),
+            ).fetchone()
+        if r is None:
+            return None
+        try:
+            pts = json.loads(r["points_json"])
+        except ValueError:
+            pts = []
+        return {
+            "map_id": r["map_id"],
+            "id": r["id"],
+            "source": r["source"],
+            "name": r["name"],
+            "zone_type": r["zone_type"],
+            "points": pts if isinstance(pts, list) else [],
+            "enabled": bool(r["enabled"]),
+            "deleted": bool(r["deleted"]),
+            "updated_at": r["updated_at"],
+        }
+
+    def upsert_map_zone(self, map_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        ts = now_iso()
+        points = [{"x": float(p["x"]), "y": float(p["y"])} for p in (data.get("points") or [])]
+        record = {
+            "map_id": str(map_id),
+            "id": str(data["id"]),
+            "source": str(data.get("source") or "custom"),
+            "name": str(data["name"]),
+            "zone_type": str(data.get("zone_type") or "wall"),
+            "points": points,
+            "enabled": bool(data.get("enabled", True)),
+            "deleted": bool(data.get("deleted", False)),
+            "updated_at": ts,
+        }
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO map_zones (
+                    map_id, id, source, name, zone_type, points_json, enabled, deleted, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(map_id, id) DO UPDATE SET
+                    source=excluded.source,
+                    name=excluded.name,
+                    zone_type=excluded.zone_type,
+                    points_json=excluded.points_json,
+                    enabled=excluded.enabled,
+                    deleted=excluded.deleted,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    record["map_id"],
+                    record["id"],
+                    record["source"],
+                    record["name"],
+                    record["zone_type"],
+                    json.dumps(record["points"], ensure_ascii=False),
+                    int(record["enabled"]),
+                    int(record["deleted"]),
+                    record["updated_at"],
+                ),
+            )
+        return record
+
+    def reset_map_overrides(self, map_id: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM map_waypoints WHERE map_id = ?", (str(map_id),))
+            conn.execute("DELETE FROM map_zones WHERE map_id = ?", (str(map_id),))

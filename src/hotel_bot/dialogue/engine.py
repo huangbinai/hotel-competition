@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 import re
 import threading
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
+from ..checkin import PROMPTS as CHECKIN_PROMPTS
 from ..db import Database
 from ..robot.service import RobotService
 from ..state import AppState
@@ -20,6 +22,9 @@ from .routing import (
     has_stay_context, venue_context,
 )
 from .slow_channel import SlowChannel
+
+if TYPE_CHECKING:
+    from ..workflows import WorkflowManager
 
 
 logger = logging.getLogger(__name__)
@@ -185,6 +190,12 @@ _ROUTE_HELD = {
     "ja": "元のルートを保存しています。ご案内の再開や行き先の変更をご希望でしたら、お知らせください。",
     "ko": "원래 경로를 저장했습니다. 기존 안내를 이어 가시거나 새로 안내받을 목적지를 말씀해 주세요.",
 }
+_RETURN_HELD = {
+    "zh": "现在暂停的是返航。您想让我回迎宾点，还是带您去别的地方？",
+    "en": "I paused my return. Should I go back to the welcome point or guide you somewhere else?",
+    "ja": "帰還を一時停止中です。お迎えの場所に戻りますか、それとも別の場所へご案内しますか？",
+    "ko": "복귀를 잠시 멈췄습니다. 환영 위치로 돌아갈까요, 다른 곳으로 안내해 드릴까요?",
+}
 _STAFF_HOLD = {
     "zh": "这段路线由工作人员管理，我会留在原地。请联系现场工作人员从看板继续。",
     "en": "I’ll wait here. Only staff can resume this route from the dashboard.",
@@ -280,6 +291,20 @@ _OTA_NEGATIVE_RE = re.compile(
 )
 
 
+@dataclass
+class _RouteChange:
+    session: str
+    owner: str
+    hold: str
+    source_revision: str
+    map_revision: str
+    target: FastMatchResult | None
+    expires_at: float
+    delivery: object
+    delivered_at: float | None = None
+    revision: str | None = None
+
+
 class DialogueEngine:
     """Single entrypoint replacing ScopeRouter, guide_confirmation, SkillHandler, and HubBridge."""
 
@@ -303,12 +328,15 @@ class DialogueEngine:
         self.robot_service = robot_service
         self.state = state
         self.db = db
+        self.checkin: WorkflowManager | None = None
         self._max_turns = max_history_turns
         self._idle_sec = history_idle_sec
         self._ota_cooldown_sec = max(0.0, float(ota_cooldown_sec))
         self._clock = clock
         self._histories: dict[str, tuple[float, list[dict[str, str]]]] = {}
         self._voice_hold: tuple[str, str] | None = None
+        self._route_change: _RouteChange | None = None
+        self._dialogue_turn = 0
         self._ota_last_triggered: dict[str, float] = {}
         self._lock = threading.Lock()
         if getattr(state, "_ota_observer", None) is None and callable(getattr(robot_service, "show_ota_qr", None)):
@@ -407,10 +435,14 @@ class DialogueEngine:
         return True
 
     def _execute_tool(self, call: ToolCall, *, lang: str, session_id: str,
-                      async_stop: bool = False, revision: str | None = None) -> dict[str, Any]:
+                      async_stop: bool = False, revision: str | None = None,
+                      confirmed_voice_return: bool = False) -> dict[str, Any]:
         args = call.arguments
         if call.name == "guide_to":
             poi_id = str(args.get("poi_id") or "")
+            if poi_id == "self_checkin" and self.checkin:
+                return self.robot_service.goto_poi(poi_id, lang=lang, voice_session=session_id,
+                                                   expected_revision=revision)
             if "dining_id" in args:
                 # Only local matching supplies this key. The slow tool allowlist strips extra arguments.
                 return self.robot_service.goto_poi(poi_id, lang=lang, dining_id=args["dining_id"],
@@ -424,6 +456,7 @@ class DialogueEngine:
             return self.robot_service.cancel_nav(return_origin=mode == "return_origin", lang=lang,
                                                  session_id=session_id, hold_id=token,
                                                  emergency=mode == "stop_hold", asynchronous=async_stop,
+                                                 confirmed_voice_return=confirmed_voice_return,
                                                  expected_revision=revision if mode in ("return_origin", "end_here") else None)
         if call.name == "pause_guide":
             res = self.robot_service.pause_nav(session_id=session_id, reason=args["reason"], asynchronous=async_stop)
@@ -516,9 +549,34 @@ class DialogueEngine:
         norm_lang = lang if lang in ("zh", "en", "ja", "ko") else "zh"
         return _IDLE_CANCEL_REPLIES[norm_lang]
 
-    def stop_reply(self, intent: str, lang: str, result: dict[str, Any]) -> str:
+    def _change_revision(self, change: _RouteChange) -> str | None:
+        active = self.state.get_active_task() or {}
+        if (self.state.proactive_muted or self._clock() >= change.expires_at
+                or active.get("kind") != "nav" or active.get("owner_id") != change.owner
+                or active.get("hold_id") != change.hold or active.get("resume_authority") != "voice"):
+            return None
+        return self.robot_service.verified_redirect_revision(change.session, change.hold, change.source_revision)
+
+    def mark_change_delivered(self, delivery: object, message: str) -> None:
+        """A late SDK callback cannot recreate a consumed or superseded question."""
+        with self._lock:
+            change = self._route_change
+            if (change and change.target and change.delivery is delivery and change.delivered_at is None
+                    and message == self.fast_channel.redirect_question(change.target)):
+                if revision := self._change_revision(change):
+                    change.revision = revision
+                    change.delivered_at = self._clock()
+
+    def discard_change(self) -> None:
+        with self._lock:
+            self._dialogue_turn += 1
+            self._route_change = None
+
+    def stop_reply(self, intent: str, lang: str, result: dict[str, Any], *, offer_change: bool = False) -> str:
         """One wording for synchronous and delayed stop outcomes."""
         if not result.get("ok"):
+            if lang == "zh" and result.get("stopped") and result.get("return_error"):
+                return "已停稳，未能返航。" + self._failure_note(lang, result)
             return self._failure_note(lang, result)
         if result.get("departure_vetoed"):
             return _DEPARTURE_VETOED[lang]
@@ -532,6 +590,13 @@ class DialogueEngine:
             return _STAFF_HOLD[lang]
         if result.get("resume_authority") == "expired":
             return _EXPIRED_HOLD[lang]
+        if offer_change and intent == "stop_hold" and result.get("phase") == "WAITING_GUEST":
+            with self._lock:
+                change = self._route_change
+                if change and change.hold == result.get("stop_id") and self._change_revision(change):
+                    if change.target is None:
+                        return "已停稳，原路线已保留。您想改去哪里？请说一个具体地点。"
+                    return self.fast_channel.redirect_question(change.target)
         return self.fast_channel.nav_cancel_reply("wake_hold" if intent == "wake_hold" else "stop_hold", lang)
 
     def return_stop_warning(self, text: str, result: dict[str, Any]) -> DialogueReply:
@@ -637,6 +702,8 @@ class DialogueEngine:
         captured_revision: str | None = None,
         offer_delivery: object | None = None,
         captured_at: float | None = None,
+        checkin_capture: bool = False,
+        change_brake: bool = False,
     ) -> DialogueReply:
         started = time.perf_counter()
         if (self.state.get_active_task() or {}).get("phase") == "WAITING_GUEST":
@@ -645,9 +712,95 @@ class DialogueEngine:
         raw_text = private_text(raw_text)
         normalized = self.asr_corrector.normalize(raw_text)
         lang = detect_language(normalized)
-        waiting = (self.state.get_active_task() or {}).get("phase") == "WAITING_GUEST"
-        command = self.fast_channel.waiting_command(normalized) if waiting else normalized
+        active = self.state.get_active_task() or {}
+        waiting = active.get("phase") == "WAITING_GUEST"
+        with self._lock:
+            self._dialogue_turn += 1
+            turn = self._dialogue_turn
+            proposed, self._route_change = self._route_change, None
+        change = None
+        if active.get("kind") == "nav" and active.get("phase") in ("NAVIGATING", "RETURNING_ORIGIN", "RETURN_PAUSED"):
+            change = self.fast_channel.change_command(normalized, outbound=active["phase"] == "NAVIGATING")
+        if (change or change_brake) and not self.fast_channel.is_emergency(normalized):
+            # Brake first. Resolve the proposed destination only after requesting the stop.
+            command = "停一下"
+        else:
+            command = self.fast_channel.escort_command(normalized, waiting=waiting)
+        empty_return = active.get("phase") in ("RETURNING_ORIGIN", "RETURN_PAUSED")
 
+        companion = self.checkin and active.get("kind") == "checkin" and "checkin_version" in active
+        idle_turn = None
+        if self.checkin and not active and not self.state.privacy_session_id and not brake_only:
+            idle_turn = self.checkin.idle_kiosk_turn(session_id, normalized, revision)
+            companion = idle_turn is not None
+        private_emergency = (checkin_capture or companion or self.state.privacy_session_id) and self.fast_channel.is_emergency(normalized)
+        if private_emergency:
+            # Revoke every outstanding departure before replying. A delayed
+            # stationary check may still hold the workflow transition mutex.
+            self.state.invalidate_motion_requests()
+        elif checkin_capture and not (companion or self.state.privacy_session_id):
+            # The dashboard may have ended the conversation between the SDK's
+            # final route check and this call. Keep that audio private.
+            return DialogueReply("noise", "superseded", lang, "", "", "")
+        elif self.checkin and (companion or self.state.privacy_session_id):
+            # Incomplete speech and superseded turns cannot accept an offer, lift
+            # privacy or create a ticket. No guest transcript goes to the model.
+            if (brake_only or self.fast_channel.is_noise_text(normalized)
+                    or is_current is not None and not is_current()):
+                return DialogueReply("noise", "incomplete_asr", lang, "", "", "")
+            self.fast_channel.pop_pending_guide(session_id, now=self._clock())
+            if idle_turn == "protect_details":
+                if self.state.motion_revision != revision:
+                    return DialogueReply("noise", "superseded", lang, "", "", "")
+                reply = CHECKIN_PROMPTS["protect_details"][lang]
+                if on_delta:
+                    on_delta(reply)
+                return DialogueReply("fast", "checkin_protect_details", lang, "", "", reply)
+            if not companion:
+                # An unresolved privacy hold outlives the conversation. Do not send
+                # dictated personal details into history or the normal model channel.
+                prompt = self.checkin.held_voice_prompt(normalized, lang, revision=revision, is_current=is_current)
+                if prompt is None or is_current is not None and not is_current():
+                    return DialogueReply("noise", "superseded", lang, "", "", "")
+                key, reply = prompt
+                if on_delta:
+                    on_delta(reply)
+                return DialogueReply("fast", f"checkin_{key}", lang, "", "", reply)
+            result = self.checkin.checkin_voice(
+                active or None, session_id, normalized, lang, revision=revision, delivery=offer_delivery,
+                captured_at=captured_at, is_current=is_current,
+            )
+            if result.get("error") == "OTHER_SESSION":
+                return DialogueReply("fast", "checkin_busy", lang, "", "", _BUSY_BY_KIND["checkin"][lang])
+            if not result.get("prompt"):
+                return DialogueReply("noise", "superseded", lang, "", "", "")
+            lang = result["session"]["lang"]
+            intent = "checkin_" + result.get("prompt_key", "blocked")
+            reply = result["prompt"]
+            calls, results = [], []
+            if "navigation" in result:
+                calls = [{"name": "guide_to", "arguments": {"poi_id": "elevator"}}]
+                results = [result["navigation"]]
+                intent = "guide" if result["ok"] else "checkin_blocked"
+            if is_current and not is_current():
+                return DialogueReply("noise", "superseded", lang, "", "", "")
+            if on_delta:
+                on_delta(reply)
+            # Retain the kind of interaction for the dashboard, never a document
+            # number, dictated name, verification result or free-text fault report.
+            elapsed = (time.perf_counter() - started) * 1000
+            summary = "自助入住陪护"
+            self.db.record_dialogue_turn(
+                session_id=result["session"]["session_id"], lang=lang, channel="fast", user_text=summary,
+                normalized_text=summary, intent=intent, tool_calls=calls, reply_text=reply, elapsed_ms=elapsed,
+            )
+            self.state.publish_event("dialogue", "turn_completed", {
+                "channel": "fast", "intent": intent, "lang": lang, "elapsed_ms": round(elapsed, 2), "tool_calls": calls,
+            })
+            return DialogueReply("fast", intent, lang, summary, summary, reply, calls, results, elapsed)
+
+        if self.checkin and not active and not private_emergency and not brake_only:
+            self.checkin.discard_checkin_notice(revision)
         tool_calls_out: list[dict[str, Any]] = []
         tool_results_out: list[dict[str, Any]] = []
         cached_tokens: int | None = None
@@ -697,6 +850,35 @@ class DialogueEngine:
 
         with self._lock:
             held = self._voice_hold
+        confirmed_change = False
+        answer = self.fast_channel.redirect_answer(normalized)
+        if waiting and proposed and proposed.hold == active.get("hold_id"):
+            same_wait = (proposed.session == session_id and held == (session_id, proposed.hold)
+                         and revision == self._change_revision(proposed))
+            if answer or fast and fast.intent == "resume_guide":
+                if (answer == "yes" and same_wait and proposed.target and proposed.revision == revision
+                        and proposed.delivered_at is not None and proposed.delivered_at <= self._clock()
+                        and (captured_at is None or proposed.delivered_at <= captured_at)):
+                    fast = proposed.target
+                    confirmed_change = True
+                else:
+                    fast = FastMatchResult("information_only", _ROUTE_HELD[lang], lang)
+            elif fast and self.fast_channel.is_named_redirect(command, fast):
+                # Restating or correcting a proposal is not a yes. The replacement
+                # must get its own complete SDK delivery, even for the same POI.
+                if same_wait:
+                    with self._lock:
+                        if self._dialogue_turn == turn:
+                            self._route_change = _RouteChange(
+                                session_id, proposed.owner, proposed.hold, proposed.source_revision, proposed.map_revision, fast,
+                                self._clock() + self.fast_channel.confirmation_ttl, delivery,
+                            )
+                    fast = FastMatchResult("redirect_offer", self.fast_channel.redirect_question(fast), lang)
+                else:
+                    fast = FastMatchResult("information_only", _ROUTE_HELD[lang], lang)
+        if (empty_return and fast and fast.intent == "guide" and fast.poi_id
+                and not self.fast_channel.return_request_matches(command, fast.poi_id, fast.dining_id)):
+            fast = FastMatchResult("clarify", self.fast_channel.destination_question(lang), lang)
         if held and held[0] == session_id and revision == self.state.motion_revision and (not fast or fast.intent not in (
                 "stop_hold", "wake_hold", "cancel_return", "end_here", "emergency")):
             self.robot_service.notify_voice_activity(session_id, held[1])
@@ -715,6 +897,8 @@ class DialogueEngine:
         ):
             try:
                 if nav_mode_fn() == "returning":
+                    if not self.fast_channel.is_valid_return_interception(normalized):
+                        return DialogueReply("noise", "unaddressed", lang, raw_text, normalized, "")
                     braked = pause_return_fn("dialogue_intercept")
                     if braked and braked.get("stop_unconfirmed"):
                         return self.return_stop_warning(normalized, braked)
@@ -738,9 +922,16 @@ class DialogueEngine:
             redirect = bool(
                 active.get("phase") == "WAITING_GUEST" and active.get("kind") == "nav"
                 and active.get("resume_authority") == "voice" and held == (session_id, active.get("hold_id"))
-                and not brake_only and self.fast_channel.is_named_redirect(command, fast)
+                and not brake_only and (confirmed_change or self.fast_channel.is_named_redirect(command, fast))
             )
-            if (waiting or active.get("phase") == "WAITING_GUEST") and not redirect and (
+            if confirmed_change and not redirect:
+                return DialogueReply("noise", "superseded", lang, raw_text, normalized, "")
+            if (fast.intent == "resume_guide" and active.get("paused_returning")
+                    and active.get("phase") == "WAITING_GUEST" and active.get("resume_authority") == "voice"
+                    and held == (session_id, active.get("hold_id"))
+                    and self.fast_channel.requests_escort_resume(normalized)):
+                intent, reply = "information_only", _RETURN_HELD[lang]
+            elif (waiting or active.get("phase") == "WAITING_GUEST") and not redirect and (
                 fast.intent in ("guide", "guide_offer")
                 or (fast.intent == "resume_return" and not active.get("paused_returning"))
             ):
@@ -787,6 +978,7 @@ class DialogueEngine:
                     res = self.robot_service.redirect_nav(
                         fast.poi_id, lang=lang, dining_id=fast.dining_id, session_id=session_id,
                         hold_id=held[1], expected_revision=revision,
+                        expected_map_revision=proposed.map_revision if confirmed_change else "",
                     )
                 else:
                     res = self._execute_tool(call, lang=lang, session_id=session_id, revision=revision)
@@ -811,7 +1003,11 @@ class DialogueEngine:
                 else:
                     reason = "wake_word" if fast.intent == "wake_hold" else "guest_request"
                     call = ToolCall("pause_guide", {"reason": reason})
-                res = self._execute_tool(call, lang=lang, session_id=session_id, async_stop=async_stop, revision=revision)
+                res = self._execute_tool(
+                    call, lang=lang, session_id=session_id, async_stop=async_stop, revision=revision,
+                    confirmed_voice_return=waiting and fast.intent == "cancel_return"
+                    and self.fast_channel.can_return_from_voice_wait(normalized),
+                )
                 tool_calls_out.append({"name": call.name, "arguments": call.arguments})
                 tool_results_out.append(res)
                 if call.name == "resume_guide":
@@ -822,7 +1018,22 @@ class DialogueEngine:
                     elif res.get("phase") == "RETURNING_ORIGIN":
                         reply = _RETURN_RESUMED[lang]
                 else:
-                    reply = self.stop_reply(fast.intent, lang, res)
+                    if (change and fast.intent == "stop_hold" and not brake_only and not self.state.proactive_muted
+                            and res.get("phase") in ("GUEST_STOPPING", "WAITING_GUEST")
+                            and not res.get("duplicate") and not res.get("already_waiting") and res.get("hold_id")):
+                        target = self.fast_channel.literal_guide(change)
+                        owner_id = (res.get("owner_id")
+                                    or (self.state.get_active_task() or {}).get("owner_id")
+                                    or active.get("owner_id"))
+                        if owner_id:
+                            with self._lock:
+                                if self._dialogue_turn == turn and self._voice_hold == (session_id, res["hold_id"]):
+                                    self._route_change = _RouteChange(
+                                        session_id, owner_id, res["hold_id"], revision,
+                                        str(active.get("map_revision") or ""), target,
+                                        self._clock() + self.fast_channel.confirmation_ttl, delivery,
+                                    )
+                    reply = self.stop_reply(fast.intent, lang, res, offer_change=bool(change))
 
             if on_delta and reply:
                 on_delta(reply)
@@ -863,6 +1074,9 @@ class DialogueEngine:
                 reply = self.fast_channel.destination_question(lang)
             elif ((not plans and _DEPARTURE.search(reply))
                     or any(not self.fast_channel.allows_navigation(normalized, c) for c in plans)
+                    or (empty_return and any(not self.fast_channel.return_request_matches(
+                        command, c.arguments["poi_id"],
+                    ) for c in plans))
                     or any(c.name in ("cancel_guide", "pause_guide", "resume_guide") for c in calls)
                     or any(not self.fast_channel.allows_other_motion(normalized, c) for c in prepared_calls)):
                 logger.warning("dialogue_navigation_rejected plan_count=%d", len(plans))
@@ -962,6 +1176,8 @@ class DialogueEngine:
                 logger.debug("dialogue_note_chat_activity_failed")
 
         elapsed_ms = (time.perf_counter() - started) * 1000
+        if private_emergency:
+            raw_text = normalized = "自助入住陪护 · 紧急求助"
         self._append_history(session_id, normalized, reply)
         def persist_turn() -> None:
             self.db.record_dialogue_turn(
@@ -988,6 +1204,9 @@ class DialogueEngine:
         if (intent == "guide_offer" and offer_delivery is None and (is_current is None or is_current())
                 and revision == self.state.motion_revision):
             self.fast_channel.mark_offer_delivered(session_id, delivery, now=self._clock())
+        if (offer_delivery is None and not async_stop and (is_current is None or is_current())
+                and (intent == "redirect_offer" or change and intent == "stop_hold")):
+            self.mark_change_delivered(delivery, reply)
         return DialogueReply(
             channel=channel,
             intent=intent,

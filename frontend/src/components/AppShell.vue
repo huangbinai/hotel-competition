@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, provide, ref } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
 import {
   AlertOctagon,
@@ -27,9 +27,10 @@ import {
   Terminal
 } from 'lucide-vue-next'
 import AlertBellDrawer from '@/components/AlertBellDrawer.vue'
+import CheckinHelpNotice from '@/components/CheckinHelpNotice.vue'
 import EstopModal from '@/components/EstopModal.vue'
 import HotelBrand from '@/components/HotelBrand.vue'
-import { useBotState } from '@/composables/useBotState'
+import { openAlertKey, openEstopKey, useBotState } from '@/composables/useBotState'
 import { api, formatApiError, type ResolutionCode } from '@/services/api'
 
 const route = useRoute()
@@ -39,7 +40,13 @@ const {
   alertsNotice,
   unackedAlertsCount,
   robotTelemetry,
-  batteryPct,
+  batteryPct: reportedBattery,
+  stateFresh,
+  motionKnown,
+  activeTask,
+  motionBlock,
+  confirmingStop: stopping,
+  stopUnconfirmed,
   motionPaused,
   canReleaseLock,
   motionRevision,
@@ -47,6 +54,8 @@ const {
   motionPauseReason,
   voiceMuted,
   estopActive,
+  emergencyMessage,
+  actionStopUnconfirmed,
   robotOnline,
   wsConnected,
   refreshing,
@@ -74,16 +83,21 @@ const pageTitle = computed(() => {
   return navItems.find((item) => item.to === route.path)?.label ?? '运营总览'
 })
 
-const charging = computed(() => Boolean(robotTelemetry.value.charging))
-const floor = computed(() => String(robotTelemetry.value.pose?.floor || '').trim() || '楼层未知')
+const telemetryCurrent = computed(() => motionKnown.value && robotTelemetry.value.ok !== false)
+const batteryPct = computed(() => telemetryCurrent.value ? reportedBattery.value : null)
+const charging = computed(() => telemetryCurrent.value && robotTelemetry.value.charging === true)
+const floor = computed(() => (telemetryCurrent.value && String(robotTelemetry.value.pose?.floor || '').trim()) || '楼层未知')
 
 const statusOpen = ref(false)
 const statusEl = ref<HTMLElement | null>(null)
 const opsOpen = ref(false)
+const checkinSound = ref(false)
 const opsEl = ref<HTMLElement | null>(null)
 const alertDrawerOpen = ref(false)
+const selectedAlertId = ref<number | null>(null)
 const alertBusyId = ref<number | null>(null)
 const estopModalOpen = ref(false)
+provide(openEstopKey, () => { estopModalOpen.value = true })
 const estopLoading = ref(false)
 const pauseLoading = ref(false)
 const muteLoading = ref(false)
@@ -91,21 +105,26 @@ const unlockLoading = ref(false)
 const resettingDemo = ref(false)
 
 const envPillLabel = computed(() => {
+  if (actionStopUnconfirmed.value) return '动作停止未确认'
+  if (stopUnconfirmed.value) return '停车未确认'
+  if (stopping.value) return '正在确认停车'
   if (estopActive.value) return '急停锁定'
   if (motionPaused.value) return '移动已暂停'
   if (!health.value) return '连接检测中'
+  if (!stateFresh.value) return '状态待核实'
+  if (!robotOnline.value) return '机器人离线'
   if (health.value.mock) return wsConnected.value ? '演示运行' : '连接中'
   return wsConnected.value ? '实时在线' : '重连中'
 })
 
 const envPillTone = computed(() => {
-  if (estopActive.value) {
+  if (estopActive.value || stopUnconfirmed.value || actionStopUnconfirmed.value) {
     return {
       pill: 'border-nanhu-cinnabar/35 bg-nanhu-cinnabar-wash text-nanhu-cinnabar hover:bg-red-100/70',
       dot: 'bg-nanhu-cinnabar'
     }
   }
-  if (motionPaused.value) {
+  if (motionPaused.value || stopping.value || motionBlock.value) {
     return {
       pill: 'border-nanhu-gold/50 bg-nanhu-gold-wash text-nanhu-gold-dark hover:bg-nanhu-gold-wash/80',
       dot: 'bg-amber-500'
@@ -128,12 +147,14 @@ const envPillTone = computed(() => {
       }
 })
 
-function openAlertDrawer() {
+function openAlertDrawer(id: number | null = null) {
+  selectedAlertId.value = id
   statusOpen.value = false
   opsOpen.value = false
   alertDrawerOpen.value = true
   void refreshAlerts(true)
 }
+provide(openAlertKey, openAlertDrawer)
 
 async function handleAckAlert(alertId: number) {
   alertBusyId.value = alertId
@@ -304,12 +325,12 @@ onBeforeUnmount(() => {
         <!-- Calm & restrained executive header controls -->
         <div class="flex shrink-0 items-center gap-1 sm:gap-1.5">
           <!-- Runtime status popover pill -->
-          <div ref="statusEl" class="relative shrink-0" aria-label="运行状态">
+          <div ref="statusEl" class="shrink-0 sm:relative" aria-label="运行状态">
             <button
               type="button"
               :aria-expanded="statusOpen"
               aria-haspopup="true"
-              class="inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-xs font-medium transition sm:gap-1.5 sm:px-3"
+              class="inline-flex h-10 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-xs font-medium transition sm:h-8 sm:gap-1.5 sm:px-3"
               :class="envPillTone.pill"
               :title="`查看服务状态：${envPillLabel}`"
               @click="statusOpen = !statusOpen; opsOpen = false"
@@ -332,23 +353,23 @@ onBeforeUnmount(() => {
             >
               <div
                 v-if="statusOpen"
-                class="absolute right-0 top-[calc(100%+8px)] z-50 w-72 rounded-2xl border border-nanhu-border bg-white p-4 text-left shadow-[0_14px_38px_-12px_rgba(12,65,62,0.22)]"
+                class="absolute inset-x-3 top-[calc(100%+8px)] z-50 rounded-2xl border border-nanhu-border bg-white p-4 text-left shadow-[0_14px_38px_-12px_rgba(12,65,62,0.22)] sm:left-auto sm:right-0 sm:w-72"
               >
                 <div class="flex items-center justify-between border-b border-nanhu-border pb-2.5">
                   <p class="text-[13px] font-semibold text-nanhu-ink">礼宾智控运行状态</p>
                   <span class="rounded-full bg-nanhu-mist px-2 py-0.5 text-[10px] font-semibold text-nanhu-jade">
-                    {{ health?.mock ? '演示模式' : '礼宾值守' }}
+                    {{ !health ? '环境待核实' : health.mock ? '演示模式' : '礼宾值守' }}
                   </span>
                 </div>
 
                 <dl class="mt-3 space-y-2.5 text-xs">
                   <div class="flex items-center justify-between gap-3">
                     <dt class="inline-flex items-center gap-1.5 text-nanhu-ink-muted">
-                      <component :is="motionPaused || estopActive ? ShieldAlert : ShieldCheck" class="h-3.5 w-3.5 text-nanhu-jade" />
+                      <component :is="motionBlock ? ShieldAlert : ShieldCheck" class="h-3.5 w-3.5 text-nanhu-jade" />
                       安全护航状态
                     </dt>
                     <dd class="font-semibold text-nanhu-ink">
-                      {{ estopActive ? '急停已锁定' : motionPaused ? '移动已暂停' : '平稳运行' }}
+                      {{ motionBlock || '基础检查通过' }}
                     </dd>
                   </div>
 
@@ -402,7 +423,7 @@ onBeforeUnmount(() => {
             class="shell-action relative"
             title="人工接手与安全告警"
             :aria-label="`查看告警，${unackedAlertsCount} 条待接手`"
-            @click="openAlertDrawer"
+            @click="openAlertDrawer()"
           >
             <Bell class="h-[16px] w-[16px]" />
             <span
@@ -418,7 +439,7 @@ onBeforeUnmount(() => {
             type="button"
             :disabled="unlockLoading || !canReleaseLock"
             aria-label="解除急停"
-            class="inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-lg bg-emerald-700 px-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-800 disabled:opacity-60 sm:gap-1.5 sm:px-3"
+            class="inline-flex h-11 items-center gap-1 whitespace-nowrap rounded-lg bg-emerald-700 px-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-800 disabled:opacity-60 sm:gap-1.5 sm:px-3"
             @click="handleUnlock"
           >
             <ShieldCheck class="h-3.5 w-3.5 shrink-0" />
@@ -429,7 +450,7 @@ onBeforeUnmount(() => {
             v-else
             type="button"
             aria-label="紧急急停"
-            class="inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-lg bg-nanhu-cinnabar px-2 text-xs font-semibold text-white shadow-[0_1px_2px_rgba(184,70,56,0.22)] transition hover:bg-red-700 sm:gap-1.5 sm:px-3"
+            class="inline-flex h-11 items-center gap-1 whitespace-nowrap rounded-lg bg-nanhu-cinnabar px-2 text-xs font-semibold text-white shadow-[0_1px_2px_rgba(184,70,56,0.22)] transition hover:bg-red-700 sm:gap-1.5 sm:px-3"
             @click="estopModalOpen = true"
           >
             <AlertOctagon class="h-3.5 w-3.5 shrink-0" />
@@ -488,7 +509,7 @@ onBeforeUnmount(() => {
                     <span class="inline-flex items-center gap-2">
                       <PlayCircle v-if="motionPaused" class="h-3.5 w-3.5" />
                       <PauseCircle v-else class="h-3.5 w-3.5 text-nanhu-jade" />
-                      {{ motionPaused ? '恢复运动' : '暂停运动' }}
+                      {{ motionPaused ? '解除全局暂停' : '全局暂停移动' }}
                     </span>
                     <span class="text-[10px]" :class="motionPaused ? 'font-semibold' : 'text-nanhu-ink-subtle'">
                       {{ motionPaused ? '已暂停' : '正常' }}
@@ -499,7 +520,7 @@ onBeforeUnmount(() => {
                     type="button"
                     role="menuitem"
                     data-testid="toggle-voice-mute"
-                    title="控制本地语音问答和入住超时提示，灵心陌生人迎宾由平台独立控制"
+                    title="控制本地语音问答与陪护播报，灵心陌生人迎宾由平台独立控制"
                     :disabled="muteLoading"
                     class="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-medium transition hover:bg-nanhu-mist disabled:opacity-50"
                     :class="voiceMuted ? 'bg-nanhu-mist text-nanhu-jade' : 'text-nanhu-ink'"
@@ -513,6 +534,14 @@ onBeforeUnmount(() => {
                     <span class="text-[10px]" :class="voiceMuted ? 'font-semibold text-nanhu-gold-dark' : 'text-nanhu-ink-subtle'">
                       {{ voiceMuted ? '已静音' : '开启' }}
                     </span>
+                  </button>
+
+                  <button type="button" role="menuitemcheckbox" :aria-checked="checkinSound"
+                    data-testid="checkin-notice-sound" title="仅本页生效，开启时短响一次。刷新后需重新开启。"
+                    class="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-medium text-nanhu-ink hover:bg-nanhu-mist"
+                    @click="checkinSound = !checkinSound">
+                    <span class="inline-flex items-center gap-2"><Bell class="h-3.5 w-3.5" />入住求助提示音</span>
+                    <span class="text-[10px] text-nanhu-jade">{{ checkinSound ? '本页已开' : '本页已关' }}</span>
                   </button>
 
                   <div class="my-1 border-t border-nanhu-border" />
@@ -547,48 +576,54 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <!-- Dignified Sticky Safety Notice Banner -->
-    <div
-      v-if="estopActive || motionPaused"
-      role="alert"
-      class="sticky top-[64px] z-20 shrink-0 border-b py-2.5 text-xs font-semibold shadow-sm backdrop-blur-sm sm:text-sm lg:top-[68px]"
-      :class="
-        estopActive
-          ? 'border-red-200 bg-nanhu-cinnabar-wash/95 text-nanhu-cinnabar'
-          : 'border-nanhu-gold/45 bg-nanhu-gold-wash/95 text-nanhu-gold-dark'
-      "
-    >
-      <div class="shell-width flex flex-wrap items-center justify-between gap-3">
-        <p class="flex items-center gap-2">
-          <AlertOctagon v-if="estopActive" class="h-4 w-4 shrink-0 text-nanhu-cinnabar" />
-          <ShieldAlert v-else class="h-4 w-4 shrink-0 text-nanhu-gold-dark" />
-          <span>
-            {{
-              estopActive
-                ? '当前处于安全急停锁定状态，请现场确认停稳、排除风险后再解除。'
-                : `当前已开启「暂停运动」${motionPauseReason ? `（${motionPauseReason}）` : ''}，请现场确认停稳。解除后不会自动恢复带路。`
-            }}
-          </span>
-        </p>
-        <button
-          v-if="estopActive"
-          type="button"
-          :disabled="unlockLoading || !canReleaseLock"
-          class="shrink-0 rounded-lg border border-nanhu-cinnabar/40 bg-white px-3 py-1 text-xs font-semibold text-nanhu-cinnabar shadow-sm transition hover:bg-red-50 disabled:opacity-50"
-          @click="handleUnlock"
-        >
-          {{ unlockLoading ? '解除中…' : '解除安全锁定' }}
-        </button>
-        <button
-          v-else
-          type="button"
-          :disabled="pauseLoading || !canReleaseLock"
-          class="shrink-0 rounded-lg border border-nanhu-gold/50 bg-white px-3 py-1 text-xs font-semibold text-nanhu-gold-dark shadow-sm transition hover:bg-amber-50 disabled:opacity-50"
-          @click="toggleMotionPause"
-        >
-          恢复运动
-        </button>
+    <!-- Keep the dispatch shortcut below any safety notice and away from the mobile navigation. -->
+    <div class="sticky top-[64px] z-20 shrink-0 lg:top-[68px]">
+      <div
+      v-if="estopActive || motionPaused || actionStopUnconfirmed"
+        role="alert"
+        class="border-b py-2.5 text-xs font-semibold shadow-sm backdrop-blur-sm sm:text-sm"
+        :class="
+          estopActive || stopUnconfirmed || actionStopUnconfirmed
+            ? 'border-red-200 bg-nanhu-cinnabar-wash/95 text-nanhu-cinnabar'
+            : 'border-nanhu-gold/45 bg-nanhu-gold-wash/95 text-nanhu-gold-dark'
+        "
+      >
+        <div class="shell-width flex flex-wrap items-center justify-between gap-3">
+          <p class="flex items-center gap-2">
+            <AlertOctagon v-if="estopActive || stopUnconfirmed || actionStopUnconfirmed" class="h-4 w-4 shrink-0 text-nanhu-cinnabar" />
+            <ShieldAlert v-else class="h-4 w-4 shrink-0 text-nanhu-gold-dark" />
+            <span>
+              {{
+                estopActive || actionStopUnconfirmed
+                  ? emergencyMessage
+                  : `当前已开启「暂停运动」${motionPauseReason ? `（${motionPauseReason}）` : ''}，请现场确认停稳。解除后不会自动恢复带路。`
+              }}
+            </span>
+          </p>
+          <button
+            v-if="estopActive"
+            type="button"
+            :disabled="unlockLoading || !canReleaseLock"
+            class="min-h-11 shrink-0 rounded-lg border border-nanhu-cinnabar/40 bg-white px-3 py-1 text-xs font-semibold text-nanhu-cinnabar shadow-sm transition hover:bg-red-50 disabled:opacity-50"
+            @click="handleUnlock"
+          >
+            {{ unlockLoading ? '解除中…' : '解除安全锁定' }}
+          </button>
+          <button
+            v-else-if="motionPaused"
+            type="button"
+            :disabled="pauseLoading || !canReleaseLock"
+            class="min-h-11 shrink-0 rounded-lg border border-nanhu-gold/50 bg-white px-3 py-1 text-xs font-semibold text-nanhu-gold-dark shadow-sm transition hover:bg-amber-50 disabled:opacity-50"
+            @click="toggleMotionPause"
+          >
+            解除全局暂停
+          </button>
+        </div>
       </div>
+      <CheckinHelpNotice :sound="checkinSound" @sound-unavailable="checkinSound = false" />
+      <!-- Keep the shortcut fixed during focus/scroll-into-view. Its static
+           vertical position follows the notices in this sticky container. -->
+      <div id="dispatch-toolbar" class="fixed inset-x-0"></div>
     </div>
 
     <main class="shell-width min-w-0 flex-1">
@@ -614,18 +649,18 @@ onBeforeUnmount(() => {
 
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-nanhu-ink-muted sm:text-[13px]">
           <span class="inline-flex items-center gap-1.5 border-r border-nanhu-border pr-3">
-            <span class="h-2 w-2 rounded-full" :class="robotOnline ? 'bg-emerald-500' : 'bg-nanhu-cinnabar'" />
-            A3-Ultra {{ robotOnline ? '在线' : '离线' }}
+            <span class="h-2 w-2 rounded-full" :class="!robotOnline || stopUnconfirmed || actionStopUnconfirmed || estopActive ? 'bg-nanhu-cinnabar' : motionBlock ? 'bg-amber-500' : 'bg-emerald-500'" />
+            A3-Ultra {{ !stateFresh ? '状态待核实' : robotOnline ? '在线' : '离线' }}
           </span>
           <span class="hidden items-center gap-1 border-r border-nanhu-border pr-3 tabular-nums sm:inline-flex">
-            <component :is="charging ? BatteryCharging : Battery" class="h-3.5 w-3.5 text-nanhu-jade" />
-            {{ batteryPct !== null ? `${batteryPct}%` : '--' }}
+            <component :is="charging ? BatteryCharging : Battery" class="h-3.5 w-3.5" />
+            最低 {{ batteryPct !== null ? `${batteryPct}%` : '--' }}
           </span>
           <span class="hidden items-center gap-1 border-r border-nanhu-border pr-3 sm:inline-flex">
             <MapPin class="h-3.5 w-3.5 text-nanhu-gold-dark" />
             {{ floor }}
           </span>
-          <time v-if="lastUpdatedAt" class="tabular-nums">更新于 {{ lastUpdatedAt }}</time>
+          <time v-if="stateFresh && lastUpdatedAt" class="tabular-nums">更新于 {{ lastUpdatedAt }}</time>
         </div>
       </div>
 
@@ -644,13 +679,14 @@ onBeforeUnmount(() => {
       <div
         v-if="toastMessage"
         role="status"
-        class="fixed bottom-20 right-4 z-50 flex max-w-[calc(100vw-2rem)] items-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-[0_12px_28px_-10px_rgba(12,65,62,0.22)] lg:bottom-6 lg:right-6"
+        class="pointer-events-none fixed bottom-20 right-4 z-50 flex max-w-[calc(100vw-2rem)] items-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-[0_12px_28px_-10px_rgba(12,65,62,0.22)] lg:bottom-6"
         :class="
+          [route.path === '/dispatch' && activeTask?.kind === 'checkin' ? 'lg:left-6 lg:right-auto' : 'lg:right-6',
           toastTone === 'error'
             ? 'border-nanhu-cinnabar/30 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
             : toastTone === 'warn'
               ? 'border-nanhu-gold/45 bg-nanhu-gold-wash text-nanhu-gold-dark'
-              : 'border-nanhu-jade/25 bg-white text-nanhu-jade'
+              : 'border-nanhu-jade/25 bg-white text-nanhu-jade']
         "
       >
         <component :is="toastTone === 'info' ? CheckCircle2 : AlertTriangle" class="h-4 w-4 shrink-0" />
@@ -681,6 +717,7 @@ onBeforeUnmount(() => {
 
     <AlertBellDrawer
       :open="alertDrawerOpen"
+      :selected-id="selectedAlertId"
       :alerts="alerts"
       :busy-id="alertBusyId"
       :notice="alertsNotice"
@@ -704,7 +741,7 @@ onBeforeUnmount(() => {
   padding-bottom: calc(74px + env(safe-area-inset-bottom));
 }
 .shell-action {
-  @apply inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#45645e] transition hover:bg-[#edf5f2] hover:text-nanhu-jade;
+  @apply inline-flex h-10 w-9 items-center justify-center rounded-lg text-[#45645e] transition hover:bg-[#edf5f2] hover:text-nanhu-jade sm:h-8 sm:w-8;
 }
 header .current-page {
   @apply border-nanhu-jade font-semibold text-nanhu-jade;
@@ -715,10 +752,12 @@ header .current-page {
 .mobile-nav .current-page {
   @apply bg-nanhu-mist font-semibold text-nanhu-jade;
 }
-@media (max-width: 359px) {
+@media (max-width: 383px) {
   header :deep(.hotel-brand-badge) {
     display: none;
   }
+}
+@media (max-width: 359px) {
   .shell-action {
     width: 30px;
   }

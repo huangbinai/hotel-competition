@@ -199,6 +199,9 @@ def test_checkin_privacy_hold_terminal_guard_and_idle_timeout() -> None:
         assert cancelled["ok"] is True and state.get_active_task() is None
         resurrect = wf.advance_checkin(sid)
         assert resurrect["ok"] is False and resurrect["error"] == "SESSION_NOT_ACTIVE"
+        assert state.privacy_session_id == sid
+        assert not wf.start_checkin()["ok"]
+        assert wf.release_privacy(sid, cancelled["session"]["version"])["ok"]
 
         # Idle timeout closes active check-in session and releases P3 lock
         chk2 = wf.start_checkin("陈女士", "en")

@@ -39,14 +39,35 @@ flowchart LR
 8. Niandai Hall uses the logical destination `niandai` and the existing 1F `restroom` stop. FAQ 065 supplies the floor. An explicit guide request preserves `niandai` through waits. On arrival the robot points forward and tells guests to walk straight, then turn right at the end of the hallway. The two destinations keep separate arrival messages.
 9. The Hecheng Reception Room (`hecheng`, FAQ 066) has a dedicated 1F hallway entrance. The private binding and PNC payload must agree on the hotel map and native point 21. Only after arrival does the robot point left and give the walking directions. Generic reception room requests require clarification.
 
+### Elevator guidance and offline floor checks
+
+Single-destination trips to the 1F elevator corridor expose `active_task.lift_guidance` for the existing upstairs dining routes and for a direct request to the corridor. The 1F lobby bar keeps its walking directions. The owner and stop event guard updates to the arrival, speech and gesture receipts. A confirmed arrival stays visible through the return trip. The uncached `GET /api/state` response adds the standard prompt from the same template used by the robot. No guest transcript or inferred elevator ride is included.
+
+`POST /api/floor-access/simulate` evaluates eight fixed examples without a device connection. `POST /api/robot/floor-check` keeps the personal whitelist result in `ok` and the separate robot decision in `record.decision`. Guest-room stops remain forbidden even for authorized staff. The staff area is symbolic until the hotel supplies its floor assignment. `GET /api/floor-access/records` returns the saved simulation steps, with 50 records by default. None of these routes can override the 1F motion lock.
+
+### Self check-in companion
+
+The [companion](CHECKIN.md) uses the existing workflow scheduler, local dialogue rules, robot runtime database and staff ledger. A matching, uncached success for a single `self_checkin` route and fresh stationary wheel evidence allow the navigation owner to hand control directly to the companion. This replaces the original route's dwell and return timer without playing an arrival gesture. The companion inherits that route's return setting and map revision. Manual sessions verify a fresh stop, use a conditional greeting and never inherit an automatic return.
+
+Guests or staff report progress. The app has no kiosk, identity verification, payment, card dispenser or elevator integration. It never changes a booking from a companion turn. `GET /api/checkin/sessions` is read-only and returns the countdown, `return_on_end` and versioned settings. `PUT /api/checkin/settings` changes defaults for subsequent sessions. Quick guidance defaults to 15 idle seconds (15–60), assisted guidance to 60 (45–120, longer than quick). The SQLite upgrade preserves edited settings. Agreement to wait, requests for help with the steps and requests for more time switch the quick greeting to assisted guidance. Reported card pickup opens a separate elevator question in the quick window.
+
+Local arrival and dashboard prompts add at most 30 seconds while awaiting a matching playback receipt. An expired timer cannot be revived by a late receipt. Only a permitted arrival can initiate a return to `welcome_origin` on explicit refusal or idle timeout. A stop, dashboard cancellation, privacy hold, help request, missing playback confirmation, muted output or changed ownership prevents this departure. The scheduler allows up to five seconds for speech recognition at the deadline. The dispatch permission expires five seconds after the deadline or explicit refusal, including time spent checking the route. Late answers cannot authorize movement.
+
+The workflow reserves one return check under the task transition lock and releases the lock for hardware reads. It rechecks ownership, session version and movement revision before passing the exact release revision to an idle-only navigation request. `RobotService` verifies the original map, stationary wheels, idle controller, ordinary safety gates and at least 2.0 m of clearance. Wheel and clearance evidence must be at most 500 ms old. A final check before submission rejects changed or stale authority. A blocked return never retries or cancels another controller task to make room. `return_started` records dispatch. Only the navigation completion event `returned_origin` establishes arrival.
+
+For up to 180 seconds after an in-place timeout, a specific kiosk report may open a fresh session while the robot remains idle, the movement revision is unchanged and the voice session still matches if previously bound. This temporary context grants no motion authority and is discarded on departure. Recognized personal details in that window receive a local privacy reminder without retaining the transcript. After reported card pickup, short assent requires the same voice session, an active companion and a delivered, current offer less than 20 seconds old. SDK acceptance cannot establish who spoke or whether they heard the question. A named elevator request or an on-site dashboard confirmation can also authorize the existing 1F route.
+
+The workflow commits the categorized help request and alert together. The scheduler retries delivery and status reconciliation every five seconds using a per-session idempotency key in the local staff ledger. `GET /api/state` exposes outstanding requests separately from the limited alert history. Only staff acceptance and completion advance the associated alert. Completion never releases a privacy hold. Startup cancels orphaned active sessions under a hold and discards all conversational departure authority.
+
 ## 3. Always-On Safety Invariants
 
 Every physical motion checks in strict order:
 1. `state.motion_paused` → deny (`MOTION_PAUSED`). Never blocks TTS, cancel, or stop.
-2. `telemetry.estop` → deny (`ESTOP_ACTIVE`).
-3. `telemetry.charging` → deny (`ROBOT_CHARGING`).
-4. Require confirmed localization and `telemetry.pose.floor == "1F"`. A missing floor denies motion with `FLOOR_UNCONFIRMED`. Other floors deny motion with `NON_1F_FLOOR`. A known low battery also blocks motion.
-5. Require valid clearance of at least 2.0 m for every program or manual action, including pointing gestures. Only automatic `.mcap` gestures on arrival during navigation use the 0.5 m threshold.
+2. `state.privacy_session_id` blocks navigation, programs and physical actions (`CHECKIN_PRIVACY`). A global unlock never clears this hold. `state.checkin_waiting` separately protects the entire active session (`TASK_BUSY`), including against operator-started programs and reused task owners. Emergency stop and pause retain their priority.
+3. `telemetry.estop` → deny (`ESTOP_ACTIVE`).
+4. `telemetry.charging` → deny (`ROBOT_CHARGING`).
+5. Require confirmed localization and `telemetry.pose.floor == "1F"`. A missing floor denies motion with `FLOOR_UNCONFIRMED`. Other floors deny motion with `NON_1F_FLOOR`. Low or unknown battery also blocks motion.
+6. Require valid clearance of at least 2.0 m for every program or manual action, including pointing gestures. Only automatic `.mcap` gestures on arrival during navigation use the 0.5 m threshold.
 
 The service retains ownership during `GUEST_STOPPING` and `STOP_UNCONFIRMED`. The HDU bridge reports `pnc_pending`, the active navigation and action IDs, and a clock comparable with the wheel acquisition timestamp. A confirmed brake needs a stationary sample acquired after the cancellation and any outstanding submission, within the original 500 ms freshness window. The default confirmation budget is 3 seconds with 0.2-second polling. A lost movement receipt triggers reconciliation, never blind redispatch. Moves from the dashboard require a fresh single-use view from `GET /api/state`. WebSocket notifications and summary data cannot authorize motion. Update the service, bridge and dashboard together.
 

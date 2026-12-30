@@ -14,7 +14,7 @@ from ..robot.backend import RobotBackendError
 from ..robot.head_screen import HeadScreenPriority
 from ..robot.service import RobotService, SafetyDenied
 from ..state import TaskPriority
-from .plan import EXPRESSIONS, MOTION_SECONDS, has_motion, layers_of, speech_seconds, track_windows
+from .plan import EXPRESSIONS, has_motion, layers_of, speech_seconds, track_windows
 
 
 logger = logging.getLogger(__name__)
@@ -28,6 +28,7 @@ SAFETY_ERRORS = frozenset({
     "CLEARANCE_BLOCKED", "CLEARANCE_UNAVAILABLE", "MOTION_PAUSED", "MOTION_UNSAFE", "TELEMETRY_UNAVAILABLE",
     "ESTOP_ACTIVE", "ESTOP_LATCHED", "ESTOP_UNCONFIRMED", "ROBOT_CHARGING", "CHARGING_UNCONFIRMED",
     "LOW_BATTERY", "NON_1F_FLOOR", "FLOOR_UNCONFIRMED", "LOCALIZATION_UNAVAILABLE", "MOTION_NOT_AUTHORIZED",
+    "STOP_UNCONFIRMED",
 })
 SUCCESS = {"FINISHED", "COMPLETED", "SUCCEEDED"}
 IN_PROGRESS = {"STARTED", "QUEUED", "PLAYING", "RUNNING", "ACCEPTED", "PENDING"}
@@ -83,6 +84,7 @@ class Playback:
         self._events: dict[str, float] = {}
         self._receipts = threading.Lock()
         self._scope: dict[str, str] = {}
+        self._speech_order: dict[str, int] = {}
         self.speaking = False
         self.details: dict[str, str] = {}
 
@@ -109,12 +111,19 @@ class Playback:
     def _observe(self, channel: str, status: str) -> None:
         # A queued or merely accepted request is not yet audible. Very short
         # phrases can go straight to FINISHED between two status reads.
+        line = None
         with self._receipts:
             now = time.monotonic()
             if channel == "speech" and (status in {"PLAYING", "RUNNING"} or status in SUCCESS):
-                self._events.setdefault(self._scope[channel] + "speech_start", now)
+                event = self._scope[channel] + "speech_start"
+                if event not in self._events:
+                    self._events[event] = now
+                    if len(self._speech_order) > 1:
+                        line = self._speech_order[self._scope[channel]]
             if status in SUCCESS:
                 self._events.setdefault(self._scope[channel] + f"{channel}_end", now)
+        if line is not None:
+            self.publish({"speech_index": line})
 
     def _track(self, channel: str, result: dict[str, Any], timeout: float) -> None:
         self.check()
@@ -144,12 +153,12 @@ class Playback:
         res = self.robot.play_tts(text, lang=lang, is_interrupted=True)
         self._track("speech", res, max(10, speech_seconds(text, lang) * 2 + 5))
 
-    def _move(self, gid: str) -> None:
+    def _move(self, gid: str, seconds: float) -> None:
         self.check()
         res = self.robot.perform_gesture(
             gid, priority=TaskPriority.PROGRAM, owner_id=self.owner, cancel_event=self.cancel,
         )
-        self._track("motion", res, max(20, MOTION_SECONDS[gid] * 1.6 + 8))
+        self._track("motion", res, max(20, seconds * 1.6 + 8))
 
     def _poll(self) -> None:
         for channel, command in list(self.pending.items()):
@@ -169,6 +178,9 @@ class Playback:
             except RobotBackendError as exc:
                 if exc.code in ("POLL_RATE_LIMITED", "TASK_PENDING"):
                     continue
+                if channel == "motion" and exc.code in ("STOP_UNCONFIRMED", "INTERRUPTED"):
+                    self.details[channel] = "blocked"
+                    raise CueError("STOP_UNCONFIRMED", "动作停止尚未确认，请保持距离，必要时立即使用硬件急停") from exc
                 self.details[channel] = "failed"
                 raise
             except CueError:
@@ -223,6 +235,8 @@ class Playback:
         # owns its lane through its cut and optional clear, never beyond the next clip.
         for channel, queue in lanes.items():
             order = sorted((w[channel][0], i) for i, w in enumerate(windows) if channel in w)
+            if channel == "speech":
+                self._speech_order = {f"{index}:": pos for pos, (_, index) in enumerate(order)}
             for _, i in order:
                 s = parts[i]
                 scope = f"{i}:"
@@ -245,7 +259,7 @@ class Playback:
                     queue.append(Scheduled(channel, trigger, offset, partial(self._speak, s["text"], s["lang"]), scope))
                     simulated_lengths[scope + "speech_end"] = s["speech_sec"] * scale
                 else:
-                    queue.append(Scheduled(channel, trigger, offset, partial(self._move, s["gesture_id"]), scope))
+                    queue.append(Scheduled(channel, trigger, offset, partial(self._move, s["gesture_id"], s["motion_sec"]), scope))
                     simulated_lengths[scope + "motion_end"] = s["motion_sec"] * scale
         if countdown:
             self.publish({"countdown_left": countdown})
@@ -254,6 +268,7 @@ class Playback:
         self._events = {"time": start}
         minimum = estimated if simulated else max(s["duration_sec"] for s in parts)
         tick = 1
+        counting = bool(countdown)
         next_poll = 0.0
         next_safety = start + (0.03 if simulated else 0.35)
         while True:
@@ -272,6 +287,11 @@ class Playback:
             # the one-shot screen ahead of the voice. Stop before dispatching
             # a delayed pose or a burst of catch-up numbers.
             elapsed = time.monotonic() - start
+            if counting and tick >= countdown and elapsed >= countdown * scale:
+                # A long photo pose or a late completion receipt must not
+                # leave the photographer's shutter prompt on screen.
+                self.publish({"countdown_left": 0})
+                counting = False
             if not simulated and tick < countdown and elapsed - tick > 0.85:
                 self.details["speech"] = "failed"
                 raise CueError("COUNTDOWN_LATE", "倒计时播报延迟，已停止本次合影，请重新就位")
@@ -327,7 +347,6 @@ class Playback:
                 seconds = step["countdown_sec"]
                 photo = {**step, "duration_sec": seconds, "text": NUMERALS[lang][seconds], "speech_sec": 1}
                 self._group([photo], step["estimated_sec"] - step["prompt_sec"], seconds)
-                self.publish({"countdown_left": 0})
             else:
                 self._group(layers_of(step), step["estimated_sec"])
         except SafetyDenied as exc:
