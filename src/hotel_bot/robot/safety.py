@@ -123,8 +123,7 @@ class RobotSafetyMixin:
         if (origin.get("is_origin") is not True or origin.get("floor") != "1F"
                 or self._target_poi_for_id("welcome_origin") != "welcome_origin"):
             raise SafetyDenied("INVALID_BINDING", "未确认一楼迎宾点")
-        sample = self.backend.fresh_telemetry()
-        self.state.update_telemetry(sample)
+        sample = self.state.read_telemetry(self.backend.fresh_telemetry)
         self._check_telemetry(sample)
         current = self.state.get_active_task() or {}
         expected_map = map_id or current.get("map_id")
@@ -241,6 +240,8 @@ class RobotSafetyMixin:
         if self.state.checkin_waiting:
             raise SafetyDenied("TASK_BUSY", "自助入住静候中，请先结束陪护或确认电梯带路")
         with self._nav_lock:
+            if self._closing:
+                raise SafetyDenied("SERVICE_CLOSED", "机器人服务已关闭")
             if self._idle_braking or self._chat_braking is not None or self._nav_submitting is not None or (
                 self._arrival_inflight is not None and self._arrival_inflight.is_set()
             ) or (
@@ -252,8 +253,7 @@ class RobotSafetyMixin:
             if self._guest_wait is not resuming:
                 raise SafetyDenied("WAIT_RESTRICTED", "原路线正在等待，请在看板核实任务")
 
-        telemetry = self.backend.fresh_telemetry() if fresh else self.backend.telemetry()
-        self.state.update_telemetry(telemetry)
+        telemetry = self.state.read_telemetry(self.backend.fresh_telemetry if fresh else self.backend.telemetry)
 
         if telemetry.get("estop") is True:
             self.db.record_alert("CRITICAL", "ESTOP_ACTIVE", "机器人急停已触发，禁止所有运动")
@@ -296,8 +296,7 @@ class RobotSafetyMixin:
             "STOP_UNCONFIRMED", "GUEST_STOPPING",
         ):
             raise SafetyDenied("STOP_UNCONFIRMED", "动作停止尚未确认，请保持距离，必要时立即使用硬件急停")
-        telemetry = self.backend.telemetry()
-        self.state.update_telemetry(telemetry)
+        telemetry = self.state.read_telemetry(self.backend.telemetry)
         if (telemetry.get("estop") is True
                 or telemetry.get("hardware_estop") is True
                 or telemetry.get("estop_latched") is True):
@@ -338,6 +337,15 @@ class RobotSafetyMixin:
                 **({} if ok else {"error": "NAV_CANCEL_FAILED"})}
 
     def trigger_estop(self, reason: str = "dashboard_estop") -> dict[str, Any]:
+        with self._estop_lock:
+            self._estop_pending += 1
+        try:
+            return self._trigger_estop(reason)
+        finally:
+            with self._estop_lock:
+                self._estop_pending -= 1
+
+    def _trigger_estop(self, reason: str) -> dict[str, Any]:
         # Gate first. A blocked preemption callback, full database or failed
         # alert write must never delay or suppress the emergency bridge call.
         pause_reason = f"急停触发: {reason}"
@@ -370,10 +378,28 @@ class RobotSafetyMixin:
 
     def clear_estop(self, reason: str = "dashboard_unlock", *, expected_revision: str | None = None) -> dict[str, Any]:
         revision = self.motion_revision if expected_revision is None else expected_revision
-        if revision != self.motion_revision:
-            return self._stale_request()
+        with self._estop_lock:
+            if self._estop_pending or revision != self.motion_revision:
+                return self._stale_request()
+            screen_seq = self._head_screen.sequence
+        if self.state.unconfirmed_privacy_session:
+            return {"ok": False, "error": "STOP_UNCONFIRMED", "detail": "核验静候停稳未确认，请先现场核实"}
+        active = self.state.get_active_task() or {}
+        if active.get("kind") == "nav" and str(active.get("phase") or "").upper() in ("GUEST_STOPPING", "STOP_UNCONFIRMED"):
+            return {"ok": False, "error": "STOP_UNCONFIRMED", "detail": "导航停稳尚未确认，请先现场核实"}
+        with self._nav_lock:
+            has_motion = bool(self._uncertain_motion_ids or self._manual_motion_id)
+        if has_motion and not self._stop_manual_motion():
+            return {"ok": False, "error": "STOP_UNCONFIRMED", "detail": "动作停止未确认，请先现场核实"}
         try:
-            res = self.backend.clear_estop(reason)
+            if isinstance(self.backend, HduHttpBackend):
+                def authorize() -> None:
+                    with self._estop_lock:
+                        if self._estop_pending or revision != self.motion_revision:
+                            raise RobotBackendError("NAV_CHANGED", "安全状态已变化，已取消解除急停")
+                res = self.backend.clear_estop(reason, authorize=authorize)
+            else:
+                res = self.backend.clear_estop(reason)
         except RobotBackendError as exc:
             logger.error("clear_estop_failed detail=%s", exc.detail)
             return {"ok": False, "error": exc.code, "detail": exc.detail}
@@ -381,15 +407,21 @@ class RobotSafetyMixin:
             return {**res, "ok": False, "detail": "机器人未确认解除急停，请现场核实"}
         if self.state.set_motion_paused(False, "", expected_revision=revision) is None:
             return {"ok": False, "error": "NAV_CHANGED", "detail": "安全状态已变化，未解除全局移动锁，请现场核实"}
-        self._safe_clear_head_screen("safety_estop")
+        with self._estop_lock:
+            if self._estop_pending or self.state.motion_paused:
+                return self._stale_request()
+        self._safe_clear_head_screen("safety_estop", through_seq=screen_seq)
+        if self.state.motion_paused:
+            return self._stale_request()
         self.state.publish_event("safety", "estop_cleared", {"reason": reason})
         return {"ok": True, "reason": reason, **res}
 
     def get_floor_whitelist(self) -> dict[str, list[str]]:
-        return {
-            "guest_floors": self.db.get_floor_whitelist("guest"),
-            "staff_floors": self.db.get_floor_whitelist("staff"),
-        }
+        with self.db.transaction():
+            return {
+                "guest_floors": self.db.get_floor_whitelist("guest"),
+                "staff_floors": self.db.get_floor_whitelist("staff"),
+            }
 
     def update_floor_whitelist(self, guest_floors: list[str], staff_floors: list[str]) -> dict[str, list[str]]:
         with self.db.transaction(immediate=True):

@@ -64,11 +64,26 @@ def test_custom_quotas_flow_to_forecast_staff_work_and_checkout(pms):
     task = next(t for t in view["tasks"] if t["task_type"] == "pre_arrival_prep")
     assert task["payload"]["bom"]["pad"] == 2 and "water" not in task["payload"]["bom"]
     pms.checkin_booking(stay["id"])
-    issued = pms.checkout_booking(stay["id"])["deduction"]["items"]
-    assert issued["pad"] == 3 and "water" not in issued
-    assert item(pms)["stock"] == 7
-    assert pms.overview()["forecast"][-1]["base_demand"] == [0, 0, 0]
+    co = pms.checkout_booking(stay["id"])
+    assert co["ok"] and not co["deduction"]["deducted"]
+    # Checkout drives room status/tasks/forecast without deducting warehouse ledger per room.
+    assert item(pms)["stock"] == 10
+    assert not any(m["operation"] == "checkout_deduct" for m in pms.db.inventory_moves())
     assert next(t for t in pms.list_tasks(status="open") if t["task_type"] == "turnover_clean")["payload"]["bom"]["pad"] == 3
+
+
+def test_delete_custom_item_and_protect_builtin(pms):
+    load(pms, ROW)
+    with pytest.raises(PmsValidationError, match="BUILTIN_ITEM"):
+        pms.delete_item("water", revision=item(pms, "water")["revision"])
+    order = pms.create_purchase("pad", quantity=5, eta=hotel_today().isoformat(), revision=item(pms)["revision"])
+    with pytest.raises(PmsValidationError, match="OPEN_PURCHASE"):
+        pms.delete_item("pad", revision=item(pms)["revision"])
+    pms.update_purchase(order["id"], operation="cancel", revision=order["revision"])
+    res = pms.delete_item("pad", revision=item(pms)["revision"])
+    assert res == {"deleted": "pad"}
+    assert not any(r["item"] == "pad" for r in pms.db.list_inventory())
+    assert not any(m["item"] == "pad" for m in pms.db.inventory_moves())
 
 
 def test_disable_restore_survive_reopen_and_reset_has_no_custom_stock(pms):
@@ -91,7 +106,7 @@ def test_disable_restore_survive_reopen_and_reset_has_no_custom_stock(pms):
     assert pms.db.inventory_moves()[0]["operation"] == "catalog_restore"
     pms.db.reset_pms_for_demo()
     assert len(pms.db.list_inventory()) == 13
-    assert item(pms, "water")["active"] and item(pms, "water")["stock"] == 20
+    assert item(pms, "water")["active"] and item(pms, "water")["stock"] == 1080
     assert not pms.db.inventory_moves()
 
 
@@ -103,14 +118,14 @@ def test_same_day_custom_arrival_counts_only_the_part_above_the_turnover_kit(pms
     pms.db.update_room_status("1501", "occupied", "宾客")
     pms.create_booking(booking_ref="NEW", guest_label="宾客", room_no="1501")
     assert pms.consumables_forecast()[-1]["base_demand"][0] == 3
-    assert pms.checkout_booking(old["id"])["deduction"]["items"]["pad"] == 1
-    assert pms.consumables_forecast()[-1]["base_demand"][0] == 2
+    assert pms.checkout_booking(old["id"])["deduction"]["deducted"] is False
+    assert pms.consumables_forecast()[-1]["base_demand"][0] == 3
     rush = next(t for t in pms.list_tasks(status="open") if t["task_type"] == "rush_turnover")
-    assert rush["payload"]["bom"] == {"pad": 2}
+    assert rush["payload"]["bom"]["pad"] == 3
     pms.update_room_status("1501", "vacant_clean")
-    assert pms.consumables_forecast()[-1]["base_demand"][0] == 2
+    assert pms.consumables_forecast()[-1]["base_demand"][0] == 3
     pms.change_inventory("pad", operation="issue", quantity=2, revision=item(pms)["revision"])
-    assert pms.consumables_forecast()[-1]["daily_demand"][0] == 0
+    assert pms.consumables_forecast()[-1]["daily_demand"][0] == 1
 
 
 def test_cannot_retire_outstanding_orders_or_backorders(pms):
@@ -119,12 +134,6 @@ def test_cannot_retire_outstanding_orders_or_backorders(pms):
     with pytest.raises(PmsValidationError, match="OPEN_PURCHASE"):
         toggle(pms, "pad", False)
     pms.update_purchase(order["id"], operation="cancel", revision=order["revision"])
-    stay = pms.create_booking(booking_ref="EMPTY", guest_label="宾客", room_no="1501", status="checked_in")
-    assert pms.checkout_booking(stay["id"])["deduction"]["pending"]["pad"] == 3
-    with pytest.raises(PmsValidationError, match="PENDING_ISSUE"):
-        toggle(pms, "pad", False)
-    for op in ("receive", "issue"):
-        pms.change_inventory("pad", operation=op, quantity=3, revision=item(pms)["revision"])
     toggle(pms, "pad", False)
     assert not item(pms)["active"]
 
@@ -156,7 +165,7 @@ def test_preview_rejects_stale_file_stale_counts_and_failure_rolls_back_every_ro
     content = csv_text(ROW, WATER)
     plan = pms.import_catalog(content)
     assert [c["action"] for c in plan["changes"]] == ["create", "update"]
-    assert plan["changes"][1]["before"]["stock"] == 20
+    assert plan["changes"][1]["before"]["stock"] == 1080
     assert len(pms.db.list_inventory()) == 13 and not pms.db.inventory_moves()
     with pytest.raises(PmsValidationError, match="STALE_CATALOG"):
         pms.import_catalog(content.replace("123", "124"), token=plan["token"])
@@ -167,9 +176,9 @@ def test_preview_rejects_stale_file_stale_counts_and_failure_rolls_back_every_ro
         with pytest.raises(RuntimeError, match="abort"):
             load(pms, ROW, WATER)
     assert len(pms.db.list_inventory()) == 13 and len(pms.db.inventory_moves()) == 1
-    assert item(pms, "water")["stock"] == 19
+    assert item(pms, "water")["stock"] == 1079
     assert load(pms, ROW, WATER) == 2
-    assert item(pms, "water")["daily_bias"] == 4
+    assert item(pms, "water")["daily_bias"] == 0
     with pytest.raises(PmsValidationError, match="编码已存在"):
         pms.import_catalog(csv_text(ROW), create_only=True)
 

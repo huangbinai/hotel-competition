@@ -9,6 +9,7 @@ Wire protocol verified on `mozai-telepresence/app/adapters/a3_emoji.py`:
 
 from __future__ import annotations
 
+import logging
 import os
 import posixpath
 import re
@@ -19,6 +20,8 @@ import time
 import zlib
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 PLAY_TOPIC = "/channel/%2Faimmaster%2Fface%2Fplay/pb%3Aaimdk.protocol.HFAEmoction"
 HEARTBEAT_TOPIC = "/channel/%2Faimmaster%2Fface%2Fheartbeat/pb%3Aaimdk.protocol.HFAHeartbeat"
@@ -124,13 +127,16 @@ def decode_hfa_heartbeat(payload: bytes) -> dict[str, Any] | None:
     idx = 1 + slen
     nctx = payload[idx]
     idx += 1
-    for _ in range(nctx):
-        if idx >= len(payload):
-            return None
-        klen, idx = _decode_varint(payload, idx)
-        idx += klen
-        vlen, idx = _decode_varint(payload, idx)
-        idx += vlen
+    try:
+        for _ in range(nctx):
+            klen, idx = _decode_varint(payload, idx)
+            idx += klen
+            vlen, idx = _decode_varint(payload, idx)
+            idx += vlen
+            if idx > len(payload):
+                return None
+    except ValueError:
+        return None
     pb = payload[idx:]
     e_path = ""
     e_id = current = total = priority = status = 0
@@ -240,6 +246,7 @@ class HfaFaceClient:
 
         self._stopping = threading.Event()
         self._connected_event = threading.Event()
+        self._lifecycle_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._sock: socket.socket | None = None
@@ -274,19 +281,21 @@ class HfaFaceClient:
         }
 
     def start(self, wait_timeout: float = 0.0) -> bool:
-        with self._state_lock:
+        with self._lifecycle_lock:
             if self._thread is not None and self._thread.is_alive():
                 return self.connected
             self._stopping.clear()
             self._connected_event.clear()
-            self._thread = threading.Thread(
+            thread = threading.Thread(
                 target=self._connect_and_loop,
                 name="a3u-head-screen-mqtt",
                 daemon=True,
             )
-            self._thread.start()
-        if wait_timeout > 0:
-            return self._connected_event.wait(wait_timeout)
+            thread.start()
+            self._thread = thread
+        if wait_timeout > 0 and self._connected_event.wait(wait_timeout):
+            with self._lifecycle_lock:
+                return self._thread is thread and self.connected
         return False
 
     def _on_heartbeat(self, payload: bytes) -> None:
@@ -305,32 +314,59 @@ class HfaFaceClient:
                     (self.mqtt_host, self.mqtt_port),
                     timeout=self.connect_timeout,
                 )
-                sock.settimeout(0.5)
+                sock.settimeout(self.connect_timeout)
                 cid = f"hotel_a3u_face_{os.getpid()}_{id(self) & 0xFFFF}"
                 connect_body = b"\x00\x04MQTT\x04\x02\x00\x1e" + _mqtt_str(cid)
-                sock.sendall(_mqtt_packet(0x10, connect_body))
-                ack = sock.recv(4)
-                if len(ack) < 4 or (ack[0] >> 4) != 2 or ack[3] != 0:
-                    raise OSError("MQTT CONNACK rejected")
-                sub_body = b"\x00\x01" + _mqtt_str(HEARTBEAT_TOPIC) + b"\x00"
-                sock.sendall(_mqtt_packet(0x82, sub_body))
                 with self._send_lock:
+                    if self._stopping.is_set():
+                        return
+                    # Make the handshake interruptible by close() too.
                     self._sock = sock
+                    sock.sendall(_mqtt_packet(0x10, connect_body))
+                ack = bytearray()
+                connack_deadline = time.monotonic() + self.connect_timeout
+                while len(ack) < 4:
+                    remaining = connack_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise socket.timeout("MQTT CONNACK timed out")
+                    sock.settimeout(remaining)
+                    part = sock.recv(4 - len(ack))
+                    if not part:
+                        raise OSError("MQTT connection closed before CONNACK")
+                    ack.extend(part)
+                if ack[:2] != b"\x20\x02" or ack[3] != 0:
+                    raise OSError("MQTT CONNACK rejected")
+                sock.settimeout(0.5)
+                sub_body = b"\x00\x01" + _mqtt_str(HEARTBEAT_TOPIC) + b"\x00"
+                with self._send_lock:
+                    if self._stopping.is_set() or self._sock is not sock:
+                        return
+                    sock.sendall(_mqtt_packet(0x82, sub_body))
                     self._connected = True
-                self._connected_event.set()
+                    self._connected_event.set()
 
                 buf = bytearray()
                 last_ping = time.monotonic()
+                last_rx = last_ping
+                ping_sent_at: float | None = None
                 while not self._stopping.is_set():
                     now = time.monotonic()
+                    if ping_sent_at is not None and now - ping_sent_at >= 10.0:
+                        logger.warning("head_screen_mqtt_ping_timeout elapsed=%.1fs", now - ping_sent_at)
+                        break
+                    if now - last_rx >= 30.0:
+                        logger.warning("head_screen_mqtt_rx_timeout elapsed=%.1fs", now - last_rx)
+                        break
                     if now - last_ping >= 15.0:
                         with self._send_lock:
                             if self._sock is sock:
                                 sock.sendall(b"\xC0\x00")
                         last_ping = now
+                        if ping_sent_at is None:
+                            ping_sent_at = now
                     try:
                         chunk = sock.recv(4096)
-                        if not chunk:
+                        if not chunk or self._stopping.is_set():
                             break
                         buf.extend(chunk)
                     except socket.timeout:
@@ -357,24 +393,29 @@ class HfaFaceClient:
                             break
                         body = bytes(buf[idx:idx + val])
                         del buf[:idx + val]
-                        if ptype == 3 and len(body) >= 2:
+                        last_rx = time.monotonic()
+                        if ptype == 13:
+                            ping_sent_at = None
+                        elif ptype == 3 and len(body) >= 2:
+                            ping_sent_at = None
                             tlen = struct.unpack("!H", body[:2])[0]
                             if 2 + tlen <= len(body):
                                 topic = body[2:2 + tlen].decode("utf-8", errors="replace")
                                 if topic == HEARTBEAT_TOPIC:
                                     self._on_heartbeat(body[2 + tlen:])
             except OSError:
-                pass
+                logger.debug("head_screen_mqtt_disconnected", exc_info=True)
             finally:
                 with self._send_lock:
-                    self._connected = False
                     if self._sock is sock:
+                        self._connected = False
+                        self._connected_event.clear()
                         self._sock = None
                 if sock is not None:
                     try:
                         sock.close()
                     except OSError:
-                        pass
+                        logger.debug("head_screen_mqtt_socket_close_failed", exc_info=True)
             if not self._stopping.is_set():
                 self._stopping.wait(self.reconnect_delay)
 
@@ -409,13 +450,14 @@ class HfaFaceClient:
         packet = _mqtt_packet(0x30, _mqtt_str(PLAY_TOPIC) + payload)
         with self._send_lock:
             sock = self._sock
-            if not self._connected or sock is None:
+            if self._stopping.is_set() or not self._connected or sock is None:
                 raise HeadScreenUnavailableError("HEAD_SCREEN_UNAVAILABLE")
             failed_sock: socket.socket | None = None
             try:
                 sock.sendall(packet)
             except OSError as exc:
                 self._connected = False
+                self._connected_event.clear()
                 if self._sock is sock:
                     self._sock = None
                 failed_sock = sock
@@ -423,14 +465,7 @@ class HfaFaceClient:
             else:
                 send_exc = None
         if failed_sock is not None:
-            try:
-                failed_sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                failed_sock.close()
-            except OSError:
-                pass
+            self._disconnect(failed_sock)
             raise HeadScreenUnavailableError("HEAD_SCREEN_UNAVAILABLE") from send_exc
         return {
             "asset_id": asset_id,
@@ -440,25 +475,33 @@ class HfaFaceClient:
             "priority": prio,
         }
 
+    @staticmethod
+    def _disconnect(sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            logger.debug("head_screen_mqtt_socket_shutdown_failed", exc_info=True)
+        try:
+            sock.close()
+        except OSError:
+            logger.debug("head_screen_mqtt_socket_close_failed", exc_info=True)
+
     def close(self) -> None:
-        self._stopping.set()
-        with self._send_lock:
-            sock = self._sock
-            self._connected = False
-            self._sock = None
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
-        with self._state_lock:
+        with self._lifecycle_lock:
+            self._stopping.set()
+            with self._send_lock:
+                sock = self._sock
+                self._connected = False
+                self._connected_event.clear()
+                self._sock = None
+            if sock is not None:
+                self._disconnect(sock)
             thread = self._thread
-            self._thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+            if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+                thread.join(timeout=2.0)
+            # A blocked DNS/connect can outlive the join budget. Keep its
+            # identity so start() cannot rearm the shared stop event under it.
+            if thread is not None and not thread.is_alive():
+                self._thread = None
 
     stop = close

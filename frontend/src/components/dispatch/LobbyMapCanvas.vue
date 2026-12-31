@@ -415,6 +415,76 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="nanhu-card relative isolate flex min-h-[405px] flex-col overflow-hidden bg-[#eef3f2]" data-testid="lobby-map-canvas">
+    <!-- Persistent mode toolbar with optional right-side controls (e.g. global motion pause) -->
+    <div class="relative z-20 flex flex-wrap items-center justify-between gap-2 border-b border-nanhu-border bg-white p-2.5">
+      <div class="pointer-events-auto inline-flex flex-wrap items-center gap-1 rounded-xl border border-nanhu-border bg-white/95 p-1 shadow-sm">
+        <button
+          type="button"
+          data-testid="map-mode-navigate"
+          :disabled="!workspace || busy"
+          :aria-pressed="mode === 'navigate'"
+          class="mode-btn"
+          :class="{ active: mode === 'navigate' }"
+          @click="emit('update:mode', 'navigate')"
+        >
+          <Navigation class="h-3.5 w-3.5" />指哪去哪
+        </button>
+        <button
+          type="button"
+          data-testid="map-mode-waypoint"
+          :disabled="!workspace || !ready"
+          :aria-pressed="mode === 'waypoint'"
+          class="mode-btn"
+          :class="{ active: mode === 'waypoint' }"
+          @click="emit('update:mode', 'waypoint')"
+        >
+          <MapPinPlus class="h-3.5 w-3.5" />编辑导航点
+        </button>
+        <button
+          type="button"
+          data-testid="map-mode-zone"
+          :disabled="!workspace || !ready"
+          :aria-pressed="mode === 'zone'"
+          class="mode-btn"
+          :class="{ active: mode === 'zone' }"
+          @click="emit('update:mode', 'zone')"
+        >
+          <ShieldBan class="h-3.5 w-3.5" />画虚拟墙
+        </button>
+      </div>
+
+      <div class="pointer-events-auto ml-auto flex flex-wrap items-center gap-1.5">
+        <span v-if="workspace" class="hidden rounded-lg border border-nanhu-border bg-white/90 px-2 py-1 text-[11px] font-medium text-nanhu-ink-muted shadow-sm sm:inline">
+          {{ sourceBadge }}
+        </span>
+        <div v-if="workspace" class="relative">
+          <button
+            type="button"
+            class="inline-flex h-10 items-center gap-1 rounded-xl border border-nanhu-border bg-white/95 px-2.5 text-xs font-medium text-nanhu-jade shadow-sm hover:bg-nanhu-mist"
+            :aria-expanded="layersOpen"
+            @click="layersOpen = !layersOpen"
+          >
+            <Layers class="h-3.5 w-3.5" />图层
+          </button>
+          <div v-if="layersOpen" class="absolute right-0 top-11 w-44 rounded-xl border border-nanhu-border bg-white px-3 py-1 text-xs shadow-xl">
+            <label class="flex min-h-10 cursor-pointer items-center justify-between gap-2">
+              <span>导航点</span>
+              <input v-model="showWaypoints" type="checkbox" class="accent-nanhu-jade" />
+            </label>
+            <label class="flex min-h-10 cursor-pointer items-center justify-between gap-2">
+              <span>虚拟墙与禁行区</span>
+              <input v-model="showZones" type="checkbox" class="accent-nanhu-jade" />
+            </label>
+            <label class="flex min-h-10 cursor-pointer items-center justify-between gap-2">
+              <span>显示已停用项</span>
+              <input v-model="showDisabled" type="checkbox" class="accent-nanhu-jade" />
+            </label>
+          </div>
+        </div>
+        <slot name="toolbar-right" />
+      </div>
+    </div>
+
     <!-- Loading / Error state -->
     <div v-if="loading && !workspace" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-xs text-nanhu-ink-muted">
       <Navigation class="h-6 w-6 animate-pulse text-nanhu-jade" />
@@ -428,74 +498,6 @@ onBeforeUnmount(() => {
     </div>
 
     <template v-else-if="workspace">
-      <!-- Floating top-left mode toolbar -->
-      <div class="relative z-20 flex flex-wrap items-center justify-between gap-2 border-b border-nanhu-border bg-white p-2.5">
-        <div class="pointer-events-auto inline-flex flex-wrap items-center gap-1 rounded-xl border border-nanhu-border bg-white/95 p-1 shadow-md backdrop-blur-sm">
-          <button
-            type="button"
-            data-testid="map-mode-navigate"
-            :disabled="busy"
-            :aria-pressed="mode === 'navigate'"
-            class="mode-btn"
-            :class="{ active: mode === 'navigate' }"
-            @click="emit('update:mode', 'navigate')"
-          >
-            <Navigation class="h-3.5 w-3.5" />指哪去哪
-          </button>
-          <button
-            type="button"
-            data-testid="map-mode-waypoint"
-            :disabled="!ready"
-            :aria-pressed="mode === 'waypoint'"
-            class="mode-btn"
-            :class="{ active: mode === 'waypoint' }"
-            @click="emit('update:mode', 'waypoint')"
-          >
-            <MapPinPlus class="h-3.5 w-3.5" />编辑导航点
-          </button>
-          <button
-            type="button"
-            data-testid="map-mode-zone"
-            :disabled="!ready"
-            :aria-pressed="mode === 'zone'"
-            class="mode-btn"
-            :class="{ active: mode === 'zone' }"
-            @click="emit('update:mode', 'zone')"
-          >
-            <ShieldBan class="h-3.5 w-3.5" />画虚拟墙
-          </button>
-        </div>
-
-        <div class="pointer-events-auto ml-auto flex items-center gap-1.5">
-          <span class="hidden rounded-lg border border-nanhu-border bg-white/90 px-2 py-1 text-[11px] font-medium text-nanhu-ink-muted shadow-sm sm:inline">
-            {{ sourceBadge }}
-          </span>
-          <div class="relative">
-            <button
-              type="button"
-              class="inline-flex h-10 items-center gap-1 rounded-xl border border-nanhu-border bg-white/95 px-2.5 text-xs font-medium text-nanhu-jade shadow-md backdrop-blur-sm hover:bg-nanhu-mist"
-              :aria-expanded="layersOpen"
-              @click="layersOpen = !layersOpen"
-            >
-              <Layers class="h-3.5 w-3.5" />图层
-            </button>
-            <div v-if="layersOpen" class="absolute right-0 top-11 w-44 rounded-xl border border-nanhu-border bg-white px-3 py-1 text-xs shadow-xl">
-              <label class="flex min-h-10 cursor-pointer items-center justify-between gap-2">
-                <span>导航点</span>
-                <input v-model="showWaypoints" type="checkbox" class="accent-nanhu-jade" />
-              </label>
-              <label class="flex min-h-10 cursor-pointer items-center justify-between gap-2">
-                <span>虚拟墙与禁行区</span>
-                <input v-model="showZones" type="checkbox" class="accent-nanhu-jade" />
-              </label>
-              <label class="flex min-h-10 cursor-pointer items-center justify-between gap-2">
-                <span>显示已停用项</span>
-                <input v-model="showDisabled" type="checkbox" class="accent-nanhu-jade" />
-              </label>
-            </div>
-          </div>
-        </div>
-      </div>
 
       <!-- Zone drawing floating action bar -->
       <div

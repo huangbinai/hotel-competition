@@ -2,9 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { computed, defineComponent, nextTick } from 'vue'
 import ProgramRehearsal from '@/components/programs/ProgramRehearsal.vue'
-import { poseAt, sampledMotion, upperBody } from '@/components/programs/robotMotion'
+import { hasLowerBody, lowerBody, motionSource, poseAt, sampledMotion, upperBody } from '@/components/programs/robotMotion'
 import { useProgramPlayer, type ProgramPlayer } from '@/components/programs/useProgramPlayer'
-import { GESTURE_LABELS } from '@/data/hotelCatalog'
+import { DANCE_OPTIONS, GESTURE_LABELS } from '@/data/hotelCatalog'
 import type { ProgramPlan } from '@/services/api'
 
 const plan: ProgramPlan = {
@@ -33,23 +33,39 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 describe('本机三维预演', () => {
   it('preserves both recorded endpoints and never invents poses for timing-only actions', () => {
     const idle = poseAt('', null)
+    const danceIds = new Set<string>(DANCE_OPTIONS.map(d => d.value))
     expect(upperBody).toHaveLength(19)
+    expect(lowerBody).toHaveLength(12)
     expect(sampledMotion('photo_pose')).toBe(sampledMotion('hand_heart'))
     expect(Object.keys(GESTURE_LABELS).filter(id => sampledMotion(id)).sort()).toEqual(
-      ['bow_welcome','hand_heart','photo_pose','point_front','point_left','point_right'])
+      Object.keys(GESTURE_LABELS).sort())
+    expect(sampledMotion('unknown_timing_only')).toBeUndefined()
+    expect(poseAt('unknown_timing_only', .37)).toEqual(idle)
     for (const id of Object.keys(GESTURE_LABELS)) {
       const pose = poseAt(id, .37)
       const sample = sampledMotion(id)
-      if (!sample) {
-        expect(pose, id).toEqual(idle)
-        continue
-      }
+      expect(sample, id).toBeDefined()
       expect(pose, id).not.toEqual(idle)
       expect(pose.angles).toHaveLength(19)
-      expect(pose.angles.every(Number.isFinite)).toBe(true)
+      expect(pose.angles.every(v => Number.isFinite(v) && Math.abs(v) <= Math.PI)).toBe(true)
       expect(poseAt(id, .37)).toEqual(pose)
-      expect(poseAt(id, 0).angles).toEqual(sample[0].map(v => v / 1000))
-      expect(poseAt(id, 1).angles).toEqual(sample.at(-1)!.map(v => v / 1000))
+      expect(poseAt(id, 0).angles).toEqual(sample![0].slice(0, 19).map(v => v / 1000))
+      expect(poseAt(id, 1).angles).toEqual(sample!.at(-1)!.slice(0, 19).map(v => v / 1000))
+      if (danceIds.has(id)) {
+        expect(hasLowerBody(id), id).toBe(true)
+        expect(motionSource(id), id).toBe('全身轨迹采样')
+        expect(pose.lower).toHaveLength(12)
+        expect(pose.lower.every(v => Number.isFinite(v) && Math.abs(v) <= Math.PI)).toBe(true)
+        expect(pose.lower.some(v => Math.abs(v) > 0.01), id).toBe(true)
+        expect(Math.abs(Math.hypot(...pose.pelvis) - 1), id).toBeLessThan(1e-4)
+        expect(poseAt(id, 0).lower).toEqual(sample![0].slice(19, 31).map(v => v / 1000))
+        expect(poseAt(id, 1).lower).toEqual(sample!.at(-1)!.slice(19, 31).map(v => v / 1000))
+      } else {
+        expect(hasLowerBody(id), id).toBe(false)
+        expect(motionSource(id), id).toBe('上身轨迹采样')
+        expect(pose.lower).toEqual(new Array(12).fill(0))
+        expect(pose.pelvis).toEqual([0, 0, 0, 1])
+      }
     }
   })
 

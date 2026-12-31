@@ -126,12 +126,31 @@ def test_4lang_nav_cancel_and_welcome_origin_return(fast: FastChannel) -> None:
         assert offer is not None and offer.intent == "guide_offer" and offer.poi_id == "welcome_origin" and offer.lang == expected_lang
         # Confirming immediately departs to welcome_origin
         go = fast.match("好的" if expected_lang == "zh" else ("ok" if expected_lang == "en" else ("はい" if expected_lang == "ja" else "네")), session_id=f"idle_{expected_lang}", is_navigating=False)
-        assert go is not None and go.intent == "guide" and go.poi_id == "welcome_origin"
+        assert go is not None and go.intent == "guide" and go.poi_id == "welcome_origin" and go.return_origin
         # While actively navigating, return_origin departs directly
         direct = fast.match(phrase, session_id=f"nav_{expected_lang}", is_navigating=True)
         assert direct is not None and direct.intent == "guide" and direct.poi_id == "welcome_origin" and direct.lang == expected_lang
     # Negated return-to-origin still falls through to Slow Channel
     assert fast.match("不要回迎宾原点") is None
+
+
+@pytest.mark.parametrize("language,escort,solo,yes", [
+    ("zh", "带我回迎宾点", "你回去吧", "好的"),
+    ("en", "Take me back to the welcome area", "Go back to the welcome area", "Yes"),
+    ("ja", "ロビーのお迎えの場所まで連れて戻ってください", "ロビーのお迎えの場所に戻ってください", "はい"),
+    ("ko", "로비 안내 공간까지 다시 데려다 주세요", "로비 안내 공간으로 돌아가세요", "네"),
+])
+def test_same_welcome_point_has_distinct_confirmations_and_departures(fast, language, escort, solo, yes):
+    results = []
+    for words, returning in ((escort, False), (solo, True)):
+        assert fast.is_return_origin_command(words) is returning
+        offer = fast.match(words, session_id=language)
+        assert offer.intent == "guide_offer" and offer.lang == language and offer.return_origin is returning
+        go = fast.match(yes, session_id=language)
+        assert go.intent == "guide" and go.lang == language and go.return_origin is returning
+        assert go.poi_id == offer.poi_id == "welcome_origin"
+        results.append((offer.reply, go.reply))
+    assert results[0][0] != results[1][0] and results[0][1] != results[1][1]
 
 
 def test_colocated_restaurant_luggage_and_localized_ja_ko_replies(fast: FastChannel) -> None:

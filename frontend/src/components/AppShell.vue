@@ -4,7 +4,6 @@ import { RouterLink, RouterView, useRoute } from 'vue-router'
 import {
   AlertOctagon,
   AlertTriangle,
-  ArrowLeft,
   Battery,
   BatteryCharging,
   Bell,
@@ -12,8 +11,9 @@ import {
   CalendarClock,
   CheckCircle2,
   ChevronDown,
+  Compass,
   LayoutDashboard,
-  MapPin,
+  Library,
   Mic,
   MicOff,
   PauseCircle,
@@ -23,14 +23,15 @@ import {
   RotateCcw,
   Settings,
   ShieldAlert,
-  ShieldCheck,
-  Terminal
+  ShieldCheck
 } from 'lucide-vue-next'
 import AlertBellDrawer from '@/components/AlertBellDrawer.vue'
 import CheckinHelpNotice from '@/components/CheckinHelpNotice.vue'
 import EstopModal from '@/components/EstopModal.vue'
 import HotelBrand from '@/components/HotelBrand.vue'
-import { openAlertKey, openEstopKey, useBotState } from '@/composables/useBotState'
+import RobotResourceLibrary from '@/components/programs/RobotResourceLibrary.vue'
+import SupplyDialog from '@/components/SupplyDialog.vue'
+import { beginRobotCommand, openAlertKey, openEstopKey, useBotState } from '@/composables/useBotState'
 import { api, formatApiError, type ResolutionCode } from '@/services/api'
 
 const route = useRoute()
@@ -54,6 +55,7 @@ const {
   motionPauseReason,
   voiceMuted,
   estopActive,
+  estopPending: estopLoading,
   emergencyMessage,
   actionStopUnconfirmed,
   robotOnline,
@@ -70,18 +72,14 @@ const {
   showToast
 } = useBotState()
 
-// Restrained 4-tab public executive navigation (developer debug stays under Ops menu).
+// 5 clear business navigation tabs.
 const navItems = [
   { to: '/', label: '运营总览', shortLabel: '总览', icon: LayoutDashboard },
   { to: '/pms', label: '房态与业务', shortLabel: '房态', icon: Building2 },
-  { to: '/dispatch', label: '带路与安全', shortLabel: '带路', icon: ShieldCheck },
+  { to: '/dispatch', label: '大堂带路', shortLabel: '带路', icon: Compass },
+  { to: '/floor-access', label: '楼层限权', shortLabel: '限权', icon: ShieldCheck },
   { to: '/programs', label: '节目演出', shortLabel: '演出', icon: CalendarClock }
 ]
-
-const pageTitle = computed(() => {
-  if (route.path === '/debug') return '开发者调试与日志'
-  return navItems.find((item) => item.to === route.path)?.label ?? '运营总览'
-})
 
 const telemetryCurrent = computed(() => motionKnown.value && robotTelemetry.value.ok !== false)
 const batteryPct = computed(() => telemetryCurrent.value ? reportedBattery.value : null)
@@ -92,13 +90,13 @@ const statusOpen = ref(false)
 const statusEl = ref<HTMLElement | null>(null)
 const opsOpen = ref(false)
 const checkinSound = ref(false)
+const resourceModalOpen = ref(false)
 const opsEl = ref<HTMLElement | null>(null)
 const alertDrawerOpen = ref(false)
 const selectedAlertId = ref<number | null>(null)
 const alertBusyId = ref<number | null>(null)
 const estopModalOpen = ref(false)
 provide(openEstopKey, () => { estopModalOpen.value = true })
-const estopLoading = ref(false)
 const pauseLoading = ref(false)
 const muteLoading = ref(false)
 const unlockLoading = ref(false)
@@ -181,15 +179,17 @@ async function handleResolveAlert(payload: { alertId: number; resolutionCode: Re
 }
 
 async function toggleMotionPause() {
-  if (pauseLoading.value || (motionPaused.value && !canReleaseLock.value)) return
+  if (pauseLoading.value || (motionPaused.value && (!canReleaseLock.value || estopActive.value))) return
   pauseLoading.value = true
   const next = !motionPaused.value
+  const current = beginRobotCommand()
   try {
     const res = await api.setMotionPause(next, next ? '运维菜单暂停移动' : '', motionRevision.value)
+    if (!current()) return
     if (!res.ok) throw new Error(res.detail || '移动锁状态待核实')
     showToast(next ? '已开启全局暂停，请现场核实停稳' : '已解除全局暂停，不会自动恢复带路', next ? 'warn' : 'info')
   } catch (err) {
-    showToast(formatApiError(err), 'error')
+    if (current()) showToast(formatApiError(err), 'error')
   } finally {
     invalidateMotion()
     await refreshAll(true)
@@ -228,11 +228,14 @@ async function handleResetDemo() {
 }
 
 async function confirmEstop(reason: string) {
+  if (estopLoading.value) return
+  beginRobotCommand()
+  invalidateMotion()
   estopLoading.value = true
   try {
     const res = await api.estop(reason)
     if (res.ok) {
-      showToast('已触发紧急急停并锁定全部运动', 'error')
+      showToast('已触发软件急停，机器人已保持站立稳停并锁定运动', 'error')
       estopModalOpen.value = false
     } else {
       showToast(`急停返回异常：${res.detail || res.error || '请现场核实'}`, 'error')
@@ -247,17 +250,19 @@ async function confirmEstop(reason: string) {
 }
 
 async function handleUnlock() {
-  if (unlockLoading.value || !canReleaseLock.value) return
+  if (unlockLoading.value || estopLoading.value || !canReleaseLock.value) return
   unlockLoading.value = true
+  const current = beginRobotCommand()
   try {
     const res = await api.unlock(motionRevision.value, '看板手动解除急停')
+    if (!current()) return
     if (res.ok) {
-      showToast('已解除急停与安全暂停锁定', 'info')
+      showToast('已解除软件急停与安全暂停锁定', 'info')
     } else {
       showToast(`解除急停失败：${res.detail || res.error || '请核实现场急停开关'}`, 'error')
     }
   } catch (err) {
-    showToast(formatApiError(err), 'error')
+    if (current()) showToast(formatApiError(err), 'error')
   } finally {
     invalidateMotion()
     await refreshAll(true)
@@ -337,6 +342,11 @@ onBeforeUnmount(() => {
             >
               <span class="h-2 w-2 shrink-0 rounded-full" :class="envPillTone.dot" />
               <span class="hidden sm:inline">{{ envPillLabel }}</span>
+              <span v-if="batteryPct !== null" class="hidden items-center gap-0.5 tabular-nums opacity-85 sm:inline-flex">
+                <span aria-hidden="true">·</span>
+                <component :is="charging ? BatteryCharging : Battery" class="h-3 w-3" />
+                {{ batteryPct }}%
+              </span>
               <ChevronDown
                 class="h-3.5 w-3.5 shrink-0 opacity-70 transition-transform"
                 :class="statusOpen ? 'rotate-180' : ''"
@@ -402,6 +412,16 @@ onBeforeUnmount(() => {
                       {{ health?.db_ok ? '正常在线' : '待检查' }}
                     </dd>
                   </div>
+
+                  <div class="flex items-center justify-between gap-3">
+                    <dt class="inline-flex items-center gap-1.5 text-nanhu-ink-muted">
+                      <RefreshCw class="h-3.5 w-3.5 text-nanhu-jade" />
+                      最近更新
+                    </dt>
+                    <dd class="font-medium tabular-nums text-nanhu-ink-muted">
+                      {{ stateFresh && lastUpdatedAt ? lastUpdatedAt : '--' }}
+                    </dd>
+                  </div>
                 </dl>
               </div>
             </Transition>
@@ -438,25 +458,34 @@ onBeforeUnmount(() => {
             v-if="estopActive"
             type="button"
             :disabled="unlockLoading || !canReleaseLock"
-            aria-label="解除急停"
+            aria-label="解除软件急停"
             class="inline-flex h-11 items-center gap-1 whitespace-nowrap rounded-lg bg-emerald-700 px-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-800 disabled:opacity-60 sm:gap-1.5 sm:px-3"
             @click="handleUnlock"
           >
             <ShieldCheck class="h-3.5 w-3.5 shrink-0" />
             <span class="sm:hidden">{{ unlockLoading ? '解除中' : '解除' }}</span>
-            <span class="hidden sm:inline">{{ unlockLoading ? '解除中…' : '解除急停' }}</span>
+            <span class="hidden sm:inline">{{ unlockLoading ? '解除中…' : '解除软件急停' }}</span>
           </button>
           <button
             v-else
             type="button"
-            aria-label="紧急急停"
+            aria-label="软件急停"
             class="inline-flex h-11 items-center gap-1 whitespace-nowrap rounded-lg bg-nanhu-cinnabar px-2 text-xs font-semibold text-white shadow-[0_1px_2px_rgba(184,70,56,0.22)] transition hover:bg-red-700 sm:gap-1.5 sm:px-3"
             @click="estopModalOpen = true"
           >
             <AlertOctagon class="h-3.5 w-3.5 shrink-0" />
             <span class="sm:hidden">急停</span>
-            <span class="hidden sm:inline">紧急急停</span>
+            <span class="hidden sm:inline">软件急停</span>
           </button>
+
+          <span
+            v-if="voiceMuted"
+            title="本地问答已静音"
+            aria-label="本地问答已静音"
+            class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-nanhu-gold/50 bg-nanhu-gold-wash/60 text-nanhu-gold-dark"
+          >
+            <MicOff class="h-3.5 w-3.5" />
+          </span>
 
           <!-- Subtle Ops Settings Popover -->
           <div ref="opsEl" class="relative shrink-0">
@@ -501,7 +530,7 @@ onBeforeUnmount(() => {
                     type="button"
                     role="menuitem"
                     data-testid="toggle-motion-pause"
-                    :disabled="pauseLoading || (motionPaused && !canReleaseLock)"
+                    :disabled="pauseLoading || (motionPaused && (!canReleaseLock || estopActive))"
                     class="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-medium transition hover:bg-nanhu-mist disabled:opacity-50"
                     :class="motionPaused ? 'bg-nanhu-gold-wash/70 text-nanhu-gold-dark' : 'text-nanhu-ink'"
                     @click="toggleMotionPause"
@@ -544,17 +573,21 @@ onBeforeUnmount(() => {
                     <span class="text-[10px] text-nanhu-jade">{{ checkinSound ? '本页已开' : '本页已关' }}</span>
                   </button>
 
-                  <div class="my-1 border-t border-nanhu-border" />
-
-                  <RouterLink
-                    to="/debug"
+                  <button
+                    type="button"
                     role="menuitem"
-                    class="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-nanhu-ink-muted transition hover:bg-nanhu-mist hover:text-nanhu-jade"
-                    @click="opsOpen = false"
+                    data-testid="open-robot-resources"
+                    class="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-medium text-nanhu-ink transition hover:bg-nanhu-mist"
+                    @click="opsOpen = false; resourceModalOpen = true"
                   >
-                    <Terminal class="h-3.5 w-3.5" />
-                    开发者调试与日志
-                  </RouterLink>
+                    <span class="inline-flex items-center gap-2">
+                      <Library class="h-3.5 w-3.5 text-nanhu-jade" />
+                      设备动作同步
+                    </span>
+                    <span class="text-[10px] text-nanhu-ink-subtle">维护</span>
+                  </button>
+
+                  <div v-if="health?.mock" class="my-1 border-t border-nanhu-border" />
 
                   <button
                     v-if="health?.mock"
@@ -579,7 +612,7 @@ onBeforeUnmount(() => {
     <!-- Keep the dispatch shortcut below any safety notice and away from the mobile navigation. -->
     <div class="sticky top-[64px] z-20 shrink-0 lg:top-[68px]">
       <div
-      v-if="estopActive || motionPaused || actionStopUnconfirmed"
+      v-if="estopActive || motionPaused || actionStopUnconfirmed || stopUnconfirmed"
         role="alert"
         class="border-b py-2.5 text-xs font-semibold shadow-sm backdrop-blur-sm sm:text-sm"
         :class="
@@ -596,7 +629,9 @@ onBeforeUnmount(() => {
               {{
                 estopActive || actionStopUnconfirmed
                   ? emergencyMessage
-                  : `当前已开启「暂停运动」${motionPauseReason ? `（${motionPauseReason}）` : ''}，请现场确认停稳。解除后不会自动恢复带路。`
+                  : stopUnconfirmed
+                    ? '当前停车或核验停稳尚未确认，请立即现场核实，必要时使用硬件急停。'
+                    : `当前已开启「暂停运动」${motionPauseReason ? `（${motionPauseReason}）` : ''}，请现场确认停稳。解除后不会自动恢复带路。`
               }}
             </span>
           </p>
@@ -626,44 +661,7 @@ onBeforeUnmount(() => {
       <div id="dispatch-toolbar" class="fixed inset-x-0"></div>
     </div>
 
-    <main class="shell-width min-w-0 flex-1">
-      <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-3 sm:py-3.5">
-        <div class="flex flex-wrap items-center gap-2.5">
-          <h1 class="text-lg font-semibold tracking-wide text-nanhu-ink sm:text-[21px]">{{ pageTitle }}</h1>
-          <RouterLink
-            v-if="route.path === '/debug'"
-            to="/"
-            class="inline-flex items-center gap-1 rounded-lg border border-nanhu-border bg-white px-2.5 py-1 text-xs font-medium text-nanhu-jade transition hover:bg-nanhu-mist"
-          >
-            <ArrowLeft class="h-3.5 w-3.5" />
-            返回运营总览
-          </RouterLink>
-          <span
-            v-if="voiceMuted"
-            class="inline-flex items-center gap-1 rounded-full border border-nanhu-border bg-white px-2.5 py-0.5 text-[11px] font-medium text-nanhu-ink-muted"
-          >
-            <MicOff class="h-3 w-3 text-nanhu-gold-dark" />
-            本地问答已静音
-          </span>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-nanhu-ink-muted sm:text-[13px]">
-          <span class="inline-flex items-center gap-1.5 border-r border-nanhu-border pr-3">
-            <span class="h-2 w-2 rounded-full" :class="!robotOnline || stopUnconfirmed || actionStopUnconfirmed || estopActive ? 'bg-nanhu-cinnabar' : motionBlock ? 'bg-amber-500' : 'bg-emerald-500'" />
-            A3-Ultra {{ !stateFresh ? '状态待核实' : robotOnline ? '在线' : '离线' }}
-          </span>
-          <span class="hidden items-center gap-1 border-r border-nanhu-border pr-3 tabular-nums sm:inline-flex">
-            <component :is="charging ? BatteryCharging : Battery" class="h-3.5 w-3.5" />
-            最低 {{ batteryPct !== null ? `${batteryPct}%` : '--' }}
-          </span>
-          <span class="hidden items-center gap-1 border-r border-nanhu-border pr-3 sm:inline-flex">
-            <MapPin class="h-3.5 w-3.5 text-nanhu-gold-dark" />
-            {{ floor }}
-          </span>
-          <time v-if="stateFresh && lastUpdatedAt" class="tabular-nums">更新于 {{ lastUpdatedAt }}</time>
-        </div>
-      </div>
-
+    <main class="shell-width min-w-0 flex-1 pt-3 sm:pt-4">
       <RouterView />
     </main>
 
@@ -681,7 +679,7 @@ onBeforeUnmount(() => {
         role="status"
         class="pointer-events-none fixed bottom-20 right-4 z-50 flex max-w-[calc(100vw-2rem)] items-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-[0_12px_28px_-10px_rgba(12,65,62,0.22)] lg:bottom-6"
         :class="
-          [route.path === '/dispatch' && activeTask?.kind === 'checkin' ? 'lg:left-6 lg:right-auto' : 'lg:right-6',
+          [route.path === '/pms' && activeTask?.kind === 'checkin' ? 'lg:left-6 lg:right-auto' : 'lg:right-6',
           toastTone === 'error'
             ? 'border-nanhu-cinnabar/30 bg-nanhu-cinnabar-wash text-nanhu-cinnabar'
             : toastTone === 'warn'
@@ -694,10 +692,10 @@ onBeforeUnmount(() => {
       </div>
     </Transition>
 
-    <!-- Mobile 4-Tab Bottom Nav -->
+    <!-- Mobile 5-Tab Bottom Nav -->
     <nav
       aria-label="移动导航"
-      class="mobile-nav fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t border-nanhu-border bg-white/95 backdrop-blur-md lg:hidden"
+      class="mobile-nav fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-nanhu-border bg-white/95 backdrop-blur-md lg:hidden"
     >
       <RouterLink
         v-for="item in navItems"
@@ -733,6 +731,10 @@ onBeforeUnmount(() => {
       @close="estopModalOpen = false"
       @confirm="confirmEstop"
     />
+
+    <SupplyDialog v-if="resourceModalOpen" title="设备动作同步" wide @close="resourceModalOpen = false">
+      <RobotResourceLibrary modal @changed="refreshAll(true)" />
+    </SupplyDialog>
   </div>
 </template>
 

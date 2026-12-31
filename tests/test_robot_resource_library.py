@@ -152,6 +152,8 @@ def test_vendor_response_limit_increased_only_for_inventory():
 @pytest.mark.parametrize("kind,method", [("dance", "SelectDanceType"), ("action", "PlayMotion")])
 def test_bridge_rechecks_identity_and_requires_standard_gate(inventory, monkeypatch, kind, method):
     bridge, rpc = inventory
+    bridge.allow_motion = True
+    bridge._lease({"session_id": "test-inventory", "ttl_ms": 5000})
     item = next(i for i in bridge._inventory()["items"] if i["kind"] == kind and i["eligible"])
     key = item["key"]
     data = dict(cmd_id="fixture", kind=kind, clearance_tier="standard", require_clearance_2m=True,
@@ -175,7 +177,9 @@ def test_bridge_rechecks_identity_and_requires_standard_gate(inventory, monkeypa
     assert bridge._action(data, False)["accepted"]
     expected = (dict(dance_name="新舞", disable_walk_after_dance=True) if kind == "dance"
                 else dict(motion_name="新动作"))
-    assert calls == [(method, expected, {"clearance_radius_m": 2.0, "soft_interrupt": False})]
+    with bridge._lock:
+        permit = bridge._gate("action")
+    assert calls == [(method, expected, {"clearance_radius_m": 2.0, "soft_interrupt": False, "permit": permit})]
     rpc.dances[1]["dance_duration"] = 20.2
     rpc.actions.clear()
     with pytest.raises(hdu_bridge.BridgeError, match="RESOURCE_CHANGED"):

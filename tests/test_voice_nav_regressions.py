@@ -804,7 +804,7 @@ def test_r2_outbound_cancel_return_variants_via_voice(utterance: str) -> None:
         resp = _FakeVoiceResponse()
         status = adapter.process_text_event("g1", "e_cancel", utterance, resp)
         assert status == "replied", f"failed on {utterance!r}"
-        assert resp.done == 1
+        assert _wait_until(lambda: resp.done == 1)
 
         assert any(c["cmd"] == "cancel_nav" and c["task_id"] == nav["task_id"] for c in backend.commands)
         assert any(c["cmd"] == "navigate" and c["poi_id"] == "welcome_origin" for c in backend.commands)
@@ -833,13 +833,13 @@ def test_r2_outbound_stop_hold_variants_via_voice(utterance: str) -> None:
         resp = _FakeVoiceResponse()
         status = adapter.process_text_event("g1", "e_hold", utterance, resp)
         assert status == "replied", f"failed on {utterance!r}"
-        assert resp.done == 1
+        assert _wait_until(lambda: resp.done == 1)
 
         assert any(c["cmd"] == "cancel_nav" and c["task_id"] == nav["task_id"] for c in backend.commands)
         assert not any(c["cmd"] == "navigate" and c["poi_id"] == "welcome_origin" for c in backend.commands)
         if utterance == "停止":
             assert robot.navigation_mode() == "idle" and state.get_active_task() is None
-            assert "本次带路已结束" in "".join(resp.deltas) and "等您" not in "".join(resp.deltas)
+            assert "停在这里" in "".join(resp.deltas) and "等您" not in "".join(resp.deltas)
             assert adapter.process_text_event("g1", "e_resume", "继续带路", _FakeVoiceResponse()) == "replied"
             assert robot.navigation_mode() == "idle" and len(backend.nav_states) == 1
             return
@@ -873,7 +873,7 @@ def test_r2_bare_stop_and_cancel_during_return_paused_and_dwelling() -> None:
                 assert state.get_active_task()["paused_returning"] is True
                 assert robot.cancel_nav(return_origin=False)["ok"]
             else:
-                assert "本次带路已结束" in "".join(resp.deltas)
+                assert "停在这里" in "".join(resp.deltas)
             assert robot.navigation_mode() == "idle"
             assert state.get_active_task() is None
             adapter._tts_echo_guard_until = 0.0

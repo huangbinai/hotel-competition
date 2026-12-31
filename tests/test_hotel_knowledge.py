@@ -569,7 +569,7 @@ def test_all_hall_candidates_require_confirmation_and_keep_named_directions(env)
     assert {"年代听", "年带厅"} <= set(candidates["niandai"])
     for pid, (name, stop, faq) in {
         "hecheng": ("禾城会客厅", "走廊入口", "faq_066"),
-        "niandai": ("年代厅", "指引点", "faq_065"),
+        "niandai": ("年代厅", "走一段", "faq_065"),
     }.items():
         for variant in candidates[pid]:
             text = f"带我去{variant}。"

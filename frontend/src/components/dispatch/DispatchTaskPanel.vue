@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import {
-  AlertTriangle, BatteryMedium, CircleStop, Home, MapPin, Navigation, PauseCircle, PlayCircle, Route,
-  PlugZap, RefreshCw, ShieldAlert, ShieldCheck, XCircle
+  AlertTriangle, Home, Navigation, PauseCircle, PlayCircle, Route,
+  ShieldAlert, XCircle
 } from 'lucide-vue-next'
 import { useBotState } from '@/composables/useBotState'
 import DispatchAlerts from './DispatchAlerts.vue'
@@ -14,11 +14,10 @@ import type { DiningVenue, MapWorkspace, PoiItem, WaypointReceipt } from '@/serv
 const props = defineProps<{ control: DispatchControl; dining: DiningVenue[]; pois: PoiItem[]; catalogNotice: string; workspace?: MapWorkspace | null }>()
 const {
   activeTask, motionBlock, motionKnown, motionPaused, motionSafety, motionPending, estopActive, robotOnline,
-  robotTelemetry, snapshot, batteryPct, canReleaseLock, sendingBrake, confirmingStop, stopUnconfirmed, refreshNavigation
+  snapshot, batteryPct, sendingBrake, confirmingStop, stopUnconfirmed
 } = useBotState()
 
 const nav = computed(() => props.control)
-const dispatchReady = computed(() => nav.value.canDispatch && !props.catalogNotice)
 const outcomes: Record<string, string> = {
   pending: '待执行', awaiting: '待回执', running: '执行中', completed: '已完成',
   shown: '已显示', deferred: '优先提示占用', disabled: '未启用', skipped: '已跳过',
@@ -75,7 +74,7 @@ const tone = computed(() => {
 const heading = computed(() => {
   if (nav.value.stopPending) return formatRobotMode(phase.value)
   if (confirmingStop.value) return '正在确认停车'
-  if (estopActive.value) return '安全急停锁定'
+  if (estopActive.value) return '软件急停锁定'
   if (snapshot.privacy_stop_unconfirmed) return '核验期间停车未确认'
   if (snapshot.privacy_session_id) return '入住隐私静候'
   if (motionPaused.value) return '全局暂停移动'
@@ -86,8 +85,8 @@ const heading = computed(() => {
   if (activeTask.value) return '其他任务执行中'
   if (motionPending.value) return '正在处理请求'
   if (motionSafety.value?.code === 'LOW_BATTERY') return '电量不足'
-  if (robotTelemetry.value.charging === true) return '正在充电'
-  return nav.value.canDispatch ? '大堂待命' : '暂不可派发'
+  if (props.catalogNotice) return '暂不可派发'
+  return ''
 })
 const exception = computed(() => {
   if (phase.value === 'STOP_UNCONFIRMED') return `停车尚未确认，请立即现场核实，必要时使用硬件急停。${activeTask.value?.ending_route ? '重试停稳后将原地结束。' : '看板重试停稳后将由工作人员接管。'}`
@@ -103,97 +102,34 @@ const exception = computed(() => {
   if (motionBlock.value && !motionPending.value) return motionBlock.value
   return ''
 })
-const reading = ref(false)
-async function verify() {
-  if (reading.value) return
-  reading.value = true
-  try {
-    await refreshNavigation()
-  } finally {
-    reading.value = false
-  }
-}
-const floor = computed(() => String(robotTelemetry.value.pose?.floor || '').trim().toUpperCase())
-const indicators = computed(() => {
-  const tel = robotTelemetry.value
-  const known = motionKnown.value && tel.ok !== false
-  const low = motionSafety.value?.code === 'LOW_BATTERY'
-  return [
-    { title: '电量', icon: BatteryMedium, bad: low,
-      value: known && batteryPct.value !== null && batteryPct.value >= 0 && batteryPct.value <= 100 ? `${batteryPct.value}%` : '待核实' },
-    { title: '急停', icon: CircleStop, bad: estopActive.value,
-      value: estopActive.value ? '已触发' : known && tel.estop === false ? '正常' : '待核实' },
-    { title: '充电', icon: PlugZap, bad: tel.charging === true,
-      value: known && typeof tel.charging === 'boolean' ? tel.charging ? '充电中' : '未充电' : '待核实' },
-    { title: '定位', icon: MapPin, bad: tel.localization_ok === false || floor.value !== '1F',
-      value: !known ? '待核实' : tel.localization_ok === false ? '未就绪' :
-        !floor.value ? '楼层未确认' : tel.localization_ok ? `${floor.value}` : '待核实' }
-  ]
-})
-const expanded = computed(() => Boolean(isRoute.value || exception.value || nav.value.waitingGuest || snapshot.dashboard_motion_pending || activeTask.value || props.catalogNotice))
+const expanded = computed(() => Boolean(
+  isRoute.value || exception.value || nav.value.waitingGuest || snapshot.dashboard_motion_pending ||
+  activeTask.value || props.catalogNotice || snapshot.privacy_stop_unconfirmed || snapshot.privacy_session_id
+))
 </script>
 
 <template>
-  <section id="dispatch-task" tabindex="-1" class="nanhu-card min-w-0 overflow-hidden" aria-label="实时任务与安全" data-testid="task-panel">
-    <div :data-tone="tone" data-testid="task-status">
-    <!-- Compact single-row status strip -->
-    <div class="task-bar flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-2.5" :data-tone="tone">
-      <div class="flex flex-wrap items-center gap-2.5">
+  <section
+    id="dispatch-task"
+    tabindex="-1"
+    class="min-w-0 empty:hidden"
+    aria-label="实时任务与安全"
+    data-testid="task-panel"
+  >
+    <div v-if="expanded" class="nanhu-card overflow-hidden" :data-tone="tone" data-testid="task-status">
+      <!-- Compact active route / exception banner (hidden when idle & healthy) -->
+      <div v-if="heading" class="task-bar flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-2" :data-tone="tone">
         <div class="flex items-center gap-2" role="status">
           <span class="status-dot"></span>
           <strong class="text-sm font-semibold">{{ heading }}</strong>
         </div>
         <span class="inline-flex items-center gap-1 rounded-full bg-white/80 px-2 py-0.5 text-[11px] font-semibold">
-          <component :is="critical ? ShieldAlert : dispatchReady ? ShieldCheck : Navigation" class="h-3 w-3" />
-          {{ nav.choosingRoute && dispatchReady ? '选择新路线' : dispatchReady ? '可派发' : activeTask && !motionBlock ? '占用中' : '暂停派发' }}
+          <component :is="critical ? ShieldAlert : Navigation" class="h-3 w-3" />
+          {{ nav.choosingRoute ? '选择新路线' : activeTask && !motionBlock ? '执行中' : '暂停派发' }}
         </span>
-        <div class="hidden items-center gap-1.5 sm:flex">
-          <span
-            v-for="item in indicators"
-            :key="item.title"
-            class="inline-flex items-center gap-1 rounded-md bg-white/75 px-2 py-0.5 text-[11px] tabular-nums"
-            :class="item.bad ? 'font-semibold text-nanhu-cinnabar' : item.value === '待核实' ? 'text-nanhu-gold-dark' : 'text-nanhu-ink'"
-          >
-            <component :is="item.icon" class="h-3 w-3 opacity-75" />
-            <span class="text-nanhu-ink-muted">{{ item.title }}</span>
-            <b>{{ item.value }}</b>
-          </span>
-        </div>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          data-testid="nav-refresh"
-          class="inline-flex min-h-10 items-center gap-1 rounded-lg border border-black/10 bg-white/80 px-2.5 text-xs font-medium text-nanhu-jade transition hover:bg-white disabled:opacity-50"
-          :disabled="reading"
-          @click="verify"
-        >
-          <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': reading }" />{{ reading ? '核实中…' : '核实状态' }}
-        </button>
-        <button
-          type="button"
-          data-testid="global-motion-lock"
-          class="inline-flex min-h-10 items-center gap-1 rounded-lg border border-nanhu-gold/50 bg-nanhu-gold-wash/90 px-2.5 text-xs font-semibold text-nanhu-gold-dark transition hover:bg-nanhu-gold-wash disabled:cursor-not-allowed disabled:opacity-50"
-          :disabled="nav.togglingPause || (motionPaused && (!canReleaseLock || estopActive))"
-          @click="nav.toggleMotionPauseLocal"
-        >
-          <component :is="motionPaused ? PlayCircle : PauseCircle" class="h-3.5 w-3.5" />
-          {{ nav.togglingPause ? '处理中…' : motionPaused ? '解除全局暂停' : '全局暂停移动' }}
-        </button>
-      </div>
-    </div>
-
-    <!-- Mobile compact indicators -->
-    <dl class="grid grid-cols-4 divide-x divide-nanhu-border border-t border-nanhu-border/60 bg-nanhu-paper/50 py-1.5 text-[11px] sm:hidden">
-      <div v-for="item in indicators" :key="item.title" class="flex flex-col items-center">
-        <dt class="text-nanhu-ink-muted">{{ item.title }}</dt>
-        <dd class="font-semibold tabular-nums" :class="item.bad ? 'text-nanhu-cinnabar' : item.value === '待核实' ? 'text-nanhu-gold-dark' : 'text-nanhu-ink'">{{ item.value }}</dd>
-      </div>
-    </dl>
-
-    <!-- Expandable active route / exception drawer strip -->
-    <div v-if="expanded" class="space-y-2.5 border-t border-nanhu-border/70 bg-white px-4 py-3 text-xs">
+      <div class="space-y-2.5 bg-white px-4 py-3 text-xs">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div v-if="isRoute" data-testid="nav-target" class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
           <span class="font-semibold text-nanhu-ink">
@@ -209,7 +145,7 @@ const expanded = computed(() => Boolean(isRoute.value || exception.value || nav.
             {{ guestFloor === 1 ? `同层步行指引 · ${guestName}` : `到点后宾客自行乘梯至 ${guestFloor} 楼` }}
           </span>
         </div>
-        <span v-else-if="activeTask?.kind === 'checkin'" class="text-nanhu-ink-muted">当前正在进行自助入住伴随，可在右上角「自助入住」抽屉操作。</span>
+      <div v-else-if="activeTask?.kind === 'checkin'" class="text-nanhu-ink-muted">当前正在进行自助入住伴随，可在上方「自助入住」标签操作。</div>
         <span v-else-if="activeTask?.kind === 'program'" class="text-nanhu-ink-muted">{{ activeTask.name || '节目演出执行中，可前往「节目演出」查看。' }}</span>
         <span v-else-if="nav.canDispatch || props.catalogNotice" class="text-nanhu-ink-muted">{{ props.catalogNotice }}</span>
 
@@ -233,7 +169,7 @@ const expanded = computed(() => Boolean(isRoute.value || exception.value || nav.
             <Route class="h-4 w-4" />{{ nav.choosingRoute ? '退出改道' : '改带新路线' }}
           </button>
           <button
-            v-if="!nav.returning && !nav.stopPending"
+            v-if="nav.showReturn"
             type="button"
             data-testid="nav-return"
             :disabled="nav.cancelling || !nav.canReturn"
@@ -274,7 +210,7 @@ const expanded = computed(() => Boolean(isRoute.value || exception.value || nav.
     </div>
     </div>
 
-    <section v-if="arrival" aria-live="polite" data-testid="waypoint-receipt" class="mx-3 my-2 rounded-xl bg-nanhu-paper px-3 py-2 text-xs">
+    <section v-if="arrival" aria-live="polite" data-testid="waypoint-receipt" class="nanhu-card mt-2 rounded-xl px-4 py-2.5 text-xs">
       <div class="flex flex-wrap justify-between gap-2 font-semibold text-nanhu-jade"><span>{{ arrival.label }}</span><span class="tabular-nums">{{ arrival.time }}</span></div>
       <dl class="mt-2 flex flex-wrap gap-x-4 gap-y-2">
         <div v-for="item in arrival.channels" :key="item.label" class="flex gap-1.5">
@@ -284,7 +220,7 @@ const expanded = computed(() => Boolean(isRoute.value || exception.value || nav.
       </dl>
     </section>
     <div id="route-controls-start" aria-hidden="true" class="h-px"></div>
-    <DispatchAlerts class="px-4 pb-2 empty:hidden" />
+    <DispatchAlerts class="mt-2 empty:hidden" />
   </section>
 </template>
 

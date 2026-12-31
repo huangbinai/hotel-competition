@@ -30,6 +30,9 @@ const dashboardAlerts = computed(() => {
 const alertsNotice = ref('')
 const unackedCount = ref<number | null>(null)
 let alertRead = 0
+let countRead = 0
+let appliedCountRead = 0
+let commandSequence = 0
 export const openAlertKey: InjectionKey<(id: number) => void> = Symbol('openAlert')
 export const openEstopKey: InjectionKey<() => void> = Symbol('openEstop')
 const wsConnected = ref(false)
@@ -49,6 +52,7 @@ const receivedAt = ref<number | null>(null)
 const clockMs = ref(Date.now())
 const sendingMotion = ref(false)
 const sendingBrake = ref(false)
+const estopPending = ref(false)
 let clockTimer: number | undefined
 
 let ws: WebSocket | null = null
@@ -65,6 +69,18 @@ function nowStamp(): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
+// A brake can overtake a dispatch even after its initiating view was replaced.
+export function beginRobotCommand() {
+  const sequence = ++commandSequence
+  return () => sequence === commandSequence
+}
+
+function acceptAlertCount(value: unknown, ticket: number) {
+  if (ticket <= appliedCountRead || typeof value !== 'number' || !Number.isInteger(value) || value < 0) return
+  appliedCountRead = ticket
+  unackedCount.value = value
+}
+
 export function showToast(message: string, tone: 'info' | 'warn' | 'error' = 'info') {
   toastMessage.value = message
   toastTone.value = tone
@@ -76,12 +92,13 @@ export function showToast(message: string, tone: 'info' | 'warn' | 'error' = 'in
 
 export async function refreshAlerts(silent = true) {
   const ticket = ++alertRead
+  const countTicket = ++countRead
   try {
     const res = await api.getAlerts(false, 50)
     if (ticket !== alertRead) return
     if (!Array.isArray(res.alerts)) throw new Error('告警数据不完整')
     alerts.value = res.alerts
-    unackedCount.value = Number.isInteger(res.unacked_count) && res.unacked_count >= 0 ? res.unacked_count : null
+    acceptAlertCount(res.unacked_count, countTicket)
     alertsNotice.value = ''
   } catch (err) {
     if (ticket !== alertRead) return
@@ -101,13 +118,14 @@ function invalidateMotion() {
 // Read this independently so a slow chart/alerts response cannot delay a stop update.
 export async function refreshNavigation(): Promise<boolean> {
   const ticket = ++stateRead
+  const countTicket = ++countRead
   const before = taskEpoch
   const sent = Date.now()
   readingState.value = true
   try {
     const state = await api.getState(ticket)
     if (ticket !== stateRead || before !== taskEpoch) return false
-    if (!state || typeof state !== 'object' || !('active_task' in state)) {
+    if (!state || typeof state !== 'object' || !('active_task' in state) || (sameInstance(state) && olderTask(state))) {
       invalidateMotion()
       return false
     }
@@ -119,8 +137,7 @@ export async function refreshNavigation(): Promise<boolean> {
       checkin_attention: [], pms_summary: null,
       ...state
     })
-    const count = state.unacked_alerts_count
-    if (typeof count === 'number' && Number.isInteger(count) && count >= 0) unackedCount.value = count
+    acceptAlertCount(state.unacked_alerts_count, countTicket)
     clockMs.value = Date.now()
     receivedAt.value = clockMs.value
     stateAt.value = typeof state.motion_revision === 'string' && state.motion_revision.length > 0
@@ -141,6 +158,7 @@ export async function refreshNavigation(): Promise<boolean> {
 export async function refreshAll(silent = false) {
   const ticket = ++refreshEpoch
   refreshing.value = true
+  if (!silent) pmsEvent.value++
   try {
     const [h, s, sumRes] = await Promise.allSettled([
       api.getHealth(),
@@ -152,7 +170,7 @@ export async function refreshAll(silent = false) {
     if (h.status === 'fulfilled') {
       health.value = h.value
     }
-    if (sumRes.status === 'fulfilled' && sumRes.value && typeof sumRes.value === 'object') {
+    if (sumRes.status === 'fulfilled' && sumRes.value?.robot && typeof sumRes.value.robot === 'object') {
       summary.value = sumRes.value
     }
     if (h.status === 'rejected' && (s.status === 'rejected' || !s.value)) {
@@ -198,10 +216,38 @@ export async function triggerDemoReset() {
 }
 
 function scheduleRefresh() {
-  window.clearTimeout(debounceRefreshTimer)
+  // A continuous stream of progress events must not postpone the read forever.
+  if (debounceRefreshTimer !== undefined) return
   debounceRefreshTimer = window.setTimeout(() => {
+    debounceRefreshTimer = undefined
+    if (refreshing.value || readingState.value) {
+      scheduleRefresh()
+      return
+    }
     void refreshAll(true)
   }, 250)
+}
+
+function sameInstance(frame: Record<string, unknown>) {
+  return typeof frame.state_instance === 'string' && frame.state_instance === snapshot.state_instance
+}
+
+function olderTask(frame: Record<string, unknown>, includeEqual = false) {
+  const incoming = frame.task_version
+  const current = snapshot.task_version
+  return typeof incoming === 'number' && typeof current === 'number' &&
+    (incoming < current || (includeEqual && incoming === current))
+}
+
+function applySocketTask(frame: Record<string, unknown>) {
+  if (sameInstance(frame) && olderTask(frame, true)) return
+  invalidateMotion()
+  // Only a live HTTP read may switch processes after a service restart.
+  if (snapshot.state_instance && (!sameInstance(frame) || !Number.isSafeInteger(frame.task_version))) return
+  if (!('active_task' in frame)) return
+  snapshot.active_task = frame.active_task
+  snapshot.task_version = frame.task_version
+  snapshot.state_instance = frame.state_instance
 }
 
 function connectWs() {
@@ -210,18 +256,23 @@ function connectWs() {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const url = `${proto}//${window.location.host}/ws`
   try {
-    ws = new WebSocket(url)
-    ws.onopen = () => {
+    const socket = new WebSocket(url)
+    ws = socket
+    socket.onopen = () => {
+      if (socket !== ws) return
       wsConnected.value = true
       reconnectDelayMs = 2000
       scheduleRefresh()
     }
-    ws.onmessage = (ev) => {
+    socket.onmessage = (ev) => {
+      if (socket !== ws) return
       try {
         const msg = JSON.parse(ev.data) as { type: string; data: Record<string, unknown> }
         if (msg.type === 'snapshot' && msg.data && typeof msg.data === 'object') {
+          // A delayed socket snapshot must not replace live safety readings.
+          applySocketTask(msg.data)
+          if (msg.data.motion_paused === true) snapshot.motion_paused = true
           invalidateMotion()
-          Object.assign(snapshot, { motion_safety: null }, msg.data)
           void refreshNavigation()
         } else if (msg.type === 'event') {
           const event = msg.data
@@ -236,8 +287,7 @@ function connectWs() {
             showToast('机器人已返回迎宾点', 'info')
           }
           if (event.name === 'active_task_changed') {
-            invalidateMotion()
-            snapshot.active_task = payload.active_task ?? null
+            applySocketTask(payload)
           } else if (event.name === 'motion_pause_changed' || event.name === 'estop_cleared') {
             invalidateMotion()
             if (payload.paused === true) snapshot.motion_paused = true
@@ -261,7 +311,9 @@ function connectWs() {
         // Ignore malformed event frames.
       }
     }
-    ws.onclose = () => {
+    socket.onclose = () => {
+      if (socket !== ws) return
+      ws = null
       wsConnected.value = false
       invalidateMotion()
       scheduleRefresh()
@@ -269,7 +321,8 @@ function connectWs() {
       reconnectTimer = window.setTimeout(connectWs, reconnectDelayMs)
       reconnectDelayMs = Math.min(10000, Math.round(reconnectDelayMs * 1.5))
     }
-    ws.onerror = () => {
+    socket.onerror = () => {
+      if (socket !== ws) return
       wsConnected.value = false
       invalidateMotion()
       scheduleRefresh()
@@ -354,7 +407,8 @@ const stateFresh = computed(() => stateAt.value !== null && clockMs.value >= sta
   clockMs.value - stateAt.value < 20000)
 const motionKnown = computed(() => stateFresh.value && robotOnline.value)
 // A pending refresh replaces this tab's one-use view. Braking stays available.
-const motionRevision = computed(() => !readingState.value && motionKnown.value ? String(snapshot.motion_revision || '') : '')
+const motionRevision = computed(() => !estopPending.value && !readingState.value && motionKnown.value
+  ? String(snapshot.motion_revision || '') : '')
 const taskElapsed = computed(() => {
   const start = activeTask.value?.started_at
   const observed = snapshot.observed_at
@@ -362,7 +416,8 @@ const taskElapsed = computed(() => {
   const elapsed = Date.parse(observed) - Date.parse(start) + Math.max(0, clockMs.value - receivedAt.value)
   return Number.isFinite(elapsed) && elapsed >= 0 ? Math.floor(elapsed / 1000) : null
 })
-const motionPending = computed(() => Boolean(snapshot.dashboard_motion_pending) || sendingMotion.value || sendingBrake.value)
+const motionPending = computed(() => Boolean(snapshot.dashboard_motion_pending) ||
+  sendingMotion.value || sendingBrake.value || estopPending.value)
 const stopPhase = computed(() => activeTask.value?.kind === 'nav' ? activeTask.value.phase : '')
 const stopUnconfirmed = computed(() => stopPhase.value === 'STOP_UNCONFIRMED' || !!snapshot.privacy_stop_unconfirmed)
 // The synchronous stop request can outlast a screen refresh. Show that we are
@@ -373,6 +428,7 @@ const confirmingStop = computed(() => stopPhase.value === 'GUEST_STOPPING' ||
 const motionBlock = computed(() => {
   if (actionStopUnconfirmed.value) return '动作停止尚未确认，请立即现场核实'
   if (stopPhase.value === 'STOP_UNCONFIRMED') return '停车未确认，请立即现场核实'
+  if (estopPending.value) return '正在确认急停，请保持距离'
   if (confirmingStop.value) return '正在确认停车，请保持距离'
   if (estopActive.value) return '安全急停锁定'
   if (snapshot.privacy_stop_unconfirmed) return '核验期间停车未确认，请立即现场核实'
@@ -474,6 +530,7 @@ export function useBotState() {
     canReleaseLock,
     sendingMotion,
     sendingBrake,
+    estopPending,
     voiceRemaining,
     invalidateMotion,
     refreshNavigation,
@@ -498,17 +555,20 @@ export function useBotState() {
 }
 
 export function __resetBotStateForTests() {
+  commandSequence++
   refreshEpoch++
   stateRead++
   readingState.value = false
+  refreshing.value = false
   invalidateMotion()
-  sendingMotion.value = sendingBrake.value = false
+  sendingMotion.value = sendingBrake.value = estopPending.value = false
   window.clearInterval(clockTimer)
   document.removeEventListener('visibilitychange', visibilityChanged)
   programEvent.value = null
   checkinEvent.value = 0
   window.clearTimeout(reconnectTimer)
   window.clearTimeout(debounceRefreshTimer)
+  debounceRefreshTimer = undefined
   window.clearTimeout(toastTimer)
   window.clearInterval(pollTimer)
   if (ws) {

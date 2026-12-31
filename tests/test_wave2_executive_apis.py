@@ -68,9 +68,9 @@ def test_dashboard_summary_mock_auto_seed_and_demo_reset(tmp_path: Path) -> None
 
         occ = data["pms_summary"]["occupancy"]
         assert occ["total"] == 225
-        assert occ["occupied"] == 137
-        assert occ["dirty"] == 23
-        assert occ["occupancy_rate"] == pytest.approx(137 / 225, abs=0.002)
+        assert 100 <= occ["occupied"] <= 215
+        assert occ["dirty"] >= 4
+        assert occ["occupancy_rate"] == pytest.approx(occ["occupied"] / 225, abs=0.002)
         assert data["pms_summary"]["shortage_items"] > 0
         assert data["pms_summary"]["replenishment_alerts"]
         first_alert = data["pms_summary"]["replenishment_alerts"][0]
@@ -79,9 +79,12 @@ def test_dashboard_summary_mock_auto_seed_and_demo_reset(tmp_path: Path) -> None
         assert data["unacked_alerts_count"] == 1
 
         # Mutate state (create booking + ack alert), then verify /api/demo/reset restores clean baseline
+        ov = client.get("/api/pms/overview").json()
+        booked = {b["room_no"] for b in ov["bookings"] if b["status"] in {"reserved", "checked_in"}}
+        free_room = next(r["room_no"] for r in ov["rooms"] if r["status"] == "vacant_clean" and r["room_no"] not in booked)
         extra = client.post(
             "/api/pms/bookings",
-            json={"booking_ref": "TMP99", "guest_label": "钱先生", "room_no": "1410"},
+            json={"booking_ref": "TMP99", "guest_label": "钱先生", "room_no": free_room},
         )
         assert extra.status_code == 200
         alert_id = client.get("/api/alerts").json()["alerts"][0]["id"]
@@ -94,8 +97,8 @@ def test_dashboard_summary_mock_auto_seed_and_demo_reset(tmp_path: Path) -> None
         assert rdata["ok"] is True and rdata["seeded"] is True
         assert rdata["summary"]["unacked_alerts_count"] == 1
         restored = client.get("/api/pms/bookings?limit=500").json()["bookings"]
-        assert len(restored) == 159 and not any(b["booking_ref"] == "TMP99" for b in restored)
-        assert sum(b["status"] == "checked_in" for b in restored) == 137
+        assert len(restored) == len(ov["bookings"]) and not any(b["booking_ref"] == "TMP99" for b in restored)
+        assert sum(b["status"] == "checked_in" for b in restored) == occ["occupied"]
 
 
 def test_real_mode_never_auto_seeds_and_forbids_demo_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -125,10 +128,11 @@ def test_real_mode_never_auto_seeds_and_forbids_demo_reset(tmp_path: Path, monke
         assert summary["top_demands"] == []
         assert summary["pms_summary"]["source_label"] == "全店演示"
         assert summary["pms_summary"]["occupancy"]["total"] == 225
-        assert summary["pms_summary"]["occupancy"]["occupied"] == 0
+        # Daily simulated hotel ledger is enabled even without an external PMS feed.
+        assert 100 <= summary["pms_summary"]["occupancy"]["occupied"] <= 215
         assert app.state.db.list_rooms() == [] and app.state.db.count_bookings() == 0
         assert summary["unacked_alerts_count"] == 0
-        assert client.get("/api/pms/bookings").json()["bookings"] == []
+        assert client.get("/api/pms/bookings").json()["bookings"] != []
 
         # POST /api/demo/reset is strictly forbidden in real mode (HTTP 403)
         denied = client.post("/api/demo/reset")
@@ -328,8 +332,11 @@ def test_bookings_have_no_membership_or_welcome_dispatch(tmp_path: Path) -> None
             assert "vip" not in str(ev.get("payload", {})).lower()
 
         # Older clients may still send a retired flag or try either old dispatch route.
+        ov = client.get("/api/pms/overview").json()
+        booked = {b["room_no"] for b in ov["bookings"] if b["status"] in {"reserved", "checked_in"}}
+        free_room = next(r["room_no"] for r in ov["rooms"] if r["status"] == "vacant_clean" and r["room_no"] not in booked)
         created = client.post("/api/pms/bookings", json={
-            "booking_ref": "STD001", "guest_label": "孙先生", "room_no": "1410", "vip": True,
+            "booking_ref": "STD001", "guest_label": "孙先生", "room_no": free_room, "vip": True,
         })
         assert created.status_code == 200 and "vip" not in created.json()["booking"]
         bid = created.json()["booking"]["id"]

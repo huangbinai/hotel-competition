@@ -121,6 +121,8 @@ class HeadScreenCoordinator:
     def _reconcile(self, *, requested_source: str | None = None) -> dict[str, Any]:
         with self._lock:
             if self._closed:
+                if requested_source is not None:
+                    return {"ok": False, "error": "SERVICE_CLOSED", "detail": "头屏服务已关闭"}
                 return {
                     "ok": True,
                     "source": self._applied_source,
@@ -161,6 +163,9 @@ class HeadScreenCoordinator:
             return {"ok": False, "error": res.get("error") or "SCREEN_REJECTED",
                     "detail": res.get("detail") or "头屏未接受播放请求", "result": res}
         with self._lock:
+            if self._closed:
+                # The observer may already have torn down the event store.
+                return {"ok": False, "error": "SERVICE_CLOSED", "detail": "头屏服务已关闭", "result": res}
             self._applied_source = source
             self._applied_asset_id = asset_id
             self._applied_repeat = repeat
@@ -203,6 +208,8 @@ class HeadScreenCoordinator:
         eff_layer = int(layer)
         eff_ttl = None if ttl_sec is None else max(0.0, float(ttl_sec))
         with self._lock:
+            if self._closed:
+                return {"ok": False, "error": "SERVICE_CLOSED", "detail": "头屏服务已关闭"}
             now = self._clock()
             self._prune_locked(now)
             self._seq += 1
@@ -216,6 +223,7 @@ class HeadScreenCoordinator:
                 expires_at=expires_at,
                 seq=self._seq,
             )
+            prior = self._slots.get(clean_source)
             self._slots[clean_source] = requested
             win_source, win_asset, _, _, win_layer = self._pick_winner_locked(now)
             if win_source != clean_source:
@@ -234,13 +242,26 @@ class HeadScreenCoordinator:
             # A winning safety banner must have its full display interval
             # even if dispatch or the HDU acknowledgement is slow.
             requested.expires_at = None
+        rollback = False
         try:
-            return self._reconcile(requested_source=clean_source)
+            result = self._reconcile(requested_source=clean_source)
+            if result.get("ok") is not True:
+                rollback = True
+            return result
+        except Exception:
+            rollback = True
+            raise
         finally:
-            if eff_ttl is not None:
-                with self._lock:
-                    if self._slots.get(clean_source) is requested:
-                        now = self._clock()
+            with self._lock:
+                if self._slots.get(clean_source) is requested:
+                    now = self._clock()
+                    if rollback:
+                        if prior is None:
+                            self._slots.pop(clean_source, None)
+                        else:
+                            self._slots[clean_source] = prior
+                        self._reschedule_timer_locked(now)
+                    elif eff_ttl is not None:
                         requested.expires_at = now + eff_ttl
                         self._reschedule_timer_locked(now)
 
@@ -248,12 +269,18 @@ class HeadScreenCoordinator:
         """Remove a single source slot and reconcile to the next highest slot or neutral."""
         return self.clear_sources([source])
 
-    def clear_sources(self, sources: list[str] | tuple[str, ...] | set[str]) -> dict[str, Any]:
+    @property
+    def sequence(self) -> int:
+        with self._lock:
+            return self._seq
+
+    def clear_sources(self, sources: list[str] | tuple[str, ...] | set[str], *,
+                      through_seq: int | None = None) -> dict[str, Any]:
         """Remove one or more source slots and reconcile to the next highest slot or neutral."""
         with self._lock:
             removed = False
             for src in sources:
-                if src in self._slots:
+                if src in self._slots and (through_seq is None or self._slots[src].seq <= through_seq):
                     del self._slots[src]
                     removed = True
         reconciled = self._reconcile()

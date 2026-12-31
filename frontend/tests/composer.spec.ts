@@ -75,8 +75,10 @@ describe('AI 编排', () => {
     const approve = vi.spyOn(api, 'approveProgram').mockResolvedValue({ ok: true, program: approved })
     const w = mount(ProgramReview, { props: { source: draft } })
     await flushPromises()
-    for (const text of ['请看镜头。', '各位亲友，欢迎光临。', '愿大家喜乐常在。', '婚宴喜庆主题屏', '比心祝福', '比心礼仪',
+    for (const text of ['请看镜头。', '各位亲友，欢迎光临。', '婚宴喜庆主题屏', '比心祝福', '比心礼仪',
       '2 秒后切换', '摄影师确认', '3 秒倒计时', '版本 3', '两米净空']) expect(w.text()).toContain(text)
+    expect(w.text()).not.toContain('愿大家喜乐常在。')
+    expect(w.text()).not.toContain('静态演出')
     expect(w.get('button.primary').attributes('disabled')).toBeDefined()
     await w.get('[type=checkbox]').setValue(true)
     await w.get('button.primary').trigger('click')

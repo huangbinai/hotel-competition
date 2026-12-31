@@ -708,7 +708,7 @@ export type PurchaseChange =
   | { operation: 'reschedule'; revision: number; eta: string }
   | { operation: 'cancel'; revision: number }
 
-export type InventoryOperation = 'receive' | 'issue' | 'count' | 'settings' | 'checkout_deduct'
+export type InventoryOperation = 'receive' | 'issue' | 'count' | 'settings' | 'checkout_deduct' | 'night_audit'
 export interface InventoryChange {
   operation: InventoryOperation
   revision: number
@@ -798,6 +798,7 @@ export interface ProgramRecord extends ProgramPlan {
   review_state: 'manual' | 'pending' | 'approved'
   invalid?: string
   builtin?: boolean
+  archived?: boolean
 }
 
 export interface ProgramLive extends ActiveTask {
@@ -1290,7 +1291,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ muted })
     }),
-  estop: (reason = '看板顶栏紧急急停') =>
+  estop: (reason = '看板顶栏软件急停') =>
     robotRequest<{ ok: boolean; reason?: string; error?: string; detail?: string }>('/api/robot/estop', {
       method: 'POST',
       body: JSON.stringify({ reason })
@@ -1469,6 +1470,15 @@ export const api = {
       `/api/programs/${encodeURIComponent(program_id)}${revision ? `?revision=${revision}` : ''}`,
       { method: 'DELETE' }
     ),
+  archiveProgram: (program_id: string, archived: boolean, revision?: number) =>
+    req<{ ok: boolean; program?: ProgramRecord; error?: string; detail?: string }>(
+      `/api/programs/${encodeURIComponent(program_id)}/archive`,
+      { method: 'POST', body: JSON.stringify({ archived, revision }) }
+    ),
+  restoreDefaultPrograms: () =>
+    req<{ ok: boolean; restored: number; programs: ProgramRecord[] }>('/api/programs/restore-defaults', {
+      method: 'POST'
+    }),
   startProgram: (program_id: string, revision?: number, supervised = false, static_mode = false) =>
     directorRequest<ActionResponse>(`/api/programs/${encodeURIComponent(program_id)}/start`, {
       method: 'POST', body: JSON.stringify({ revision, supervised, static_mode })
@@ -1542,6 +1552,11 @@ export const api = {
         : '/api/pms/overview',
       { cache: 'no-store' }
     ),
+  simulatePmsToday: (revision?: string) =>
+    req<{ ok: boolean; overview: PmsOverview }>('/api/pms/simulate-today', {
+      method: 'POST',
+      headers: revision ? { 'X-Pms-Revision': revision } : {}
+    }),
   getSupplySimulation: (horizon: number) =>
     req<PmsOverview>(`/api/pms/simulation?horizon_days=${horizon}`, { cache: 'no-store' }),
   getSimulationHistory: (item: string, days: number, revision: string) =>
@@ -1605,6 +1620,8 @@ export const api = {
     pmsWrite<{ applied: number }>('catalog/import', revision, { content, create_only, token }),
   setCatalogActive: (item: CatalogItemRow, active: boolean, revision: string) =>
     pmsWrite<{ active: boolean }>(`catalog/${encodeURIComponent(item.item)}/active`, revision, { active, revision: item.revision }),
+  deleteCatalogItem: (item: CatalogItemRow, revision: string) =>
+    pmsWrite<{ deleted: string }>(`catalog/${encodeURIComponent(item.item)}/delete`, revision, { revision: item.revision }),
   createPurchase: (body: { item: string; quantity: number; eta: string; revision: number }, sourceRevision: string) =>
     pmsWrite<{ ok: boolean; purchase: PurchaseOrder }>('purchases', sourceRevision, body),
   updatePurchase: (id: number, body: PurchaseChange, sourceRevision: string) =>

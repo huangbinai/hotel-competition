@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { AlertOctagon, AlertTriangle, Check, CircleStop, Maximize2, Minimize2, Pause, Play, Repeat2, RotateCcw, ShieldCheck, SkipForward } from 'lucide-vue-next'
+import { AlertOctagon, AlertTriangle, Check, CircleStop, Maximize2, Minimize2, Pause, Play, Repeat2, RotateCcw, SkipForward } from 'lucide-vue-next'
 import { openEstopKey, useBotState } from '@/composables/useBotState'
 import { api, formatApiError, type ProgramLive } from '@/services/api'
 import { waitRoles } from './steps'
@@ -50,7 +50,6 @@ const labels: Record<string, string> = {
 const controls = [
   { key: 'confirm', title: '确认就绪，继续', icon: Check },
   { key: 'retry', title: '重新检测并重试', icon: RotateCcw },
-  { key: 'static', title: '改为纯语音和表情', icon: ShieldCheck },
   { key: 'resume', title: '继续演出', icon: Play },
   { key: 'pause', title: '暂停', icon: Pause },
   { key: 'replay', title: '重播本步', icon: Repeat2 },
@@ -93,7 +92,6 @@ async function load() {
 async function control(action: string) {
   const current = live.value
   if (!current || (action === 'skip' && required.value) || (pending.value && action !== 'stop') || (error.value && action !== 'stop')) return
-  if (action === 'static' && !window.confirm('从当前环节起仅播放语音和画面，本场不再下发肢体动作。确认继续？')) return
   pending.value = action
   try {
     const result = action === 'stop' ? await api.stopProgram(current.owner_id) : await api.controlProgram(action, current)
@@ -158,14 +156,14 @@ defineExpose({ load, verifiedIdle })
   <section v-if="live" ref="directorPanel" class="nanhu-card space-y-3 p-4 sm:p-5" :class="[problem ? 'border-nanhu-cinnabar/50' : 'border-nanhu-jade/30', { 'director-expanded': expanded }]" data-testid="live-director">
     <header class="flex flex-wrap items-center justify-between gap-3 bg-white">
       <div class="min-w-0">
-        <p class="mb-1 text-xs font-semibold text-nanhu-gold-dark">现场导演 · {{ !health ? '正在核对运行环境' : health.mock ? '模拟机器人' : '机器人演出' }}{{ live.static_mode ? ' · 纯语音和表情' : '' }}</p>
+        <p class="mb-1 text-xs font-semibold text-nanhu-gold-dark">现场导演 · {{ !health ? '正在核对运行环境' : health.mock ? '模拟机器人' : '机器人演出' }}</p>
         <h2 class="panel-heading break-words">{{ live.name }}</h2>
       </div>
       <button class="p2-btn !border-nanhu-cinnabar" :class="expanded ? '!text-nanhu-cinnabar' : '!bg-nanhu-cinnabar !text-white'" :disabled="pending === 'stop'" @click="control('stop')">
         <CircleStop />{{ pending === 'stop' ? '正在停止…' : '结束演出' }}
       </button>
       <button v-if="expanded && openEstop" type="button" class="p2-btn !border-nanhu-cinnabar !bg-nanhu-cinnabar !text-white" @click="openEstop()">
-        <AlertOctagon />紧急急停
+        <AlertOctagon />软件急停
       </button>
       <button class="p2-btn" :aria-pressed="expanded" @click="expanded = !expanded">
         <component :is="expanded ? Minimize2 : Maximize2" />{{ expanded ? '退出全屏' : '全屏导演台' }}
@@ -191,7 +189,7 @@ defineExpose({ load, verifiedIdle })
       <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
       <div><strong>{{ error || live.detail }}</strong>
         <p v-if="error" class="mt-1 text-xs">状态可能已过期。请现场确认是否停稳，必要时使用硬件急停。连接恢复后自动刷新。</p>
-        <p v-else-if="live.error === 'CLEARANCE_BLOCKED'" class="mt-1 text-xs">请引导宾客退到 2 米范围外，确认现场安全后重试，或切换静态演出。</p>
+        <p v-else-if="live.error === 'CLEARANCE_BLOCKED'" class="mt-1 text-xs">请引导宾客退到 2 米范围外，确认现场安全后重试，或跳过本步。</p>
         <p v-else class="mt-1 text-xs">请先确认现场安全和设备状态，再选择恢复操作。</p>
       </div>
     </div>
@@ -201,10 +199,6 @@ defineExpose({ load, verifiedIdle })
     <div class="flex flex-wrap gap-2">
       <button v-for="cmd in options" :key="cmd.key" class="p2-btn" :class="{ primary: ['confirm','retry','resume'].includes(cmd.key) }"
         :disabled="Boolean(error || pending || live.transitioning)" @click="control(cmd.key)"><component :is="cmd.icon" />{{ cmd.title }}</button>
-    </div>
-    <div class="flex flex-wrap gap-4 text-xs text-nanhu-jade">
-      <a href="/programs/cues/host" target="_blank" rel="noopener" class="hover:underline">司仪提词屏 ↗</a>
-      <a href="/programs/cues/photo" target="_blank" rel="noopener" class="hover:underline">摄影提示屏 ↗</a>
     </div>
   </section>
   <p v-else-if="error" class="rounded-xl bg-amber-50 p-3 text-xs text-amber-900" role="alert">{{ error }}</p>

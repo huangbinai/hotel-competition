@@ -6,13 +6,16 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from hotel_bot.config import Settings
 from hotel_bot.db import Database
+from hotel_bot.robot import nav_exec
 from hotel_bot.robot.backend import MockRobotBackend, RobotBackendError
+from hotel_bot.robot.prompts import GUIDE_TIMEOUT_PROMPTS, STOP_FAILED_PROMPTS
 from hotel_bot.robot.service import (
     STALL_ABORT_PROMPTS,
     STALL_WARN_PROMPTS,
@@ -46,6 +49,32 @@ def _wait_until(pred, timeout: float = 1.5) -> bool:
     return pred()
 
 
+def test_outbound_and_return_each_get_five_minutes_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    svc, backend, _, db = _make_env(nav_poll_interval_sec=0.5)
+    now = 0.0
+    stop = threading.Event()
+
+    def advance(seconds: float) -> bool:
+        nonlocal now
+        now += seconds
+        if now == 299:
+            backend.complete_nav(outbound)
+        return False
+
+    monkeypatch.setattr(nav_exec, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(stop, "wait", advance)
+    try:
+        outbound = backend.navigate("front_desk")["task_id"]
+        assert svc._poll_leg_until_terminal(outbound, stop, poi_id="front_desk") == "SUCCEEDED"
+        return_start = now
+        returning = backend.navigate("welcome_origin")["task_id"]
+        assert svc._poll_leg_until_terminal(returning, stop, poi_id="welcome_origin") == "TIMEOUT"
+        assert now - return_start == 300
+    finally:
+        svc.shutdown()
+        db.close()
+
+
 def test_nav_leg_hard_timeout_cancels_runaway_and_releases_lock() -> None:
     svc, backend, state, db = _make_env(
         nav_poll_interval_sec=0.01,
@@ -65,6 +94,7 @@ def test_nav_leg_hard_timeout_cancels_runaway_and_releases_lock() -> None:
         assert any(c["cmd"] == "cancel_nav" and c["task_id"] == task_id for c in backend.commands)
         alerts = db.list_alerts(only_open=True)
         assert any(a["code"] == "NAV_LEG_TIMEOUT" for a in alerts)
+        assert [c["text"] for c in backend.commands if c["cmd"] == "play_tts"] == [GUIDE_TIMEOUT_PROMPTS["zh"]]
         events = db.list_events(limit=20)
         assert any(e["category"] == "nav" and e["name"] == "ended" and e["payload"]["status"] == "TIMEOUT" for e in events)
         assert backend.last_head_screen == "hotel_expr_neutral"
@@ -73,6 +103,59 @@ def test_nav_leg_hard_timeout_cancels_runaway_and_releases_lock() -> None:
         nav2 = svc.goto_poi("restroom", lang="en")
         assert nav2["ok"] is True
         svc.cancel_nav(return_origin=False)
+    finally:
+        svc.shutdown()
+        db.close()
+
+
+@pytest.mark.parametrize("escort", [False, True])
+@pytest.mark.parametrize("outcome", ["STALLED", "TIMEOUT"])
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_welcome_trip_failure_speaks_only_the_verified_outcome(monkeypatch, escort, outcome, confirmed):
+    svc, backend, state, db = _make_env(nav_poll_interval_sec=0.01)
+    finish = threading.Event()
+
+    def poll(*args, **kwargs):
+        assert finish.wait(2)
+        return outcome
+
+    monkeypatch.setattr(svc, "_poll_leg_until_terminal", poll)
+    try:
+        trip = svc.goto_poi("welcome_origin", escort_to_origin=escort)
+        assert trip["ok"]
+        backend.mock_telemetry["stationary"] = confirmed
+        finish.set()
+        if confirmed:
+            assert _wait_until(lambda: state.get_active_task() is None)
+            expected = STALL_ABORT_PROMPTS if outcome == "STALLED" else GUIDE_TIMEOUT_PROMPTS
+            alert = "NAV_STALLED" if outcome == "STALLED" else "NAV_LEG_TIMEOUT"
+        else:
+            assert _wait_until(lambda: any(c["cmd"] == "play_tts" for c in backend.commands))
+            assert state.motion_paused and state.get_active_task()["phase"] == "STOP_UNCONFIRMED"
+            expected, alert = STOP_FAILED_PROMPTS, "NAV_CANCEL_FAILED"
+        assert any(a["code"] == alert for a in db.list_alerts(only_open=True))
+        assert [c["text"] for c in backend.commands if c["cmd"] == "play_tts"] == (
+            [expected["zh"]] if escort or not confirmed else []
+        )
+        assert [c["poi_id"] for c in backend.commands if c["cmd"] == "navigate"] == ["welcome_origin"]
+    finally:
+        finish.set()
+        backend.mock_telemetry["stationary"] = True
+        svc.shutdown()
+        db.close()
+
+
+def test_return_after_guest_arrival_never_repeats_a_guest_greeting():
+    svc, backend, state, db = _make_env(nav_poll_interval_sec=0.01, return_dwell_sec=0, auto_return_origin=True)
+    try:
+        trip = svc.goto_poi("front_desk")
+        backend.complete_nav(trip["task_id"])
+        assert _wait_until(lambda: (state.get_active_task() or {}).get("phase") == "RETURNING_ORIGIN")
+        backend.complete_nav(state.get_active_task()["task_id"])
+        assert _wait_until(lambda: state.get_active_task() is None)
+        assert [c["poi_id"] for c in backend.commands if c["cmd"] == "navigate"] == ["front_desk", "welcome_origin"]
+        texts = [c["text"] for c in backend.commands if c["cmd"] == "play_tts"]
+        assert len(texts) == 1 and "前台" in texts[0]
     finally:
         svc.shutdown()
         db.close()

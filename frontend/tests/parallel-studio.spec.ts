@@ -1,35 +1,39 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { computed, defineComponent, nextTick } from 'vue'
 import ProgramStudio from '@/components/programs/ProgramStudio.vue'
-import ProgramReview from '@/components/programs/ProgramReview.vue'
-import { collision, nextFree, project, splitScreen, withoutClip } from '@/components/programs/editing'
-import { clipsFor, groupOf } from '@/components/programs/tracks'
-import { useProgramPlayer, type ProgramPlayer } from '@/components/programs/useProgramPlayer'
-import { api, type ProgramItem, type ProgramRecord } from '@/services/api'
+import { api, type ProgramDraft, type ProgramPlan, type ProgramRecord } from '@/services/api'
 
-const dance: ProgramItem = { type: 'dance', label: '迎宾舞', gesture_id: 'welcome_dance_01', motion_sec: 46, estimated_sec: 46 }
-const voice: ProgramItem = { type: 'speech', label: '开场', text: '欢迎', speech_sec: 1, estimated_sec: 1 }
-const face: ProgramItem = { type: 'expression', label: '微笑', expression_id: 'smile', duration_sec: 2, estimated_sec: 2 }
-const source: ProgramRecord = {
-  name: '多轨节目', program_id: 'mock', theme: 'custom', description: '', review_state: 'manual', revision: 2,
-  has_motion: true, has_wait: false, duration_sec: 46, items: [dance]
-}
+const compileLocal = (draft: ProgramDraft): ProgramPlan => ({
+  ...draft,
+  items: draft.items.map(s => ({ ...s, estimated_sec: s.type === 'wait' ? 0 : s.duration_sec || 4 })),
+  duration_sec: draft.items.reduce((sum, s) => sum + (s.type === 'wait' ? 0 : s.duration_sec || 4), 0),
+  has_motion: draft.items.some(s => Boolean(s.gesture_id)),
+  has_wait: draft.items.some(s => s.type === 'wait')
+})
+
 const props = {
-  source, templates: [], gestures: [], screens: [], startBlocked: false,
-  dances: [{ id: 'welcome_dance_01', label: '放克派对迎宾舞', duration_sec: 46, clearance_m: 2 }]
+  gestures: [
+    { id: 'bow_welcome', label: '轻躬身礼', duration_sec: 11.6, clearance_m: 2 },
+    { id: 'photo_pose', label: '合影比心', duration_sec: 5, clearance_m: 2 }
+  ],
+  dances: [{ id: 'welcome_dance_01', label: '放克派对迎宾舞', duration_sec: 46, clearance_m: 2 }],
+  screens: [
+    { asset_id: 'hotel_expr_smile', group: '酒店表情', label_zh: '礼貌微笑', default_repeat: -1 },
+    { asset_id: 'hotel_banner_welcome', group: '主题横幅', label_zh: '大堂迎宾主题屏', default_repeat: -1 },
+    { asset_id: 'hotel_photo_countdown_321', group: '合影倒计时', label_zh: '合影倒计时 3-2-1', default_repeat: 1 }
+  ],
+  startBlocked: false
 }
-function studio(items?: ProgramItem[]) {
-  return mount(ProgramStudio, { attachTo: document.body, props: { ...props, source: items ? { ...source, items } : null } })
+
+const source: ProgramRecord = {
+  program_id: 'p1', name: '自由编排', theme: 'custom', description: '', revision: 2,
+  review_state: 'manual', duration_sec: 0, has_motion: false, has_wait: false, items: []
 }
-const onLane = (key: string) => `.track-lane[data-track=${key}] .track-clip`
+
 beforeEach(() => {
   vi.useFakeTimers()
   vi.stubGlobal('fetch', vi.fn())
-  vi.spyOn(api, 'previewProgram').mockImplementation(async draft => {
-    const items = draft.items.map(s => project(s, new Map([['welcome_dance_01',46]])))
-    return { ok: true, program: { ...source, ...draft, items, duration_sec: items.reduce((t,p) => t + (p.estimated_sec ?? 0), 0) } }
-  })
+  vi.spyOn(api, 'previewProgram').mockImplementation(async draft => ({ ok: true, program: compileLocal(draft) }))
 })
 afterEach(() => {
   vi.useRealTimers()
@@ -37,168 +41,70 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('并行编排', () => {
-  it('starts empty, allows the last clip to be deleted and protects text entry from shortcuts', async () => {
-    const w = studio()
-    await vi.advanceTimersByTimeAsync(300)
-    expect(api.previewProgram).not.toHaveBeenCalled()
-    expect(w.get('[data-testid=studio-save]').attributes('disabled')).toBeDefined()
-    await w.get('[aria-label="插入语音播报"]').trigger('click')
-    await w.get('textarea').trigger('keydown', { key: 'Backspace' })
-    expect(w.findAll('.cue-name')).toHaveLength(1)
-    await w.get('.track-clip').trigger('click')
-    await w.get('.track-clip').trigger('keydown', { key: 'Delete' })
-    expect(w.find('.empty-timeline').exists()).toBe(true)
-    await w.get('.empty-timeline button').trigger('click')
-    expect(w.findAll('.track-clip')).toHaveLength(1)
-    await w.get('.p2-inspector .danger').trigger('click')
-    expect(w.find('.empty-timeline').exists()).toBe(true)
-    await w.get('[aria-label="撤销"]').trigger('click')
-    await w.get('[aria-label="删除环节"]').trigger('click')
-    expect(w.find('.empty-timeline').exists()).toBe(true)
-    expect(fetch).not.toHaveBeenCalled()
-    w.unmount()
-  })
+describe('自由三轨并行编排', () => {
+  it('starts empty, inserts a dance plus overlapping voice clips, nudges and saves with full-body preview', async () => {
+    const update = vi.spyOn(api, 'updateProgram').mockResolvedValue({ ok: true, program: { ...source, revision: 3 } })
+    const w = mount(ProgramStudio, { attachTo: document.body, props: { ...props, source } })
+    expect(w.findAll('.track-clip')).toHaveLength(0)
 
-  it('inserts repeated voice clips over a full dance, nudges the selected one and saves exactly the surviving clip', async () => {
-    const update = vi.spyOn(api, 'updateProgram').mockResolvedValue({ ok: true, program: source })
-    const w = studio([dance])
-    await w.get('[aria-label="第 1 环节添加TTS"]').trigger('click')
-    await w.get('textarea').setValue('第一句')
-    await w.get('[aria-label="插入语音播报"]').trigger('click')
-    await w.get('textarea').setValue('第二句')
-    expect(w.findAll('.cue-name')).toHaveLength(1)
-    expect(w.findAll(onLane('speech'))).toHaveLength(2)
-    expect(w.get('[aria-label="TTS起点（秒）"]').element).toHaveProperty('value','1')
-    await w.findAll(onLane('speech'))[1].trigger('keydown', { key: 'ArrowRight', shiftKey: true })
-    expect(w.get('[aria-label="TTS起点（秒）"]').element).toHaveProperty('value','2')
-    await w.findAll(onLane('speech'))[0].trigger('contextmenu', { clientX: 100, clientY: 100 })
-    await w.findAll('[role=menuitem]').find(b => b.text() === '删除片段')!.trigger('click')
-    expect(w.findAll(onLane('speech'))).toHaveLength(1)
+    // Insert full-body dance from 动作 tab
+    await w.findAll('.p2-library [aria-pressed]').find(b => b.text() === '动作')!.trigger('click')
+    await w.findAll('.p2-library .media-card').find(b => b.text().includes('放克派对迎宾舞'))!.trigger('click')
     await vi.advanceTimersByTimeAsync(200)
-    expect(w.get('.time-readout').text()).toContain('00:46.0')
-    expect(w.get('.robot-stage').text()).toContain('缺少动作轨迹，仅预览时长')
-    await w.get('[data-testid=studio-save]').trigger('click')
+    await flushPromises()
+    expect(w.get('.robot-stage').text()).toContain('放克派对迎宾舞 · 动作示意 · 全身轨迹采样')
+
+    // Insert two voice clips from 语音 tab; second automatically places after first without overwriting dance
+    await w.findAll('.p2-library [aria-pressed]').find(b => b.text() === '语音')!.trigger('click')
+    await w.get('.p2-library textarea').setValue('第一句')
+    await w.findAll('.p2-library button').find(b => b.text().includes('添加到播放头'))!.trigger('click')
+    await w.get('.p2-library textarea').setValue('第二句')
+    await w.findAll('.p2-library button').find(b => b.text().includes('添加到播放头'))!.trigger('click')
+    expect(w.findAll('[data-track="speech"] .track-clip')).toHaveLength(2)
+
+    // Keyboard nudge second voice clip right by 1s (Shift+ArrowRight)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, bubbles: true }))
+    await flushPromises()
+    expect(w.get('[aria-label="语音起点（秒）"]').element).toHaveProperty('value', '2')
+
+    // Delete first voice clip via timeline toolbar
+    await w.findAll('[data-track="speech"] .track-clip')[0].trigger('pointerdown', { button: 0, pointerId: 1, clientX: 5 })
+    await w.findAll('[data-track="speech"] .track-clip')[0].trigger('pointerup', { button: 0, pointerId: 1, clientX: 5 })
+    await w.get('[aria-label="删除选中项"]').trigger('click')
+    expect(w.findAll('[data-track="speech"] .track-clip')).toHaveLength(1)
+
+    await vi.advanceTimersByTimeAsync(200)
+    await flushPromises()
+    await w.get('[data-testid="studio-save"]').trigger('click')
+    await flushPromises()
     const saved = update.mock.calls[0][1]
     expect(saved.revision).toBe(2)
     expect(saved.items).toHaveLength(1)
-    expect(saved.items[0].layers).toMatchObject([dance,{ text: '第二句', speech_delay_sec: 2 }])
+    expect(saved.items[0].type).toBe('parallel')
+    expect(saved.items[0].layers).toHaveLength(2)
     w.unmount()
   })
 
-  it('moves a clip across cues, undoes in one step, groups and ungroups adjacent cues', async () => {
-    const w = studio([dance, voice])
-    const clip = w.get(onLane('speech'))
-    const start = { pointerId: 2, button: 0, clientX: 46 * 36 + 10 }
-    const end = { ...start, clientX: 8 * 36 + 10 }
-    await clip.trigger('pointerdown', start)
-    await clip.trigger('pointermove', end)
-    await clip.trigger('pointerup', end)
-    expect(w.findAll('.cue-name')).toHaveLength(1)
-    expect(w.get('[aria-label="TTS起点（秒）"]').element).toHaveProperty('value','8')
-    await w.get('[aria-label="撤销"]').trigger('click')
-    expect(w.findAll('.cue-name')).toHaveLength(2)
-    await w.findAll('.cue-name')[1].trigger('click')
-    await w.findAll('button').find(b => b.text() === '与前段并行')!.trigger('click')
-    expect(w.findAll('.cue-name')).toHaveLength(1)
-    await w.findAll('button').find(b => b.text() === '拆为顺序')!.trigger('click')
-    expect(w.findAll('.cue-name')).toHaveLength(2)
-    w.unmount()
-  })
+  it('inserts the one-click photo combo and pause markers cleanly on the continuous timeline', async () => {
+    const w = mount(ProgramStudio, { attachTo: document.body, props: { ...props, source } })
+    // Insert photo combo from 语音 tab
+    await w.findAll('.p2-library [aria-pressed]').find(b => b.text() === '语音')!.trigger('click')
+    await w.findAll('.p2-library button').find(b => b.text().includes('一键插入合影组合'))!.trigger('click')
+    expect(w.findAll('.track-clip')).toHaveLength(3)
+    expect(w.findAll('[data-track="screen"] .track-clip')).toHaveLength(1)
+    expect(w.findAll('[data-track="speech"] .track-clip')).toHaveLength(1)
+    expect(w.findAll('[data-track="motion"] .track-clip')).toHaveLength(1)
 
-  it('switches to existing lanes and never widens a clip deletion into a group deletion', async () => {
-    const w = studio([groupOf([dance, voice, face, { ...voice, speech_delay_sec: 3, text: '再见' }])])
-    expect(w.findAll('.track-clip.chosen')).toHaveLength(0)
-    await w.get(onLane('motion')).trigger('click')
-    await w.get('[aria-label="编辑TTS轨"]').trigger('click')
-    expect(w.get('.p2-inspector textarea').element).toHaveProperty('value', '欢迎')
-    await w.get('[aria-label="删除片段"]').trigger('click')
-    expect(w.get(`${onLane('speech')}.chosen`).text()).toContain('再见')
-    await w.get('.track-clip.chosen').trigger('keydown', { key: 'Delete' })
-    expect(w.findAll(onLane('speech'))).toHaveLength(0)
-    expect(w.findAll(onLane('screen'))).toHaveLength(1)
-    expect(w.findAll(onLane('motion'))).toHaveLength(1)
-    expect(w.findAll('.track-clip.chosen')).toHaveLength(1)
-    w.unmount()
-  })
+    // Insert a pause marker via timeline toolbar and edit its role
+    await w.get('[aria-label="插入暂停点"]').trigger('click')
+    expect(w.findAll('.pause-flag')).toHaveLength(1)
+    expect(w.text()).toContain('暂停标记')
+    await w.get('.p2-inspector select').setValue('photo')
+    expect(w.get('.pause-badge').text()).toContain('摄影师')
 
-  it('keeps manual holds and physical lane conflicts intact on cross-cue drops', async () => {
-    const w = studio([dance, { type: 'wait', label: '导演放行' }, voice])
-    const clip = w.get(onLane('speech'))
-    const start = { pointerId: 3, button: 0, clientX: 46 * 36 + 56 }
-    const end = { ...start, clientX: 180 }
-    await clip.trigger('pointerdown', start)
-    await clip.trigger('pointermove', end)
-    await clip.trigger('pointerup', end)
-    expect(w.findAll('.cue-name')).toHaveLength(3)
-    expect(w.get('.timeline-selection').text()).toContain('不能跨过人工确认')
-    expect(collision(groupOf([dance, { ...dance, motion_delay_sec: 6 }]))).toContain('动作轨已占用')
-    expect(nextFree(groupOf([voice, { ...voice, speech_delay_sec: 2 }]), { ...voice, speech_sec: 2 }, 0)).toBe(3)
-    w.unmount()
-  })
-
-  it('supports screen-only splitting at the ruler without duplicating a motion or overlapping screens', async () => {
-    const cue = groupOf([dance, face])
-    const w = studio([cue])
-    await w.get(onLane('screen')).trigger('click')
-    await w.get('.time-ruler').trigger('pointerdown',{ pointerId: 11, button: 0, clientX: 36 * 8 })
-    await w.get('.time-ruler').trigger('pointerup',{ pointerId: 11, button: 0, clientX: 36 * 8 })
-    await w.get('[aria-label="在播放头分割画面"]').trigger('click')
-    expect(w.findAll(onLane('screen'))).toHaveLength(2)
-    expect(w.findAll(onLane('motion'))).toHaveLength(1)
-    expect(w.get('[aria-label="表情起点（秒）"]').element).toHaveProperty('value','8')
-    await w.get('[aria-label="删除片段"]').trigger('click')
-    expect(w.findAll(onLane('screen'))).toHaveLength(1)
-    expect(splitScreen(cue, clipsFor(cue,46)[0], 4)).toBeUndefined()
-    w.unmount()
-  })
-
-  it('only removes the chosen side of a banner cut and leaves its sibling and the voice intact', () => {
-    const cut = { type: 'scene', text: '开场', asset_id: 'hotel_banner_welcome', expression_id: 'smile',
-      expression_delay_sec: 2, screen_delay_sec: 1, duration_sec: 6, screen_end: 'timed' as const }
-    expect(withoutClip(cut, 0, 'screen', true)).toMatchObject({ text: '开场', asset_id: cut.asset_id,
-      expression_id: '', screen_delay_sec: 1, duration_sec: 2 })
-    expect(withoutClip(cut, 0, 'screen', false)).toMatchObject({ text: '开场', asset_id: '',
-      expression_id: 'smile', screen_delay_sec: 3, duration_sec: 4 })
-  })
-
-  it('scrubs across independent lines, screens and recorded motions on one rehearsal clock', async () => {
-    const cue = groupOf([dance, voice, face, { ...voice, text: '下一句', speech_delay_sec: 4 },
-      { ...face, expression_id: 'happy', screen_delay_sec: 3, screen_end: 'timed' },
-      { type: 'gesture', gesture_id: 'hand_heart', motion_delay_sec: 46, motion_sec: 5, estimated_sec: 51 }])
-    let player!: ProgramPlayer
-    const w = mount(defineComponent({ setup() {
-      player = useProgramPlayer(computed(() => ({ ...source, items: [cue], duration_sec: 51 })))
-      return () => null
-    } }))
-    player.seek(0,false,4.2)
-    expect(player.line.value).toBe('下一句')
-    expect(player.screenAsset.value).toBe('hotel_expr_happy')
-    expect(player.motionId.value).toBe('welcome_dance_01')
-    player.seek(0,false,48.5)
-    expect(player.motionId.value).toBe('hand_heart')
-    expect(player.motionProgress.value).toBe(.5)
-    expect(player.screenAsset.value).toBe('')
-    player.seek(0,false,.5)
-    expect(player.line.value).toBe('欢迎')
-    expect(player.screenAsset.value).toBe('hotel_expr_smile')
-    await nextTick()
-    expect(fetch).not.toHaveBeenCalled()
-    w.unmount()
-  })
-
-  it('shows every branch and fallback during human review', async () => {
-    const record: ProgramRecord = { ...source, review_state: 'pending', items: [
-      groupOf([dance, voice, { ...voice, text: '第二段台词', speech_delay_sec: 9 }, face])
-    ] }
-    vi.spyOn(api, 'reviewProgram').mockResolvedValue({ ok: true, program: record,
-      preview_id: 'preview', static_items: [groupOf([face, { ...voice, text: '静态备用台词' }])] })
-    const w = mount(ProgramReview, { props: { source: record } })
-    await flushPromises()
-    for (const text of ['第二段台词','9 秒后','放克派对迎宾舞','礼貌微笑','静态备用台词']) expect(w.text()).toContain(text)
-    const approval = w.get('footer button.primary')
-    expect(approval.text()).toContain('确认并返回节目库')
-    expect(approval.attributes('disabled')).toBeDefined()
+    // Delete pause marker cleanly
+    await w.get('[aria-label="删除选中项"]').trigger('click')
+    expect(w.findAll('.pause-flag')).toHaveLength(0)
     w.unmount()
   })
 })

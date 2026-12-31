@@ -307,6 +307,38 @@ def test_recent_dispatches_use_accepted_logical_destinations_only(navigation_cli
     assert read()["recent_dispatches"] == []
 
 
+@pytest.mark.parametrize("reason", ["GUEST_STOPPING", "STOP_UNCONFIRMED", "new_owner", "STOP_PENDING"])
+def test_demo_reset_waits_for_confirmed_stop_and_an_idle_task_slot(navigation_client, monkeypatch, reason):
+    client, robot = navigation_client
+    app = client.app
+    reset_calls = []
+    monkeypatch.setattr(app.state.pms, "reset_demo", lambda: reset_calls.append("reset"))
+    if reason == "STOP_PENDING":
+        robot.state.set_active_task({"kind": "program", "owner_id": "show"})
+
+        def stop_program(owner):
+            assert owner == "show"
+            robot.state.set_active_task(None)
+            return {"ok": False, "error": reason}
+
+        monkeypatch.setattr(app.state.workflows, "stop_program", stop_program)
+    else:
+        def cancel(**kwargs):
+            if reason == "new_owner":
+                robot.state.set_active_task({"kind": "action", "owner_id": "late"})
+                return {"ok": True}
+            return {"ok": False, "error": reason}
+
+        monkeypatch.setattr(robot, "cancel_nav", cancel)
+    app.state.db.record_alert("WARN", "KEEP", "重置前的告警")
+    try:
+        assert client.post("/api/demo/reset").status_code == 409
+        assert not reset_calls
+        assert any(row["code"] == "KEEP" for row in app.state.db.list_alerts())
+    finally:
+        robot.state.set_active_task(None)
+
+
 def test_unconfirmed_idle_checkin_cannot_race_new_navigation(navigation_client, monkeypatch):
     client, robot = navigation_client
     manager = client.app.state.workflows
@@ -603,10 +635,12 @@ def test_web_app_mock_end_to_end(tmp_path: Path) -> None:
 
         ov = client.get("/api/pms/overview").json()
         assert len(ov["rooms"]) == 225 and len(ov["forecast"]) == 13
+        booked = {b["room_no"] for b in ov["bookings"] if b["status"] in {"reserved", "checked_in"}}
+        free_room = next(r["room_no"] for r in ov["rooms"] if r["status"] == "vacant_clean" and r["room_no"] not in booked)
         bad_b = client.post("/api/pms/bookings", json={"booking_ref": "B_BAD", "guest_label": "陈先生", "room_no": "2301"})
         assert bad_b.status_code == 400 and "ROOM_NOT_FOUND" in bad_b.text
 
-        b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": "1410"})
+        b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": free_room})
         assert b.status_code == 200 and b.json()["ok"] is True
 
         dup_b = client.post("/api/pms/bookings", json={"booking_ref": "B001", "guest_label": "陈先生", "room_no": "1502"})
@@ -616,7 +650,7 @@ def test_web_app_mock_end_to_end(tmp_path: Path) -> None:
         assert bad_rm.status_code == 400 and "INVALID_ROOM_STATUS" in bad_rm.text
 
         progs = client.get("/api/programs").json()
-        assert len(progs["programs"]) == 4
+        assert len(progs["programs"]) == 5
 
         chk = client.post("/api/checkin/sessions", json={"guest_label": "李女士", "lang": "zh"}).json()
         assert chk["ok"] is True and chk["session"]["step"] == "welcome_kiosk"
@@ -657,3 +691,35 @@ def test_web_app_mock_end_to_end(tmp_path: Path) -> None:
             ev_msg = ws.receive_json()
             assert ev_msg["type"] == "event" and ev_msg["data"]["name"] == "mute_changed"
             client.post("/api/voice/mute", json={"muted": False})
+
+
+def test_program_archive_and_restore_defaults(navigation_client):
+    client, _ = navigation_client
+    progs = client.get("/api/programs").json()["programs"]
+    ids = {p["program_id"] for p in progs}
+    assert len(progs) == 5
+    assert "prog_lobby_bilingual_welcome" in ids
+    assert all(p.get("archived") is False for p in progs)
+
+    target = next(p for p in progs if p["program_id"] == "prog_lobby_bilingual_welcome")
+    # Archive blocks playback until restored
+    arch = client.post(
+        f"/api/programs/{target['program_id']}/archive",
+        json={"archived": True, "revision": target["revision"]},
+    )
+    assert arch.status_code == 200 and arch.json()["program"]["archived"] is True
+    blocked = client.post(f"/api/programs/{target['program_id']}/start", json={"supervised": True})
+    assert blocked.status_code == 200 and blocked.json()["error"] == "PROGRAM_ARCHIVED"
+
+    # Restore defaults unarchives without overwriting other programs
+    restored = client.post("/api/programs/restore-defaults")
+    assert restored.status_code == 200 and restored.json()["restored"] == 1
+    after = next(p for p in client.get("/api/programs").json()["programs"] if p["program_id"] == target["program_id"])
+    assert after["archived"] is False
+
+    # Delete then restore brings it back
+    assert client.delete(f"/api/programs/{target['program_id']}").status_code == 200
+    assert all(p["program_id"] != target["program_id"] for p in client.get("/api/programs").json()["programs"])
+    restored2 = client.post("/api/programs/restore-defaults")
+    assert restored2.status_code == 200 and restored2.json()["restored"] == 1
+    assert any(p["program_id"] == target["program_id"] for p in client.get("/api/programs").json()["programs"])

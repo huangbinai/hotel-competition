@@ -347,7 +347,9 @@ class VolcRealtimeAsrSession:
         self._sample_rate = sample_rate
         self._ws_factory = ws_factory
         self._queue: queue.Queue[tuple[str, bytes]] = queue.Queue()
-        self._state_lock = threading.Lock()
+        # Serialize ingestion and the corresponding unbounded queue write. The
+        # sender never holds this lock across network I/O or a thread join.
+        self._state_lock = threading.RLock()
         self._ack_event = threading.Event()
         self._done_event = threading.Event()
         self._abort_event = threading.Event()
@@ -417,9 +419,10 @@ class VolcRealtimeAsrSession:
         with self._state_lock:
             if self._started or self._finished:
                 return
+            worker = threading.Thread(target=self._run_sender, name="volc-asr-send", daemon=True)
+            worker.start()
+            self._worker = worker
             self._started = True
-        self._worker = threading.Thread(target=self._run_sender, name="volc-asr-send", daemon=True)
-        self._worker.start()
 
     def _ingest_chunk(self, chunk: bytes | None) -> bytes:
         if not chunk:
@@ -453,11 +456,10 @@ class VolcRealtimeAsrSession:
         with self._state_lock:
             if self._finished:
                 return
-        if not self._started:
             self.start()
-        ready = self._ingest_chunk(chunk)
-        if ready:
-            self._queue.put(("chunk", ready))
+            ready = self._ingest_chunk(chunk)
+            if ready:
+                self._queue.put(("chunk", ready))
 
     def signal_stats(self) -> dict[str, float]:
         """Return aggregate signal measurements only. No PCM or transcript is retained here."""
@@ -606,6 +608,9 @@ class VolcRealtimeAsrSession:
         ws = None
         seq = 1
         try:
+            if self._abort_event.is_set():
+                logger.debug("volc_asr_aborted_before_connect")
+                return
             headers = [
                 f"X-Api-Key: {self._config.api_key}",
                 f"X-Api-Resource-Id: {self._config.resource_id}",
@@ -617,6 +622,9 @@ class VolcRealtimeAsrSession:
                 timeout=self._config.timeout_seconds,
             )
             with self._state_lock:
+                if self._abort_event.is_set():
+                    logger.debug("volc_asr_aborted_during_connect")
+                    return
                 self._ws = ws
 
             self._send_binary(ws, build_full_client_request(seq, self._build_full_client_payload()))
@@ -634,6 +642,10 @@ class VolcRealtimeAsrSession:
                 return
             if self._abort_event.is_set() or self._done_event.is_set():
                 return
+            try:
+                ws.settimeout(self._config.timeout_seconds)
+            except Exception:  # noqa: BLE001
+                pass
 
             pending_send = bytearray()
             last_send_at = time.monotonic()
@@ -735,21 +747,22 @@ class VolcRealtimeAsrSession:
     ) -> tuple[str, float, int]:
         """Flush final audio with negative-seq marker and return (text, asr_ms, total_bytes)."""
         started = time.perf_counter()
-        ready = self._ingest_chunk(final_chunk) if final_chunk else b""
         with self._state_lock:
+            if self._finished:
+                return "", 0.0, self._total_bytes
+            ready = self._ingest_chunk(final_chunk) if final_chunk else b""
             total_bytes = self._total_bytes
-
-        signal = self.signal_stats()
-        if signal["duration_ms"] < _MIN_AUDIO_SEC * 1000 or signal["rms"] < _MIN_RMS:
+            signal = self.signal_stats()
+            silent = signal["duration_ms"] < _MIN_AUDIO_SEC * 1000 or signal["rms"] < _MIN_RMS
+            if not silent:
+                # The final packet may contain the entire utterance.
+                self.start()
+                self._queue.put(("final", ready))
+            self._finished = True
+        if silent:
             logger.info("volc_asr_short_or_silent bytes=%d", total_bytes)
             self.abort()
             return "", 0.0, total_bytes
-
-        # A LinkSoul final packet can contain the entire utterance. start() rejects a finished session.
-        self.start()
-        with self._state_lock:
-            self._finished = True
-        self._queue.put(("final", ready))
 
         wait_sec = self._config.timeout_seconds if timeout is None else max(0.5, float(timeout))
         done = self._done_event.wait(timeout=wait_sec)
@@ -771,17 +784,18 @@ class VolcRealtimeAsrSession:
         logger.info("volc_asr_done bytes=%d asr_ms=%.1f chars=%d", total_bytes, elapsed_ms, len(text))
         return text, elapsed_ms, total_bytes
 
-    def abort(self) -> None:
-        self._abort_event.set()
-        self._done_event.set()
-        self._ack_event.set()
+    def abort(self, *, wait_timeout: float = 1.0) -> None:
         with self._state_lock:
+            self._abort_event.set()
+            self._done_event.set()
+            self._ack_event.set()
             ws = self._ws
             self._finished = True
+            worker = self._worker
         if ws is not None:
             _close_ws_fast(ws)
-        if self._worker is not None and self._worker.is_alive():
-            self._worker.join(timeout=1.0)
+        if wait_timeout > 0 and worker is not None and worker is not threading.current_thread() and worker.is_alive():
+            worker.join(timeout=wait_timeout)
 
 
 class VolcRealtimeAsr:

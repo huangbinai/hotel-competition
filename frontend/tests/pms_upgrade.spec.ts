@@ -545,15 +545,11 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     await flushPromises()
     expect(JSON.parse(String(change.mock.calls[1][1]?.body)).token).toBe('preview-token')
     expect(wrapper.emitted('changed')).toHaveLength(1)
-    await wrapper.setProps({ view: { ...view, catalog: [item] } })
-    await wrapper.get('[data-testid="supply-more-menu"]').trigger('click')
-    await wrapper.get('[data-testid="catalog-list"]').trigger('click')
-    await wrapper.get('[data-testid="catalog-toggle-pad"]').trigger('click')
     expect(toggle).not.toHaveBeenCalled()
-    await wrapper.get('[data-testid="catalog-toggle-confirm"]').trigger('click')
-    await flushPromises()
-    expect(JSON.parse(String(toggle.mock.calls[0][1]?.body))).toEqual({ revision: 1, active: false })
-    expect(wrapper.emitted('changed')).toHaveLength(2)
+    await wrapper.get('[data-testid="supply-more-menu"]').trigger('click')
+    expect(wrapper.find('[data-testid="catalog-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="catalog-add"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="catalog-import"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -593,15 +589,14 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     expect(metricsText).toContain('预抵')
     expect(metricsText).toContain('预离')
 
-    await wrapper.findAll('.filter').find(b => b.text() === '在住 2')!.trigger('click')
+    // Filter via top 4 KPI cards (deduplicated from lower filter strip)
+    const kpiCards = wrapper.findAll('[aria-label="核心房态统计"] .kpi-card')
+    await kpiCards[1].trigger('click')
     expect(wrapper.findAll('.tile').map(t => t.attributes('data-testid'))).toEqual(['room-1502', 'room-1503'])
     expect(wrapper.get('[data-testid="room-1502"]').text()).toContain('预离')
-    // Filter by 预抵 -> 1504 and 1509 (1509 is dirty + has today's arrival)
-    await wrapper.findAll('.filter').find(b => b.text().includes('预抵'))!.trigger('click')
+    await kpiCards[2].trigger('click')
     expect(wrapper.findAll('.tile').map(t => t.attributes('data-testid'))).toEqual(['room-1504', 'room-1509'])
-
-    // Filter by 预离 -> 1502
-    await wrapper.findAll('.filter').find(b => b.text().includes('预离'))!.trigger('click')
+    await kpiCards[3].trigger('click')
     expect(wrapper.findAll('.tile').map(t => t.attributes('data-testid'))).toEqual(['room-1502'])
 
     // Quick action: open exceptions drawer and click 立即退房 on overdue 1502
@@ -635,10 +630,11 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     expect(wrapper.find('[aria-label="房态数据源"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="open-external-config"]').exists()).toBe(false)
     expect(wrapper.text()).not.toMatch(/精简演示|外部 PMS|切换全部看板/)
-    await wrapper.findAll('button').find(b => b.text() === '刷新')!.trigger('click')
-    await flushPromises()
+    expect(wrapper.findAll('button').find(b => b.text() === '刷新')).toBeUndefined()
+    expect(wrapper.find('[data-testid="pms-simulate-today"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('换一批模拟数据')
     const requests = fetch.mock.calls.map(([url]) => String(url)).filter(url => url.startsWith('/api/pms/'))
-    expect(requests).toEqual(['/api/pms/overview', '/api/pms/overview'])
+    expect(requests).toEqual(['/api/pms/overview'])
     wrapper.unmount()
   })
 
@@ -750,7 +746,8 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     await wrapper.get('[data-testid="horizon-7"]').trigger('click')
     await flushPromises()
     reset = true
-    await wrapper.findAll('button').find(b => b.text() === '刷新')!.trigger('click')
+    const { useBotState } = await import('@/composables/useBotState')
+    useBotState().pmsEvent.value++
     await flushPromises()
     expect(requests.filter(u => u.includes('horizon_days=7')).length).toBeGreaterThanOrEqual(2)
     expect(wrapper.get('[data-testid="horizon-7"]').attributes('aria-pressed')).toBe('true')
@@ -779,16 +776,9 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
       props: { view, disabled: false, horizonDays: 3 }
     })
 
-    // Open room demand basis dialog via more menu
+    // Room demand basis dialog was removed from more menu
     await wrapper.get('[data-testid="supply-more-menu"]').trigger('click')
-    await wrapper.findAll('[role="menuitem"]').find(b => b.text().includes('房态需求依据'))!.trigger('click')
-    expect(wrapper.get('dialog').text()).toContain('续住 1')
-    expect(wrapper.get('dialog').text()).toContain('翻房 1')
-    expect(wrapper.get('dialog').text()).toContain('预抵 2')
-    await wrapper.get('dialog button[aria-label="关闭房态需求依据"]').trigger('click')
-
-    // Open ledger dialog via more menu
-    await wrapper.get('[data-testid="supply-more-menu"]').trigger('click')
+    expect(wrapper.findAll('[role="menuitem"]').find(b => b.text().includes('房态需求依据'))).toBeUndefined()
     await wrapper.findAll('[role="menuitem"]').find(b => b.text().includes('最近库存流水'))!.trigger('click')
     expect(wrapper.get('[data-testid="inventory-ledger-dialog"]').text()).toContain('退房扣减')
     await wrapper.get('dialog button[aria-label="关闭最近库存流水"]').trigger('click')
@@ -829,7 +819,7 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     wrapper.unmount()
   })
 
-  it('sends the full party size once and resets it for the next booking', async () => {
+  it('creates a booking without a guest_count field (calculated by room type)', async () => {
     const view = makeRichOverview()
     const create = vi.fn((_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body))
@@ -845,16 +835,15 @@ describe('PMS R2 & R3 Upgrade Frontend Acceptance', () => {
     await flushPromises()
     await wrapper.get('[data-testid="pms-tab-bookings"]').trigger('click')
     await wrapper.get('[data-testid="toggle-booking-form"]').trigger('click')
+    expect(wrapper.find('[data-testid="guest-count"]').exists()).toBe(false)
     await wrapper.get('[aria-label="选择房号"]').setValue('1501')
     await wrapper.get('input[placeholder*="脱敏称呼"]').setValue('宾客')
-    await wrapper.get('[data-testid="guest-count"]').setValue('3')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(create).toHaveBeenCalledOnce()
-    expect(JSON.parse(String(create.mock.calls[0][1]?.body))).toMatchObject({ guest_count: 3, room_no: '1501' })
-    expect(wrapper.get('[data-testid="booking-100"]').text()).toContain('3 人')
-    await wrapper.get('[data-testid="toggle-booking-form"]').trigger('click')
-    expect((wrapper.get('[data-testid="guest-count"]').element as HTMLInputElement).value).toBe('')
+    const payload = JSON.parse(String(create.mock.calls[0][1]?.body))
+    expect(payload).toMatchObject({ room_no: '1501' })
+    expect(payload).not.toHaveProperty('guest_count')
     wrapper.unmount()
   })
 

@@ -35,6 +35,10 @@ PYRAMID_LAYERS: dict[str, str] = {
     # Multi-component integration tests (FastAPI TestClient, SQLite, bridge RPC, workflows, programs)
     "test_checkin_companion.py": "integration",
     "test_commercial_upgrades.py": "integration",
+    "test_concurrent_controls.py": "integration",
+    "test_concurrent_lifecycle.py": "integration",
+    "test_concurrent_storage.py": "integration",
+    "test_concurrent_voice.py": "integration",
     "test_dispatch_routes.py": "integration",
     "test_elevator_guidance.py": "integration",
     "test_hdu_bridge_and_deploy.py": "integration",
@@ -63,6 +67,7 @@ PYRAMID_LAYERS: dict[str, str] = {
     "test_wave7_dialogue_tour_and_recs.py": "integration",
     "test_wave7_lobby_tour.py": "integration",
     "test_wave7_voice_asr_and_greet.py": "integration",
+    "test_audit_fixes.py": "integration",
     # End-to-end acceptance and live incident replay scenarios
     "acceptance_p2_wedding.py": "e2e",
     "test_live_incident_fixes.py": "e2e",

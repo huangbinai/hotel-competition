@@ -31,7 +31,7 @@ watch(
 )
 
 function handleConfirm() {
-  emit('confirm', reason.value.trim() || '看板顶栏紧急急停')
+  emit('confirm', reason.value.trim() || '看板顶栏软件急停')
 }
 </script>
 
@@ -50,8 +50,8 @@ function handleConfirm() {
               <AlertOctagon class="h-6 w-6" />
             </div>
             <div>
-              <h3 id="estop-title" class="text-lg font-semibold text-nanhu-jade">确认触发机器人紧急急停？</h3>
-              <p class="text-xs text-nanhu-ink-muted">立即中止节目单并锁定全部底盘与肢体运动</p>
+              <h3 id="estop-title" class="text-lg font-semibold text-nanhu-jade">确认触发软件急停？</h3>
+              <p class="text-xs text-nanhu-ink-muted">立即中止节目与带路并锁定运动 · 保持站立，不会断电卸力</p>
             </div>
           </div>
           <button
@@ -66,7 +66,7 @@ function handleConfirm() {
         </div>
 
         <div class="mt-4 rounded-xl border border-nanhu-cinnabar/25 bg-nanhu-cinnabar-wash p-3.5 text-sm leading-relaxed text-nanhu-cinnabar">
-          确认后将立即中止在演节目、清除活动任务并向机器人发送急停指令且记录告警。真机遇险时请同步按下遥控器或机身硬件急停。
+          确认后将立即中止在演节目、清除活动任务并锁定全部底盘与肢体运动指令，机器人将<strong>保持当前站立姿态稳停，不会断电或全身卸力</strong>。如遇真机碰撞倾倒等紧急危险需要物理断电卸力，请直接按下机身或遥控器上的<strong>硬件急停</strong>按钮。
         </div>
 
         <div class="mt-4">
@@ -76,7 +76,7 @@ function handleConfirm() {
             v-model="reason"
             class="mt-1.5 w-full rounded-xl border border-nanhu-border bg-white px-3 py-2 text-sm text-nanhu-ink focus:border-nanhu-cinnabar focus:outline-none focus:ring-2 focus:ring-nanhu-cinnabar/20"
           >
-            <option value="">看板顶栏紧急急停</option>
+            <option value="">看板顶栏软件急停</option>
             <option value="大堂客流密集">大堂客流密集</option>
             <option value="前台人工接管">前台人工接管</option>
             <option value="机器人动作异常">机器人动作异常</option>
@@ -99,7 +99,7 @@ function handleConfirm() {
             @click="handleConfirm"
           >
             <AlertOctagon class="h-4 w-4" />
-            <span>{{ props.loading ? '正在发送…' : '确认紧急急停' }}</span>
+            <span>{{ props.loading ? '正在发送…' : '确认软件急停' }}</span>
           </button>
         </div>
       </div>

@@ -11,7 +11,6 @@ defineProps<{
     room_no: string
     check_in: string
     check_out: string
-    guest_count: number | ''
   }
   today: string
   minCheckOut: string
@@ -49,15 +48,11 @@ const emit = defineEmits<{
           />
         </label>
         <label class="flex flex-col gap-1 text-xs font-medium text-nanhu-ink-muted">
-          <span>同住总人数</span>
+          <span>预订单号</span>
           <input
-            v-model.number="form.guest_count"
-            type="number"
-            min="1"
-            max="8"
-            step="1"
-            data-testid="guest-count"
-            placeholder="按房型"
+            v-model.trim="form.booking_ref"
+            maxlength="40"
+            placeholder="单号（选填）"
             class="h-9 w-full rounded-lg border border-nanhu-border bg-white px-2.5 text-xs text-nanhu-ink focus:border-nanhu-jade"
           />
         </label>
@@ -95,22 +90,13 @@ const emit = defineEmits<{
             </option>
           </select>
         </label>
-        <label class="flex flex-col gap-1 text-xs font-medium text-nanhu-ink-muted sm:col-span-2">
-          <span>预订单号</span>
-          <input
-            v-model.trim="form.booking_ref"
-            maxlength="40"
-            placeholder="单号（选填）"
-            class="h-9 w-full rounded-lg border border-nanhu-border bg-white px-2.5 text-xs text-nanhu-ink focus:border-nanhu-jade"
-          />
-        </label>
       </div>
 
       <p v-if="unavailableRoom" class="rounded-lg bg-rose-50 px-3 py-2 text-xs text-nanhu-cinnabar" role="alert">
         {{ unavailableRoom }} 室在所选时段不可订，请重新选房。
       </p>
       <p class="text-xs leading-5 text-nanhu-ink-muted">
-        仅填脱敏称呼。人数留空按房型配额计算，已自动排除维修及日期冲突房。
+        仅填脱敏称呼。耗材配额自动按所选房型计算，已自动排除维修及日期冲突房。
       </p>
 
       <div class="flex items-center justify-end gap-2 border-t border-nanhu-border pt-3.5">

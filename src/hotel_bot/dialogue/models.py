@@ -40,6 +40,7 @@ class FastMatchResult:
     gesture_id: str | None = None
     faq_id: str | None = None
     dining_id: str | None = None  # Source-backed onward directions. Never a physical POI.
+    return_origin: bool = False  # Local instruction to return alone, never inferred from the destination.
 
 
 @dataclass(frozen=True)

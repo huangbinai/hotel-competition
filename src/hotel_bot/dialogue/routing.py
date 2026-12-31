@@ -347,7 +347,7 @@ def clarify(kind: str, lang: str, floors: set[int], venues: dict[int, list[str]]
 
 
 GUIDE_BLOCKED = {
-    "zh": "我只能带您前往一楼已标定的点位。请确认目的地的具体名称和楼层，或请前台协助。",
+    "zh": "我可以在一楼大堂为您带路。请告诉我您想去的具体地点和楼层，或请前台帮忙。",
     "en": "I can only guide you to mapped lobby stops. Please confirm the venue name and floor or ask reception.",
     "ja": "ご案内は1階の登録地点に限られます。目的地の名称と階をお知らせいただくか、フロントにお尋ねください。",
     "ko": "1층에 등록된 지점까지만 안내할 수 있습니다. 장소 이름과 층을 확인하거나 프런트에 문의해 주세요.",

@@ -158,8 +158,12 @@ def test_acceptance_voice_refusal_regression_and_post_tts_attraction_recs() -> N
             assert any(
                 c["cmd"] == "navigate" and c["poi_id"] == "welcome_origin" for c in backend.commands
             ), f"expected goto_poi('welcome_origin') for {raw_utterance!r}, got {backend.commands}"
+            assert robot.navigation_mode() == "outbound" and "请跟我来" in "".join(resp.deltas)
+            # End the departure cue explicitly. Its duration depends on the spoken text.
+            adapter.handle_state("a1", f"depart_{idx}", "tts_status", '{"state": "playing"}')
+            adapter.handle_state("a1", f"done_{idx}", "tts_status", '{"state": "idle"}')
             robot.cancel_nav(return_origin=False)
-            now_t[0] += 5.0
+            now_t[0] += 1.20
 
         # End-to-end "推荐几个附近的旅游景点。" after flag=0 in 0.5s post-TTS tail -> NOT dropped.
         assert adapter.process_text_event("a1", "pre_rec", "酒店在哪里", _FakeResponse()) == "replied"
@@ -191,7 +195,10 @@ def test_multi_destination_clarification_then_single_destination_navigation() ->
         llm_caller=lambda *_: ("", [], 0), auto_return_origin=False,
     )
     try:
-        for text in ("带我参观大堂", "先去前台再去自助入住机", "先去前台再去洗手间"):
+        for text in ("带我参观大堂", "带我参观一下大堂", "带我们在大堂转一圈",
+                     "先去前台再去自助入住机", "先去前台再去洗手间",
+                     "带我去大堂和前台", "先去大堂再去前台", "带我去洗手间和迎宾处",
+                     "先去大厅，再去洗手间", "带我去大堂再到前台", "带我去大堂也去前台"):
             answer = engine.handle_text("choose", text)
             assert answer.intent == "clarify" and "先去哪" in answer.reply
             assert not answer.tool_calls and state.get_active_task() is None

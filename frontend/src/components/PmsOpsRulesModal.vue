@@ -36,13 +36,15 @@ const taskMeta: Array<{ key: keyof PmsOpsRules['auto_tasks']; label: string; des
 const departments = Object.entries(PMS_DEPARTMENT_LABELS) as Array<[PmsOpsRules['auto_tasks']['turnover_clean']['assignee_type'], string]>
 const hours = Array.from({ length: 24 }, (_, i) => i)
 
+let wasOpen = false
 watch(
   () => [props.open, props.rules] as const,
   ([isOpen, rules]) => {
-    if (isOpen && rules) {
+    if (isOpen && (!wasOpen || !draft.value) && rules) {
       draft.value = JSON.parse(JSON.stringify(rules)) as PmsOpsRules
       error.value = ''
     }
+    wasOpen = isOpen
   },
   { immediate: true }
 )

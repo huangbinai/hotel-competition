@@ -2,7 +2,7 @@
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import date, datetime, time, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import shutil
@@ -159,25 +159,29 @@ def test_first_night_allocation_survives_checkin_and_delayed_arrival(pms):
 
 def test_inventory_ledger_revision_and_reload(pms):
     f = item(pms)
+    # 225-room baseline starts below water reorder_point (1080 < 1200) -> use issue/receive flow
+    pms.change_inventory("water", operation="count", revision=f["revision"], quantity=10)
+    f = item(pms)
     qty = f["replenish_qty"]
     assert qty > 0
     pms.change_inventory("water", operation="receive", revision=f["revision"], quantity=qty)
     assert item(pms)["replenish_qty"] == 0
+    rev = item(pms)["revision"]
     with pytest.raises(PmsValidationError, match="STALE_INVENTORY"):
         pms.change_inventory("water", operation="receive", revision=f["revision"], quantity=qty)
     with pytest.raises(PmsValidationError, match="INSUFFICIENT_STOCK"):
-        pms.change_inventory("water", operation="issue", revision=1, quantity=1000)
+        pms.change_inventory("water", operation="issue", revision=rev, quantity=5000)
     for invalid in (0, -1, 1.5, True):
         with pytest.raises(PmsValidationError, match="INVALID_QUANTITY"):
-            pms.change_inventory("water", operation="receive", revision=1, quantity=invalid)
-    pms.change_inventory("water", operation="issue", revision=1, quantity=2)
+            pms.change_inventory("water", operation="receive", revision=rev, quantity=invalid)
+    pms.change_inventory("water", operation="issue", revision=rev, quantity=2)
     assert item(pms)["replenish_qty"] == 2
-    pms.change_inventory("water", operation="count", revision=2, quantity=0)
-    pms.change_inventory("water", operation="settings", revision=3, safety=7, daily_bias=-5)
+    pms.change_inventory("water", operation="count", revision=rev + 1, quantity=0)
+    pms.change_inventory("water", operation="settings", revision=rev + 2, safety=7, daily_bias=-5)
     pms.db.close()
     pms.db.open()
     assert item(pms)["daily_demand"] == [0, 0, 0] and item(pms)["replenish_qty"] == 7
-    assert [r["operation"] for r in pms.overview()["inventory_moves"]] == ["settings", "count", "issue", "receive"]
+    assert [r["operation"] for r in pms.overview()["inventory_moves"][:4]] == ["settings", "count", "issue", "receive"]
 
 
 def mock_app(tmp_path, **kw):
@@ -212,7 +216,9 @@ def test_only_full_hotel_is_served_and_restarts_keep_the_ledger(tmp_path):
             assert c.post(path, json={"mode": "embedded_sqlite", "source_revision": initial}).status_code in (404, 405)
         assert not hasattr(app.state.pms, "switch") and not hasattr(app.state.pms, "configure_external_http")
         headers = {"X-Pms-Revision": initial}
-        body = {"booking_ref": "TEST", "guest_label": "张三丰", "room_no": "1410", "vip": True}
+        booked_rooms = {b["room_no"] for b in original["bookings"] if b["status"] in {"reserved", "checked_in"}}
+        free_room = next(r["room_no"] for r in original["rooms"] if r["status"] == "vacant_clean" and r["room_no"] not in booked_rooms)
+        body = {"booking_ref": "TEST", "guest_label": "张三丰", "room_no": free_room, "vip": True}
         new = c.post("/api/pms/bookings", json=body, headers=headers).json()["booking"]
         assert "vip" not in new and new["guest_label"] == "张*" and new["check_out"] == day(1)
         assert not any(x["cmd"] == "navigate" for x in app.state.backend.commands)
@@ -273,7 +279,83 @@ def test_existing_full_hotel_without_bookings_keeps_manual_room_changes(tmp_path
         assert view["rooms"][0]["status"] == "maintenance"
         assert c.post("/api/demo/reset").status_code == 200
         restored = c.get("/api/pms/overview").json()
-        assert restored["bookings"] and restored["rooms"][0]["status"] == "occupied"
+        assert restored["bookings"] and any(r["status"] == "occupied" for r in restored["rooms"])
+
+
+def test_daily_simulation_persists_same_day_rolls_over_next_day_and_regenerates(tmp_path):
+    from datetime import datetime, timedelta
+    from hotel_bot.db import CN_TZ
+
+    shutil.copytree(ROOT / "config", tmp_path / "config")
+    app = create_app(Settings(root=tmp_path, mock=False, voice_enabled=False), mock=False, enable_voice=False)
+    with TestClient(app) as c:
+        ov1 = c.get("/api/pms/overview").json()
+        assert ov1["stats"]["total_rooms"] == 225
+        assert 100 <= ov1["stats"]["occupied_rooms"] <= 215
+        assert all(len(b["guest_label"]) <= 4 for b in ov1["bookings"])
+        rev1 = ov1["source_revision"]
+        # Pick a free room and persist a manual booking on the same natural day.
+        booked = {b["room_no"] for b in ov1["bookings"] if b["status"] in {"reserved", "checked_in"}}
+        free = next(r["room_no"] for r in ov1["rooms"] if r["status"] == "vacant_clean" and r["room_no"] not in booked)
+        created = c.post(
+            "/api/pms/bookings",
+            headers={"X-Pms-Revision": rev1},
+            json={"booking_ref": "PERSIST-1", "guest_label": "陈先生", "room_no": free},
+        )
+        assert created.status_code == 200
+
+        # Same-day reconcile must NOT overwrite manual edits.
+        now = datetime.now(CN_TZ)
+        assert app.state.pms.reconcile_due(now, force=True) is True
+        ov_same = c.get("/api/pms/overview").json()
+        assert any(b["booking_ref"] == "PERSIST-1" for b in ov_same["bookings"])
+
+        # Manual "regenerate today" rotates revision and generates a fresh batch.
+        regen = c.post("/api/pms/simulate-today", headers={"X-Pms-Revision": ov_same["source_revision"]})
+        assert regen.status_code == 200 and regen.json()["ok"] is True
+        ov_regen = regen.json()["overview"]
+        assert ov_regen["source_revision"] != ov_same["source_revision"]
+        assert not any(b["booking_ref"] == "PERSIST-1" for b in ov_regen["bookings"])
+
+        # Next natural day triggers continuous night-audit rollover.
+        tomorrow = now + timedelta(days=1)
+        assert app.state.pms.reconcile_due(tomorrow) is True
+        ov_next = c.get("/api/pms/overview").json()
+        assert ov_next["source_revision"] != ov_regen["source_revision"]
+        assert 100 <= ov_next["stats"]["occupied_rooms"] <= 215
+
+
+def test_continuous_night_audit_keeps_stays_receives_po_and_deducts_daily(tmp_path):
+    app = mock_app(tmp_path)
+    with TestClient(app) as c:
+        ov0 = c.get("/api/pms/overview").json()
+        today = date.fromisoformat(ov0["business_date"])
+        multi_night = [
+            b for b in ov0["bookings"]
+            if b["status"] == "checked_in" and b["check_out"] > (today + timedelta(days=1)).isoformat()
+        ]
+        due_out = [
+            b for b in ov0["bookings"]
+            if b["status"] == "checked_in" and b["check_out"] == today.isoformat()
+        ]
+        assert multi_night and due_out
+        kept_ref = multi_night[0]["booking_ref"]
+        due_room = due_out[0]["room_no"]
+        water_before = next(f["stock"] for f in ov0["forecast"] if f["item"] == "water")
+        open_po = next(p for p in ov0["purchases"] if p["item"] == "water" and p["status"] == "open")
+        assert open_po["eta"] == (today + timedelta(days=1)).isoformat()
+
+        from hotel_bot.db import CN_TZ
+        tomorrow = datetime.combine(today + timedelta(days=1), time(9, 0), tzinfo=CN_TZ)
+        assert app.state.pms.reconcile_due(tomorrow) is True
+        ov1 = c.get("/api/pms/overview").json()
+        assert any(b["booking_ref"] == kept_ref and b["status"] == "checked_in" for b in ov1["bookings"])
+        assert any(m["operation"] == "night_audit" and m["item"] == "water" for m in ov1["inventory_moves"])
+        assert any(p["id"] == open_po["id"] and p["status"] == "received" for p in ov1["purchases"])
+        water_after = next(f["stock"] for f in ov1["forecast"] if f["item"] == "water")
+        assert water_after != water_before
+        due_room_after = next(r for r in ov1["rooms"] if r["room_no"] == due_room)
+        assert due_room_after["status"] in ("dirty", "occupied")
 
 
 def test_failed_demo_rebuild_keeps_ledger_and_revision(tmp_path, monkeypatch):

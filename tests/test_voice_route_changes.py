@@ -47,6 +47,198 @@ def destinations(backend):
     return [c["poi_id"] for c in backend.commands if c["cmd"] == "navigate"]
 
 
+def spoken(backend):
+    return [c["text"] for c in backend.commands if c["cmd"] == "play_tts"]
+
+
+@pytest.mark.parametrize("phrase,lang,departure,arrival", [
+    ("带我去迎宾点", "zh", "我带您去大堂迎宾处，请跟我来", "我们到了，这里就是大堂迎宾处"),
+    ("带我去大厅吧", "zh", "请跟我来", "大堂迎宾处"),
+    ("带我去大堂", "zh", "请跟我来", "大堂迎宾处"),
+    ("带我们到迎宾处", "zh", "请跟我来", "大堂迎宾处"),
+    ("Take me to the welcome area", "en", "Please follow me", "Here we are at the welcome area"),
+    ("ロビーのお迎えの場所まで案内してください", "ja", "どうぞこちらへ", "お迎えの場所に着きました"),
+    ("로비 안내 공간으로 안내해 주세요", "ko", "따라오세요", "안내 공간에 도착했습니다"),
+])
+def test_welcome_escort_has_one_arrival_and_no_second_trip(voice, phrase, lang, departure, arrival):
+    say, _, robot, backend, state, _, _, calls = voice
+    reply = say(phrase)
+    assert departure in reply and "原点" not in reply
+    task = state.get_active_task()
+    assert task["phase"] == "NAVIGATING" and not task["auto_return"] and task["lang"] == lang
+    assert robot.navigation_mode() == "outbound" and not robot.pause_return_for_chat()["ok"]
+    assert not spoken(backend)
+    backend.complete_nav(task["task_id"])
+    assert _wait_until(lambda: state.get_active_task() is None)
+    assert len(spoken(backend)) == 1 and arrival in spoken(backend)[0]
+    assert "原点" not in spoken(backend)[0]
+    assert destinations(backend) == ["welcome_origin"] and not calls
+    assert not any(e["name"] == "returned_origin" for e in robot.db.list_events(limit=30))
+
+
+@pytest.mark.parametrize("phrase", [
+    "带我回迎宾点", "带我回大堂", "可以带我回迎宾处吗？", "小森小森，带我回到大堂迎宾处",
+    "带我们回大厅", "迎宾处在哪里",
+])
+def test_confirming_a_welcome_escort_preserves_guest_pause_and_resume(voice, phrase):
+    say, _, robot, backend, state, _, now, calls = voice
+    question = say(phrase)
+    assert "带您" in question and "？" in question and not destinations(backend)
+    now[0] += 8
+    assert "请跟我来" in say("对")
+    assert robot.navigation_mode() == "outbound"
+    assert "停稳" in say("停一下") and not state.get_active_task()["paused_returning"]
+    now[0] += 8
+    assert "原路线" in say("继续回迎宾处")
+    assert destinations(backend) == ["welcome_origin"]
+    now[0] += 8
+    assert "请跟我来" in say("继续带路")
+    assert robot.navigation_mode() == "outbound" and not calls
+    backend.complete_nav(state.get_active_task()["task_id"])
+    assert _wait_until(lambda: state.get_active_task() is None)
+    assert destinations(backend) == ["welcome_origin"] * 2
+    assert spoken(backend) == ["我们到了，这里就是大堂迎宾处。有需要随时叫我。"]
+
+
+@pytest.mark.parametrize("phrase", ["归位", "你自己回去吧", "回迎宾处", "小森小森，回迎宾点"])
+def test_unattended_return_confirms_then_arrives_silently(voice, phrase):
+    say, _, robot, backend, state, _, now, calls = voice
+    assert say(phrase) == "需要我回迎宾处吗？"
+    assert not destinations(backend)
+    now[0] += 8
+    assert say("好的") == "好的，我这就回迎宾处。"
+    assert robot.navigation_mode() == "returning"
+    backend.complete_nav(state.get_active_task()["task_id"])
+    assert _wait_until(lambda: state.get_active_task() is None)
+    assert destinations(backend) == ["welcome_origin"] and not spoken(backend) and not calls
+    assert any(e["name"] == "returned_origin" for e in robot.db.list_events(limit=30))
+
+
+def test_guest_can_correct_an_empty_return_offer_before_departure(voice):
+    say, _, robot, backend, _, _, now, _ = voice
+    assert say("回迎宾点") == "需要我回迎宾处吗？"
+    now[0] += 8
+    assert say("好的，带我过去") == "您是想让我带您回大堂迎宾处吗？"
+    assert not destinations(backend)
+    now[0] += 8
+    assert "请跟我来" in say("好的") and robot.navigation_mode() == "outbound"
+
+
+@pytest.mark.parametrize("phrase", ["带我回迎宾处", "你自己回迎宾处吧"])
+@pytest.mark.parametrize("case", ["declined", "expired", "old_route", "other", "rejected", "partial", "echo", "charging"])
+def test_welcome_offer_cannot_bypass_consent_or_interlocks(voice, phrase, case):
+    say, _, _, backend, state, adapter, now, _ = voice
+    response = _FakeVoiceResponse()
+    if case == "rejected":
+        response.on_vlm_item_done = lambda *_: False
+    say(phrase, response=response)
+    assert not destinations(backend)
+    now[0] += 21 if case == "expired" else 8
+    if case == "declined":
+        say("不用了")
+        now[0] += 8
+    if case == "old_route":
+        state.invalidate_motion_requests()
+    if case == "echo":
+        adapter.notify_external_tts("您刚才说的是好的。")
+    if case == "charging":
+        backend.mock_telemetry["charging"] = True
+    reply = say("好的", speaker="another" if case == "other" else "g", final=case != "partial")
+    assert not destinations(backend) and "跟我来" not in reply and "这就回" not in reply
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_cancelling_an_escort_to_the_welcome_area_never_restarts_it(voice, held):
+    say, _, robot, backend, _, _, now, _ = voice
+    say("带我去迎宾处")
+    if held:
+        say("停一下")
+    now[0] += 8
+    assert "停在这里" in say("取消带路")
+    assert robot.navigation_mode() == "idle" and destinations(backend) == ["welcome_origin"]
+
+
+@pytest.mark.parametrize("mode", ["returning", "held", "confirmed", "confirmed_held", "text", "redirect"])
+def test_welcome_escort_can_replace_the_route_without_inheriting_return_mode(voice, mode):
+    say, engine, robot, backend, state, _, now, calls = voice
+    origin = "front_desk" if mode == "redirect" else "welcome_origin"
+    old = robot.goto_poi(origin)
+    if mode in ("held", "confirmed_held"):
+        assert "停稳" in say("先别回迎宾处")
+        now[0] += 8
+    if mode in ("confirmed", "confirmed_held", "text", "redirect"):
+        speak = (lambda words: engine.handle_text("g", words).reply) if mode == "text" else say
+        question = speak("改去迎宾处" if mode == "redirect" else "带我回迎宾处")
+        assert "迎宾处" in question and "？" in question and destinations(backend) == [origin]
+        assert robot.navigation_mode() == ("waiting_guest" if mode in ("redirect", "confirmed_held") else "return_paused")
+        now[0] += 8
+        reply = speak("好的")
+    else:
+        reply = say("带我去迎宾点")
+    assert "请跟我来" in reply and backend.nav_states[old["task_id"]] == "CANCELLED"
+    assert robot.navigation_mode() == "outbound" and not calls
+    backend.complete_nav(state.get_active_task()["task_id"])
+    assert _wait_until(lambda: state.get_active_task() is None)
+    assert destinations(backend) == [origin, "welcome_origin"]
+    assert len(spoken(backend)) == 1 and "大堂迎宾处" in spoken(backend)[0]
+
+
+@pytest.mark.parametrize("phrase", [
+    "我不是让你带我去大堂", "没叫你带我去迎宾点", "你说带我去迎宾处", "不要回迎宾处",
+    "带我回迎宾点这句话", "带我去迎宾点吗", "前面那个人带我去迎宾点", "带我去大堂和前台",
+    "带我去迎宾处旁边的房间", "先去大堂再去前台", "我带您去大堂迎宾处，请跟我来。",
+])
+def test_welcome_mention_and_retired_tours_do_not_authorize_a_model_plan(voice, phrase):
+    say, engine, _, backend, _, _, _, _ = voice
+    engine.slow_channel._llm_caller = lambda *_: ("", [ToolCall("guide_to", {"poi_id": "welcome_origin"})], 0)
+    say(phrase)
+    assert not destinations(backend)
+    if "前台" in phrase:
+        assert not engine.fast_channel.allows_navigation(phrase, ToolCall("guide_to", {"poi_id": "front_desk"}))
+
+
+@pytest.mark.parametrize("phrase", ["带我去大堂吧", "带我去曜大堂吧"])
+def test_lobby_bar_does_not_use_the_welcome_area(voice, phrase):
+    say, _, _, backend, state, _, _, _ = voice
+    assert "曜大堂吧" in say(phrase)
+    assert destinations(backend) == ["elevator"] and state.get_active_task()["dining_id"] == "lobby_bar"
+
+
+def test_welcome_departure_echo_is_filtered_but_a_question_is_not_a_departure(voice):
+    say, _, robot, backend, _, adapter, now, _ = voice
+    adapter.notify_external_tts("好的，我带您去大堂迎宾处，请跟我来。")
+    assert not say("带我去大堂迎宾处") and not destinations(backend)
+    now[0] += 10
+    adapter.notify_external_tts("需要我回迎宾处吗？")
+    assert "请跟我来" in say("带我去迎宾处")
+    assert robot.navigation_mode() == "outbound" and destinations(backend) == ["welcome_origin"]
+
+
+def test_synthetic_map_uses_same_welcome_target_for_guest_solo_and_dashboard(station):
+    def speak(text):
+        response = station.client.post("/api/dialogue/test", json={"session_id": "welcome", "text": text})
+        response.raise_for_status()
+        return response.json()
+
+    def arrive(phase):
+        task = station.wait(phase)
+        assert task["target_poi"] == "welcome_origin"
+        station.backend.complete_nav(task["task_id"])
+        assert _wait_until(lambda: station.robot.state.get_active_task() is None)
+
+    assert speak("带我回迎宾点")["intent"] == "guide_offer" and not station.sent()
+    assert "请跟我来" in speak("好的")["reply"]
+    arrive("NAVIGATING")
+    assert spoken(station.backend) == ["我们到了，这里就是大堂迎宾处。有需要随时叫我。"]
+    assert speak("回迎宾处")["intent"] == "guide_offer" and len(station.sent()) == 1
+    assert "我这就回迎宾处" in speak("好的")["reply"]
+    arrive("RETURNING_ORIGIN")
+    assert station.command(poi_id="welcome_origin", **station.selection())["ok"]
+    arrive("RETURNING_ORIGIN")
+    assert destinations(station.backend) == ["welcome_origin"] * 3 and len(spoken(station.backend)) == 1
+    assert station.sent()[0]["goal"] == station.sent()[1]["goal"] == station.sent()[2]["goal"]
+
+
 @pytest.mark.parametrize("origin", ["front_desk", "welcome_origin"])
 @pytest.mark.parametrize("phrase", [
     "停", "停一下", "请停在原地", "你先停一下等我拿个东西", "你先停一下，等我拿个东西",
@@ -69,7 +261,7 @@ def test_outbound_cancel_returns_once_after_braking(voice, phrase):
     assert "迎宾" in say(phrase)
     assert backend.nav_states[old["task_id"]] == "CANCELLED"
     assert destinations(backend) == ["front_desk", "welcome_origin"]
-    assert "结束" in say("取消返航")
+    assert "停在这里" in say("取消返航")
     assert robot.navigation_mode() == "idle" and len(backend.nav_states) == 2 and not calls
 
 
@@ -91,7 +283,7 @@ def test_explicit_cancel_after_a_confirmed_voice_pause(voice, phrase):
 def test_explicit_end_has_no_follow_on_motion(voice, phrase, origin):
     say, _, robot, backend, state, _, _, calls = voice
     robot.goto_poi(origin)
-    assert "结束" in say(phrase)
+    assert "停在这里" in say(phrase)
     assert state.get_active_task() is None and not calls and destinations(backend) == [origin]
 
 
@@ -109,7 +301,7 @@ def test_return_phrases_never_resume_outbound(voice, phrase):
     say("停止")
     robot.goto_poi("welcome_origin")
     say("暂停返航")
-    assert "迎宾" in say(phrase)
+    assert "先回去" in say(phrase)
     assert robot.navigation_mode() == "returning" and not calls
     assert destinations(backend) == ["front_desk", "welcome_origin", "welcome_origin"]
 
@@ -128,7 +320,7 @@ def test_continue_guiding_does_not_mean_return(voice):
     say, _, robot, backend, _, _, _, calls = voice
     robot.goto_poi("welcome_origin")
     say("停一下")
-    assert "返航" in say("继续带路")
+    assert say("继续带路") == "您是想让我自己回迎宾处，还是需要我为您带路？"
     assert robot.navigation_mode() == "waiting_guest" and not calls
     assert destinations(backend) == ["welcome_origin"]
 
@@ -261,7 +453,7 @@ def test_combined_pause_and_destination_never_skips_braking(voice, phase):
 
 def test_idle_return_request_still_needs_confirmation(voice):
     say, _, robot, backend, _, _, now, _ = voice
-    assert "确认" in say("回迎宾点吧")
+    assert say("回迎宾点吧") == "需要我回迎宾处吗？"
     assert not destinations(backend)
     now[0] += 8
     say("好的")

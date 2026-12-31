@@ -117,7 +117,7 @@ def inventory_history(conn: sqlite3.Connection, item: str, today: date, days: in
             operation = next_move["operation"]
             if operation == "receive":
                 row["received"] += delta
-            elif operation == "issue":
+            elif operation in ("issue", "night_audit"):
                 row["issued"] -= delta
             elif operation == "checkout_deduct":
                 row["turnover"] -= delta

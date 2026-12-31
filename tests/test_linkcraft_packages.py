@@ -420,6 +420,34 @@ def test_skill_status_loss_withdraws_packages_only_until_resync_and_new_review(p
         db.close()
 
 
+def test_skill_status_disconnect_during_inventory_read_cannot_rearm_package(package):
+    db = Database(":memory:")
+    db.open()
+    try:
+        source = SimpleNamespace(resource_inventory=package.bridge._inventory)
+        library = ResourceLibrary(source, db, False, GESTURE_RESOURCES)
+        snap = library.sync()
+        work, = [r for r in snap["items"] if "package" in r]
+        library.review(work["key"], snap["revision"], approve=True, compatible=True, supervised_test=True)
+        assert library.available()
+
+        def delayed_inventory():
+            catalog = package.bridge._inventory()
+            library.observe_skill_status(False)
+            library.observe_skill_status(True)
+            return catalog
+
+        source.resource_inventory = delayed_inventory
+        snapshot = library.sync()
+        assert not library.available()
+        work, = [r for r in snapshot["items"] if "package" in r]
+        assert not work["eligible"] and not work["package"]["feedback"]
+        with pytest.raises(ValueError, match="播放接口"):
+            library.review(work["key"], snapshot["revision"], approve=True, compatible=True, supervised_test=True)
+    finally:
+        db.close()
+
+
 def test_dashboard_work_mock_key_isolated_and_independent_only(tmp_path):
     shutil.copytree(ROOT / "config", tmp_path / "config")
     app = create_app(Settings(root=tmp_path, mock=True, voice_enabled=False, llm_warmup=False), enable_voice=False)

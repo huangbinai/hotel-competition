@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Download, List, Plus, Upload } from 'lucide-vue-next'
+import { Download, List, Plus, Trash2, Upload } from 'lucide-vue-next'
 import SupplyDialog from './SupplyDialog.vue'
 import { showToast } from '@/composables/useBotState'
 import { api, formatApiError, type CatalogItemRow, type CatalogPreview, type CatalogValues } from '@/services/api'
@@ -15,6 +15,7 @@ const fileName = ref('')
 const content = ref('')
 const preview = ref<CatalogPreview | null>(null)
 const pending = ref<CatalogItemRow | null>(null)
+const pendingAction = ref<'toggle' | 'delete'>('toggle')
 const filter = ref('')
 const fields: (keyof CatalogValues)[] = ['item', 'label_zh', 'unit', 'stock', 'safety', 'par_level', 'reorder_point', 'stayover', 'checkout_turnover', 'pre_arrival']
 const draft = ref<Array<string | number>>([])
@@ -74,7 +75,7 @@ async function save() {
   try {
     const result = await api.applyCatalog(content.value, mode.value === 'add', preview.value.token, props.revision)
     showToast(`已更新 ${result.applied} 项耗材`)
-    open('list')
+    open('')
     emit('changed')
   } catch (err) {
     error.value = formatApiError(err)
@@ -93,6 +94,18 @@ async function setActive(row: CatalogItemRow) {
   } catch (err) { error.value = formatApiError(err) }
   finally { busy.value = false }
 }
+async function deleteItem(row: CatalogItemRow) {
+  if (locked.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    await api.deleteCatalogItem(row, props.revision)
+    showToast(`${row.label_zh}已永久删除`)
+    pending.value = null
+    emit('changed')
+  } catch (err) { error.value = formatApiError(err) }
+  finally { busy.value = false }
+}
 </script>
 
 <template>
@@ -103,37 +116,44 @@ async function setActive(row: CatalogItemRow) {
       <button class="action" :disabled="locked" data-testid="catalog-add" @click="open('add')"><Plus />新增耗材</button>
     </template>
     <SupplyDialog v-if="mode" wide :busy="busy" @close="open('')"
-      :title="mode === 'list' ? `目录与来源 · ${active.length} 项启用` : mode === 'add' ? '新增客房耗材' : '导入客房耗材'">
+      :title="mode === 'list' ? `管理 / 删除耗材 · ${active.length} 项启用` : mode === 'add' ? '新增客房耗材' : '导入客房耗材'">
       <div class="space-y-3">
       <template v-if="mode === 'list'">
-        <p class="leading-5 text-nanhu-ink-muted">酒店 FAQ 明列 7 类用品。饮用水、纸巾、咖啡和茶参考相关服务，包装与配额待核实。洗发露、沐浴露仅用于演示。停用后保留库存和流水，停止预测、扣减和补货提醒。</p>
+        <p class="leading-5 text-nanhu-ink-muted">内置耗材支持停用（可随时恢复，保留历史账目）；自定义新增耗材支持永久删除。</p>
         <div class="flex flex-wrap gap-2">
           <input v-model="filter" placeholder="查名称或编码" aria-label="搜索耗材" />
           <button class="action" @click="download(true)"><Download />导出当前盘点表</button>
         </div>
         <div class="max-h-80 overflow-auto">
           <table class="w-full whitespace-nowrap text-left">
-            <thead class="sticky top-0 bg-nanhu-paper"><tr><th>名称 / 编码</th><th>品类依据</th><th>现存</th><th>续住 / 翻房 / 预抵</th><th>状态</th></tr></thead>
+            <thead class="sticky top-0 bg-nanhu-paper"><tr><th>名称 / 编码</th><th>类型</th><th>现存</th><th>续住 / 翻房 / 预抵</th><th>操作</th></tr></thead>
             <tbody><tr v-for="row in shown" :key="row.item" :class="{ 'text-nanhu-ink-muted': !row.active }">
               <td>{{ row.label_zh }} <span class="font-mono text-[11px] text-nanhu-ink-muted">{{ row.item }}</span></td>
-              <td>{{ row.origin }}</td><td>{{ row.stock }} {{ row.unit }}</td>
+              <td>{{ row.origin === '自定义' ? '自定义' : '内置' }}</td><td>{{ row.stock }} {{ row.unit }}</td>
               <td>{{ row.stayover === null ? '按房型' : `${row.stayover} / ${row.checkout_turnover} / ${row.pre_arrival}` }}</td>
-              <td><button class="action" :disabled="locked" :data-testid="`catalog-toggle-${row.item}`" @click="pending = row; error = ''">{{ row.active ? '停用' : '已停用 · 恢复' }}</button></td>
+              <td class="flex items-center gap-1.5">
+                <button class="action" :disabled="locked" :data-testid="`catalog-toggle-${row.item}`" @click="pending = row; pendingAction = 'toggle'; error = ''">{{ row.active ? '停用' : '恢复' }}</button>
+                <button v-if="row.origin === '自定义'" class="action !border-rose-200 !text-nanhu-cinnabar hover:!bg-rose-50" :disabled="locked" :data-testid="`catalog-delete-${row.item}`" @click="pending = row; pendingAction = 'delete'; error = ''"><Trash2 class="h-3.5 w-3.5" />永久删除</button>
+              </td>
             </tr></tbody>
           </table>
           <p v-if="!shown.length" class="py-3">没有匹配的耗材</p>
         </div>
         <div v-if="pending" class="flex flex-wrap items-center gap-2 rounded-lg bg-white p-2">
-          <span class="mr-auto">{{ pending.label_zh }} · 保留现存 {{ pending.stock }} {{ pending.unit }}，{{ pending.active ? '从后续备房与预测中移除' : '重新参与备房与预测' }}。</span>
+          <span v-if="pendingAction === 'delete'" class="mr-auto text-nanhu-cinnabar">确认永久删除「{{ pending.label_zh }}」？将同时清除该耗材的库存流水与历史记录，不可恢复。</span>
+          <span v-else class="mr-auto">{{ pending.label_zh }} · 保留现存 {{ pending.stock }} {{ pending.unit }}，{{ pending.active ? '从后续备房与预测中移除' : '重新参与备房与预测' }}。</span>
           <button class="action" :disabled="busy" @click="pending = null">取消</button>
-          <button class="action primary" :disabled="locked" data-testid="catalog-toggle-confirm" @click="setActive(pending)">确认{{ pending.active ? '停用' : '恢复' }}</button>
+          <button v-if="pendingAction === 'delete'" class="action !border-nanhu-cinnabar !bg-nanhu-cinnabar !text-white" :disabled="locked" data-testid="catalog-delete-confirm" @click="deleteItem(pending)">确认永久删除</button>
+          <button v-else class="action primary" :disabled="locked" data-testid="catalog-toggle-confirm" @click="setActive(pending)">确认{{ pending.active ? '停用' : '恢复' }}</button>
         </div>
       </template>
-      <form v-else-if="mode === 'add' && !preview" class="space-y-3" @submit.prevent="check()">
-        <div class="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
-          <label v-for="(name, i) in columns" :key="name">{{ name }}
+      <form v-else-if="mode === 'add' && !preview" class="space-y-3.5" @submit.prevent="check()">
+        <div class="grid grid-cols-2 gap-x-3 gap-y-3.5 sm:grid-cols-3 lg:grid-cols-5">
+          <label v-for="(name, i) in columns" :key="name" class="flex flex-col gap-1.5 text-xs font-medium text-nanhu-ink-muted">
+            <span>{{ name }}</span>
             <input v-model="draft[i]" :aria-label="name" :type="i < 3 ? 'text' : 'number'" :min="0" :max="i < 7 ? 1000000 : 1000" step="1"
-              :placeholder="['如 cotton_pad', '如 化妆棉', '如 包'][i]" :disabled="busy" required />
+              :placeholder="['如 cotton_pad', '如 化妆棉', '如 包'][i]" :disabled="busy" required
+              class="h-9 w-full rounded-lg border border-nanhu-border bg-white px-2.5 text-xs text-nanhu-ink focus:border-nanhu-jade" />
           </label>
         </div>
         <p class="leading-5 text-nanhu-ink-muted">编码以小写字母开头，可含数字和下划线。三种用量均按每间房一次填写，适用于全部房型。无需配备时填 0。</p>

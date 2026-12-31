@@ -3,7 +3,7 @@ import {
   MeshStandardMaterial, OrthographicCamera, PlaneGeometry, Quaternion, Scene, SRGBColorSpace, Vector3, WebGLRenderer
 } from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
-import { poseAt, upperBody } from './robotMotion'
+import { lowerBody, poseAt, upperBody } from './robotMotion'
 
 export type RobotFrame = {
   angle: number; close: boolean; gesture: string; progress: number | null; video?: HTMLVideoElement
@@ -52,6 +52,27 @@ export async function createRobot(canvas: HTMLCanvasElement, signal: AbortSignal
     joints.set(node.name, angle => node.quaternion.copy(rest).multiply(delta.setFromAxisAngle(axis, angle)))
   })
 
+  const pelvisRestPos = robot.position.clone()
+  const pelvisRestQuat = robot.quaternion.clone()
+  const pelvisQuat = new Quaternion()
+  const leftFoot = robot.getObjectByName('left_ankle_roll')
+  const rightFoot = robot.getObjectByName('right_ankle_roll')
+  const soleOffsets = [[-0.08, -0.04, -0.05], [-0.08, 0.04, -0.05], [0.12, -0.04, -0.05], [0.12, 0.04, -0.05]]
+  const probe = new Vector3()
+  const minSoleZ = () => {
+    let lowest = Infinity
+    for (const foot of [leftFoot, rightFoot]) {
+      if (!foot) continue
+      for (const [x, y, z] of soleOffsets) {
+        probe.set(x, y, z).applyMatrix4(foot.matrixWorld)
+        if (probe.z < lowest) lowest = probe.z
+      }
+    }
+    return lowest
+  }
+  robot.updateMatrixWorld(true)
+  const standingSoleZ = leftFoot && rightFoot ? minSoleZ() : 0
+
   // Use one decoded video for both the magnified view and curved head display.
   const surface = document.createElement('canvas')
   surface.width = 320
@@ -87,8 +108,15 @@ export async function createRobot(canvas: HTMLCanvasElement, signal: AbortSignal
     camera.position.set(4 * Math.cos(frame.angle), 4 * Math.sin(frame.angle), target + .44)
     camera.lookAt(0, 0, target)
     camera.updateProjectionMatrix()
-    const { angles } = poseAt(frame.gesture, frame.progress)
+    const { angles, lower, pelvis } = poseAt(frame.gesture, frame.progress)
     upperBody.forEach((name, i) => joints.get(name)!(angles[i]))
+    lowerBody.forEach((name, i) => joints.get(name)?.(lower[i]))
+    robot.quaternion.copy(pelvisRestQuat).multiply(pelvisQuat.set(pelvis[0], pelvis[1], pelvis[2], pelvis[3]))
+    robot.position.copy(pelvisRestPos)
+    if (leftFoot && rightFoot) {
+      robot.updateMatrixWorld(true)
+      robot.position.z = pelvisRestPos.z + (standingSoleZ - minSoleZ())
+    }
     paint.fillStyle = '#080f17'
     paint.fillRect(0, 0, 320, 144)
     if (frame.video && frame.video.readyState >= 2 && !frame.video.error) {

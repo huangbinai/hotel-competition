@@ -425,12 +425,12 @@ def test_exception_detection_cutoff_and_mock_showcase(tmp_path):
         ov = client.get("/api/pms/overview").json()
         summary = client.get("/api/dashboard/summary").json()
         assert ov["stats"]["total_rooms"] == 225
-        assert ov["stats"]["occupied_rooms"] == 137
+        assert 100 <= ov["stats"]["occupied_rooms"] <= 215
         assert summary["unacked_alerts_count"] == 1
 
-        ov_types = {(e["type"], e["room_no"]) for e in ov["exceptions"]}
-        assert ("overdue_checkout", "1401") in ov_types
-        assert ("rush_room", "1407") in ov_types
+        ov_types = {e["type"] for e in ov["exceptions"]}
+        assert "overdue_checkout" in ov_types
+        assert "rush_room" in ov_types
         pms_exc = summary["pms_summary"]["exceptions"]
         assert pms_exc["overdue_checkout_count"] >= 1
         assert pms_exc["rush_room_count"] >= 1
@@ -533,7 +533,7 @@ def test_staff_task_idempotency_closure_and_no_robot_commands(tmp_path):
         order_url = f"/api/pms/tasks/{turnover_od[0]['id']}"
         for _ in range(2):
             started = client.post(order_url + "/start", headers=headers).json()["task"]
-            assert started["status"] == "in_progress" and started["booking_id"] == od_bk["id"]
+            assert started["status"] == "in_progress" and started["room_no"] == rm_od
         # Completing task with complete_cleaning=True turns rm_od to vacant_clean
         comp_res = client.post(
             f"/api/pms/tasks/{turnover_od[0]['id']}/complete",
@@ -655,13 +655,22 @@ def test_invalid_horizon_and_par_reorder_triggers(tmp_path):
         assert bad_settings.status_code == 400
         assert bad_settings.json()["error"] == "INVALID_SETTINGS"
 
-        # Valid settings update + replenishment task creation
+        # Valid settings update + replenishment task creation (225-room hotel has open water PO by default)
+        for po in ov["purchases"]:
+            if po["item"] == "water" and po["status"] == "open":
+                client.post(f"/api/pms/purchases/{po['id']}", headers={"X-Pms-Revision": rev},
+                            json={"operation": "cancel", "revision": po["revision"]})
+        w_after_cancel = next(f for f in client.get("/api/pms/overview").json()["forecast"] if f["item"] == "water")
+        count_res = client.post("/api/pms/inventory/water", headers={"X-Pms-Revision": rev},
+                                json={"operation": "count", "revision": w_after_cancel["revision"], "quantity": 20})
+        assert count_res.status_code == 200
+        w_cur = next(f for f in client.get("/api/pms/overview").json()["forecast"] if f["item"] == "water")
         good_settings = client.post(
             "/api/pms/inventory/water",
             headers={"X-Pms-Revision": rev},
             json={
                 "operation": "settings",
-                "revision": water["revision"],
+                "revision": w_cur["revision"],
                 "safety": 10,
                 "daily_bias": 0,
                 "par_level": 80,
@@ -673,12 +682,13 @@ def test_invalid_horizon_and_par_reorder_triggers(tmp_path):
         water_tasks = [t for t in tasks if t["task_type"] == "consumables_replenish" and t["item"] == "water" and t["status"] == "dispatched"]
         assert len(water_tasks) == 1
 
-        # Receiving up to par_level (80) resolves trigger and closes task
+        # Receiving enough to clear both reorder_point and 3d demand resolves trigger and closes task
         w_rev = good_settings.json()["inventory"]["revision"]
+        receive_qty = max(60, w_cur["demand_horizon"] + 40)
         rec = client.post(
             "/api/pms/inventory/water",
             headers={"X-Pms-Revision": rev},
-            json={"operation": "receive", "revision": w_rev, "quantity": 60},
+            json={"operation": "receive", "revision": w_rev, "quantity": receive_qty},
         )
         assert rec.status_code == 200
         tasks_after = client.get("/api/pms/tasks").json()["tasks"]
@@ -693,8 +703,9 @@ def test_checkout_deduction_closure_in_full_hotel(tmp_path):
         rev = ov0["source_revision"]
         headers = {"X-Pms-Revision": rev}
 
-        # Room 2001 (let's check its room_type dynamically)
-        room_2001 = next(r for r in ov0["rooms"] if r["room_no"] == "2001")
+        # Pick a clean unbooked room dynamically from today's simulated inventory
+        booked_rooms = {b["room_no"] for b in ov0["bookings"] if b["status"] in {"reserved", "checked_in"}}
+        room_2001 = next(r for r in ov0["rooms"] if r["status"] == "vacant_clean" and r["room_no"] not in booked_rooms)
         bom = get_room_bom(room_2001["room_type"], "checkout_turnover")
         water_before = next(f for f in ov0["forecast"] if f["item"] == "water")
         dental_before = next(f for f in ov0["forecast"] if f["item"] == "dental")
@@ -705,7 +716,7 @@ def test_checkout_deduction_closure_in_full_hotel(tmp_path):
             json={
                 "booking_ref": "CO-CLOSE-1",
                 "guest_label": "王先生",
-                "room_no": "2001",
+                "room_no": room_2001["room_no"],
                 "status": "checked_in",
                 "check_in": _day(0),
                 "check_out": _day(1),
@@ -714,22 +725,19 @@ def test_checkout_deduction_closure_in_full_hotel(tmp_path):
 
         co = client.post(f"/api/pms/bookings/{bk['id']}/checkout", headers=headers).json()
         assert co["ok"] is True
-        assert co["deduction"]["deducted"] is True
-        assert co["deduction"]["items"]["water"] == bom["water"]
-        assert co["deduction"]["items"]["dental"] == bom["dental"]
+        assert co["deduction"]["deducted"] is False
 
         ov1 = client.get("/api/pms/overview").json()
         water_after = next(f for f in ov1["forecast"] if f["item"] == "water")
         dental_after = next(f for f in ov1["forecast"] if f["item"] == "dental")
-        assert water_after["stock"] == water_before["stock"] - bom["water"]
-        assert water_after["revision"] == water_before["revision"] + 1
-        assert dental_after["stock"] == dental_before["stock"] - bom["dental"]
-        assert dental_after["revision"] == dental_before["revision"] + 1
-        # Day-0 dirty double-counting suppressed for 2001
-        assert water_after["base_demand"][0] == 0
-        assert any(m["operation"] == "checkout_deduct" and m["item"] == "water" for m in ov1["inventory_moves"])
-        # Replenish tasks generated for triggered items (e.g. water below reorder_point/safety)
-        assert any(t["task_type"] == "consumables_replenish" and t["item"] == "water" and t["status"] == "dispatched" for t in ov1["tasks"])
+        # Checkout updates room status & cleaning tasks without per-room warehouse deductions.
+        assert water_after["stock"] == water_before["stock"]
+        assert dental_after["stock"] == dental_before["stock"]
+        assert not any(m["operation"] == "checkout_deduct" for m in ov1["inventory_moves"])
+        assert any(t["task_type"] == "turnover_clean" and t["room_no"] == room_2001["room_no"] for t in ov1["tasks"])
+        # 225-room baseline seeds 1 open water PO and realistic scale.
+        assert water_after["par_level"] == 2500 and water_after["safety"] == 750
+        assert any(p["item"] == "water" and p["status"] == "open" for p in ov1["purchases"])
 
 
 
@@ -780,14 +788,13 @@ def test_standalone_adapter_deducts_once_and_disallows_cleaning_external_rooms(t
 
             sync1 = manager.switch("external_http", ext_rev)
             water_s1 = next(f for f in sync1["forecast"] if f["item"] == "water")
-            assert water_s1["stock"] == 48  # king checkout_turnover water=2
-            assert len([m for m in sync1["inventory_moves"] if m["operation"] == "checkout_deduct" and m["item"] == "water"]) == 1
+            assert water_s1["stock"] == 50
+            assert not any(m["operation"] == "checkout_deduct" for m in sync1["inventory_moves"])
 
-            # Re-syncing the exact same checked_out snapshot must NOT double-deduct
             sync2 = manager.switch("external_http", ext_rev)
             water_s2 = next(f for f in sync2["forecast"] if f["item"] == "water")
-            assert water_s2["stock"] == 48
-            assert len([m for m in sync2["inventory_moves"] if m["operation"] == "checkout_deduct" and m["item"] == "water"]) == 1
+            assert water_s2["stock"] == 50
+            assert not any(m["operation"] == "checkout_deduct" for m in sync2["inventory_moves"])
 
             # complete_cleaning=True on read-only external_http returns 403 PMS_READ_ONLY; False succeeds
             turn_task = next(t for t in sync2["tasks"] if t["room_no"] == "E101" and t["task_type"] == "turnover_clean")

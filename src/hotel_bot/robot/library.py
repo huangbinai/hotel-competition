@@ -146,6 +146,11 @@ class ResourceLibrary:
         self._cache: dict | None = None
         self._approved: set[str] = set()
         self._instance = ""
+        self._observation_seq = 0
+        self._last_observation = 0
+        self._connection_losses = 0
+        self._observed_instance = ""
+        self._skill_disconnects = 0
         self._error = ""
         self._revision = uuid4().hex
 
@@ -181,9 +186,17 @@ class ResourceLibrary:
         if not self._sync.acquire(blocking=False):
             raise ValueError("资源目录正在同步，请稍后再试")
         try:
+            with self._lock:
+                observation = self.begin_observation()
+                losses = self._connection_losses
+                disconnects = self._skill_disconnects
             raw = self.backend.resource_inventory()
             items, missing = _normalize(raw, self.bindings)
             with self._lock:
+                if (losses != self._connection_losses or
+                        observation < self._last_observation and self._observed_instance != raw["instance"]):
+                    self._invalidate("同步期间设备离线或桥接已更换，请重新同步并核验")
+                    return self.view()
                 old = {i["key"]: i for i in self._snapshot()["items"]}
                 new = {i["key"]: i for i in items}
                 changes = {k: "added" if k not in old else "updated" for k, v in new.items()
@@ -200,7 +213,11 @@ class ResourceLibrary:
                 self._approved.intersection_update(k for k, v in new.items()
                                                    if (v["eligible"] or self._simulation(v)) and v == old.get(k))
                 self._cache, self._instance, self._error = data, raw["instance"], ""
+                self._observed_instance = self._instance
+                self._last_observation = max(observation, self._last_observation)
                 self._revision = uuid4().hex
+                if disconnects != self._skill_disconnects:
+                    self._revoke_unmonitored_works()
                 return self.view()
         except Exception as exc:
             logger.exception("robot_resource_sync_failed")
@@ -227,10 +244,13 @@ class ResourceLibrary:
             self._revision = uuid4().hex
             return self.view()
 
-    def available(self, instance: str | None = None) -> dict[str, dict]:
+    def available(self, instance: str | None = None, *, observation: int | None = None,
+                  skill_connected: bool | None = None) -> dict[str, dict]:
         with self._lock:
-            if instance is not None and self._instance and instance != self._instance:
-                self._invalidate("机器人桥接已更换或重启，请重新同步并核验")
+            if instance is not None and not self.observe_connection(
+                instance, observation=observation, skill_connected=skill_connected,
+            ):
+                return {}
             if not self._approved:
                 return {}
             result = {}
@@ -248,24 +268,49 @@ class ResourceLibrary:
 
     def observe_skill_status(self, connected: bool) -> None:
         with self._lock:
-            if self.mock or connected or not self._instance:
+            if self.mock or connected:
                 return
-            # Independent native players do not use SkillStatus. Leave their
-            # approvals intact. A recovered publisher alone cannot rearm a work.
-            data = self._snapshot()
-            affected = {r["key"] for r in data["items"] if r.get("package", {}).get("feedback")}
-            if affected:
-                self._approved.difference_update(affected)
-                self._cache = {**data, "items": [
-                    {**r, "eligible": False, "package": {**r["package"], "feedback": False}}
-                    if r["key"] in affected else r for r in data["items"]
-                ]}
-                self._revision = uuid4().hex
+            self._skill_disconnects += 1
+            if self._instance:
+                self._revoke_unmonitored_works()
 
-    def observe_connection(self, instance: str) -> None:
+    def _revoke_unmonitored_works(self) -> None:
+        # Independent native players do not use SkillStatus. Leave their
+        # approvals intact. A recovered publisher alone cannot rearm a work.
+        data = self._snapshot()
+        affected = {r["key"] for r in data["items"] if r.get("package", {}).get("feedback")}
+        if affected:
+            self._approved.difference_update(affected)
+            self._cache = {**data, "items": [
+                {**r, "eligible": False, "package": {**r["package"], "feedback": False}}
+                if r["key"] in affected else r for r in data["items"]
+            ]}
+            self._revision = uuid4().hex
+
+    def begin_observation(self) -> int:
+        """Order health/inventory reads by initiation, not network completion."""
         with self._lock:
+            self._observation_seq += 1
+            return self._observation_seq
+
+    def observe_connection(self, instance: str, *, observation: int | None = None,
+                           skill_connected: bool | None = None) -> bool:
+        with self._lock:
+            if observation is None:
+                observation = self.begin_observation()
+            if observation < self._last_observation:
+                return False
+            self._last_observation = observation
+            if not instance or (self._observed_instance and self._observed_instance != instance):
+                # A disconnect followed by the same bridge instance still
+                # invalidates a catalog fetch spanning the interruption.
+                self._connection_losses += 1
+            self._observed_instance = instance
             if self._instance and instance != self._instance:
                 self._invalidate("设备离线或桥接已重启，请重新同步并核验")
+            if skill_connected is not None:
+                self.observe_skill_status(skill_connected)
+            return True
 
     def blocked(self) -> set[str]:
         with self._lock:

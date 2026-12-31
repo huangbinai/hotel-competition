@@ -128,7 +128,7 @@ class WorkflowManager(ProgramManager):
 
     def start_scheduler(self, interval_sec: float = 1.0) -> None:
         with self._lock:
-            if self._sched_thread is not None and self._sched_thread.is_alive():
+            if self._closing or (self._sched_thread is not None and self._sched_thread.is_alive()):
                 return
             self._sched_interval_sec = max(0.1, float(interval_sec))
             self._sched_stop.clear()
@@ -138,8 +138,8 @@ class WorkflowManager(ProgramManager):
                 name="hotel-workflow-scheduler",
                 daemon=True,
             )
-            self._sched_thread = t
             t.start()
+            self._sched_thread = t
 
     def _scheduler_loop(self, interval_sec: float) -> None:
         while not self._sched_stop.wait(interval_sec):
@@ -158,9 +158,11 @@ class WorkflowManager(ProgramManager):
         }
 
     def shutdown(self) -> None:
-        self._sched_stop.set()
-        sched = self._sched_thread
-        if sched is not None and sched.is_alive():
+        with self._lock:
+            self._closing = True
+            self._sched_stop.set()
+            sched = self._sched_thread
+        if sched is not None and sched is not threading.current_thread() and sched.is_alive():
             sched.join(timeout=1.5)
         self.robot.set_checkin_arrival(None)
         self.shutdown_programs()
@@ -200,6 +202,7 @@ class WorkflowManager(ProgramManager):
         mode: str | None = None, follow_up: bool = False,
         after_release: list[Callable[[], Any]] | None = None,
     ) -> dict[str, Any]:
+        safety_epoch = self.state.safety_epoch
         lang = lang if lang in LANGUAGES else "zh"
         with self.state.task_transition():
             if self._closing:
@@ -237,6 +240,7 @@ class WorkflowManager(ProgramManager):
                     acquired, blocking = self.state.acquire_task(
                         task, TaskPriority.CHECKIN, owner_id=current.owner, on_preempt=preempt,
                         reason="checkin_started", only_if_idle=only_if_idle, expected_revision=expected_revision,
+                        expected_safety_epoch=safety_epoch,
                     )
                     if not acquired:
                         prio = (blocking or {}).get("priority", TaskPriority.CHECKIN)
@@ -377,6 +381,11 @@ class WorkflowManager(ProgramManager):
                   "prompt": prompt, "prompt_key": key}
         if key == "blocked":
             result.update(ok=False, error="STOP_UNCONFIRMED", detail=self._checkin_prompt(sid, prompt_key, "zh")[1])
+        # Capture this version's cancellation event before screen I/O. A newer
+        # turn installs its own event, which must never authorize this prompt.
+        with self.state.task_transition():
+            current = self._companion
+            prompt_stop = current.prompt_stop if current and current.sid == sid else None
         with self._screen_lock:
             active = self.state.get_active_task() or {}
             if sess["status"] == "active":
@@ -406,11 +415,7 @@ class WorkflowManager(ProgramManager):
                 result["spoken"] = False
             if speak and not self.state.proactive_muted:
                 try:
-                    current = self._companion
-                    receipt = self.robot.play_checkin_prompt(
-                        result["prompt"], lang,
-                        stop=current.prompt_stop if current and current.sid == sid else None,
-                    )
+                    receipt = self.robot.play_checkin_prompt(result["prompt"], lang, stop=prompt_stop)
                     result["spoken"] = bool(receipt.get("ok") is True and receipt.get("accepted", True) is True
                                             and not receipt.get("error") and
                                             (receipt.get("status") or receipt.get("tts_status")) in ("FINISHED", "COMPLETED"))
@@ -687,11 +692,20 @@ class WorkflowManager(ProgramManager):
             latest = self.db.get_checkin_session(idle.ticket_sid)
             if not latest or (latest["task_id"], latest["task_status"]) != (sess["task_id"], sess["task_status"]):
                 return
-            if (self._closing or self.state.proactive_muted or self.state.motion_paused
-                    or self.state.privacy_session_id or not self.robot.checkin_voice_idle()
-                    or self.state.get_active_task() or self.state.motion_revision != idle.revision):
+            def still_idle() -> bool:
+                return not (self._closing or self.state.proactive_muted or self.state.motion_paused
+                            or self.state.privacy_session_id or not self.robot.checkin_voice_idle()
+                            or self.state.get_active_task() or self.state.motion_revision != idle.revision)
+
+            def authorize() -> None:
+                if not still_idle():
+                    raise RobotBackendError("CANCELLED", "自助机旁已开始新的服务")
+
+            if not still_idle():
                 return
-            response = self.robot.play_tts(PROMPTS[key][sess["lang"]], lang=sess["lang"], is_interrupted=False)
+            response = self.robot.play_tts(
+                PROMPTS[key][sess["lang"]], lang=sess["lang"], is_interrupted=False, authorize=authorize,
+            )
             if not response.get("ok") or response.get("accepted") is False:
                 logger.warning("checkin_notice_unconfirmed key=%s session_id=%s", key, idle.ticket_sid)
 

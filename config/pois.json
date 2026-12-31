@@ -20,12 +20,16 @@
       "poi_id": "welcome_origin",
       "name_zh": "迎宾原点",
       "name_en": "Welcome Origin",
+      "guide_name_zh": "大堂迎宾处",
+      "guide_name_en": "welcome area in the lobby",
+      "guide_name_ja": "ロビーのお迎えの場所",
+      "guide_name_ko": "로비 안내 공간",
       "floor": "1F",
       "category": "origin",
       "is_origin": true,
       "next_workflow": null,
       "voice_triggers": ["迎宾原点", "迎宾点", "迎宾位", "大堂迎宾点", "大堂迎宾原点", "大厅迎宾点", "大厅", "回原点", "归位", "原点", "welcome origin", "home", "ウェルカム原点", "웰컴 원점"],
-      "guide_targets": ["迎宾点", "迎宾原点", "迎宾位", "大堂迎宾点", "大堂迎宾原点", "大厅迎宾点", "大厅"]
+      "guide_targets": ["迎宾点", "迎宾原点", "迎宾位", "迎宾处", "大堂迎宾处", "大厅迎宾处", "大堂迎宾点", "大堂迎宾原点", "大堂迎宾位", "大厅迎宾点", "大厅迎宾原点", "大厅迎宾位", "大厅", "大堂", "welcome area", "welcome area in the lobby", "welcome point", "ロビーのお迎えの場所", "로비 안내 공간"]
     },
     {
       "poi_id": "front_desk",

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { AudioLines, Check, Focus, Orbit, PauseCircle, RotateCcw, Square, UserRound, Volume2 } from 'lucide-vue-next'
+import { AudioLines, Check, Focus, Maximize2, Orbit, PauseCircle, RotateCcw, Square, UserRound, Volume2 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { formatGestureName, HEAD_SCREEN_LABELS } from '@/data/hotelCatalog'
 import type { ProgramPlayer } from './useProgramPlayer'
@@ -7,7 +7,8 @@ import type { createRobot } from './robotRenderer'
 import { stepNumber } from './tracks'
 import { motionSource, sampledMotion } from './robotMotion'
 
-const props = withDefaults(defineProps<{ player: ProgramPlayer; validated?: boolean; large?: boolean }>(), { validated: true })
+const props = withDefaults(defineProps<{ player: ProgramPlayer; validated?: boolean; large?: boolean; expandable?: boolean }>(), { validated: true })
+const emit = defineEmits<{ expand: [] }>()
 const { index, step, playing, speed, done, waiting, counting, screen, screenAsset, screenSeconds, line, motionProgress,
   listen, listening, sampleText, soundSupported, soundError } = props.player
 const canvas = ref<HTMLCanvasElement>()
@@ -99,7 +100,8 @@ onBeforeUnmount(() => {
   <div ref="stage" class="robot-stage" :class="{ expanded: large, narrow: stageWidth <= 420, wide: stageWidth >= 640 }">
     <header>
       <span class="stage-label"><i />{{ large ? '模拟彩排' : '本机预览' }} · {{ done ? '已结束' : waiting ? '等待确认' : playing ? (large ? '彩排中' : '预览中') : '已暂停' }}</span>
-      <span v-if="player.planLength.value" class="truncate">{{ stepNumber(index) }} / {{ player.planLength.value }} · {{ step.label }}</span>
+      <span v-if="!expandable && player.planLength.value" class="truncate">{{ stepNumber(index) }} / {{ player.planLength.value }} · {{ step.label }}</span>
+      <button v-if="expandable && !large" type="button" class="expand-preview-btn" aria-label="放大预览" title="大屏模拟彩排" @click="emit('expand')"><Maximize2 /></button>
     </header>
     <div class="robot-view" :class="{ 'upper-body': close }">
       <canvas v-show="model !== 'unavailable'" ref="canvas" aria-label="A3 Ultra 三维模型，左右拖动旋转" tabindex="0"
@@ -140,7 +142,7 @@ onBeforeUnmount(() => {
     </div>
     <footer>
       <span class="truncate" :title="motion ? `${formatGestureName(motion)} · ${motionSource(motion)}` : ''">
-        {{ motion ? `${formatGestureName(motion)} · ${sampled ? '动作示意 · 上身轨迹采样' : '仅预览时长'}` : 'A3 Ultra · T3.0' }}
+        {{ motion ? `${formatGestureName(motion)} · ${sampled ? `动作示意 · ${motionSource(motion)}` : '仅预览时长'}` : 'A3 Ultra · T3.0' }}
       </span>
       <span class="shrink-0">不发送机器人指令</span>
     </footer>
@@ -166,6 +168,8 @@ header, footer {
   padding: 0 14px; font-size: 11px; color: #49635f; pointer-events: none;
 }
 .stage-label { display: flex; align-items: center; gap: 7px; flex-shrink: 0; color: theme('colors.nanhu.jade-mid'); font-weight: 600; }
+.expand-preview-btn { pointer-events: auto; padding: 3px 5px; border-radius: 6px; border-color: transparent; background: transparent; color: #49635f; }
+.expand-preview-btn:enabled:hover { background: #ffffffcc; border-color: #c4dcd4; color: theme('colors.nanhu.jade'); }
 .stage-label i { width: 6px; height: 6px; border-radius: 50%; background: theme('colors.nanhu.jade'); box-shadow: 0 0 0 3px #08685c15; }
 .robot-view { position: relative; min-width: 0; min-height: 0; }
 .robot-view:not(.upper-body)::before {

@@ -112,11 +112,13 @@ class Resources:
     def for_robot(cls, robot: RobotService) -> "Resources":
         actions = GESTURES | DANCES
         screens = SCREENS | set(PHOTO_CLIPS.values())
-        instance = None
+        library = getattr(robot, "library", None)
+        native = {}
         if not robot.state.mock:
             # Use only what the currently connected bridge advertises. Old
             # bridges without a motion inventory can still draft speech/screens.
             status = robot.backend.head_screen_status()
+            observation = library.begin_observation() if library else None
             health = robot.backend.health()
             inventory = health.get("program_resources")
             instance = health.get("inventory_instance") or ""
@@ -128,10 +130,11 @@ class Resources:
             mapped = known(inventory.get("action")) & GESTURES | known(inventory.get("dance")) & DANCES
             actions &= mapped
             screens &= known(status.get("available_assets")) if status.get("connected") is True else set()
-        library = getattr(robot, "library", None)
-        if library and not robot.state.mock:
-            library.observe_skill_status(health.get("skill_status_connected") is True)
-        native = library.available(instance) if library else {}
+            if library:
+                native = library.available(instance, observation=observation,
+                                           skill_connected=health.get("skill_status_connected") is True)
+        elif library:
+            native = library.available()
         if library:
             actions -= library.blocked()
         return cls(frozenset(actions | native.keys()), frozenset(screens), native)

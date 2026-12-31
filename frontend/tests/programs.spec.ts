@@ -59,7 +59,7 @@ describe('演出日程', () => {
     await wrapper.get('form').trigger('submit')
     expect(save).toHaveBeenCalledWith({
       program_id: 'wedding', revision: 2,
-      fallback_static: true, busy_wait_sec: 120,
+      fallback_static: false, busy_wait_sec: 120,
       ...(frequency === 'once' ? { run_at: '2027-04-04T18:30:00+08:00' } :
         { cron_expr: frequency === 'weekly' ? '30 18 * * 0,6' : '30 18 * * *' })
     })

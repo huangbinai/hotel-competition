@@ -1,429 +1,494 @@
 <script setup lang="ts">
-import { ArrowLeft, BookmarkPlus, Check, ChevronDown, Pause, Play, Plus, Redo2, Save, SkipBack, SkipForward, Undo2, Volume2, VolumeX } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { THEME_OPTIONS } from '@/data/hotelCatalog'
-import { api, formatApiError, type CatalogItem, type HeadScreenAsset, type ProgramDraft, type ProgramItem, type ProgramItemType, type ProgramPlan, type ProgramRecord } from '@/services/api'
+import { ArrowLeft, Camera, Check, ChevronDown, Hand, Pause, Play, Plus, Redo2, Save, SkipBack, SkipForward, Smile, Undo2, Volume2, VolumeX } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { LANG_LABELS, THEME_OPTIONS } from '@/data/hotelCatalog'
+import { api, formatApiError, type CatalogItem, type HeadScreenAsset, type ProgramDraft, type ProgramPlan, type ProgramRecord } from '@/services/api'
 import ProgramInspector from './ProgramInspector.vue'
-import ProgramDiagnostics from './ProgramDiagnostics.vue'
 import ProgramRehearsal from './ProgramRehearsal.vue'
-import RobotPreview from './RobotPreview.vue'
-import { clockText, draftOf, newDraft, newStep, stepMeta, stepTypes } from './steps'
 import ProgramTimeline from './ProgramTimeline.vue'
-import { canLayer, clipsFor, firstTrack, groupOf, hasTrack, itemCount, layerAt, layersOf, moveClip, stepNumber,
-  timecode, trackStart, type Clip, type Track } from './tracks'
-import { collision, isolatedClip, nextFree, project, shiftPart, splitScreen, withoutClip } from './editing'
+import RobotPreview from './RobotPreview.vue'
+import { hasLowerBody } from './robotMotion'
+import { draftOf } from './steps'
+import {
+  clampClipStart, estimateSpeechSec, findNextFreeStart, fromBackendItems, insertPhotoCombo, isSyncWork,
+  mapGlobalTimeToPlan, mapPlanTimeToGlobal, MAX_STUDIO_ITEMS, minScreenDuration, nextStudioId, round1,
+  safePausePosition, splitScreenClip, toBackendItems, totalDuration,
+  type StudioClip, type StudioDoc, type StudioPause, type StudioTrack
+} from './studioModel'
+import { timecode } from './tracks'
 import { useProgramPlayer } from './useProgramPlayer'
-import { useTimeline } from './useTimeline'
 
 const props = defineProps<{
   source: ProgramRecord | null
-  templates: ProgramRecord[]
   gestures: CatalogItem[]
   dances: CatalogItem[]
   screens: HeadScreenAsset[]
   startBlocked: boolean
   asCopy?: boolean
+  templates?: ProgramRecord[]
 }>()
 const emit = defineEmits<{ close: []; saved: [record: ProgramRecord, play: boolean]; template: [record: ProgramRecord] }>()
-const initial = props.source ? draftOf(props.source) : newDraft()
-if (props.asCopy) {
-  delete initial.revision
-  initial.is_template = false
+
+const lengths = computed(() => new Map([...props.gestures, ...props.dances].map(g => [g.id, g.duration_sec || 4])))
+const danceIds = computed(() => new Set(props.dances.map(d => d.id)))
+
+function buildInitialDoc(): StudioDoc {
+  const base = props.source ? draftOf(props.source) : { name: '未命名节目', theme: 'custom', description: '', items: [] }
+  if (props.asCopy) {
+    delete base.revision
+    base.is_template = false
+  }
+  const { clips, pauses } = fromBackendItems(base.items, lengths.value)
+  return {
+    name: base.name,
+    theme: base.theme || 'custom',
+    description: base.description || '',
+    revision: base.revision,
+    is_template: false,
+    clips,
+    pauses
+  }
 }
+
+const initialDoc = buildInitialDoc()
+const initialSnapshot = JSON.stringify(initialDoc)
+const doc = shallowRef<StudioDoc>(initialDoc)
+const past = shallowRef<StudioDoc[]>([])
+const future = shallowRef<StudioDoc[]>([])
+const dirty = computed(() => JSON.stringify(doc.value) !== initialSnapshot)
+const canUndo = computed(() => past.value.length > 0)
+const canRedo = computed(() => future.value.length > 0)
 const editingId = props.asCopy ? undefined : props.source?.program_id
 const isReviewed = computed(() => !!props.source?.review_state && props.source.review_state !== 'manual')
-const { draft, current, index, dirty, canUndo, canRedo, patchTitle, replaceItems, insert, select, move, remove, applyTemplate, undo, redo } = useTimeline(initial)
-const panel = ref<'items' | 'templates'>('items')
-const saving = ref(false)
-const error = ref('')
-const preview = ref<ProgramPlan>()
-const warning = ref('')
-const rehearsal = ref<ProgramPlan>()
-const previewing = ref(false)
-const track = ref<Track>(firstTrack(current.value))
-const layer = ref(0)
-const clipSelected = ref(false)
-const transition = ref(false)
-const part = computed(() => current.value && layerAt(current.value, layer.value))
-const lengths = computed(() => new Map([...props.gestures, ...props.dances].map(g => [g.id, g.duration_sec || 4])))
-const estimates = new WeakMap<ProgramItem, ProgramItem>()
-const localPlan = computed<ProgramPlan>(() => {
-  if (preview.value) return preview.value
-  const items = draft.value.items.map(s => {
-    const known = estimates.get(s)
-    return known || project(s, lengths.value)
-  })
-  return { ...draft.value, items, duration_sec: items.reduce((sum,s) => sum + (s.estimated_sec || 0), 0),
-    has_motion: items.some(s => hasTrack(s, 'motion')), has_wait: items.some(s => s.type === 'wait') }
-})
-const player = useProgramPlayer(localPlan)
-const { seconds, elapsed, playing, waiting, soundSupported, localSound, speed } = player
-const inspector = ref<HTMLElement>()
+
+let lastEditKey = ''
+let lastEditAt = 0
+function commit(next: StudioDoc, typingKey = '') {
+  if (next.clips.length + next.pauses.length > MAX_STUDIO_ITEMS) {
+    inform(`已达 ${MAX_STUDIO_ITEMS} 个片段上限`)
+    return
+  }
+  const now = Date.now()
+  if (!typingKey || typingKey !== lastEditKey || now - lastEditAt > 900) {
+    past.value = [...past.value.slice(-79), doc.value]
+  }
+  future.value = []
+  lastEditKey = typingKey
+  lastEditAt = now
+  doc.value = next
+}
+
+function undo() {
+  if (!past.value.length || saving.value) return
+  future.value = [...future.value, doc.value]
+  doc.value = past.value[past.value.length - 1]
+  past.value = past.value.slice(0, -1)
+  lastEditKey = ''
+  clearOrKeepSelection()
+}
+function redo() {
+  if (!future.value.length || saving.value) return
+  past.value = [...past.value, doc.value]
+  doc.value = future.value[future.value.length - 1]
+  future.value = future.value.slice(0, -1)
+  lastEditKey = ''
+  clearOrKeepSelection()
+}
+
+const selectedId = ref<string | null>(initialDoc.clips[0]?.id ?? initialDoc.pauses[0]?.id ?? null)
+const selectedKind = ref<'clip' | 'pause' | null>(initialDoc.clips[0] ? 'clip' : initialDoc.pauses[0] ? 'pause' : null)
+const selectedClip = computed(() => selectedKind.value === 'clip' ? doc.value.clips.find(c => c.id === selectedId.value) ?? null : null)
+const selectedPause = computed(() => selectedKind.value === 'pause' ? doc.value.pauses.find(p => p.id === selectedId.value) ?? null : null)
+function clearOrKeepSelection() {
+  if (selectedKind.value === 'clip' && !doc.value.clips.some(c => c.id === selectedId.value)) {
+    selectedId.value = null; selectedKind.value = null
+  }
+  if (selectedKind.value === 'pause' && !doc.value.pauses.some(p => p.id === selectedId.value)) {
+    selectedId.value = null; selectedKind.value = null
+  }
+}
+
+const mediaTab = ref<StudioTrack>('screen')
+const quickSpeechText = ref('欢迎各位嘉宾莅临嘉兴南湖雷迪森酒店！')
+const quickSpeechLang = ref('zh')
 const summaryOpen = ref(false)
-const placement = ref<'parallel' | 'after' | 'before' | 'end'>('parallel')
-const estimate = computed(() => current.value && layerAt(localPlan.value.items[index.value], layer.value))
-const inspectorStep = computed(() => current.value?.layers && !clipSelected.value
-  ? { ...part.value, label: current.value.label } : part.value)
-const selection = computed(() => {
-  const cue = localPlan.value.items[index.value]
-  return cue && clipsFor(cue, cue.estimated_sec || 0).find(c => c.track === track.value && (c.layer ?? 0) === layer.value &&
-    !!c.transition === transition.value)
-})
-const split = computed(() => clipSelected.value && selection.value && !full.value
-  ? splitScreen(localPlan.value.items[index.value], selection.value, seconds.value) : undefined)
+const saving = ref(false)
+const previewing = ref(false)
+const rehearsal = ref<ProgramPlan>()
+const error = ref('')
+const warning = ref('')
+const preview = ref<ProgramPlan>()
 const notice = ref('')
 let noticeTimer = 0
-function inform(message: string) {
+function inform(msg: string) {
   window.clearTimeout(noticeTimer)
-  notice.value = message
-  noticeTimer = window.setTimeout(() => { notice.value = '' }, 3800)
+  notice.value = msg
+  noticeTimer = window.setTimeout(() => { notice.value = '' }, 3500)
 }
-const full = computed(() => itemCount(draft.value.items) >= 60)
-const title = computed(() => initial.is_template ? '编辑预设' : editingId ? '编排工作台' : '新建节目')
+
+const capacityFull = computed(() => doc.value.clips.length + doc.value.pauses.length >= MAX_STUDIO_ITEMS)
+const usableScreens = computed(() => props.screens.filter(item => item.group !== '安全警示'))
+const screenGroups = computed(() => [
+  { label: '面部表情', items: usableScreens.value.filter(s => s.asset_id.startsWith('hotel_expr_')) },
+  { label: '主题头屏', items: usableScreens.value.filter(s => s.asset_id.startsWith('hotel_banner_')) },
+  { label: '评价码与倒计时', items: usableScreens.value.filter(s => !s.asset_id.startsWith('hotel_expr_') && !s.asset_id.startsWith('hotel_banner_')) }
+].filter(g => g.items.length > 0))
+
+const draftPayload = computed<ProgramDraft>(() => ({
+  name: doc.value.name,
+  theme: doc.value.theme,
+  description: doc.value.description,
+  revision: doc.value.revision,
+  is_template: false,
+  items: toBackendItems(doc.value.clips, doc.value.pauses, danceIds.value)
+}))
+
+const localPlan = computed<ProgramPlan>(() => {
+  if (preview.value) return preview.value
+  const items = draftPayload.value.items
+  return {
+    ...draftPayload.value,
+    items,
+    duration_sec: totalDuration(doc.value.clips, doc.value.pauses),
+    has_motion: doc.value.clips.some(c => c.track === 'motion'),
+    has_wait: doc.value.pauses.length > 0
+  }
+})
+
+const player = useProgramPlayer(localPlan)
+const { playing, waiting, soundSupported, localSound, speed } = player
+const globalTime = ref(0)
+const duration = computed(() => Math.max(totalDuration(doc.value.clips, doc.value.pauses), localPlan.value.duration_sec || 0))
+
+watch([() => player.index.value, () => player.seconds.value], ([idx, sec]) => {
+  if (playing.value) globalTime.value = mapPlanTimeToGlobal(localPlan.value, idx, sec)
+})
+
+function seekGlobal(sec: number) {
+  const clamped = round1(Math.max(0, sec))
+  globalTime.value = clamped
+  const target = mapGlobalTimeToPlan(localPlan.value, clamped)
+  player.seek(target.index, false, target.seconds)
+}
+
+function jumpBoundary(dir: -1 | 1) {
+  const points = [0, duration.value, ...doc.value.clips.map(c => c.start), ...doc.value.pauses.map(p => p.at)]
+    .map(round1)
+    .sort((a, b) => a - b)
+  const unique = points.filter((v, i) => i === 0 || v - points[i - 1] > 0.05)
+  const cur = globalTime.value
+  const target = dir < 0
+    ? [...unique].reverse().find(v => v < cur - 0.05) ?? 0
+    : unique.find(v => v > cur + 0.05) ?? duration.value
+  seekGlobal(target)
+}
+
 let version = 0
 let previewTimer = 0
-
 async function compile(value: ProgramDraft, request: number) {
   try {
     const result = await api.previewProgram(value)
-    if (request === version && result.program?.items.length === value.items.length) {
-      value.items.forEach((s, i) => estimates.set(s, result.program.items[i]))
+    if (request === version && result.program) {
       preview.value = result.program
+      warning.value = ''
     }
     return result.program
   } catch (err) {
     if (request === version) warning.value = formatApiError(err)
   }
 }
-watch(draft, value => {
+
+watch(draftPayload, value => {
   const request = ++version
   preview.value = undefined
-  error.value = warning.value = notice.value = ''
+  error.value = ''
+  warning.value = ''
   window.clearTimeout(previewTimer)
   if (value.items.length) previewTimer = window.setTimeout(() => void compile(value, request), 140)
-  if (playing.value || player.listening.value || !value.items.length) player.seek(index.value, false, seconds.value)
-}, { immediate: true, flush: 'sync' })
+  if (playing.value || player.listening.value || !value.items.length) {
+    const mapped = mapGlobalTimeToPlan(localPlan.value, globalTime.value)
+    player.seek(mapped.index, false, mapped.seconds)
+  }
+}, { immediate: true })
 
-function seekTo(i: number, offset = 0, key?: Track, n?: number, scrub = false, cut = false) {
-  const cue = localPlan.value.items[i]
-  if (saving.value || !cue) return
-  const parts = layersOf(cue)
-  const prior = i === index.value && parts[layer.value] ? layer.value : 0
-  if (n === undefined && key) {
-    const clips = clipsFor(cue, cue.estimated_sec || 0).filter(c => c.track === key)
-    const match = clips.find(c => c.start <= offset && c.start + c.length > offset) ?? clips[0]
-    n = match?.layer
-    cut = !!match?.transition
+function selectClip(id: string) {
+  selectedId.value = id
+  selectedKind.value = 'clip'
+  const found = doc.value.clips.find(c => c.id === id)
+  if (found) seekGlobal(found.start)
+}
+function selectPause(id: string) {
+  selectedId.value = id
+  selectedKind.value = 'pause'
+}
+
+function addScreenAsset(assetId: string, at = globalTime.value) {
+  if (saving.value || capacityFull.value) return
+  const dur = Math.max(minScreenDuration(assetId), 3)
+  const start = findNextFreeStart(doc.value.clips, doc.value.pauses, 'screen', dur, at)
+  const id = nextStudioId('screen')
+  const clip: StudioClip = { id, track: 'screen', start, duration: dur, asset_id: assetId, screen_end: 'timed' }
+  commit({ ...doc.value, clips: [...doc.value.clips, clip] })
+  selectedId.value = id; selectedKind.value = 'clip'
+  seekGlobal(start)
+  if (start > at + 0.06) inform(`画面轨已占用，已放到 ${timecode(start)}`)
+}
+
+function addMotionAsset(item: CatalogItem, at = globalTime.value) {
+  if (saving.value || capacityFull.value) return
+  const dur = item.duration_sec || lengths.value.get(item.id) || 4
+  const sync = Boolean(item.package || item.id.startsWith('sync_work_'))
+  const start = findNextFreeStart(doc.value.clips, doc.value.pauses, 'motion', dur, at, sync)
+  const id = nextStudioId('motion')
+  const clip: StudioClip = {
+    id, track: 'motion', start, duration: dur, gesture_id: item.id, label: item.label,
+    motion_label: item.program_only ? item.label : undefined,
+    motion_sec: item.program_only ? dur : undefined
   }
-  const target = n ?? (scrub || key ? prior : 0)
-  const actual = parts[target] || cue
-  layer.value = target
-  track.value = key ?? (scrub && hasTrack(actual, track.value) ? track.value : firstTrack(actual))
-  if (!scrub || i !== index.value) {
-    clipSelected.value = !!key && canLayer(cue) && hasTrack(actual, key)
-    transition.value = cut
-  }
-  select(i)
-  player.seek(i, false, offset)
+  commit({ ...doc.value, clips: [...doc.value.clips, clip] })
+  selectedId.value = id; selectedKind.value = 'clip'
+  seekGlobal(start)
+  if (start > at + 0.06) inform(`动作轨已占用，已放到 ${timecode(start)}`)
 }
-function pickLayer(n: number) {
-  const p = layerAt(localPlan.value.items[index.value], n)
-  const key = firstTrack(p)
-  seekTo(index.value, trackStart(p, key), key, n)
+
+function addSpeechClip(text = quickSpeechText.value, lang = quickSpeechLang.value, at = globalTime.value) {
+  if (saving.value || capacityFull.value) return
+  const clean = text.trim() || '欢迎各位莅临嘉兴南湖雷迪森酒店！'
+  const dur = estimateSpeechSec(clean, lang)
+  const start = findNextFreeStart(doc.value.clips, doc.value.pauses, 'speech', dur, at)
+  const id = nextStudioId('speech')
+  const clip: StudioClip = { id, track: 'speech', start, duration: dur, text: clean, lang, label: '语音播报' }
+  commit({ ...doc.value, clips: [...doc.value.clips, clip] })
+  selectedId.value = id; selectedKind.value = 'clip'
+  seekGlobal(start)
+  if (start > at + 0.06) inform(`语音轨已占用，已放到 ${timecode(start)}`)
 }
-function patchPart(patch: Partial<ProgramItem>, typingKey = '', strict = false) {
-  if (!part.value || saving.value) return false
-  if ('label' in patch && current.value.layers && !clipSelected.value) {
-    const items = [...draft.value.items]
-    items[index.value] = { ...current.value, label: patch.label }
-    replaceItems(items, index.value, `${index.value}-group-name`)
-    return true
-  }
-  const updated = { ...part.value, ...patch }
-  if ('gesture_id' in patch) {
-    delete updated.motion_sec
-    delete updated.motion_label
-  }
-  if ('text' in patch || 'lang' in patch) delete updated.speech_sec
-  if ('prompt_text' in patch || 'lang' in patch) delete updated.prompt_sec
-  const items = [...draft.value.items]
-  const parts = [...layersOf(current.value)]
-  parts[layer.value] = updated
-  const cue = groupOf(parts, current.value.label)
-  const problem = strict && collision(project(cue, lengths.value))
-  if (problem) { inform(problem); return false }
-  if (!updated.asset_id || !updated.expression_id) transition.value = false
-  items[index.value] = cue
-  replaceItems(items, index.value, typingKey && `${index.value}-${layer.value}-${typingKey}`)
-  return true
-}
-function retime(i: number, clip: Clip, start: number) {
-  const item = localPlan.value.items[i]
-  if (saving.value || !canLayer(item)) return
-  const p = layerAt(item, clip.layer)
-  const patch = moveClip(p, clip, start)
-  const updated = { ...p, ...patch }
-  const at = trackStart(updated, clip.track) + (clip.transition ? updated.expression_delay_sec || 0 : 0)
-  seekTo(i, clip.start, clip.track, clip.layer ?? 0, false, clip.transition)
-  if (Math.abs(at - clip.start) > .0001 && patchPart(patch, '', true)) seekTo(i, at, clip.track, clip.layer ?? 0, false, clip.transition)
-}
-function resizeScreen(i: number, patch: Partial<ProgramItem>, n = 0) {
-  if (!canLayer(draft.value.items[i])) return
-  seekTo(i, i === index.value ? seconds.value : 0, 'screen', n)
-  if (patchPart(patch, '', true)) player.seek(i, false, trackStart(estimate.value, 'screen'))
-}
-function appendLayer(i: number, addition: ProgramItem, at: number) {
-  const cue = localPlan.value.items[i]
-  if (!canLayer(cue) || saving.value) return
-  if (full.value) { inform('已达 60 个片段上限'); return }
-  const start = nextFree(cue, project(addition, lengths.value), at)
-  if (start > 600) { inform('当前位置没有可用空隙，请新建顺序环节。'); return }
-  const items = [...draft.value.items]
-  const parts = [...layersOf(items[i]), shiftPart(addition, start)]
-  items[i] = groupOf(parts, items[i].label)
-  replaceItems(items, i)
-  seekTo(i, start, firstTrack(addition), parts.length - 1)
-  if (start > at + .06) inform(`同轨已占用，已接在 ${+start.toFixed(1)} 秒处`)
-}
-function add(type: ProgramItemType | 'copy', target = index.value, offset = seconds.value, dropped = false) {
-  if (full.value || saving.value) return
-  const items = draft.value.items
-  if (type !== 'copy' && (dropped || placement.value === 'parallel') && items[target]?.gesture_id?.startsWith('sync_work_')) {
-    inform('灵创作品自带动作和音频，请在作品前后添加独立环节。')
+
+function addPhotoCombo(at = globalTime.value) {
+  if (saving.value) return
+  if (doc.value.clips.length + doc.value.pauses.length + 3 > MAX_STUDIO_ITEMS) {
+    inform('剩余片段额度不足（合影组合需 3 个片段）')
     return
   }
-  if (type !== 'copy' && (dropped || placement.value === 'parallel') && canLayer(items[target]) && canLayer(newStep(type))) {
-    appendLayer(target, newStep(type), offset)
+  const res = insertPhotoCombo(doc.value.clips, doc.value.pauses, at, lengths.value)
+  if (!res.addedIds.length) {
+    inform('当前位置附近空间不足，请移到空白处再插入合影')
     return
   }
-  if (type === 'copy' && current.value && itemCount(items) + layersOf(current.value).length > 60) {
-    inform('复制后将超过 60 个片段上限'); return
+  commit({ ...doc.value, clips: res.clips })
+  selectedId.value = res.addedIds[1]
+  selectedKind.value = 'clip'
+  seekGlobal(at)
+  inform('已插入合影组合（引导语 + 3-2-1 倒计时 + 比心姿势），可自由调整')
+}
+
+function quickAddTrack(track: StudioTrack, at: number) {
+  if (track === 'screen') addScreenAsset('hotel_expr_smile', at)
+  else if (track === 'speech') addSpeechClip(quickSpeechText.value, quickSpeechLang.value, at)
+  else if (props.gestures[0]) addMotionAsset(props.gestures[0], at)
+}
+
+function addPauseAt(at = globalTime.value) {
+  if (saving.value || capacityFull.value) return
+  const safeAt = safePausePosition(doc.value.clips, at)
+  const id = nextStudioId('pause')
+  const pause: StudioPause = { id, at: safeAt, label: '请现场确认就绪', wait_role: 'host', wait_mode: 'required' }
+  commit({ ...doc.value, pauses: [...doc.value.pauses, pause].sort((a, b) => a.at - b.at) })
+  selectedId.value = id
+  selectedKind.value = 'pause'
+  if (safeAt > at + 0.05) inform(`已避开进行中的语音/动作，暂停点放在 ${timecode(safeAt)}`)
+}
+
+function patchClip(patch: Partial<StudioClip>, typingKey = '') {
+  const cur = selectedClip.value
+  if (!cur || saving.value) return
+  let nextClip: StudioClip = { ...cur, ...patch }
+  if (patch.start !== undefined) {
+    nextClip.start = clampClipStart(doc.value.clips, doc.value.pauses, nextClip, patch.start)
   }
-  const at = !items.length ? 0 : type === 'copy' || dropped || placement.value === 'after' || placement.value === 'parallel'
-    ? target + 1 : placement.value === 'before' ? target : items.length
-  insert(type, at)
-  seekTo(at)
-}
-function addTrackAt(i: number, key: Track, at: number) {
-  appendLayer(i, newStep(key === 'screen' ? 'expression' : key === 'speech' ? 'speech' : 'gesture'), at)
-}
-function duplicate(asClip = clipSelected.value) {
-  if (!asClip || !selection.value || !canLayer(current.value)) return add('copy')
-  const c = selection.value
-  const copy = isolatedClip(current.value, layer.value, c.track, 0)
-  if (c.track === 'screen' && copy.type === 'scene' && copy.asset_id && copy.expression_id) {
-    if (c.transition) delete copy.asset_id
-    else delete copy.expression_id
-    delete copy.expression_delay_sec
-    copy.duration_sec = Math.max(.5, Math.min(600, c.length))
+  if (nextClip.track === 'screen' && patch.duration !== undefined) {
+    nextClip.duration = round1(Math.max(minScreenDuration(nextClip.asset_id), Math.min(600, patch.duration)))
   }
-  appendLayer(index.value, copy, c.start + c.length)
+  commit({ ...doc.value, clips: doc.value.clips.map(c => c.id === cur.id ? nextClip : c) }, typingKey && `${cur.id}-${typingKey}`)
 }
-function divide() {
-  if (!split.value || saving.value) return
-  const items = [...draft.value.items]
-  items[index.value] = split.value
-  replaceItems(items, index.value)
-  seekTo(index.value, +seconds.value.toFixed(1), 'screen', layer.value + 1)
+
+function patchPause(patch: Partial<StudioPause>, typingKey = '') {
+  const cur = selectedPause.value
+  if (!cur || saving.value) return
+  const at = patch.at !== undefined ? safePausePosition(doc.value.clips, patch.at) : cur.at
+  const nextPause: StudioPause = { ...cur, ...patch, at }
+  commit({
+    ...doc.value,
+    pauses: doc.value.pauses.map(p => p.id === cur.id ? nextPause : p).sort((a, b) => a.at - b.at)
+  }, typingKey && `${cur.id}-${typingKey}`)
 }
-function selectAfterDelete() {
-  // A second Delete should still operate on one visible clip, never silently
-  // expand the selection to every surviving layer in the cue.
-  const cue = localPlan.value.items[index.value]
-  if (!canLayer(cue)) return seekTo(index.value)
-  const at = Math.min(seconds.value, cue.estimated_sec || 0)
-  const clips = clipsFor(cue, cue.estimated_sec || 0)
-  const distance = (c: Clip) => Math.max(c.start - at, at - c.start - c.length, 0)
-  const nearest = clips.sort((a,b) => Number(b.track === track.value) - Number(a.track === track.value) ||
-    distance(a) - distance(b))[0]
-  seekTo(index.value, at, nearest?.track, nearest?.layer ?? 0, false, nearest?.transition)
+
+function moveClip(id: string, start: number) {
+  const cur = doc.value.clips.find(c => c.id === id)
+  if (!cur || saving.value) return
+  const safe = clampClipStart(doc.value.clips, doc.value.pauses, cur, start)
+  commit({ ...doc.value, clips: doc.value.clips.map(c => c.id === id ? { ...c, start: safe } : c) })
+  selectedId.value = id; selectedKind.value = 'clip'
 }
-function deleteSelection(asClip = clipSelected.value, wholeTrack = false) {
-  if (!current.value || saving.value) return
-  if (asClip && canLayer(current.value)) {
-    // Detach linked followers using their last projected start, including
-    // fresh speech estimates that may not be stored on the raw draft.
-    const cue = localPlan.value.items[index.value]
-    const next = withoutClip(cue, layer.value, track.value, wholeTrack ? undefined : transition.value)
-    if (next === cue) return
-    if (next) {
-      const items = [...draft.value.items]
-      items[index.value] = next
-      replaceItems(items, index.value)
-      selectAfterDelete()
-      inform('已删除片段 · Ctrl+Z 撤销')
-      return
-    }
+
+function resizeScreen(id: string, start: number, dur: number) {
+  const cur = doc.value.clips.find(c => c.id === id)
+  if (!cur || cur.track !== 'screen' || saving.value) return
+  const minDur = minScreenDuration(cur.asset_id)
+  const nextDur = round1(Math.max(minDur, Math.min(600, dur)))
+  commit({
+    ...doc.value,
+    clips: doc.value.clips.map(c => c.id === id ? { ...c, start: round1(start), duration: nextDur, screen_end: 'timed' } : c)
+  })
+}
+
+function movePause(id: string, at: number) {
+  if (saving.value) return
+  const safe = safePausePosition(doc.value.clips, at)
+  commit({ ...doc.value, pauses: doc.value.pauses.map(p => p.id === id ? { ...p, at: safe } : p).sort((a, b) => a.at - b.at) })
+}
+
+function duplicateSelected() {
+  const cur = selectedClip.value
+  if (!cur || saving.value || capacityFull.value) return
+  const start = findNextFreeStart(doc.value.clips, doc.value.pauses, cur.track, cur.duration, cur.start + cur.duration, isSyncWork(cur))
+  const id = nextStudioId(cur.track)
+  commit({ ...doc.value, clips: [...doc.value.clips, { ...cur, id, start }] })
+  selectedId.value = id; selectedKind.value = 'clip'
+  seekGlobal(start)
+  inform('已复制片段')
+}
+
+const canSplitSelected = computed(() => {
+  const cur = selectedClip.value
+  if (!cur || cur.track !== 'screen') return false
+  const minDur = minScreenDuration(cur.asset_id)
+  return globalTime.value - cur.start >= minDur && cur.start + cur.duration - globalTime.value >= minDur
+})
+
+function splitSelected() {
+  if (!canSplitSelected.value || !selectedClip.value || saving.value || capacityFull.value) return
+  const res = splitScreenClip(doc.value.clips, selectedClip.value.id, globalTime.value)
+  if (!res.newId) return
+  commit({ ...doc.value, clips: res.clips })
+  selectedId.value = res.newId; selectedKind.value = 'clip'
+  inform('已分割画面 · Ctrl+Z 撤销')
+}
+
+function removeSelected() {
+  if (!selectedId.value || saving.value) return
+  if (selectedKind.value === 'pause') {
+    commit({ ...doc.value, pauses: doc.value.pauses.filter(p => p.id !== selectedId.value) })
+    selectedId.value = null; selectedKind.value = null
+    inform('已删除暂停点 · Ctrl+Z 撤销')
+  } else {
+    commit({ ...doc.value, clips: doc.value.clips.filter(c => c.id !== selectedId.value) })
+    selectedId.value = null; selectedKind.value = null
+    inform('已删除片段 · Ctrl+Z 撤销')
   }
-  remove()
-  if (asClip && current.value) selectAfterDelete()
-  else seekTo(index.value)
-  inform('已删除环节 · Ctrl+Z 撤销')
 }
-function combine() {
-  const i = index.value
-  const items = [...draft.value.items]
-  if (!canLayer(items[i - 1]) || !canLayer(items[i])) return
-  const previous = layersOf(items[i - 1])
-  const grouped = groupOf([...previous, ...layersOf(items[i])], items[i - 1].label)
-  const problem = collision(project(grouped, lengths.value))
-  if (problem) { inform(problem); return }
-  items.splice(i - 1, 2, grouped)
-  replaceItems(items, i - 1)
-  pickLayer(previous.length)
-}
-function ungroup() {
-  const i = index.value
-  if (!current.value?.layers) return
-  const items = [...draft.value.items]
-  items.splice(i, 1, ...current.value.layers)
-  replaceItems(items, i + layer.value)
-  seekTo(index.value)
-}
-function transfer(from: number, clip: Clip, to: number, offset: number) {
-  if (from === to || saving.value || clip.transition) return
-  const items = [...draft.value.items]
-  if (items.slice(Math.min(from, to), Math.max(from, to) + 1).some(s => !canLayer(s))) {
-    inform('不能跨过人工确认、联动合影或灵创整包。'); return
-  }
-  const addition = isolatedClip(items[from], clip.layer ?? 0, clip.track, offset)
-  if (clip.track === 'screen' && addition.type === 'scene' && addition.asset_id && addition.expression_id) {
-    addition.duration_sec = addition.expression_delay_sec ?? 1.5
-    addition.screen_end = 'timed'
-    delete addition.expression_id
-    delete addition.expression_delay_sec
-  }
-  const parts = [...layersOf(items[to]), addition]
-  const target = groupOf(parts, items[to].label)
-  const problem = collision(project(target, lengths.value))
-  if (problem) { inform(problem); return }
-  const rest = withoutClip(localPlan.value.items[from], clip.layer ?? 0, clip.track, false)
-  items[to] = target
-  if (rest) items[from] = rest
-  else { items.splice(from, 1); if (from < to) to-- }
-  if (itemCount(items) > 60) { inform('移动后将超过 60 个片段上限'); return }
-  replaceItems(items, to)
-  seekTo(to, trackStart(addition, clip.track), clip.track, parts.length - 1)
-  inform('已移入并行组，按落点时间触发 · Ctrl+Z 撤销')
-}
-function paletteDrag(e: DragEvent, key: ProgramItemType) {
+
+function startPaletteDrag(e: DragEvent, payload: { track: StudioTrack; asset_id?: string; gesture_id?: string; speech?: boolean }) {
   if (!e.dataTransfer) return
   e.dataTransfer.effectAllowed = 'copy'
-  e.dataTransfer.setData('application/x-hotel-clip', key)
+  e.dataTransfer.setData('application/x-hotel-asset', JSON.stringify(payload))
 }
-function paletteDrop(e: DragEvent, i = 0, offset = 0) {
-  const key = e.dataTransfer?.getData('application/x-hotel-clip') as ProgramItemType
-  if (stepTypes.includes(key)) add(key, i, offset, true)
+
+function onTimelineDrop(e: DragEvent, _track: StudioTrack, at: number) {
+  const raw = e.dataTransfer?.getData('application/x-hotel-asset')
+  if (!raw) return
+  try {
+    const payload = JSON.parse(raw) as { track: StudioTrack; asset_id?: string; gesture_id?: string; speech?: boolean }
+    if (payload.track === 'screen' && payload.asset_id) addScreenAsset(payload.asset_id, at)
+    else if (payload.track === 'motion' && payload.gesture_id) {
+      const item = [...props.gestures, ...props.dances].find(g => g.id === payload.gesture_id)
+      if (item) addMotionAsset(item, at)
+    } else if (payload.track === 'speech') {
+      addSpeechClip(quickSpeechText.value, quickSpeechLang.value, at)
+    }
+  } catch { /* ignore invalid drop data */ }
 }
-function reorder(source: number, target: number) {
-  move(source, target)
-  seekTo(target)
-}
-function changeHistory(action: () => void) {
-  const prior = layer.value
-  action()
-  if (current.value) seekTo(index.value, 0, undefined, prior < layersOf(current.value).length ? prior : 0)
-}
-function togglePlayer() {
-  if (preview.value && !saving.value && !rehearsal.value) player.toggle()
-}
-watch(player.index, i => {
-  if (index.value !== i && draft.value.items[i]) {
-    select(i)
-    layer.value = 0
-    transition.value = false
-    clipSelected.value = false
-    track.value = firstTrack(current.value)
+
+function togglePlay() {
+  if (!preview.value || saving.value || rehearsal.value) return
+  if (!playing.value && !waiting.value) {
+    const target = mapGlobalTimeToPlan(localPlan.value, globalTime.value)
+    player.seek(target.index, true, target.seconds)
+    return
   }
-}, { flush: 'sync' })
-watch([index, track, layer], () => { if (inspector.value) inspector.value.scrollTop = 0 })
-watch(player.step, step => {
-  if (!playing.value && seconds.value > (step.estimated_sec ?? 0)) seconds.value = step.estimated_sec || 0
-})
-function useTemplate(template: ProgramRecord) {
-  if (current.value && !window.confirm(`用《${template.name}》替换当前编排？可撤销，不影响原预设。`)) return
-  applyTemplate(draftOf(template))
-  panel.value = 'items'
-  seekTo(0)
+  player.toggle()
 }
-function canLeave() {
-  return !saving.value && (!dirty.value || window.confirm('当前编排尚未保存，确认放弃修改并离开？'))
-}
-function close() {
-  if (canLeave()) emit('close')
-}
-function beforeUnload(event: BeforeUnloadEvent) {
-  if (dirty.value || saving.value) {
-    event.preventDefault()
-    event.returnValue = ''
-  }
-}
+
 async function rehearse() {
-  if (!current.value || previewing.value || saving.value) return
-  player.seek(index.value, false, seconds.value)
+  if (!doc.value.clips.length || previewing.value || saving.value) return
+  player.seek(player.index.value, false, player.seconds.value)
   window.clearTimeout(previewTimer)
   previewing.value = true
   const request = ++version
-  const result = preview.value || await compile(draft.value, request)
+  const result = preview.value || await compile(draftPayload.value, request)
   if (result && version === request) rehearsal.value = result
   previewing.value = false
 }
-async function save(mode: 'save' | 'play' | 'template' | 'copy') {
-  if (!current.value || saving.value || rehearsal.value || (isReviewed.value && mode !== 'save')) return
-  const template = mode === 'template'
-  const copy = mode === 'copy' || template
-  const payload: ProgramDraft = { ...draft.value, name: draft.value.name.trim() }
-  if (copy) {
+
+async function save(mode: 'save' | 'play' | 'copy') {
+  if (!draftPayload.value.items.length || saving.value || rehearsal.value) return
+  const payload: ProgramDraft = { ...draftPayload.value, name: doc.value.name.trim() }
+  if (mode === 'copy') {
     delete payload.revision
-    payload.is_template = template
-    if (mode === 'copy') payload.name = `${payload.name.slice(0, 74)}（副本）`
+    payload.name = `${payload.name.slice(0, 74)}（副本）`
   }
   if (!payload.name) { error.value = '请输入节目名称'; return }
-  player.seek(index.value, false, seconds.value)
+  player.seek(player.index.value, false, player.seconds.value)
   saving.value = true
   error.value = ''
   try {
-    const result = editingId && !copy ? await api.updateProgram(editingId, payload) : await api.createProgram(payload)
+    const result = editingId && mode !== 'copy'
+      ? await api.updateProgram(editingId, payload)
+      : await api.createProgram(payload)
     if (!result.ok || !result.program) throw new Error('节目保存失败，请检查服务连接')
-    if (template) {
-      emit('template', result.program)
-      panel.value = 'templates'
-    } else {
-      emit('saved', result.program, mode === 'play')
-    }
+    emit('saved', result.program, mode === 'play')
   } catch (err) {
     error.value = formatApiError(err)
   } finally {
     saving.value = false
   }
 }
+
+function canLeave() {
+  return !saving.value && (!dirty.value || window.confirm('当前编排尚未保存，确认放弃修改并离开？'))
+}
+function close() { if (canLeave()) emit('close') }
+function beforeUnload(e: BeforeUnloadEvent) {
+  if (dirty.value || saving.value) { e.preventDefault(); e.returnValue = '' }
+}
+
 function shortcut(e: KeyboardEvent) {
   if (saving.value || e.isComposing || rehearsal.value || e.altKey) return
+  if (document.querySelector('dialog[open]')) return
   const key = e.key.toLowerCase()
-  const modifier = e.ctrlKey || e.metaKey
+  const mod = e.ctrlKey || e.metaKey
   const target = e.target as HTMLElement
-  if (target?.closest?.('input,textarea,select,canvas,[contenteditable]') && !(modifier && key === 's')) return
-  if (!modifier) {
-    if (e.code === 'Space' && !e.repeat && !target?.closest?.('button:not(.track-clip,.cue-name),summary')) {
+  if (target?.closest?.('input,textarea,select,canvas,[contenteditable]') && !(mod && key === 's')) return
+  if (!mod) {
+    if (e.code === 'Space' && !e.repeat && !target?.closest?.('button:not(.track-clip)')) {
+      e.preventDefault(); togglePlay()
+    } else if (['delete', 'backspace'].includes(key) && selectedId.value) {
+      e.preventDefault(); if (!e.repeat) removeSelected()
+    } else if (selectedClip.value && ['arrowleft', 'arrowright'].includes(key)) {
       e.preventDefault()
-      togglePlayer()
-    } else if (['delete','backspace'].includes(key) && current.value) {
-      e.preventDefault()
-      if (!e.repeat) deleteSelection(!e.shiftKey && clipSelected.value)
-    } else if (selection.value && clipSelected.value && ['arrowleft','arrowright'].includes(key) && !e.defaultPrevented) {
-      e.preventDefault()
-      retime(index.value, selection.value, selection.value.start + (key === 'arrowleft' ? -1 : 1) * (e.shiftKey ? 1 : .1))
+      moveClip(selectedClip.value.id, selectedClip.value.start + (key === 'arrowleft' ? -1 : 1) * (e.shiftKey ? 1 : 0.1))
     }
     return
   }
   if (!['s', 'z', 'y', 'd', 'b'].includes(key)) return
   e.preventDefault()
   if (key === 's') void save('save')
-  else if (key === 'b') divide()
-  else if (key === 'd') duplicate()
-  else if (key === 'y' || e.shiftKey) changeHistory(redo)
-  else changeHistory(undo)
+  else if (key === 'b') splitSelected()
+  else if (key === 'd') duplicateSelected()
+  else if (key === 'y' || e.shiftKey) redo()
+  else undo()
 }
+
 onMounted(() => {
   window.addEventListener('keydown', shortcut)
   window.addEventListener('beforeunload', beforeUnload)
@@ -441,132 +506,186 @@ defineExpose({ canLeave })
 <template>
   <ProgramRehearsal v-if="rehearsal" :plan="rehearsal" @close="rehearsal = undefined" />
   <section v-else data-testid="program-editor-drawer" aria-label="节目编排工作台" class="p2-studio nanhu-card overflow-hidden">
-    <header class="flex flex-wrap items-center justify-between gap-2 border-b border-nanhu-border p-3">
+    <header class="flex flex-wrap items-center justify-between gap-2 border-b border-nanhu-border px-3 py-2">
       <div class="flex min-w-0 flex-1 items-center gap-2">
         <button type="button" class="p2-icon" :disabled="saving" title="返回节目库" aria-label="返回节目库" @click="close"><ArrowLeft /></button>
-        <div class="min-w-0">
-          <div class="flex items-center gap-2 text-[11px] font-semibold text-nanhu-gold-dark">
-            {{ title }}<span v-if="dirty" class="text-nanhu-ink-muted">· 未保存</span>
-          </div>
-          <input :value="draft.name" class="w-full min-w-32 rounded-md bg-transparent text-base font-semibold text-nanhu-jade"
-            aria-label="节目名称" placeholder="输入节目名称" :disabled="saving" maxlength="80" @input="patchTitle('name', ($event.target as HTMLInputElement).value)" />
-        </div>
-        <button class="p2-icon" aria-label="节目设置" :aria-expanded="summaryOpen" title="编辑节目简介与场景" @click="summaryOpen = !summaryOpen">
-          <ChevronDown :class="{ 'rotate-180': summaryOpen }" />
-        </button>
+        <input :value="doc.name" class="min-w-28 max-w-xs flex-1 rounded-md bg-transparent px-1 py-0.5 text-sm font-semibold text-nanhu-jade hover:bg-nanhu-mist/50 focus:bg-white focus:outline-none"
+          aria-label="节目名称" placeholder="输入节目名称" :disabled="saving" maxlength="80"
+          @input="commit({ ...doc, name: ($event.target as HTMLInputElement).value }, 'name')" />
+        <button type="button" class="p2-icon" aria-label="节目设置" :aria-expanded="summaryOpen" title="适用场景与简介"
+          @click="summaryOpen = !summaryOpen"><ChevronDown :class="{ 'rotate-180': summaryOpen }" /></button>
+        <span v-if="dirty" class="shrink-0 text-[11px] font-medium text-nanhu-gold-dark">未保存</span>
       </div>
+
       <div class="flex flex-wrap items-center gap-1.5">
-        <button class="p2-icon" title="撤销 (Ctrl+Z)" aria-label="撤销" :disabled="!canUndo || saving" @click="changeHistory(undo)"><Undo2 /></button>
-        <button class="p2-icon" title="重做 (Ctrl+Y)" aria-label="重做" :disabled="!canRedo || saving" @click="changeHistory(redo)"><Redo2 /></button>
-        <span class="mx-1 hidden h-5 w-px bg-nanhu-border sm:block"></span>
-        <button v-if="!initial.is_template && !isReviewed" class="p2-btn" :disabled="saving || !current" @click="save('template')"><BookmarkPlus />另存为预设</button>
-        <button class="p2-btn" :disabled="saving || previewing || !current" @click="rehearse"><Play />模拟彩排</button>
-        <button class="p2-btn primary" data-testid="studio-save" :disabled="saving || !current" @click="save('save')">
-          <Save />{{ saving ? '保存中…' : initial.is_template ? '保存预设' : isReviewed ? '保存并预览确认' : '保存节目' }}
+        <span class="hidden items-center gap-1.5 pr-2 text-xs text-nanhu-ink-muted md:inline-flex">
+          <span class="font-mono tabular-nums text-nanhu-jade">{{ timecode(duration) }}</span>
+          <span v-if="doc.pauses.length" class="text-[11px]">含 {{ doc.pauses.length }} 个暂停点</span>
+          <span v-if="preview && !warning" class="inline-flex items-center gap-0.5 text-nanhu-jade"><Check class="h-3.5 w-3.5" />已校验</span>
+          <span v-else-if="draftPayload.items.length && !warning" class="text-[11px]">校验中…</span>
+        </span>
+        <button type="button" class="p2-icon" title="撤销 (Ctrl+Z)" aria-label="撤销" :disabled="!canUndo || saving" @click="undo"><Undo2 /></button>
+        <button type="button" class="p2-icon" title="重做 (Ctrl+Y)" aria-label="重做" :disabled="!canRedo || saving" @click="redo"><Redo2 /></button>
+        <span class="mx-0.5 hidden h-5 w-px bg-nanhu-border sm:block"></span>
+        <button type="button" class="p2-btn !min-h-8 !py-1" data-testid="studio-save" :disabled="saving || !draftPayload.items.length" @click="save('save')">
+          <Save />{{ saving ? '保存中…' : isReviewed ? '保存并预览确认' : '保存节目' }}
+        </button>
+        <button v-if="!isReviewed" type="button" class="p2-btn primary !min-h-8 !py-1"
+          :disabled="saving || startBlocked || !!warning || !draftPayload.items.length" @click="save('play')">
+          <Play />保存并演出
         </button>
       </div>
     </header>
+
     <fieldset v-if="summaryOpen" class="grid gap-3 border-b border-nanhu-border bg-nanhu-mist/50 p-3 sm:grid-cols-[15rem_1fr]" :disabled="saving">
-      <label class="p2-field">适用场景<select :value="draft.theme" @change="patchTitle('theme', ($event.target as HTMLSelectElement).value)">
-        <option v-for="t in THEME_OPTIONS" :key="t.value" :value="t.value">{{ t.label }}</option>
-      </select></label>
-      <label class="p2-field">节目简介<input :value="draft.description" maxlength="400" @input="patchTitle('description', ($event.target as HTMLInputElement).value)" /></label>
+      <label class="p2-field">适用场景
+        <select :value="doc.theme" @change="commit({ ...doc, theme: ($event.target as HTMLSelectElement).value })">
+          <option v-for="t in THEME_OPTIONS" :key="t.value" :value="t.value">{{ t.label }}</option>
+        </select>
+      </label>
+      <label class="p2-field">节目简介
+        <input :value="doc.description" maxlength="400" placeholder="可选，简要说明演出用途"
+          @input="commit({ ...doc, description: ($event.target as HTMLInputElement).value }, 'desc')" />
+      </label>
     </fieldset>
-    <div v-if="error || warning" role="alert" class="flex flex-wrap items-center gap-2 border-b border-nanhu-cinnabar/25 bg-nanhu-cinnabar-wash px-4 py-2 text-sm text-nanhu-cinnabar">
+
+    <div v-if="error || warning" role="alert" class="flex flex-wrap items-center gap-2 border-b border-nanhu-cinnabar/25 bg-nanhu-cinnabar-wash px-4 py-1.5 text-xs text-nanhu-cinnabar">
       {{ error || warning }}
-      <button v-if="error && editingId && !isReviewed" class="p2-btn" :disabled="saving" @click="save('copy')">保存为新副本</button>
+      <button v-if="error && editingId && !isReviewed" type="button" class="p2-btn !min-h-7 !py-0.5" :disabled="saving" @click="save('copy')">保存为新副本</button>
     </div>
-    <ProgramDiagnostics v-if="preview && (preview.diagnostics?.length || preview.static_items?.length)" :plan="preview"
-      class="border-b border-nanhu-border px-3 py-2" selectable @select="seekTo($event)" />
+
     <fieldset :disabled="saving" class="p2-columns min-w-0">
-      <aside class="p2-library min-w-0 space-y-2.5 p-3">
-        <div class="flex gap-1 rounded-lg bg-nanhu-mist p-1">
-          <button v-for="key in (['items','templates'] as const)" :key="key" class="flex-1 rounded-md py-1.5 text-xs font-semibold"
-            :class="panel === key ? 'bg-white text-nanhu-jade shadow-sm' : 'text-nanhu-ink-muted'" :aria-pressed="panel === key" @click="panel = key">
-            {{ key === 'items' ? '环节库' : '预设' }}
+      <aside class="p2-library min-w-0 p-2.5">
+        <div class="mb-2.5 flex gap-1 rounded-lg bg-nanhu-mist p-1">
+          <button v-for="tab in ([['screen','画面'],['motion','动作'],['speech','语音']] as const)" :key="tab[0]"
+            type="button" class="flex-1 rounded-md py-1 text-xs font-semibold transition"
+            :class="mediaTab === tab[0] ? 'bg-white text-nanhu-jade shadow-sm' : 'text-nanhu-ink-muted hover:text-nanhu-ink'"
+            :aria-pressed="mediaTab === tab[0]" @click="mediaTab = tab[0]">
+            {{ tab[1] }}
           </button>
         </div>
-        <template v-if="panel === 'items'">
-          <select v-model="placement" aria-label="插入位置" class="w-full rounded-lg border border-nanhu-border bg-white px-2 py-2 text-xs text-nanhu-ink-muted">
-            <option value="parallel">并行 · 添加到播放头</option>
-            <option value="after">顺序 · 当前环节之后</option><option value="before">顺序 · 当前环节之前</option><option value="end">顺序 · 节目末尾</option>
-          </select>
-          <div class="p2-palette">
-            <button v-for="key in stepTypes" :key="key" class="group relative flex flex-col items-center justify-center gap-1 rounded-lg border border-nanhu-border bg-white px-1 py-1.5 text-xs font-medium text-nanhu-ink transition-colors hover:border-nanhu-jade/40 hover:bg-nanhu-mist/60 disabled:opacity-40"
-              :disabled="full" :aria-label="`插入${stepMeta(key).name}`" draggable="true"
-              :title="canLayer({type:key}) ? '点击添加，或拖到时间轴上的目标位置' : '独立环节，按顺序执行'"
-              @dragstart="paletteDrag($event,key)" @click="add(key)">
-              <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border" :class="stepMeta(key).badge">
-                <component :is="stepMeta(key).icon" class="h-4 w-4" />
+
+        <div v-if="mediaTab === 'screen'" class="space-y-3">
+          <div v-for="group in screenGroups" :key="group.label" class="space-y-1.5">
+            <h3 class="px-0.5 text-[11px] font-semibold text-nanhu-ink-muted">{{ group.label }}</h3>
+            <div class="grid grid-cols-2 gap-1.5">
+              <button v-for="asset in group.items" :key="asset.asset_id" type="button"
+                class="media-card p2-screen" draggable="true" :disabled="capacityFull"
+                @dragstart="startPaletteDrag($event, { track: 'screen', asset_id: asset.asset_id })"
+                @click="addScreenAsset(asset.asset_id)">
+                <Smile class="h-3.5 w-3.5 shrink-0 opacity-75" />
+                <span class="min-w-0 flex-1 truncate">{{ asset.label_zh }}</span>
+                <Plus class="add-ico h-3 w-3 shrink-0" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-else-if="mediaTab === 'motion'" class="space-y-3">
+          <div class="space-y-1.5">
+            <h3 class="px-0.5 text-[11px] font-semibold text-nanhu-ink-muted">礼仪与指引</h3>
+            <div class="grid grid-cols-1 gap-1.5">
+              <button v-for="item in gestures" :key="item.id" type="button"
+                class="media-card p2-motion" draggable="true" :disabled="capacityFull"
+                @dragstart="startPaletteDrag($event, { track: 'motion', gesture_id: item.id })"
+                @click="addMotionAsset(item)">
+                <Hand class="h-3.5 w-3.5 shrink-0 opacity-75" />
+                <span class="min-w-0 flex-1 truncate">{{ item.label }}</span>
+                <span class="shrink-0 text-[10px] opacity-75">{{ item.duration_sec || 4 }}s</span>
+                <Plus class="add-ico h-3 w-3 shrink-0" />
+              </button>
+            </div>
+          </div>
+          <div v-if="dances.length" class="space-y-1.5">
+            <h3 class="px-0.5 text-[11px] font-semibold text-nanhu-ink-muted">迎宾舞蹈</h3>
+            <div class="grid grid-cols-1 gap-1.5">
+              <button v-for="item in dances" :key="item.id" type="button"
+                class="media-card p2-motion" draggable="true" :disabled="capacityFull"
+                @dragstart="startPaletteDrag($event, { track: 'motion', gesture_id: item.id })"
+                @click="addMotionAsset(item)">
+                <Hand class="h-3.5 w-3.5 shrink-0 opacity-75" />
+                <span class="min-w-0 flex-1 truncate">{{ item.label }}</span>
+                <span class="shrink-0 text-[10px] opacity-75">{{ item.package ? '整包' : hasLowerBody(item.id) ? '全身' : '上身' }} · {{ item.duration_sec }}s</span>
+                <Plus class="add-ico h-3 w-3 shrink-0" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-else class="space-y-3">
+          <div class="space-y-2 rounded-xl border border-nanhu-border bg-nanhu-paper/60 p-2.5">
+            <label class="p2-field">快速语音播报
+              <textarea v-model="quickSpeechText" rows="3" maxlength="500" placeholder="输入播报台词，不填个人信息" />
+            </label>
+            <div class="flex items-center gap-1.5">
+              <select v-model="quickSpeechLang" aria-label="快捷语音语种" class="h-8 rounded-lg border border-nanhu-border bg-white px-2 text-xs">
+                <option v-for="(name, lang) in LANG_LABELS" :key="lang" :value="lang">{{ name }}</option>
+              </select>
+              <button type="button" class="p2-btn primary !min-h-8 flex-1 !py-1" :disabled="capacityFull"
+                draggable="true" @dragstart="startPaletteDrag($event, { track: 'speech', speech: true })"
+                @click="addSpeechClip()">
+                <Plus />添加到播放头
+              </button>
+            </div>
+          </div>
+
+          <div class="space-y-1.5 border-t border-nanhu-border pt-2.5">
+            <h3 class="px-0.5 text-[11px] font-semibold text-nanhu-ink-muted">快捷组合</h3>
+            <button type="button" class="flex w-full items-center gap-2 rounded-xl border border-nanhu-celadon bg-nanhu-mist/50 p-2.5 text-left text-xs transition hover:border-nanhu-jade hover:bg-nanhu-mist"
+              :disabled="capacityFull" @click="addPhotoCombo()">
+              <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white text-nanhu-jade shadow-sm">
+                <Camera class="h-4 w-4" />
               </span>
-              {{ stepMeta(key).name }}<Plus class="absolute right-1 top-1 h-3 w-3 text-nanhu-ink-subtle group-hover:text-nanhu-jade" />
+              <span class="min-w-0 flex-1">
+                <strong class="block text-nanhu-jade">一键插入合影组合</strong>
+                <span class="block text-[10px] text-nanhu-ink-muted">引导语 + 3-2-1 倒计时 + 比心姿势</span>
+              </span>
             </button>
           </div>
-          <p v-if="full" class="text-xs text-nanhu-gold-dark">已达 60 个片段上限</p>
-          <p v-else class="text-[11px] leading-5 text-nanhu-ink-muted">可拖到时间轴上。合影和人工确认单独执行。</p>
-        </template>
-        <template v-else>
-          <p v-if="!templates.length" class="text-xs leading-5 text-nanhu-ink-muted">把编排另存为预设，即可在这里复用。</p>
-          <button v-for="t in templates" :key="t.program_id" class="block w-full rounded-xl border border-nanhu-border p-3 text-left text-xs hover:bg-nanhu-mist" @click="useTemplate(t)">
-            <strong class="block break-words text-nanhu-jade">{{ t.name }}</strong>
-            <span class="mt-1 block tabular-nums text-nanhu-ink-muted">{{ t.items.length }} 步 · {{ clockText(t.duration_sec) }}</span>
-          </button>
-        </template>
+        </div>
       </aside>
+
       <section class="studio-preview" aria-label="本机预览">
-        <RobotPreview :player="player" :validated="!!preview && !saving" />
+        <RobotPreview :player="player" :validated="!!preview && !saving" expandable @expand="rehearse" />
         <div class="preview-transport">
-          <span class="time-readout">{{ timecode(elapsed) }} <span>/ {{ timecode(localPlan.duration_sec) }}</span></span>
+          <span class="time-readout">{{ timecode(globalTime) }} <span>/ {{ timecode(duration) }}</span></span>
           <div class="flex items-center justify-center gap-1.5">
-            <button type="button" title="上一环节" aria-label="上一环节" :disabled="!index" @click="seekTo(index-1)"><SkipBack /></button>
-            <button type="button" class="preview-play" data-testid="timeline-play" :title="waiting ? '确认并继续预览' : '播放或暂停（空格）'"
-              :aria-label="waiting ? '确认并继续预览' : playing ? '暂停预览' : '播放预览'" :disabled="!preview" @click="togglePlayer">
+            <button type="button" title="上一节点" aria-label="上一节点" :disabled="globalTime <= 0.05" @click="jumpBoundary(-1)"><SkipBack /></button>
+            <button type="button" class="preview-play" data-testid="timeline-play"
+              :title="waiting ? '确认并继续预览' : '播放或暂停（空格）'"
+              :aria-label="waiting ? '确认并继续预览' : playing ? '暂停预览' : '播放预览'"
+              :disabled="!preview" @click="togglePlay">
               <component :is="waiting ? Check : playing ? Pause : Play" :fill="waiting ? 'none' : 'currentColor'" />
             </button>
-            <button type="button" title="下一环节" aria-label="下一环节" :disabled="index >= draft.items.length-1" @click="seekTo(index+1)"><SkipForward /></button>
+            <button type="button" title="下一节点" aria-label="下一节点" :disabled="globalTime >= duration - 0.05" @click="jumpBoundary(1)"><SkipForward /></button>
           </div>
           <div class="flex items-center justify-end gap-1">
-            <button type="button" :aria-pressed="localSound" aria-label="本机试听" :disabled="!soundSupported" :title="soundSupported ? '随时间轴用本机音色朗读' : '浏览器不支持离线试听'" @click="localSound = !localSound">
+            <button type="button" :aria-pressed="localSound" aria-label="本机试听" :disabled="!soundSupported"
+              :title="soundSupported ? '随时间轴用本机音色朗读' : '浏览器不支持离线试听'" @click="localSound = !localSound">
               <component :is="localSound ? Volume2 : VolumeX" />
             </button>
-            <select v-model.number="speed" aria-label="预览倍速"><option v-for="n in [0.5,1,2,4,8]" :key="n" :value="n">{{ n }}×</option></select>
+            <select v-model.number="speed" aria-label="预览倍速">
+              <option v-for="n in [0.5, 1, 2, 4, 8]" :key="n" :value="n">{{ n }}×</option>
+            </select>
           </div>
         </div>
       </section>
-      <aside ref="inspector" class="p2-inspector min-w-0 space-y-2 p-3">
-        <label v-if="current?.layers" class="p2-field">并行组 · {{ current.layers.length }} 个片段
-          <select aria-label="选择并行片段" :value="layer" @change="pickLayer(Number(($event.target as HTMLSelectElement).value))">
-            <option v-for="(p,n) in localPlan.items[index].layers" :key="n" :value="n">{{ n + 1 }} · {{ timecode(trackStart(p,firstTrack(p))) }} · {{ p.text || p.label || stepMeta(p.type).name }}</option>
-          </select>
-        </label>
-        <ProgramInspector v-if="inspectorStep && estimate" :key="`${index}-${layer}`" :number="stepNumber(index)" :step="inspectorStep" :group="current"
-          :estimate="estimate" :track="track" :gestures="gestures" :dances="dances" :screens="screens"
-          @track="seekTo(index,seconds,$event,part && hasTrack(part,$event) ? layer : undefined)" @patch="patchPart" @remove="deleteSelection(true,true)" />
-        <div v-else class="flex h-full flex-col items-center justify-center gap-2 p-4 text-center text-xs leading-5 text-nanhu-ink-muted">
-          <strong class="text-sm text-nanhu-jade">片段属性</strong>
-          <p>选中片段后，在这里编辑内容、起点和触发方式。</p>
-        </div>
+
+      <aside class="p2-inspector min-w-0 p-3">
+        <ProgramInspector :clip="selectedClip" :pause="selectedPause"
+          :gestures="gestures" :dances="dances" :screens="screens"
+          @patch-clip="patchClip" @patch-pause="patchPause" />
       </aside>
-      <ProgramTimeline v-if="current" :items="localPlan.items" :index="index" :track="track" :layer="layer" :selected-clip="clipSelected"
-        :seconds="seconds" :playing="playing" :disabled="saving" :notice="notice" :transition="transition" :can-split="!!split"
-        @seek="seekTo" @retime="retime" @resize="resizeScreen" @reorder="reorder" @copy="duplicate" @remove="deleteSelection"
-        @combine="combine" @ungroup="ungroup" @transfer="transfer" @insert="addTrackAt" @palette="paletteDrop" @split="divide" />
-      <section v-else class="timeline empty-timeline" aria-label="空时间轴" @dragover.prevent @drop.prevent="paletteDrop($event)">
-        <strong>把第一个环节拖到这里</strong>
-        <span>也可以点击环节库里的素材，或从预设开始。</span>
-        <button v-if="canUndo" @click="changeHistory(undo)"><Undo2 class="h-4 w-4" />撤销删除</button>
-        <button v-else-if="templates.length" @click="panel='templates'">浏览预设</button>
-      </section>
+
+      <ProgramTimeline
+        :clips="doc.clips" :pauses="doc.pauses" :playhead-sec="globalTime"
+        :selected-id="selectedId" :selected-kind="selectedKind"
+        :playing="playing" :disabled="saving" :can-split="canSplitSelected"
+        :capacity-full="capacityFull" :notice="notice"
+        @seek="seekGlobal" @select-clip="selectClip" @select-pause="selectPause"
+        @move-clip="moveClip" @resize-screen="resizeScreen" @move-pause="movePause"
+        @copy="duplicateSelected" @split="splitSelected" @remove="removeSelected"
+        @add-pause="addPauseAt()" @quick-add="quickAddTrack" @drop-asset="onTimelineDrop" />
     </fieldset>
-    <footer class="flex flex-wrap items-center justify-between gap-2 border-t border-nanhu-border px-4 py-2.5 text-xs text-nanhu-ink-muted">
-      <div class="flex flex-wrap items-center gap-2">
-        <strong class="text-nanhu-jade">{{ draft.items.length }} 个环节</strong>
-        <span v-if="preview" class="tabular-nums">约 {{ timecode(preview.duration_sec) }}{{ preview.has_wait ? ' + 人工等待' : '' }}</span>
-        <span v-else-if="current && !warning">正在校验时间轴…</span>
-        <span v-if="preview && !warning" class="inline-flex items-center gap-1 text-nanhu-jade"><Check class="h-4 w-4" />编排校验通过</span>
-      </div>
-      <span v-if="isReviewed">AI 编排修改后需重新预览确认</span>
-      <button v-else-if="!initial.is_template" class="p2-btn" :disabled="saving || startBlocked || !!warning || !current" @click="save('play')"><Play />保存并演出</button>
-    </footer>
   </section>
 </template>

@@ -11,6 +11,9 @@ const emit = defineEmits<{ changed: []; opening: []; busy: [value: boolean] }>()
 const actions = { create: '登记在途', receive: '确认收货', reschedule: '修改到货日', cancel: '取消余量' }
 type Action = keyof typeof actions
 const rows = computed(() => Object.fromEntries(props.view.forecast.map(f => [f.item, f])))
+const catalogLabels = computed(() =>
+  Object.fromEntries((props.view.catalog ?? props.view.forecast).map(item => [item.item, item.label_zh]))
+)
 const openOrders = computed(() => props.view.purchases?.filter(p => p.status === 'open') ?? [])
 const closed = computed(() => props.view.purchases?.filter(p => p.status !== 'open') ?? [])
 const overdue = computed(() => openOrders.value.filter(p => p.overdue).length)
@@ -157,7 +160,7 @@ async function save() {
       <details v-if="closed.length">
         <summary class="cursor-pointer text-nanhu-jade">最近结束的采购（{{ closed.length }}）</summary>
         <p v-for="p in closed" :key="p.id" class="mt-2 text-nanhu-ink-muted">
-          #{{ p.id }} · {{ rows[p.item]?.label_zh }} · 原定 {{ p.eta }} · 已收 {{ p.received }} / {{ p.quantity }}
+          #{{ p.id }} · {{ catalogLabels[p.item] ?? rows[p.item]?.label_zh ?? p.item }} · 原定 {{ p.eta }} · 已收 {{ p.received }} / {{ p.quantity }}
           · {{ p.status === 'received' ? '收货完成' : `已取消余量 ${p.quantity - p.received}` }}
         </p>
       </details>

@@ -35,10 +35,9 @@ afterEach(() => vi.restoreAllMocks())
 describe('节目机器人资源库', () => {
   it('shows delivered works and both track lengths without allowing unsafe live playback', async () => {
     const w = await start({ ...library, mock: false, items: [work, creations[1]] })
-    await w.findAll('[aria-label="资源分类"] button')[1].trigger('click')
+    await w.findAll('[aria-label="资源分类"] button')[2].trigger('click')
     expect(w.text()).toContain('共 2 条')
-    await w.get('[aria-label="仅看本次新增和更新"]').setValue(true)
-    expect(w.text()).toContain('共 1 条')
+    await w.get('[aria-expanded="false"]').trigger('click')
     expect(w.text()).toContain('动作 34.86 秒 · 音频 32.982 秒')
     expect(w.text()).toContain('设备未允许中断')
     expect(w.text()).toContain('未接通会话回执')
@@ -53,7 +52,7 @@ describe('节目机器人资源库', () => {
       ...library, items: [{ ...row, status: 'approved' }]
     })
     const w = await start({ ...library, items: [row] })
-    await w.findAll('[aria-label="资源分类"] button')[1].trigger('click')
+    await w.findAll('[aria-label="资源分类"] button')[2].trigger('click')
     await w.get('[aria-label$=" · 模拟编排"]').trigger('click')
     expect(w.find('[aria-label="已监护试演并验证中止"]').exists()).toBe(false)
     const allow = () => w.findAll('button').find(b => b.text() === '加入模拟编排')!
@@ -63,23 +62,23 @@ describe('节目机器人资源库', () => {
     await flushPromises()
     expect(review).toHaveBeenCalledWith({ key: row.key, revision: library.revision, approve: true,
       compatible: true, supervised_test: false })
+    await w.get('[aria-expanded="false"]').trigger('click')
     expect(w.text()).toContain('仅限模拟编排')
     w.unmount()
   })
 
-  it('offers packages only as standalone dance cues and locks layering in both editors', async () => {
+  it('offers packages only as standalone dance clips and warns in the new inspector', async () => {
     const id = 'sync_work_' + 'a'.repeat(24)
-    const step = { type: 'dance' as const, gesture_id: id, motion_sec: 34.86 }
-    const w = mount(ProgramInspector, { props: { number: '01', step, track: 'motion', estimate: step,
+    const clip = { id: 'm1', track: 'motion' as const, start: 0, duration: 34.86, gesture_id: id, motion_sec: 34.86 }
+    const w = mount(ProgramInspector, { props: { clip, pause: null,
       gestures: [], screens: [], dances: [{ id, label: '新作品', duration_sec: 34.86, clearance_m: 2, package: true }] } })
     expect(w.text()).toContain('新作品 · 34.86 秒 · 灵创整包')
-    expect(w.get('[data-track="speech"]').attributes('disabled')).toBeDefined()
-    expect(w.get('[data-track="screen"]').attributes('disabled')).toBeDefined()
-    expect(canLayer(step)).toBe(false)
-    await w.setProps({ group: { type: 'parallel', layers: [step] } })
+    expect(w.text()).toContain('灵创整包自带动作和音频')
+    expect(canLayer({ type: 'dance' as const, gesture_id: id, motion_sec: 34.86 })).toBe(false)
+    const regular = { id: 'm2', track: 'motion' as const, start: 0, duration: 5, gesture_id: 'bow_welcome' }
+    await w.setProps({ clip: regular })
     expect(w.text()).not.toContain('新作品')
-    await w.setProps({ step: { type: 'scene' }, group: undefined })
-    expect(w.text()).not.toContain('新作品')
+    expect(w.text()).not.toContain('灵创整包自带动作和音频')
     w.unmount()
   })
 
@@ -92,25 +91,23 @@ describe('节目机器人资源库', () => {
     await flushPromises()
     expect(sync).toHaveBeenCalledTimes(1)
     expect(w.text()).toContain('模拟环境')
-    expect(w.text()).toContain('14 条目录记录')
+    expect(w.text()).toContain('待验舞蹈')
     expect(w.text()).toContain('左向指引')
     expect(w.emitted('changed')).toHaveLength(1)
     w.unmount()
   })
 
-  it('resets filters and pagination, preserving type 8 track details without playback or approval', async () => {
+  it('resets filters and pagination, preserving type 8 track details inside expandable detail panel', async () => {
     const w = await start()
     const categories = w.findAll('[aria-label="资源分类"] button')
-    expect(categories).toHaveLength(5)
-    await categories[1].trigger('click')
+    expect(categories).toHaveLength(3)
+    await categories[2].trigger('click')
+    await w.get('[aria-expanded="false"]').trigger('click')
     expect(w.text()).toContain('全身舞蹈 × 1 · 音频 × 1')
     expect(w.text()).toContain('未声明可中断')
     expect(w.find('[aria-label*="核验资源"]').exists()).toBe(false)
     await w.get('[aria-label="下一页"]').trigger('click')
     expect(w.text()).toContain('作品13')
-    await w.get('[aria-label="资源来源"]').setValue('linkcraft')
-    expect(w.text()).toContain('共 1 条')
-    expect(w.text()).toContain('作品1')
     await w.get('[aria-label="搜索资源"]').setValue('未找到')
     expect(w.text()).toContain('没有匹配的资源')
     await categories[0].trigger('click')

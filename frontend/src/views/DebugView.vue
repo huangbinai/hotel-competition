@@ -65,17 +65,21 @@ async function runTest(text?: string) {
   }
 }
 
+let logTicket = 0
+
 async function loadLogs() {
-  if (loadingLogs.value) return
+  const id = ++logTicket
   loadingLogs.value = true
   try {
     const res = await api.getLogs(120, level.value)
+    if (id !== logTicket) return
     logs.value = res.logs.slice().reverse()
     logsError.value = ''
   } catch (err) {
+    if (id !== logTicket) return
     logsError.value = formatApiError(err)
   } finally {
-    loadingLogs.value = false
+    if (id === logTicket) loadingLogs.value = false
   }
 }
 
@@ -92,6 +96,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  logTicket++
   window.clearInterval(timer)
 })
 </script>

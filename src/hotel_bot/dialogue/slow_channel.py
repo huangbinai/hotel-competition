@@ -405,22 +405,33 @@ class SlowChannel:
 
         ev_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         stop_flag = threading.Event()
-        stream_holder: list[Any] = []
+        stream_lock = threading.Lock()
+        active_stream: Any = None
 
-        def _close_stream_best_effort() -> None:
-            for st in list(stream_holder):
-                close_fn = getattr(st, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
+        def _take_stream() -> Any:
+            nonlocal active_stream
+            with stream_lock:
+                stream, active_stream = active_stream, None
+                return stream
+
+        def _close_stream(stream: Any) -> None:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    logger.exception("slow_channel_stream_close_failed")
 
         def _worker() -> None:
-            stream = None
+            nonlocal active_stream
             try:
                 stream = client.chat.completions.create(**req)
-                stream_holder.append(stream)
+                with stream_lock:
+                    active_stream = stream
+                    if stop_flag.is_set():
+                        # The business deadline may have elapsed during create().
+                        # Even the first next() can block on network I/O.
+                        return
                 for chunk in stream:
                     if stop_flag.is_set():
                         return
@@ -430,14 +441,10 @@ class SlowChannel:
             except Exception as exc:
                 if not stop_flag.is_set():
                     ev_queue.put(("error", exc))
+                else:
+                    logger.debug("slow_channel_stream_interrupted", exc_info=True)
             finally:
-                if stream is not None:
-                    close_fn = getattr(stream, "close", None)
-                    if callable(close_fn):
-                        try:
-                            close_fn()
-                        except Exception:
-                            pass
+                _close_stream(_take_stream())
 
         worker = threading.Thread(target=_worker, name="hotel-llm-stream", daemon=True)
         worker.start()
@@ -447,20 +454,20 @@ class SlowChannel:
         tool_acc: dict[int, dict[str, str]] = {}
         cached_tokens: int | None = None
         got_first = False
+        completed = False
 
         try:
             while True:
                 try:
                     kind, payload = ev_queue.get(timeout=self.business_timeout_sec)
                 except queue.Empty as exc:
-                    stop_flag.set()
-                    _close_stream_best_effort()
                     phase = "stream_idle" if got_first else "stream_first_chunk"
                     raise TimeoutError(
                         f"SlowChannel {phase} timed out after {self.business_timeout_sec:.2f}s"
                     ) from exc
 
                 if kind == "done":
+                    completed = True
                     break
                 if kind == "error":
                     raise payload
@@ -491,6 +498,19 @@ class SlowChannel:
                             slot["arguments"] += str(fn.arguments)
         finally:
             stop_flag.set()
+            if not completed:
+                # The reader or the cancelling caller closes the stream, never
+                # both. A stuck transport close must not stall voice fallback.
+                stream = _take_stream()
+                if stream is not None:
+                    closer = threading.Thread(target=_close_stream, args=(stream,), name="hotel-llm-close", daemon=True)
+                    try:
+                        closer.start()
+                    except RuntimeError:
+                        logger.exception("slow_channel_close_thread_unavailable")
+                        _close_stream(stream)
+                    else:
+                        closer.join(timeout=0.05)
 
         smoother.flush()
         full_text = sanitize_spoken_text("".join(raw_parts))
@@ -516,7 +536,7 @@ class SlowChannel:
     ) -> tuple[str, list[ToolCall], int | None]:
         client = self._get_client()
         assert client is not None and self._settings is not None
-        resp = client.chat.completions.create(
+        resp = client.with_options(timeout=self.business_timeout_sec, max_retries=0).chat.completions.create(
             model=self._settings.llm_model,
             messages=messages,
             tools=tools,

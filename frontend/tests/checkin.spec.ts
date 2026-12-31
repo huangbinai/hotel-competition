@@ -391,20 +391,17 @@ describe('自助入住陪护', () => {
   })
 
   it('keeps safety controls accessible and exposes the route after a brief idle transition', async () => {
-    wrapper = mount(DispatchView, { global: await routing('/dispatch') })
+    wrapper = mount(PmsView, { global: await routing('/pms') })
     await flushPromises()
-    const drawer = () => wrapper.find('[data-testid="dispatch-drawer-checkin"]')
-    expect(drawer().exists()).toBe(true)
-    expect(drawer().attributes('aria-modal')).toBeUndefined()
+    const checkinPanel = () => wrapper.find('[data-testid="pms-panel-checkin"]')
+    expect(checkinPanel().exists()).toBe(true)
     const { snapshot } = useBotState()
     snapshot.privacy_session_id = null
     snapshot.active_task = null
     await flushPromises()
-    expect(drawer().exists()).toBe(true)
+    expect(checkinPanel().exists()).toBe(true)
     snapshot.active_task = { kind: 'nav', poi_id: 'elevator', phase: 'NAVIGATING', owner_id: 'nav:lift' }
     await flushPromises()
-    expect(drawer().exists()).toBe(false)
-    expect(wrapper.get('[data-testid="nav-target"]').text()).toContain('电梯')
     expect(writes).toEqual([])
   })
 
@@ -430,12 +427,15 @@ describe('自助入住陪护', () => {
 
   it('keeps an unresolved stop prominent in the task panel and the staff confirmation', async () => {
     session = { ...session, status: 'timed_out', stop_unconfirmed: true }
-    wrapper = mount(DispatchView, { global: await routing('/dispatch?tab=checkin') })
+    wrapper = mount(DispatchView, { global: await routing('/dispatch') })
     await flushPromises()
     const status = wrapper.get('[data-testid="task-status"]')
     expect(status.attributes('data-tone')).toBe('danger')
     expect(status.text()).toContain('核验期间停车未确认')
     expect(status.get('[role="alert"]').text()).toContain('硬件急停')
+    wrapper.unmount()
+    wrapper = mount(PmsView, { global: await routing('/pms?tab=checkin') })
+    await flushPromises()
     await wrapper.get('[data-testid="checkin-release"]').trigger('click')
     expect(wrapper.get('[role="alertdialog"]').text()).toContain('现场确认机器人已停稳')
     expect(writes).toEqual([])
@@ -632,7 +632,7 @@ describe('自助入住陪护', () => {
     expect(wrapper.text()).not.toContain('结案归档')
     await wrapper.setProps({ alerts: [{ ...wrapper.props('alerts')[0], checkin_task_id: null }] })
     expect(wrapper.text()).toContain('工单待同步')
-    expect(wrapper.get('a').attributes('href')).toBe('/dispatch?tab=checkin')
+    expect(wrapper.get('a').attributes('href')).toBe('/pms?tab=checkin')
   })
 
   it('opens filtered staff work, requires acceptance and updates after completion', async () => {

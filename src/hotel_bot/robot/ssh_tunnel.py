@@ -35,6 +35,7 @@ class SshTunnelManager:
         self.bridge_url = bridge_url
         self.remote_port = remote_port
         self._secrets = tuple(secrets)
+        self._lifecycle_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._stderr_thread: threading.Thread | None = None
 
@@ -45,6 +46,14 @@ class SshTunnelManager:
         return parsed.port or 18739
 
     def start(self) -> bool:
+        with self._lifecycle_lock:
+            if self._proc is not None:
+                if self._proc.poll() is None:
+                    return True
+                self._stop_locked()
+            return self._start_locked()
+
+    def _start_locked(self) -> bool:
         if not self.ssh_host:
             return False
         local_port = self._local_loopback_port()
@@ -76,7 +85,7 @@ class SshTunnelManager:
             local_port,
             self.remote_port,
         )
-        self._proc = subprocess.Popen(
+        proc = self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -86,26 +95,35 @@ class SshTunnelManager:
             errors="replace",
             creationflags=flags,
         )
-        self._stderr_thread = threading.Thread(
-            target=self._log_stderr,
-            name="hotel-ssh-stderr",
-            daemon=True,
-        )
-        self._stderr_thread.start()
+        try:
+            reader = threading.Thread(
+                target=self._log_stderr,
+                args=(proc,),
+                name="hotel-ssh-stderr",
+                daemon=True,
+            )
+            reader.start()
+            self._stderr_thread = reader
+        except BaseException:
+            self._stop_locked()
+            raise
         return True
 
-    def _log_stderr(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stderr is None:
+    def _log_stderr(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stderr is None:
             return
-        for line in proc.stderr:
-            cleaned = redact_text(line.strip(), self._secrets)
-            if cleaned:
-                logger.warning("ssh_tunnel_stderr: %s", cleaned)
+        with proc.stderr as stream:
+            for line in stream:
+                cleaned = redact_text(line.strip(), self._secrets)
+                if cleaned:
+                    logger.warning("ssh_tunnel_stderr: %s", cleaned)
 
     def stop(self) -> None:
+        with self._lifecycle_lock:
+            self._stop_locked()
+
+    def _stop_locked(self) -> None:
         proc = self._proc
-        self._proc = None
         if proc is None:
             return
         if proc.poll() is None:
@@ -115,4 +133,10 @@ class SshTunnelManager:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=2.0)
+        reader = self._stderr_thread
+        if reader is None:
+            self._log_stderr(proc)
+        elif reader is not threading.current_thread():
+            reader.join(timeout=1.0)
+        self._proc = self._stderr_thread = None
         logger.info("ssh_tunnel_stopped rc=%s", proc.returncode)

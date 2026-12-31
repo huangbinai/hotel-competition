@@ -1,5 +1,5 @@
 import { computed, reactive, ref, shallowRef, watch, type Ref } from 'vue'
-import { useBotState } from '@/composables/useBotState'
+import { beginRobotCommand, useBotState } from '@/composables/useBotState'
 import { formatPoiName } from '@/data/hotelCatalog'
 import { api, formatApiError, mapSelection, type ActionResponse, type DiningVenue, type MapWaypoint, type MapWorkspace } from '@/services/api'
 
@@ -56,8 +56,9 @@ export function useDispatchControl(dining: Ref<DiningVenue[]>, workspace: Ref<Ma
   })
   const canMove = computed(() => !motionBlock.value && !togglingPause.value)
   const autoReturn = ref(false)
+  const showReturn = computed(() => !returning.value && !stopPending.value && activePoiId.value !== 'welcome_origin')
   const canReturn = computed(() => canMove.value && !mapBlock.value && workspace.value?.welcome_origin_available !== false &&
-    !!activeTask.value?.owner_id && navPhase.value === 'NAVIGATING' && !returning.value)
+    !!activeTask.value?.owner_id && navPhase.value === 'NAVIGATING' && showReturn.value)
   watch(() => workspace.value?.welcome_origin_available, available => {
     if (available === false) autoReturn.value = false
   })
@@ -129,12 +130,14 @@ export function useDispatchControl(dining: Ref<DiningVenue[]>, workspace: Ref<Ma
     if (togglingPause.value || (motionPaused.value && (!canReleaseLock.value || estopActive.value))) return
     togglingPause.value = true
     const next = !motionPaused.value
+    const current = beginRobotCommand()
     try {
-      const res = await api.setMotionPause(next, next ? '带路与安全页手动暂停移动' : '', motionRevision.value)
+      const res = await api.setMotionPause(next, next ? '大堂带路页手动暂停移动' : '', motionRevision.value)
+      if (!current()) return
       if (!res.ok) throw new Error(res.detail || '移动锁状态待核实')
       showToast(next ? '已开启全局暂停，请现场核实停稳' : '已解除全局暂停，不会自动恢复带路', next ? 'warn' : 'info')
     } catch (err) {
-      showToast(formatApiError(err), 'error')
+      if (current()) showToast(formatApiError(err), 'error')
     } finally {
       invalidateMotion()
       await refreshNavigation()
@@ -144,17 +147,16 @@ export function useDispatchControl(dining: Ref<DiningVenue[]>, workspace: Ref<Ma
 
   // Keep stop available during a slow dispatch/resume. The backend also consumes
   // the page revision, including when the reply is lost or another tab races us.
-  let commandSequence = 0
   async function runCommand(brake: boolean, send: (revision: string) => Promise<ActionResponse>,
     describe: (result: ActionResponse) => string) {
     const busy = brake ? sendingBrake : sendingMotion
     if (busy.value || (!brake && !canMove.value)) return
     busy.value = true
-    const sequence = ++commandSequence
+    const current = beginRobotCommand()
     const revision = motionRevision.value
     try {
       const res = await send(revision)
-      if (sequence !== commandSequence) return
+      if (!current()) return
       if (res.stop_unconfirmed) showToast('停车未确认，请立即现场核实，必要时使用硬件急停', 'error')
       else if (res.phase === 'GUEST_STOPPING') showToast('正在确认停车，请保持距离，等待停稳回执', 'warn')
       else if (res.return_error) showToast(`${res.stopped ? '原路线已停稳，' : ''}返航未获确认。${res.detail || res.return_error}`, 'warn')
@@ -172,7 +174,7 @@ export function useDispatchControl(dining: Ref<DiningVenue[]>, workspace: Ref<Ma
           res.stop_unconfirmed ? 'error' : 'warn')
       }
     } catch (err) {
-      if (sequence === commandSequence) showToast(`操作未确认，请现场核实。${formatApiError(err)}`, 'error')
+      if (current()) showToast(`操作未确认，请现场核实。${formatApiError(err)}`, 'error')
     } finally {
       invalidateMotion()
       await refreshNavigation()
@@ -265,7 +267,7 @@ export function useDispatchControl(dining: Ref<DiningVenue[]>, workspace: Ref<Ma
   return reactive({
     choosingRoute, canChooseRoute, chooseRoute, leaveReroute, reroute, rerouteExpired, reviewReroute, confirmReroute, autoReturn, mapBlock,
     navPhase, waitingGuest, stopPending, returning, activePoiId, activeDestinationId, waitDestination,
-    canDispatch, canReturn, guideControl, canChangeGuide, guideLabel, authorityLabel, voiceWaitExpired,
+    canDispatch, showReturn, canReturn, guideControl, canChangeGuide, guideLabel, authorityLabel, voiceWaitExpired,
     dispatchingId, cancelling, changingGuide, togglingPause, toggleMotionPauseLocal, dispatch, dispatchPose, changeGuide, cancelNav
   })
 }

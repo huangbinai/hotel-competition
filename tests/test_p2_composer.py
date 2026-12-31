@@ -273,7 +273,7 @@ def test_generation_requires_an_explicit_one_time_review_on_the_exact_saved_revi
     with TestClient(app) as client:
         post = lambda endpoint, **data: client.post("/api/programs" + endpoint, json=data)
         library = client.get("/api/programs").json()
-        assert len(library["programs"]) == 4 and len(library["templates"]) == 5 and library["ai_available"]
+        assert len(library["programs"]) == 5 and len(library["templates"]) == 5 and library["ai_available"]
         assert post("/generate", brief="婚宴来宾 13812345678").status_code == 400 and not calls
         draft = post("/generate", brief="婚宴两步迎宾").json()["program"]
         assert draft["review_state"] == "pending" and draft["revision"] == 1 and calls[0][1] == []

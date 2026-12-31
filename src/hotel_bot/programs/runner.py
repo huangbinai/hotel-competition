@@ -82,7 +82,8 @@ class ProgramRun:
     def _duration(self) -> float:
         return round(sum(s["estimated_sec"] for s in self.items), 2)
 
-    def start(self) -> dict[str, Any]:
+    def start(self, *, expected_safety_epoch: int | None = None) -> dict[str, Any]:
+        safety_changed = {"ok": False, "error": "SAFETY_CHANGED", "detail": "安全状态已变化，请重新核对后开演"}
         payload = {
             "kind": "program", "program_id": self.pid, "name": self.plan["name"], "status": "starting",
             "step_number": 0, "total_steps": len(self.items), "progress_pct": 0,
@@ -94,6 +95,7 @@ class ProgramRun:
             acquired, blocking = self.state.acquire_task(
                 payload, TaskPriority.PROGRAM, owner_id=self.owner, on_preempt=self.request_stop,
                 reason=f"program_started:{self.pid}", only_if_idle=self.only_if_idle,
+                expected_safety_epoch=expected_safety_epoch,
             )
         except Exception:
             # AppState installs the owner before persisting the first event.
@@ -102,11 +104,26 @@ class ProgramRun:
                 self._release()
             raise
         if not acquired:
+            if self.state.motion_paused or (
+                expected_safety_epoch is not None and self.state.safety_epoch != expected_safety_epoch
+            ):
+                return safety_changed
             return {"ok": False, "error": "TASK_BUSY", "detail": "当前正在执行同级或更高优先级任务", "blocking_task": blocking}
         try:
+            # Both the acquisition event and the run record can block after
+            # installation. A pause may have preempted us and already cleared.
+            self._ensure_owner(expected_safety_epoch)
             self.state.set_program_muted(True)
             self._run_id = self.db.record_program_run(self.pid, self.plan["name"], "running", schedule_id=self.schedule_id)
+            self._ensure_owner(expected_safety_epoch)
             self.thread.start()
+        except Interrupted:
+            self._release()
+            if self._run_id:
+                status = "missed" if self.schedule_id else "stopped"
+                self.db.update_program_run(self._run_id, [], status, safety_changed["detail"])
+                return {**safety_changed, "run_id": self._run_id}
+            return safety_changed
         except Exception:
             self._release()
             if self._run_id:
@@ -152,8 +169,9 @@ class ProgramRun:
             allowed.add("static")
         return sorted(allowed)
 
-    def _ensure_owner(self) -> None:
-        if self._stop or self.state.motion_paused or not self.state.can_run_under_owner(self.owner):
+    def _ensure_owner(self, expected_safety_epoch: int | None = None) -> None:
+        if (self._stop or self.state.motion_paused or not self.state.can_run_under_owner(self.owner)
+                or (expected_safety_epoch is not None and self.state.safety_epoch != expected_safety_epoch)):
             raise Interrupted
 
     def _publish(self, patch: dict[str, Any]) -> None:

@@ -77,7 +77,7 @@ def test_wait_redirect_requires_named_current_voice_and_preserves_logical_stop(r
     task = state.get_active_task()
     assert task["owner_id"] == original["owner_id"] and not task.get("hold_id")
     assert (task["poi_id"], task["target_poi"], task.get("dining_id")) == (expected, physical, dining)
-    assert task["phase"] == ("RETURNING_ORIGIN" if expected == "welcome_origin" else "NAVIGATING")
+    assert task["phase"] == "NAVIGATING" and not task["paused_returning"]
     assert not robot.resume_nav(token)["ok"]
     assert adapter.process_text_event("guest", "stale", phrase, _FakeVoiceResponse(),
                                       captured_route=old) == "ignored_superseded"
@@ -227,8 +227,34 @@ def test_pause_then_final_stop_merges_one_pending_brake(route, monkeypatch):
         release.set()
     assert _wait_until(lambda: first.done + second.done == 1)
     text = "".join(first.deltas + second.deltas)
-    assert text.count("本次带路已结束") == 1 and "等您" not in text
+    assert text.count("停在这里") == 1 and "等您" not in text
     assert state.get_active_task() is None and len(be.nav_states) == 1
+
+
+def test_global_pause_during_escort_braking_cannot_be_resumed_as_a_guest_wait(route, monkeypatch):
+    _, robot, be, state, _, _ = route
+    nav = robot.goto_poi("welcome_origin", escort_to_origin=True)
+    entered, release = threading.Event(), threading.Event()
+    confirm = robot._cancel_and_confirm
+
+    def blocked(task_id):
+        entered.set()
+        assert release.wait(3)
+        return confirm(task_id)
+
+    monkeypatch.setattr(robot, "_cancel_and_confirm", blocked)
+    try:
+        pending = robot.pause_nav(session_id="g", asynchronous=True)
+        assert entered.wait(1) and pending["error"] == "GUEST_STOPPING"
+        state.set_motion_paused(True, "现场临时暂停")
+        denied = robot.goto_poi("front_desk")
+        assert not denied["ok"] and denied["error"] == "MOTION_PAUSED"
+        assert state.get_active_task()["phase"] == "GUEST_STOPPING"
+    finally:
+        release.set()
+    assert robot.stop_feedback(pending["stop_id"]).result(timeout=2)["phase"] == "ENDED"
+    assert not robot.resume_nav(pending["hold_id"], session_id="g")["ok"]
+    assert state.motion_paused and be.nav_states == {nav["task_id"]: "CANCELLED"}
 
 
 @pytest.mark.parametrize("fails", [False, True])
@@ -261,7 +287,7 @@ def test_wait_expiring_during_braking_never_releases_early_or_loses_feedback(rou
         release.set()
     assert _wait_until(lambda: response.done == 1)
     text = "".join(response.deltas)
-    assert ("硬件急停" if fails else "本次带路已结束") in text and "等您" not in text
+    assert ("硬件急停" if fails else "停在这里") in text and "等您" not in text
     assert len(be.nav_states) == 1
     if fails:
         assert state.get_active_task()["phase"] == "STOP_UNCONFIRMED"
@@ -472,7 +498,7 @@ def test_repeated_brakes_have_a_single_final_safety_message(route, monkeypatch, 
     text = "".join(chunk for r in responses for chunk in r.deltas)
     assert text.count("正在确认停车") == 1
     assert text.count("尚未确认停稳") == int(fails)
-    assert text.count("已停稳") + text.count("本次带路已结束") == int(not fails)
+    assert text.count("已停稳") + text.count("停在这里") == int(not fails)
     assert len(be.nav_states) == 1
     if fails:
         assert state.get_active_task()["phase"] == "STOP_UNCONFIRMED"
@@ -833,10 +859,11 @@ def test_preflight_failures_retain_wait_and_do_not_claim_movement(route, monkeyp
     robot.goto_poi("front_desk")
     token = engine.handle_text("g", "停").tool_results[0]["hold_id"]
     fresh = be.fresh_telemetry
+    now_ms = be.health()["velocity_clock_ms"]
     invalid = {
-        "stale": {"velocity_sample_ms": time.monotonic() * 1000 - 501},
+        "stale": {"velocity_sample_ms": now_ms - 501},
         "missing": {"velocity_sample_ms": None},
-        "future": {"velocity_sample_ms": time.monotonic() * 1000 + 30000},
+        "future": {"velocity_sample_ms": now_ms + 30000},
         "cached": {"cached": True}, "alerts": {"alerts": ["fault"]}, "blockers": {"blockers": ["no wheels"]},
     }[sample_fault]
     with monkeypatch.context() as m:
@@ -956,7 +983,7 @@ def test_emergency_during_brake_upgrades_the_open_item_and_never_returns(route, 
     assert _wait_until(lambda: first.done + help_request.done == 1)
     assert first.item_done + help_request.item_done == 1
     assert state.get_active_task() is None and len(be.nav_states) == 1
-    assert "本次带路已结束" in "".join(first.deltas + help_request.deltas)
+    assert "停在这里" in "".join(first.deltas + help_request.deltas)
 
 
 @pytest.mark.parametrize("fails", [True, False])

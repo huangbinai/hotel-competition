@@ -15,6 +15,16 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SECRET_KEY_TAGS = ("token", "secret", "password", "api_key", "app_key")
+_NON_SECRET_TOKEN_KEYS = frozenset(
+    {"max_tokens", "cached_tokens", "prompt_tokens", "completion_tokens", "total_tokens"}
+)
+
+
+def is_secret_key(key: str) -> bool:
+    lower = str(key).lower()
+    if lower in _NON_SECRET_TOKEN_KEYS or lower.endswith("_tokens"):
+        return False
+    return any(tag in lower for tag in SECRET_KEY_TAGS)
 _TOKEN_PARAM_RE = re.compile(
     r"(?i)(token|secret|api[_-]?key|app[_-]?key|password|authorization)=([^\s&;\"']+)"
 )
@@ -201,7 +211,7 @@ class Settings:
         collected_extra = tuple(
             v.strip()
             for k, v in {**file_values, **os_env}.items()
-            if any(tag in k.lower() for tag in SECRET_KEY_TAGS) and isinstance(v, str) and v.strip()
+            if is_secret_key(k) and isinstance(v, str) and v.strip()
         )
         return cls(
             root=base,
@@ -282,7 +292,7 @@ def redact_obj(value: Any, secrets: list[str] | tuple[str, ...] = ()) -> Any:
     if isinstance(value, dict):
         return {
             k: "***"
-            if any(tag in str(k).lower() for tag in SECRET_KEY_TAGS) and v
+            if is_secret_key(str(k)) and v
             else redact_obj(v, secrets)
             for k, v in value.items()
         }

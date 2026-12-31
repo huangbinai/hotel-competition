@@ -1,22 +1,23 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { routeLocationKey, RouterLink } from 'vue-router'
+import { routeLocationKey, routerKey } from 'vue-router'
 import {
   AlertTriangle,
   BedDouble,
   CalendarDays,
   CheckCircle2,
   ClipboardList,
+  CreditCard,
   Filter,
   PackageCheck,
   Plus,
-  RefreshCw,
   Search,
   SlidersHorizontal
 } from 'lucide-vue-next'
 import { useBotState } from '@/composables/useBotState'
 import {
   CORE_ROOM_STATUS_LABELS as coreLabels,
+  formatPoiName,
   PMS_DEPARTMENT_LABELS as departments,
   PMS_TASK_TYPE_LABELS as taskTypeLabels,
   ROOM_STATUS_LABELS as roomLabels
@@ -32,16 +33,36 @@ import {
 } from '@/services/api'
 import SupplyWorkspace from '@/components/SupplyWorkspace.vue'
 import SupplyDialog from '@/components/SupplyDialog.vue'
+import CheckinCompanion from '@/components/dispatch/CheckinCompanion.vue'
 import PmsSlideDrawer from '@/components/PmsSlideDrawer.vue'
 import PmsBookingModal from '@/components/PmsBookingModal.vue'
 import PmsOpsRulesModal from '@/components/PmsOpsRulesModal.vue'
 import PmsManualTaskModal from '@/components/PmsManualTaskModal.vue'
 
-const { showToast, refreshAll, pmsEvent, summary } = useBotState()
+const { showToast, refreshAll, pmsEvent, summary, activeTask: robotActiveTask, snapshot } = useBotState()
 const view = ref<PmsOverview | null>(null)
 const route = inject(routeLocationKey, null)
+const router = inject(routerKey, null)
 const supplyItem = computed(() => typeof route?.query.item === 'string' ? route.query.item : undefined)
-const tab = ref<'rooms' | 'bookings' | 'forecast' | 'tasks'>('rooms')
+const tab = ref<'rooms' | 'bookings' | 'checkin' | 'forecast' | 'tasks'>('rooms')
+const checkinAttention = computed(() => Boolean(robotActiveTask.value?.kind === 'checkin' || snapshot.privacy_session_id))
+const checkinDestination = computed(() => {
+  const t = robotActiveTask.value
+  if (!t) return '一楼自助入住机'
+  return String(t.custom_label || '').trim() || formatPoiName(String(t.target_poi || t.poi_id || '')) || '当前路线'
+})
+let followingCompanion = false
+watch([() => robotActiveTask.value?.kind, () => snapshot.privacy_session_id], ([kind, privacy]) => {
+  if (kind === 'checkin' || privacy) {
+    followingCompanion = true
+    if (route?.query.tab !== 'tasks' && route?.query.tab !== 'forecast') {
+      tab.value = 'checkin'
+    }
+  } else if (kind && followingCompanion) {
+    followingCompanion = false
+    if (kind === 'nav' && router) void router.push('/dispatch')
+  }
+})
 const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
@@ -73,18 +94,33 @@ watch(() => route?.fullPath, () => {
     tab.value = 'forecast'
     return
   }
+  if (route?.query.tab === 'checkin') {
+    tab.value = 'checkin'
+    if (router) {
+      const rest = { ...route.query }
+      delete rest.tab
+      void router.replace({ query: rest })
+    }
+    return
+  }
   if (route?.query.tab !== 'tasks') return
   tab.value = 'tasks'
   taskFilter.value = 'open'
   taskOrigin.value = route.query.origin === 'checkin' ? 'checkin' : ''
   taskSearch.value = taskDepartment.value = taskPriority.value = ''
+  if (router && (route.query.tab || route.query.origin)) {
+    const rest = { ...route.query }
+    delete rest.tab
+    delete rest.origin
+    void router.replace({ query: rest })
+  }
 }, { immediate: true })
 
 const taskPageSize = ref(50)
 const selectedTaskIds = ref<number[]>([])
 const rulesModalOpen = ref(false)
 const manualTaskOpen = ref(false)
-const form = reactive({ booking_ref: '', guest_label: '', room_no: '', check_in: '', check_out: '', guest_count: '' as number | '' })
+const form = reactive({ booking_ref: '', guest_label: '', room_no: '', check_in: '', check_out: '' })
 const rooms = computed(() => view.value?.rooms ?? [])
 const roomMap = computed(() => Object.fromEntries(rooms.value.map(r => [r.room_no, r])))
 const bookings = computed(() => view.value?.bookings ?? [])
@@ -168,10 +204,6 @@ const inProgressTaskCount = computed(() => tasks.value.filter(t => t.status === 
 const filterButtons = computed(() => {
   const list: Array<{ key: string; title: string; count: number; dotClass?: string }> = [
     { key: '', title: '全部', count: rooms.value.length },
-    { key: 'vacant_clean', title: '空净', count: coreCounts.value.vacant_clean, dotClass: 'vacant_clean' },
-    { key: 'occupied', title: '在住', count: coreCounts.value.occupied, dotClass: 'occupied' },
-    { key: 'expected_arrival', title: '预抵', count: coreCounts.value.expected_arrival, dotClass: 'expected_arrival' },
-    { key: 'expected_departure', title: '预离', count: coreCounts.value.expected_departure, dotClass: 'expected_departure' },
     { key: 'dirty', title: '待洁', count: physicalCounts.value.dirty ?? 0, dotClass: 'dirty' },
     { key: 'maintenance', title: '维修', count: physicalCounts.value.maintenance ?? 0, dotClass: 'maintenance' }
   ]
@@ -223,10 +255,6 @@ function selectFloor(f: number) {
 
 const bookingStatusChips = [
   { key: '', label: '全部' },
-  { key: 'arrival', label: '今日预抵' },
-  { key: 'departure', label: '今日预离' },
-  { key: 'reserved', label: '已预订' },
-  { key: 'checked_in', label: '已入住' },
   { key: 'checked_out', label: '已退房' },
   { key: 'cancelled', label: '已取消' }
 ]
@@ -286,6 +314,9 @@ watch([taskFilter, taskSearch, taskDepartment, taskPriority, taskOrigin, taskPag
 })
 watch(taskPages, pages => {
   if (taskPage.value > pages) taskPage.value = pages
+})
+watch(taskPage, () => {
+  selectedTaskIds.value = []
 })
 watch([tab, taskFilter, taskPage, taskSearch, taskDepartment, taskPriority, taskOrigin, taskPageSize, view], async (_, __, onCleanup) => {
   const revision = view.value?.source_revision
@@ -352,6 +383,12 @@ function toggleTaskSelected(id: number) {
 }
 
 const selectableOpenIds = computed(() => filteredTasks.value.filter(t => !['completed', 'cancelled'].includes(t.status)).map(t => t.id))
+watch(selectableOpenIds, ids => {
+  if (!selectedTaskIds.value.length) return
+  const allowed = new Set(ids)
+  const pruned = selectedTaskIds.value.filter(id => allowed.has(id))
+  if (pruned.length !== selectedTaskIds.value.length) selectedTaskIds.value = pruned
+})
 const allVisibleSelected = computed(() => selectableOpenIds.value.length > 0 && selectableOpenIds.value.every(id => selectedTaskIds.value.includes(id)))
 function toggleSelectAll() {
   selectedTaskIds.value = allVisibleSelected.value ? [] : [...selectableOpenIds.value]
@@ -421,6 +458,7 @@ function apply(data: PmsOverview) {
   if (changed) {
     taskPage.value = 1
     taskFilter.value = 'open'
+    selectedTaskIds.value = []
     if (data.staff_tasks_supported === false && tab.value === 'tasks') tab.value = 'rooms'
     selected.value = floor.value = roomFilter.value = search.value = bookingSearch.value = bookingFilter.value = unavailableRoom.value = ''
     bookingPage.value = 1
@@ -428,7 +466,7 @@ function apply(data: PmsOverview) {
     cancelTarget.value = null
     taskDrawerId.value = null
     exceptionsDrawerOpen.value = false
-    Object.assign(form, { booking_ref: '', guest_label: '', room_no: '', guest_count: '', check_in: today.value, check_out: nextDay(today.value) })
+    Object.assign(form, { booking_ref: '', guest_label: '', room_no: '', check_in: today.value, check_out: nextDay(today.value) })
   }
   error.value = ''
 }
@@ -475,12 +513,11 @@ function createBooking() {
   if (!canBook.value || !form.guest_label.trim()) return
   void write(async rev => {
     const result = await api.createBooking({
-      ...form, guest_count: form.guest_count === '' ? undefined : form.guest_count,
+      ...form,
       booking_ref: form.booking_ref.trim() || `BK-${crypto.getRandomValues(new Uint32Array(1))[0].toString(36).toUpperCase()}`
     }, rev)
     const masked = result.booking.guest_label !== form.guest_label.trim()
     form.booking_ref = form.guest_label = form.room_no = bookingSearch.value = bookingFilter.value = ''
-    form.guest_count = ''
     bookingFormOpen.value = false
     bookingPage.value = 1
     return `${result.booking.room_no} 室预订成功${masked ? '，称呼已脱敏为' + result.booking.guest_label : ''}`
@@ -667,9 +704,8 @@ watch(() => summary.value?.pms_summary, stats => {
             营业日 {{ today }}
           </span>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
+        <div v-if="exceptions.length" class="flex flex-wrap items-center gap-2">
           <button
-            v-if="exceptions.length"
             type="button"
             data-testid="pms-exceptions-trigger"
             class="inline-flex min-h-8 items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-semibold text-nanhu-cinnabar transition hover:bg-rose-100"
@@ -677,9 +713,6 @@ watch(() => summary.value?.pms_summary, stats => {
           >
             <AlertTriangle class="h-3.5 w-3.5" />
             <span>运营异常 {{ exceptions.length }}</span>
-          </button>
-          <button class="action" :disabled="loading || busy" @click="load">
-            <RefreshCw :class="{ 'animate-spin': loading }" />刷新
           </button>
         </div>
       </header>
@@ -693,6 +726,10 @@ watch(() => summary.value?.pms_summary, stats => {
             </button>
             <button role="tab" data-testid="pms-tab-bookings" :aria-selected="tab === 'bookings'" @click="tab = 'bookings'">
               <CalendarDays />预订与入住
+            </button>
+            <button role="tab" data-testid="pms-tab-checkin" :aria-selected="tab === 'checkin'" @click="tab = 'checkin'">
+              <CreditCard />自助入住
+              <span v-if="checkinAttention" class="h-2 w-2 rounded-full bg-nanhu-cinnabar" aria-label="有活跃入住伴随或隐私锁" />
             </button>
             <button role="tab" data-testid="pms-tab-forecast" :aria-selected="tab === 'forecast'" @click="tab = 'forecast'">
               <PackageCheck />耗材预测
@@ -851,9 +888,6 @@ watch(() => summary.value?.pms_summary, stats => {
                   <td>
                     <div class="flex flex-wrap items-center gap-1.5">
                       <span class="font-medium text-nanhu-ink">{{ b.guest_label }}</span>
-                      <span class="rounded bg-nanhu-paper px-1.5 py-0.5 text-[11px] text-nanhu-ink-muted">
-                        {{ b.guest_count ? `${b.guest_count} 人` : '按房型' }}
-                      </span>
                     </div>
                     <div class="max-w-52 truncate font-mono text-[11px] text-nanhu-ink-muted" :title="b.booking_ref">
                       {{ b.booking_ref }}
@@ -893,7 +927,12 @@ watch(() => summary.value?.pms_summary, stats => {
           </div>
         </div>
 
-        <!-- Tab 3: Consumables Forecast & Inventory -->
+        <!-- Tab 3: Self Check-in Companion -->
+        <div v-else-if="tab === 'checkin'" data-testid="pms-panel-checkin" class="p-3.5 sm:p-5">
+          <CheckinCompanion :visible="tab === 'checkin'" :destination="checkinDestination" />
+        </div>
+
+        <!-- Tab 4: Consumables Forecast & Inventory -->
         <SupplyWorkspace
           v-else-if="tab === 'forecast'"
           ref="inventoryPanel"
@@ -912,9 +951,9 @@ watch(() => summary.value?.pms_summary, stats => {
         <div v-else class="space-y-3.5 p-3.5 sm:p-5" data-testid="pms-tasks-panel">
           <div v-if="taskOrigin === 'checkin'" class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-nanhu-mist px-3.5 py-2.5 text-xs leading-5 text-nanhu-ink">
             <p>一楼自助入住机求助。请先接手，到现场协助后再结单。隐私锁需单独确认。</p>
-            <RouterLink to="/dispatch?tab=checkin" class="inline-flex min-h-8 items-center font-semibold text-nanhu-jade underline">
+            <button type="button" class="inline-flex min-h-8 items-center font-semibold text-nanhu-jade underline" @click="tab = 'checkin'">
               返回陪护与隐私锁
-            </RouterLink>
+            </button>
           </div>
 
           <!-- 4 Task KPI Cards -->
@@ -1320,19 +1359,19 @@ watch(() => summary.value?.pms_summary, stats => {
             </div>
             <p v-if="!associated.length" class="text-nanhu-ink-muted">当前无关联的在住或有效预订订单。</p>
             <div v-else class="space-y-2">
-              <div v-for="b in associated" :key="b.id" class="flex items-center justify-between rounded-lg border border-nanhu-border bg-white px-3 py-2">
-                <div>
+              <div v-for="b in associated" :key="b.id" class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-nanhu-border bg-white px-3 py-2">
+                <div class="min-w-0">
                   <div class="font-medium text-nanhu-ink">{{ b.guest_label }} <span class="font-mono text-[11px] text-nanhu-ink-muted">{{ b.booking_ref }}</span></div>
                   <div class="text-[11px] text-nanhu-ink-muted">{{ b.check_in || '待核对' }} → {{ b.check_out || '待核对' }}</div>
                 </div>
-                <span :class="['tag', b.status]">{{ bookingLabels[b.status] }}</span>
+                <div class="flex items-center gap-1.5">
+                  <span :class="['tag', b.status]">{{ bookingLabels[b.status] }}</span>
+                  <button v-if="!view.stats.read_only && b.status === 'checked_in'" type="button" class="action !min-h-7 !px-2.5 !py-1 !text-xs" :disabled="invalid" :data-testid="`room-checkout-${b.id}`" @click="act(b, 'checkout')">办理退房</button>
+                  <button v-else-if="!view.stats.read_only && b.status === 'reserved' && inStay(b)" type="button" class="action primary !min-h-7 !px-2.5 !py-1 !text-xs" :disabled="invalid" :data-testid="`room-checkin-${b.id}`" @click="act(b, 'checkin')">办理入住</button>
+                </div>
               </div>
             </div>
           </section>
-
-          <p v-if="!view.stats.read_only && (current.active_booking_ids?.length || associated.some(b => b.status === 'checked_in'))" class="rounded-lg bg-amber-50 px-3 py-2 text-amber-800">
-            此房间当前有在住订单，请在订单中办理退房。
-          </p>
         </div>
 
         <template v-if="current" #footer>
@@ -1399,9 +1438,9 @@ watch(() => summary.value?.pms_summary, stats => {
             <p class="rounded-xl border border-nanhu-border bg-white p-3 leading-5 text-nanhu-ink-muted">
               {{ activeTask.detail }}
             </p>
-            <RouterLink v-if="activeTask.origin === 'checkin'" to="/dispatch?tab=checkin" class="inline-block font-semibold text-nanhu-jade underline">
+            <button v-if="activeTask.origin === 'checkin'" type="button" class="inline-block font-semibold text-nanhu-jade underline" @click="taskDrawerId = null; tab = 'checkin'">
               查看陪护与隐私锁
-            </RouterLink>
+            </button>
           </section>
 
           <p v-if="activeTask.payload?.pending && Object.keys(activeTask.payload.pending).length" class="rounded-lg bg-rose-50 px-3 py-2 text-nanhu-cinnabar">

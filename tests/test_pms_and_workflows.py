@@ -80,7 +80,7 @@ def test_programs_and_checkin_companion_lifecycle() -> None:
     db, state, backend, _, _, wf = _env()
     try:
         progs = wf.list_programs()
-        assert len(progs) == 4
+        assert len(progs) == 5
 
         state.set_motion_paused(True, "test")
         denied = wf.start_program("prog_lobby_solo_dance")

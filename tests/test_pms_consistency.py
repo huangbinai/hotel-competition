@@ -65,21 +65,22 @@ def test_replayed_completion_never_cleans_the_next_cycle(pms, mark_clean):
     pms.state.publish_event.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["apply_checkout_deduction", "reconcile_tasks"])
-def test_checkout_rolls_back_and_retry_deducts_once(pms, failure):
+def test_checkout_rolls_back_and_retry_creates_one_task(pms):
     reservation = book(pms, status="checked_in")
     pms.state.reset_mock()
-    with patch("hotel_bot.pms.adapter." + failure, side_effect=RuntimeError("simulated write failure")):
+    with patch("hotel_bot.pms.adapter.reconcile_tasks", side_effect=RuntimeError("simulated write failure")):
         with pytest.raises(RuntimeError, match="simulated"):
             pms.checkout_booking(reservation["id"])
     assert pms.db.get_room("1501")["status"] == "occupied"
     assert pms.db.get_booking(reservation["id"])["status"] == "checked_in"
-    assert water(pms)["stock"] == 20 and not pms.db.inventory_moves()
+    assert water(pms)["stock"] == 1080 and not pms.db.inventory_moves()
     assert not active(pms, "turnover_clean")
     pms.state.publish_event.assert_not_called()
     assert pms.checkout_booking(reservation["id"])["ok"]
     assert not pms.checkout_booking(reservation["id"])["ok"]
-    assert water(pms)["stock"] == 18 and len(active(pms, "turnover_clean")) == 1
+    # Checkout drives room status and turnover cleaning task without per-room warehouse deduction.
+    assert water(pms)["stock"] == 1080 and not pms.db.inventory_moves()
+    assert len(active(pms, "turnover_clean")) == 1
 
 
 def test_mutations_and_task_updates_share_a_transaction(pms):
@@ -88,7 +89,7 @@ def test_mutations_and_task_updates_share_a_transaction(pms):
             with pytest.raises(RuntimeError, match="fail"):
                 action()
     assert pms.db.get_room("1501")["status"] == "vacant_clean" and not pms.list_bookings()
-    assert water(pms)["stock"] == 20 and not pms.db.inventory_moves()
+    assert water(pms)["stock"] == 1080 and not pms.db.inventory_moves()
     pms.state.publish_event.assert_not_called()
 
 
@@ -99,43 +100,36 @@ def test_same_day_turn_and_a_second_real_checkout(pms):
     arriving = book(pms, "B")
     assert water(pms)["base_demand"][0] == 2
     pms.checkout_booking(stay["id"])
-    assert water(pms)["stock"] == 18 and water(pms)["base_demand"][0] == 0
+    assert water(pms)["stock"] == 1080 and not pms.db.inventory_moves()
     pms.complete_task(active(pms, "turnover_clean")[0]["id"], complete_cleaning=True)
-    assert water(pms)["base_demand"][0] == 0
-    assert pms.checkin_booking(arriving["id"])["ok"] and water(pms)["base_demand"][0] == 0
+    assert pms.checkin_booking(arriving["id"])["ok"]
     pms.checkout_booking(arriving["id"])
-    assert water(pms)["stock"] == 16 and water(pms)["base_demand"][0] == 0
-    assert water(pms, hotel_today() + timedelta(days=1))["base_demand"][0] == 0
+    assert water(pms)["stock"] == 1080 and not pms.db.inventory_moves()
     pms.update_room_status("1501", "vacant_clean")
     pms.update_room_status("1501", "dirty")
     assert water(pms)["base_demand"][0] == 2
 
 
 @pytest.mark.parametrize("initial", [0, 1])
-def test_unissued_items_survive_cleaning_and_are_settled_by_actual_issue(pms, initial):
+def test_checkout_leaves_warehouse_stock_and_moves_clean(pms, initial):
     stock(pms, initial)
     stay = book(pms, status="checked_in")
     deduction = pms.checkout_booking(stay["id"])["deduction"]
-    assert deduction["items"]["water"] == initial and deduction["pending"]["water"] == 2 - initial
-    pms.update_room_status("1501", "vacant_clean")
-    assert water(pms)["base_demand"][0] == 2 - initial
-    assert water(pms, hotel_today() + timedelta(days=1))["pending_issue"] == 2 - initial
-    stock(pms, 10, "receive")
-    assert water(pms)["pending_issue"] == 2 - initial
-    stock(pms, 2 - initial, "issue")
-    assert water(pms)["pending_issue"] == 0 and water(pms)["stock"] == 8 + initial
+    assert deduction == {"deducted": False, "items": {}, "pending": {}}
+    assert water(pms)["stock"] == initial
+    assert not any(m["operation"] == "checkout_deduct" for m in pms.db.inventory_moves())
 
 
 def test_multiple_reorder_cycles_and_no_duplicate_overnight(pms):
-    pms.reconcile_tasks()
+    stock(pms, 10)  # Drop below 225-room safety stock to trigger replenishment order
     first = active(pms, "consumables_replenish")[0]
     with pytest.raises(PmsValidationError, match="INVENTORY_REQUIRED"):
         pms.complete_task(first["id"])
     pms.reconcile_tasks(hotel_today() + timedelta(days=1))
     assert [t["id"] for t in active(pms, "consumables_replenish")] == [first["id"]]
-    stock(pms, 100)
+    stock(pms, 2600)
     assert not active(pms, "consumables_replenish")
-    stock(pms, 95, "issue")
+    stock(pms, 2500, "issue")
     reopened = active(pms, "consumables_replenish")[0]
     assert reopened["id"] != first["id"]
     assert next(o for o in pms.overview()["replenishment_orders"] if o["item"] == "water")["task_id"] == reopened["id"]
@@ -209,8 +203,7 @@ def configure(mgr, data, name="a", activate=True):
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=data)))
 
 
-@pytest.mark.parametrize("fail_at", ["deduction", "overview"])
-def test_external_retry_reconfiguration_and_restart_preserve_last_success(pms, tmp_path, fail_at):
+def test_external_retry_reconfiguration_and_restart_preserve_last_success(pms, tmp_path):
     mgr = manager(pms, tmp_path)
     data = snapshot()
     first = configure(mgr, data)
@@ -219,9 +212,8 @@ def test_external_retry_reconfiguration_and_restart_preserve_last_success(pms, t
         stock(ext, 20)
     data["rooms"][0]["status"] = "dirty"
     data["bookings"][0]["status"] = "checked_out"
-    target = "hotel_bot.pms.sources.apply_checkout_deduction" if fail_at == "deduction" else "hotel_bot.pms.sources.HttpPmsAdapter.overview"
     try:
-        with patch(target, side_effect=RuntimeError("simulated")), pytest.raises(PmsValidationError, match="PMS_SYNC_FAILED"):
+        with patch("hotel_bot.pms.sources.HttpPmsAdapter.overview", side_effect=RuntimeError("simulated")), pytest.raises(PmsValidationError, match="PMS_SYNC_FAILED"):
             mgr.switch("external_http", rev)
         old = mgr.overview()
         assert old["source_revision"] == rev and old["bookings"][0]["status"] == "checked_in"
@@ -230,8 +222,9 @@ def test_external_retry_reconfiguration_and_restart_preserve_last_success(pms, t
         mgr = manager(pms, tmp_path)
         for _ in range(2):
             result = configure(mgr, data)
-            assert result["forecast"][0]["stock"] == 18
-            assert len([m for m in result["inventory_moves"] if m["operation"] == "checkout_deduct" and m["item"] == "water"]) == 1
+            # External checkouts do not spam per-room checkout_deduct warehouse moves.
+            assert result["forecast"][0]["stock"] == 20
+            assert not [m for m in result["inventory_moves"] if m["operation"] == "checkout_deduct"]
     finally:
         mgr.close()
 
@@ -292,7 +285,8 @@ def test_failed_plugin_validation_leaves_registration_and_revision_untouched(pms
 
 
 def test_custom_reorder_point_without_par_always_gives_actionable_quantity(pms):
-    pms.change_inventory("water", operation="settings", revision=0, safety=0, daily_bias=0,
+    stock(pms, 20)
+    pms.change_inventory("water", operation="settings", revision=water(pms)["revision"], safety=0, daily_bias=0,
                          reorder_point=20, par_level=0)
     assert water(pms)["recommended_order_qty"] == 1
     stock(pms, 1, "receive")
@@ -321,7 +315,7 @@ def test_snapshot_refresh_and_source_replacement_use_the_same_durable_baseline(p
             stock(ext, 20)
         data["rooms"][0]["status"] = "dirty"
         data["bookings"].clear()
-        assert configure(mgr, data)["forecast"][0]["stock"] == 18
-        assert configure(mgr, data)["forecast"][0]["stock"] == 18
+        assert configure(mgr, data)["forecast"][0]["stock"] == 20
+        assert configure(mgr, data)["forecast"][0]["stock"] == 20
     finally:
         mgr.close()

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { createMemoryHistory, createRouter } from 'vue-router'
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import App from '@/App.vue'
 import dashboardRouter from '@/router'
 import ProgramDirector from '@/components/programs/ProgramDirector.vue'
@@ -63,7 +63,7 @@ describe('现场导演与安全复核', () => {
     expect(w.text()).toContain('摄影师 · 必需确认，不可跳过')
     expect(w.text()).not.toContain('跳过本步')
     await w.findAll('button').find(b => b.text() === '全屏导演台')!.trigger('click')
-    await w.findAll('button').find(b => b.text() === '紧急急停')!.trigger('click')
+    await w.findAll('button').find(b => b.text() === '软件急停')!.trigger('click')
     expect(emergency).toHaveBeenCalledOnce()
     poll.mockResolvedValue({ active: { ...live, version: 2, wait_mode: 'optional' } })
     await w.vm.load()
@@ -93,20 +93,19 @@ describe('现场导演与安全复核', () => {
     w.unmount()
   })
 
-  it('ignores an out-of-order preflight after switching modes and never starts on its own', async () => {
+  it('ignores an out-of-order preflight and never starts on its own', async () => {
     let resolve!: (value: Report) => void
     vi.spyOn(api, 'getProgramPreflight').mockReturnValueOnce(new Promise(r => { resolve = r }))
-      .mockResolvedValue({ ...report, static_mode: true, needs_supervision: false })
-    const w = mount(ProgramPreflight, { props: { program: show, initialStatic: false, blocked: false, starting: false } })
-    await w.findAll('[role=group] button')[1].trigger('click')
+      .mockResolvedValue({ ...report, needs_supervision: false })
+    const w = mount(ProgramPreflight, { props: { program: show, blocked: false, starting: false } })
+    await w.get('footer button').trigger('click')
     await flushPromises()
     resolve(report)
     await flushPromises()
-    expect(w.text()).toContain('仍会向设备下发')
-    expect(w.text()).not.toContain('全程监护')
+    expect(w.text()).not.toContain('静态版')
     expect(w.emitted('start')).toBeUndefined()
     await w.get('footer button.primary').trigger('click')
-    expect(w.emitted('start')).toEqual([[true, false]])
+    expect(w.emitted('start')).toEqual([[false, false]])
     w.unmount()
   })
 
@@ -140,20 +139,16 @@ describe('现场导演与安全复核', () => {
     w.unmount()
   })
 
-  it('lets reviewers isolate differences without checking the approval box', async () => {
+  it('renders review items cleanly without static-mode toggles or handoff hints', async () => {
     const source = { ...show, review_state: 'pending' as const }
     vi.spyOn(api, 'reviewProgram').mockResolvedValue({ ok: true, program: source, preview_id: 'test-review' })
     const approve = vi.spyOn(api, 'approveProgram')
     const w = mount(ProgramReview, { props: { source } })
     await flushPromises()
     expect(w.get('ol').text()).toContain('摄影师 · 必需确认')
-    const picker = w.get('[aria-label="审核版本"]')
-    await picker.get('input').setValue(true)
-    expect(w.findAll('ol li')).toHaveLength(1)
-    expect(w.get('ol').text()).toContain('开场舞')
-    await picker.findAll('button')[1].trigger('click')
-    expect(w.get('ol').text()).toContain('请大家一起祝福新人！')
-    expect(w.get('ol').text()).not.toContain('净空 ≥ 2 米')
+    expect(w.find('[aria-label="审核版本"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('静态版')
+    expect(w.text()).not.toContain('交还司仪')
     expect(w.get('footer button').attributes('disabled')).toBeDefined()
     expect(approve).not.toHaveBeenCalled()
     w.unmount()
@@ -183,67 +178,31 @@ describe('现场导演与安全复核', () => {
     w.unmount()
   })
 
-  it('includes the selected buffer in the schedule estimate and request', async () => {
+  it('omits buffer_sec and static fallback checkbox from schedule form and payload', async () => {
     vi.spyOn(api, 'getSchedules').mockResolvedValue({ schedules: [] })
     const save = vi.spyOn(api, 'scheduleProgram').mockRejectedValue(new Error('时段重叠'))
     const w = mount(ProgramSchedules, { props: { programs: [show] } })
     await flushPromises()
     await w.get('header button').trigger('click')
-    expect(w.text()).toContain('冲突检查按约 91 秒')
-    const field = w.findAll('label').find(label => label.text().includes('现场等待与转场预留'))!
-    await field.get('select').setValue('120')
-    expect(w.text()).toContain('冲突检查按约 151 秒')
+    expect(w.text()).not.toContain('现场等待与转场预留')
+    expect(w.text()).not.toContain('安全降级策略')
+    expect(w.text()).not.toContain('静态演出')
     await w.get('form').trigger('submit')
-    expect(save).toHaveBeenCalledWith(expect.objectContaining({ buffer_sec: 120 }))
+    expect(save).toHaveBeenCalledOnce()
+    expect(save.mock.calls[0][0]).not.toHaveProperty('buffer_sec')
+    expect(save.mock.calls[0][0].fallback_static).toBe(false)
     w.unmount()
   })
 })
 
-describe('只读现场提示屏', () => {
-  it.each([
-    ['host', '请等待摄影师确认构图', '准备就绪后，请向导演示意'],
-    ['photo', '请核对构图，向导演示意', '请等待司仪示意']
-  ])('directs only the responsible person on the %s display', async (role, photoPrompt, hostPrompt) => {
-    vi.useFakeTimers()
+describe('独立路由重定向', () => {
+  it.each(['/debug', '/programs/cues/host', '/programs/cues/photo'])('redirects removed route %s back to dashboard', async path => {
     const history = createMemoryHistory()
-    history.replace(`/programs/cues/${role}`)
+    history.replace(path)
     const router = createRouter({ history, routes: dashboardRouter.options.routes })
-    const read = vi.spyOn(api, 'getProgramCues').mockResolvedValue({ active: live })
-    const w = mount(App, { global: { plugins: [router] } })
+    await router.push(path)
     await router.isReady()
-    await flushPromises()
-    expect(w.get('h2').text()).toBe(photoPrompt)
-    read.mockResolvedValue({ active: { ...live, wait_role: 'host' } })
-    await vi.advanceTimersByTimeAsync(260)
-    expect(w.get('h2').text()).toBe(hostPrompt)
-    read.mockResolvedValue({ active: { ...live, transitioning: true } })
-    await vi.advanceTimersByTimeAsync(260)
-    expect(w.get('h2').text()).toBe('正在切换环节')
-    expect(w.text()).not.toContain('下一句')
-    w.unmount()
-  })
-
-  it.each(['photo', 'host'])('opens %s with one read-only endpoint and discards stale cues', async role => {
-    vi.useFakeTimers()
-    const history = createMemoryHistory()
-    history.replace(`/programs/cues/${role}`)
-    const router = createRouter({ history, routes: dashboardRouter.options.routes })
-    const body = { active: { ...live, status: 'running', step_type: 'countdown_photo', countdown_left: 1, current_line: '请看镜头。' } }
-    const fetcher = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => body })
-      .mockReturnValueOnce(new Promise(() => {}))
-    vi.stubGlobal('fetch', fetcher)
-    const w = mount(App, { global: { plugins: [router] } })
-    await router.isReady()
-    await flushPromises()
-    expect(w.text()).toContain(role === 'photo' ? '按快门' : '请看镜头。')
-    expect(w.findAll('button, a, form')).toHaveLength(0)
-    expect(WebSocket).not.toHaveBeenCalled()
-    await vi.advanceTimersByTimeAsync(1300)
-    expect(w.text()).toContain('信号中断')
-    expect(w.text()).not.toContain('按快门')
-    expect(w.text()).not.toContain('请看镜头。')
-    expect(fetcher.mock.calls.every(([path, options]) => path === '/api/programs/cues' && !options.method)).toBe(true)
-    w.unmount()
+    expect(router.currentRoute.value.path).toBe('/')
   })
 
   it('opens ProgramReview on composer @generated and closes ClearanceBlockedModal on retry', async () => {
@@ -268,7 +227,7 @@ describe('只读现场提示屏', () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/programs', component: ProgramsView }] })
     await router.push('/programs')
     await router.isReady()
-    const w = mount(ProgramsView, { global: { plugins: [router] } })
+    const w = mount(RouterView, { global: { plugins: [router] } })
     await flushPromises()
     await w.findAll('button').find(b => b.text().includes('AI'))?.trigger('click')
     await flushPromises()

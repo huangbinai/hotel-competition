@@ -150,7 +150,7 @@ class Playback:
     def _speak(self, text: str, lang: str) -> None:
         self.check()
         self.speaking = True
-        res = self.robot.play_tts(text, lang=lang, is_interrupted=True)
+        res = self.robot.play_tts(text, lang=lang, is_interrupted=True, authorize=self.check)
         self._track("speech", res, max(10, speech_seconds(text, lang) * 2 + 5))
 
     def _move(self, gid: str, seconds: float) -> None:

@@ -42,21 +42,21 @@ def demo_rooms() -> list[tuple[str, int, str, str, str]]:
 
 SEED_ROOMS = demo_rooms()
 
-# Demo inventory, not a hotel stock list: (item, label_zh, unit, stock, safety, daily_bias, par_level, reorder_point).
+# 225-room hotel baseline inventory: (item, label_zh, unit, stock, safety, daily_bias, par_level, reorder_point).
 SEED_INVENTORY: list[tuple[str, str, str, int, int, int, int, int]] = [
-    ("water", "饮用水", "瓶", 20, 20, 4, 90, 35),
-    ("dental", "牙具套装", "套", 36, 10, 1, 60, 18),
-    ("slippers", "一次性拖鞋", "双", 120, 10, -1, 120, 18),
-    ("shampoo", "洗发露", "瓶", 15, 5, 0, 30, 10),
-    ("wash", "沐浴露", "瓶", 110, 5, 1, 110, 10),
-    ("paper", "纸巾", "盒", 50, 10, 2, 60, 18),
-    ("comb", "梳子", "把", 20, 5, 0, 40, 10),
-    ("shower_cap", "浴帽", "个", 12, 4, -1, 30, 8),
-    ("shaving_kit", "剃须套装", "套", 35, 5, -2, 40, 10),
-    ("child_dental", "儿童牙具", "套", 4, 2, 0, 12, 4),
-    ("child_slippers", "儿童拖鞋", "双", 10, 2, 0, 12, 4),
-    ("coffee", "咖啡包", "包", 30, 10, 2, 60, 18),
-    ("tea", "茶包", "包", 75, 10, 0, 75, 18),
+    ("water", "饮用水", "瓶", 1080, 750, 0, 2500, 1200),
+    ("dental", "牙具套装", "套", 920, 350, 0, 1200, 550),
+    ("slippers", "一次性拖鞋", "双", 1060, 420, 0, 1400, 650),
+    ("shampoo", "洗发露", "瓶", 1180, 480, 0, 1600, 750),
+    ("wash", "沐浴露", "瓶", 1240, 480, 0, 1600, 750),
+    ("paper", "纸巾", "盒", 1120, 480, 0, 1600, 750),
+    ("comb", "梳子", "把", 460, 180, 0, 600, 280),
+    ("shower_cap", "浴帽", "个", 430, 180, 0, 600, 280),
+    ("shaving_kit", "剃须套装", "套", 410, 180, 0, 600, 280),
+    ("child_dental", "儿童牙具", "套", 120, 45, 0, 160, 70),
+    ("child_slippers", "儿童拖鞋", "双", 130, 45, 0, 160, 70),
+    ("coffee", "咖啡包", "包", 880, 650, 0, 2200, 1000),
+    ("tea", "茶包", "包", 1680, 650, 0, 2200, 1000),
 ]
 
 SEED_PROGRAMS: list[dict[str, Any]] = [
@@ -112,6 +112,19 @@ SEED_PROGRAMS: list[dict[str, Any]] = [
              "static_text": "愿您在南湖畔度过一段轻松愉快的时光！"},
         ],
     },
+    {
+        "program_id": "prog_lobby_bilingual_welcome",
+        "name": "初见南湖 · 中英双语大堂迎宾",
+        "theme": "lobby_activity",
+        "description": "无肢体动作的中英双语短场，适合到店高峰：双语问候、入住指引与温馨收尾",
+        "items": [
+            {"type": "head_screen", "label": "欢迎横幅主题屏", "asset_id": "hotel_banner_welcome", "duration_sec": 0.5},
+            {"type": "speech", "label": "中文迎宾问候", "text": "欢迎光临嘉兴南湖雷迪森酒店，一路辛苦了！", "duration_sec": 1.0},
+            {"type": "speech", "label": "英文欢迎辞", "text": "Welcome to Radisson Nanhu. Our front desk team is here to help you check in.", "lang": "en", "duration_sec": 1.0},
+            {"type": "speech", "label": "入住与寄存指引", "text": "办理入住或寄存行李，请前往一楼前台，也可以在自助入住机快速办理。", "duration_sec": 1.0},
+            {"type": "expression", "label": "微笑送别", "expression_id": "smile", "duration_sec": 1.0},
+        ],
+    },
 ]
 
 
@@ -125,6 +138,7 @@ class Database:
         self._seed_inventory = SEED_INVENTORY if seed_pms else []
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._closed = False
         self._tx_depth = 0
 
     def open(self) -> None:
@@ -134,47 +148,68 @@ class Database:
             if str(self.path) != ":memory:":
                 self.path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(self.path), check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA busy_timeout=5000")
-            self._conn = conn
-            self._init_schema()
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("PRAGMA busy_timeout=5000")
+                self._conn = conn
+                self._init_schema()
+                self._closed = False
+            except BaseException:
+                self._conn = None
+                conn.close()
+                raise
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
 
     def _require(self) -> sqlite3.Connection:
         if self._conn is None:
+            if self._closed:
+                raise RuntimeError("Database is closed; call open() explicitly to reopen it")
             self.open()
         assert self._conn is not None
         return self._conn
 
     @contextmanager
+    def synchronized(self) -> Iterator[None]:
+        """Keep a companion in-memory view protected through commit and rollback."""
+        with self._lock:
+            yield
+
+    @contextmanager
     def transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
-        """Thread-safe nestable atomic SQLite transaction with rollback on error."""
+        """One snapshot from the first SELECT, with independent rollback for nested operations."""
         with self._lock:
             conn = self._require()
+            # sqlite3's implicit transaction starts on the first write. A mutex
+            # alone cannot keep two SELECTs consistent across WAL connections.
+            savepoint = f"nested_{self._tx_depth}" if self._tx_depth else None
+            if savepoint:
+                conn.execute(f"SAVEPOINT {savepoint}")
+            else:
+                conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             self._tx_depth += 1
             try:
-                if immediate and self._tx_depth == 1:
-                    conn.execute("BEGIN IMMEDIATE")
                 yield conn
-                if self._tx_depth == 1:
+                if savepoint:
+                    conn.execute(f"RELEASE {savepoint}")
+                else:
                     conn.commit()
-            except Exception:
-                if self._tx_depth == 1:
+            except BaseException:
+                if savepoint and conn.in_transaction:
+                    conn.execute(f"ROLLBACK TO {savepoint}")
+                    conn.execute(f"RELEASE {savepoint}")
+                else:
                     conn.rollback()
                 raise
             finally:
                 self._tx_depth -= 1
-
-    def _maybe_commit(self) -> None:
-        if self._tx_depth == 0 and self._conn is not None:
-            self._conn.commit()
 
     def _init_schema(self) -> None:
         conn = self._require()
@@ -463,6 +498,7 @@ class Database:
                 "revision": "INTEGER NOT NULL DEFAULT 1",
                 "is_template": "INTEGER NOT NULL DEFAULT 0",
                 "review_state": "TEXT NOT NULL DEFAULT 'manual'",
+                "archived": "INTEGER NOT NULL DEFAULT 0",
             },
             "program_runs": {
                 "steps_json": "TEXT NOT NULL DEFAULT '[]'",
@@ -571,6 +607,24 @@ class Database:
         conn.execute(
             "UPDATE programs SET theme = 'lobby_activity' WHERE program_id = 'prog_lobby_solo_dance' AND theme = 'vip_ceremony'"
         )
+        add_bilingual = conn.execute(
+            "INSERT OR IGNORE INTO program_migrations (name, applied_at) VALUES ('seed-bilingual-welcome', ?)", (ts,),
+        ).rowcount
+        if add_bilingual:
+            bilingual = next((p for p in SEED_PROGRAMS if p["program_id"] == "prog_lobby_bilingual_welcome"), None)
+            if bilingual:
+                conn.execute(
+                    "INSERT OR IGNORE INTO programs (program_id, name, theme, description, items_json, updated_at, archived) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 0)",
+                    (
+                        bilingual["program_id"],
+                        bilingual["name"],
+                        bilingual["theme"],
+                        bilingual["description"],
+                        json.dumps(bilingual["items"], ensure_ascii=False),
+                        ts,
+                    ),
+                )
         conn.commit()
 
     def ping(self) -> bool:
@@ -588,12 +642,11 @@ class Database:
     ) -> int:
         stamp = ts or now_iso()
         data = json.dumps(payload or {}, ensure_ascii=False)
-        with self._lock:
-            cur = self._require().execute(
+        with self.transaction() as conn:
+            cur = conn.execute(
                 "INSERT INTO events (ts, category, name, payload_json) VALUES (?, ?, ?, ?)",
                 (stamp, category, name, data),
             )
-            self._maybe_commit()
             return int(cur.lastrowid)
 
     def list_events(self, limit: int = 50) -> list[dict[str, Any]]:
@@ -649,8 +702,8 @@ class Database:
         cached_tokens: int | None = None,
         ts: str | None = None,
     ) -> int:
-        with self._lock:
-            cur = self._require().execute(
+        with self.transaction() as conn:
+            cur = conn.execute(
                 """
                 INSERT INTO dialogue_turns (
                     ts, session_id, lang, channel, user_text, normalized_text,
@@ -671,7 +724,6 @@ class Database:
                     cached_tokens,
                 ),
             )
-            self._maybe_commit()
             return int(cur.lastrowid)
 
     def count_dialogue_turns(self) -> int:
@@ -697,12 +749,11 @@ class Database:
         return d
 
     def record_alert(self, level: str, code: str, message: str, *, ts: str | None = None) -> int:
-        with self._lock:
-            cur = self._require().execute(
+        with self.transaction() as conn:
+            cur = conn.execute(
                 "INSERT INTO alerts (ts, level, code, message, acknowledged, resolved) VALUES (?, ?, ?, ?, 0, 0)",
                 (ts or now_iso(), level.upper(), code, message),
             )
-            self._maybe_commit()
             return int(cur.lastrowid)
 
     def get_alert(self, alert_id: int) -> dict[str, Any] | None:
@@ -712,7 +763,7 @@ class Database:
 
     def ack_alert(self, alert_id: int) -> dict[str, Any] | None:
         ts = now_iso()
-        with self.transaction() as conn:
+        with self.transaction(immediate=True) as conn:
             row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
             if row is None:
                 return None
@@ -726,7 +777,7 @@ class Database:
 
     def resolve_alert(self, alert_id: int, resolution_code: str = "handled_onsite") -> dict[str, Any] | None:
         ts = now_iso()
-        with self.transaction() as conn:
+        with self.transaction(immediate=True) as conn:
             row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
             if row is None:
                 return None
@@ -793,8 +844,8 @@ class Database:
         normalized = sorted({str(f).strip().upper() for f in floors if str(f).strip()})
         if "1F" not in normalized:
             normalized.insert(0, "1F")
-        with self._lock:
-            self._require().execute(
+        with self.transaction() as conn:
+            conn.execute(
                 """
                 INSERT INTO floor_whitelist (role, floors_json, updated_at)
                 VALUES (?, ?, ?)
@@ -802,7 +853,6 @@ class Database:
                 """,
                 (role, json.dumps(normalized), now_iso()),
             )
-            self._maybe_commit()
         return normalized
 
     # --- PMS rooms / bookings / inventory ---
@@ -844,9 +894,9 @@ class Database:
 
     def pms_snapshot(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Keep all active stays, even when newer closed records exceed the history window."""
-        with self._lock:
+        with self.transaction() as conn:
             rooms = self.list_rooms()
-            rows = self._require().execute(
+            rows = conn.execute(
                 f"SELECT {BOOKING_COLUMNS} FROM pms_bookings WHERE status IN ('reserved','checked_in') OR id IN "
                 "(SELECT id FROM pms_bookings ORDER BY id DESC LIMIT 500) ORDER BY id DESC"
             ).fetchall()
@@ -911,7 +961,7 @@ class Database:
     def checkin_booking_atomic(self, booking_id: int) -> dict[str, Any]:
         """Atomically validate booking + room state and perform check-in."""
         ts = now_iso()
-        with self.transaction() as conn:
+        with self.transaction(immediate=True) as conn:
             bk_row = conn.execute(f"SELECT {BOOKING_COLUMNS} FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
             if bk_row is None:
                 return {"ok": False, "error": "BOOKING_NOT_FOUND"}
@@ -957,7 +1007,7 @@ class Database:
     def checkout_booking_atomic(self, booking_id: int) -> dict[str, Any]:
         """Atomically validate booking state and perform check-out."""
         ts = now_iso()
-        with self.transaction() as conn:
+        with self.transaction(immediate=True) as conn:
             bk_row = conn.execute(f"SELECT {BOOKING_COLUMNS} FROM pms_bookings WHERE id = ?", (booking_id,)).fetchone()
             if bk_row is None:
                 return {"ok": False, "error": "BOOKING_NOT_FOUND"}
@@ -1288,6 +1338,48 @@ class Database:
             cur = conn.execute("DELETE FROM programs WHERE program_id = ?", (program_id,))
         return cur.rowcount > 0
 
+    def set_program_archived(self, program_id: str, archived: bool) -> dict[str, Any] | None:
+        ts = now_iso()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE programs SET archived = ?, revision = revision + 1, updated_at = ? WHERE program_id = ?",
+                (int(archived), ts, program_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            return self.get_program(program_id)
+
+    def restore_seed_programs(self) -> int:
+        """Restore missing or archived curated demo programs without touching active ones."""
+        ts = now_iso()
+        restored = 0
+        with self.transaction(immediate=True) as conn:
+            for prog in SEED_PROGRAMS:
+                row = conn.execute(
+                    "SELECT archived FROM programs WHERE program_id = ?", (prog["program_id"],),
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO programs (program_id, name, theme, description, items_json, updated_at, is_template, review_state, archived) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 0, 'manual', 0)",
+                        (
+                            prog["program_id"],
+                            prog["name"],
+                            prog["theme"],
+                            prog["description"],
+                            json.dumps(prog["items"], ensure_ascii=False),
+                            ts,
+                        ),
+                    )
+                    restored += 1
+                elif int(row["archived"] or 0):
+                    conn.execute(
+                        "UPDATE programs SET archived = 0, revision = revision + 1, updated_at = ? WHERE program_id = ?",
+                        (ts, prog["program_id"]),
+                    )
+                    restored += 1
+        return restored
+
     def record_program_run(
         self,
         program_id: str,
@@ -1298,12 +1390,11 @@ class Database:
         ts: str | None = None,
         schedule_id: str | None = None,
     ) -> int:
-        with self._lock:
-            cur = self._require().execute(
+        with self.transaction() as conn:
+            cur = conn.execute(
                 "INSERT INTO program_runs (ts, program_id, name, status, detail, schedule_id) VALUES (?, ?, ?, ?, ?, ?)",
                 (ts or now_iso(), program_id, name, status, detail, schedule_id),
             )
-            self._maybe_commit()
             return int(cur.lastrowid)
 
     def update_program_run(
@@ -1395,8 +1486,8 @@ class Database:
         alert_id: int | None = None,
     ) -> dict[str, Any]:
         ts = now_iso()
-        with self._lock:
-            self._require().execute(
+        with self.transaction() as conn:
+            conn.execute(
                 """
                 INSERT INTO checkin_sessions
                     (session_id,guest_label,lang,step,status,retries,updated_at,privacy_hold,stop_unconfirmed,help_reason,alert_id)
@@ -1409,7 +1500,6 @@ class Database:
                 (session_id, sanitize_guest_label(guest_label), lang, step, status, retries, ts,
                  int(privacy_hold), int(privacy_hold and stop_unconfirmed), help_reason, alert_id),
             )
-            self._maybe_commit()
             return self.get_checkin_session(session_id)
 
     def recover_checkins(self) -> str | None:
@@ -1628,6 +1718,28 @@ class Database:
             conn.execute(
                 "UPDATE program_schedules SET next_run_at=? WHERE schedule_id=? AND enabled=1 AND next_run_at IS NULL",
                 (due, schedule_id),
+            )
+
+    def claim_schedule(self, row: dict[str, Any], fired_at: str, next_run_at: str | None) -> bool:
+        """Atomically consume only the occurrence and settings inspected by this scheduler."""
+        with self.transaction(immediate=True) as conn:
+            return conn.execute(
+                "UPDATE program_schedules SET last_fired_at=?, enabled=?, next_run_at=?, "
+                "last_status='claimed', last_detail='' WHERE schedule_id=? AND enabled=1 "
+                "AND program_id=? AND next_run_at IS ? AND last_fired_at IS ? AND schedule_type=? "
+                "AND cron_expr IS ? AND run_at IS ? AND fallback_static=? AND busy_wait_sec=? AND buffer_sec=?",
+                (fired_at, int(next_run_at is not None), next_run_at, row["schedule_id"], row["program_id"],
+                 row["next_run_at"], row["last_fired_at"], row["schedule_type"], row["cron_expr"], row["run_at"],
+                 int(row["fallback_static"]), row["busy_wait_sec"], row["buffer_sec"]),
+            ).rowcount == 1
+
+    def finish_schedule(self, schedule_id: str, fired_at: str, status: str, detail: str) -> None:
+        """A late receipt cannot overwrite a newer occurrence or undo an operator's pause."""
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE program_schedules SET last_status=?, last_detail=? "
+                "WHERE schedule_id=? AND last_fired_at=? AND last_status='claimed'",
+                (status, detail, schedule_id, fired_at),
             )
 
     def mark_schedule_fired(

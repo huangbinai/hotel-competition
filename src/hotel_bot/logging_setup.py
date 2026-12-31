@@ -28,15 +28,19 @@ class SecretMaskingFilter(logging.Filter):
     def __init__(self, secrets: list[str] | tuple[str, ...] = ()) -> None:
         super().__init__()
         self._lock = threading.Lock()
-        self._secrets = list(dict.fromkeys(s for s in secrets if s))
+        self._secrets = list(dict.fromkeys(s for s in secrets if s and len(s) >= 4))
+
+    def get_secrets(self) -> list[str]:
+        with self._lock:
+            return list(self._secrets)
 
     def update_secrets(self, secrets: list[str] | tuple[str, ...]) -> None:
         with self._lock:
-            self._secrets = list(dict.fromkeys(s for s in secrets if s))
+            self._secrets = list(dict.fromkeys(s for s in secrets if s and len(s) >= 4))
 
     def add_secret(self, secret: str) -> None:
         clean = (secret or "").strip()
-        if not clean:
+        if len(clean) < 4:
             return
         with self._lock:
             if clean not in self._secrets:
@@ -56,6 +60,18 @@ class SecretMaskingFilter(logging.Filter):
         return True
 
 
+class RedactingFormatter(logging.Formatter):
+    """Mask configured secrets across formatted messages, tracebacks, and stack traces."""
+
+    def __init__(self, fmt: str, secret_filter: SecretMaskingFilter) -> None:
+        super().__init__(fmt)
+        self._secret_filter = secret_filter
+
+    def format(self, record: logging.LogRecord) -> str:
+        rendered = super().format(record)
+        return redact_text(rendered, self._secret_filter.get_secrets())
+
+
 class RingBufferHandler(logging.Handler):
     """Thread-safe in-memory log buffer exposed at GET /api/debug/logs."""
 
@@ -71,7 +87,7 @@ class RingBufferHandler(logging.Handler):
 
     def add_secret(self, secret: str) -> None:
         clean = (secret or "").strip()
-        if not clean:
+        if len(clean) < 4:
             return
         with self._lock:
             if clean not in self._secrets:
@@ -121,7 +137,7 @@ def get_ring_buffer() -> RingBufferHandler:
 def register_runtime_secret(secret: str) -> None:
     """Thread-safely register a runtime secret across all active log filters and ring buffer."""
     clean = (secret or "").strip()
-    if not clean:
+    if len(clean) < 4:
         return
     with _secrets_lock:
         if clean not in _runtime_secrets:
@@ -143,8 +159,8 @@ def setup_logging(settings: Settings) -> RingBufferHandler:
     root_logger = logging.getLogger()
     root_logger.setLevel(level)
 
-    fmt = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
     mask_filter = SecretMaskingFilter(secrets)
+    fmt = RedactingFormatter("%(asctime)s %(levelname)s [%(name)s] %(message)s", mask_filter)
     with _secrets_lock:
         _active_filters.add(mask_filter)
 
@@ -152,6 +168,11 @@ def setup_logging(settings: Settings) -> RingBufferHandler:
     ring.set_secrets(secrets)
     ring.setFormatter(fmt)
     ring.setLevel(level)
+    for existing_filter in list(ring.filters):
+        if isinstance(existing_filter, SecretMaskingFilter):
+            ring.removeFilter(existing_filter)
+            with _secrets_lock:
+                _active_filters.discard(existing_filter)
 
     # Keep setup idempotent across app restarts in tests.
     for handler in list(root_logger.handlers):

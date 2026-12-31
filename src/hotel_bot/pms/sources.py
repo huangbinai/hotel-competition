@@ -10,8 +10,9 @@ from inspect import signature
 import json
 import logging
 from pathlib import Path
+from random import Random
 import re
-from threading import Event, Lock, RLock, Thread
+from threading import Event, Lock, RLock, Thread, current_thread
 from typing import Any, Iterator, Protocol
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -37,7 +38,7 @@ from .adapter import (
     hotel_today,
     publish_pms_event,
 )
-from .bom import arrival_guests, valid_guest_count
+from .bom import arrival_guests, get_room_bom, valid_guest_count
 from .tasks import apply_checkout_deduction
 from .validation import validation_report
 from .supply import inventory_history
@@ -76,52 +77,394 @@ class DemoPmsAdapter(EmbeddedPmsAdapter):
             checkout_cutoff_hour=checkout_cutoff_hour,
             default_horizon_days=default_horizon_days,
         )
-        # The physical robot never auto-generates guest activity. The dashboard always
-        # reads this same 225-room ledger, including any previously saved work.
-        if state is not None and state.mock:
-            try:
-                with db.transaction(immediate=True) as conn:
-                    # An empty booking list alone does not mean a ledger is unused.
-                    # A desk may already have blocked a room or started a purchase.
-                    used = conn.execute(
-                        "SELECT EXISTS(SELECT 1 FROM pms_bookings) "
-                        "OR EXISTS(SELECT 1 FROM pms_rooms WHERE status <> 'vacant_clean') "
-                        "OR EXISTS(SELECT 1 FROM pms_inventory_moves) OR EXISTS(SELECT 1 FROM pms_purchases)"
-                    ).fetchone()[0]
-                    if not used:
-                        self.seed_stays(hotel_today())
-            except Exception:
-                db.close()
-                raise
+        # Local 225-room hotel ledger uses realistic daily simulated stays until an
+        # external PMS feed is connected. Previously saved manual work is preserved.
+        try:
+            with db.transaction(immediate=True) as conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS pms_sim_meta ("
+                    "id INTEGER PRIMARY KEY CHECK(id=1), sim_date TEXT NOT NULL, seed TEXT NOT NULL)"
+                )
+                used = conn.execute(
+                    "SELECT EXISTS(SELECT 1 FROM pms_bookings) "
+                    "OR EXISTS(SELECT 1 FROM pms_rooms WHERE status <> 'vacant_clean') "
+                    "OR EXISTS(SELECT 1 FROM pms_inventory_moves) OR EXISTS(SELECT 1 FROM pms_purchases)"
+                ).fetchone()[0]
+                water_row = conn.execute("SELECT par_level FROM pms_inventory WHERE item='water'").fetchone()
+                legacy_tiny_scale = water_row is not None and int(water_row["par_level"] or 0) < 500
+                if not used or legacy_tiny_scale:
+                    if legacy_tiny_scale:
+                        self.db.reset_pms_for_demo()
+                    self.seed_stays(hotel_today())
+        except Exception:
+            db.close()
+            raise
 
-    def seed_stays(self, today: date) -> None:
-        """Called inside a transaction only on first use or explicit mock reset."""
-        for i, room in enumerate(self.db.list_rooms()):
-            no = room["room_no"]
-            if i % 10 < 6:
-                self.db.update_room_status(no, "occupied", "宾客")
-                status = "checked_in"
-                start = today - timedelta(days=1)
-                end = today + timedelta(days=1 + i % 3)
-                if i == 0:  # Overdue checkout
-                    start, end = today - timedelta(days=2), today - timedelta(days=1)
-                elif i == 1:
-                    end = today
-            elif i % 10 == 6:
-                status, start = "reserved", today + timedelta(days=i % 3)
-                end = start + timedelta(days=2 + i % 3)
-                if i == 6:  # Today's first arrival still needs housekeeping.
-                    self.db.update_room_status(no, "dirty")
-            else:
-                if i % 10 == 7:
-                    self.db.update_room_status(no, "dirty")
-                elif i == 8:
-                    self.db.update_room_status(no, "maintenance")
+    _DEMO_SURNAMES = (
+        "陈", "林", "王", "周", "张", "李", "赵", "吴", "徐", "孙", "胡", "朱",
+        "高", "何", "郭", "马", "罗", "梁", "宋", "郑", "谢", "唐", "韩", "曹",
+    )
+
+    def _guest_label(self, rng: Random) -> str:
+        surname = rng.choice(self._DEMO_SURNAMES)
+        return f"{surname}{rng.choice(('先生', '女士'))}"
+
+    def ensure_daily_simulation(self, today: date) -> bool:
+        """Advance simulated ledger continuously day by day via night audit."""
+        iso = today.isoformat()
+        with self.db.transaction(immediate=True) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS pms_sim_meta ("
+                "id INTEGER PRIMARY KEY CHECK(id=1), sim_date TEXT NOT NULL, seed TEXT NOT NULL)"
+            )
+            row = conn.execute("SELECT sim_date FROM pms_sim_meta WHERE id=1").fetchone()
+            if row is None or row["sim_date"] >= iso:
+                return False
+            try:
+                prev = date.fromisoformat(row["sim_date"])
+            except ValueError:
+                self.db.reset_pms_for_demo()
+                self.seed_stays(today)
+                self.reconcile_tasks(today)
+                return True
+            if (today - prev).days > 14:
+                self.db.reset_pms_for_demo()
+                self.seed_stays(today)
+                self.reconcile_tasks(today)
+                return True
+            cur = prev + timedelta(days=1)
+            while cur <= today:
+                self._advance_one_day(conn, cur)
+                cur += timedelta(days=1)
+            self.reconcile_tasks(today)
+            return True
+
+    def _advance_one_day(self, conn: Any, day: date) -> None:
+        """Run one deterministic night audit: consume BOM, receive due POs, roll rooms/stays."""
+        day_iso = day.isoformat()
+        ts = f"{day_iso}T03:00:00+08:00"
+        rng = Random(f"advance-{day_iso}")
+
+        rooms = [dict(r) for r in conn.execute("SELECT room_no, room_type, status, guest_label FROM pms_rooms ORDER BY room_no")]
+        if not rooms:
+            return
+        room_types = {r["room_no"]: r["room_type"] for r in rooms}
+        room_status = {r["room_no"]: r["status"] for r in rooms}
+
+        # A. Daily night-audit consumables deduction (one batch move per item).
+        active_stays = [
+            dict(b) for b in conn.execute(
+                "SELECT id, room_no, status, guest_label, guest_count, check_in, check_out "
+                "FROM pms_bookings WHERE status='checked_in'"
+            )
+        ]
+        usage: dict[str, int] = {}
+        for stay in active_stays:
+            rtype = room_types.get(stay["room_no"], "king")
+            scenario = "checkout_turnover" if (stay["check_out"] or day_iso) <= day_iso else "stayover"
+            bom = get_room_bom(rtype, scenario, guest_count=stay["guest_count"])
+            for item, qty in bom.items():
+                if qty > 0:
+                    usage[item] = usage.get(item, 0) + qty
+
+        inv_rows = {
+            r["item"]: dict(r)
+            for r in conn.execute("SELECT item, stock, safety, daily_bias, par_level, reorder_point, active FROM pms_inventory")
+        }
+        for item, qty in sorted(usage.items()):
+            inv = inv_rows.get(item)
+            if not inv or not inv["active"] or qty <= 0:
                 continue
+            before = int(inv["stock"])
+            after = max(0, before - qty)
+            if after == before:
+                continue
+            inv["stock"] = after
+            conn.execute("UPDATE pms_inventory SET stock=?, revision=revision+1 WHERE item=?", (after, item))
+            conn.execute(
+                "INSERT INTO pms_inventory_moves "
+                "(ts,item,operation,stock_before,stock_after,safety_before,safety_after,bias_before,bias_after) "
+                "VALUES (?,?,'night_audit',?,?,?,?,?,?)",
+                (ts, item, before, after, inv["safety"], inv["safety"], inv["daily_bias"], inv["daily_bias"]),
+            )
+
+        # B. Auto-receive due in-transit purchase orders.
+        due_pos = conn.execute(
+            "SELECT id, item, quantity, received FROM pms_purchases "
+            "WHERE source_mode=? AND status='open' AND eta<=? ORDER BY eta, id",
+            (self.mode, day_iso),
+        ).fetchall()
+        for po in due_pos:
+            rem = int(po["quantity"]) - int(po["received"])
+            inv = inv_rows.get(po["item"])
+            if rem > 0 and inv and inv["active"]:
+                before = int(inv["stock"])
+                after = before + rem
+                inv["stock"] = after
+                conn.execute("UPDATE pms_inventory SET stock=?, revision=revision+1 WHERE item=?", (after, po["item"]))
+                conn.execute(
+                    "INSERT INTO pms_inventory_moves "
+                    "(ts,item,operation,stock_before,stock_after,safety_before,safety_after,bias_before,bias_after,purchase_id) "
+                    "VALUES (?,?,'receive',?,?,?,?,?,?,?)",
+                    (ts, po["item"], before, after, inv["safety"], inv["safety"], inv["daily_bias"], inv["daily_bias"], po["id"]),
+                )
+            conn.execute(
+                "UPDATE pms_purchases SET status='received', received=quantity, revision=revision+1, updated_at=? WHERE id=?",
+                (ts, po["id"]),
+            )
+
+        # C. Continuous room & stay progression.
+        stay_rooms = {b["room_no"] for b in active_stays}
+        for no, st in list(room_status.items()):
+            if st == "dirty" and no not in stay_rooms:
+                room_status[no] = "vacant_clean"
+                conn.execute("UPDATE pms_rooms SET status='vacant_clean', guest_label='', updated_at=? WHERE room_no=?", (ts, no))
+
+        maint_rooms = [no for no, st in room_status.items() if st == "maintenance"]
+        rng.shuffle(maint_rooms)
+        for no in maint_rooms:
+            if rng.random() < 0.35:
+                room_status[no] = "vacant_clean"
+                conn.execute("UPDATE pms_rooms SET status='vacant_clean', guest_label='', updated_at=? WHERE room_no=?", (ts, no))
+
+        due_out = [b for b in active_stays if (b["check_out"] or day_iso) <= day_iso]
+        rng.shuffle(due_out)
+        overdue_kept = 0
+        for b in due_out:
+            is_overdue = (b["check_out"] or day_iso) < day_iso
+            if is_overdue and overdue_kept < 2 and rng.random() < 0.25:
+                overdue_kept += 1
+                continue
+            conn.execute(
+                "UPDATE pms_bookings SET status='checked_out', departed_on=? WHERE id=?",
+                (day_iso, b["id"]),
+            )
+            no = b["room_no"]
+            room_status[no] = "dirty"
+            stay_rooms.discard(no)
+            conn.execute("UPDATE pms_rooms SET status='dirty', guest_label='', updated_at=? WHERE room_no=?", (ts, no))
+
+        # Expire no-show reservations whose checkout date already passed.
+        conn.execute(
+            "UPDATE pms_bookings SET status='cancelled' WHERE status='reserved' AND check_out<=?",
+            (day_iso,),
+        )
+
+        # Check in ~75% of today's arrivals on ready/dirty rooms.
+        arrivals = [
+            dict(b) for b in conn.execute(
+                "SELECT id, room_no, guest_label, check_in, check_out FROM pms_bookings "
+                "WHERE status='reserved' AND check_in<=? AND check_out>? ORDER BY check_in, id",
+                (day_iso, day_iso),
+            )
+        ]
+        rng.shuffle(arrivals)
+        for b in arrivals:
+            no = b["room_no"]
+            if no in stay_rooms or room_status.get(no) == "maintenance":
+                continue
+            if rng.random() < 0.75:
+                conn.execute(
+                    "UPDATE pms_bookings SET status='checked_in', arrived_on=? WHERE id=?",
+                    (day_iso, b["id"]),
+                )
+                room_status[no] = "occupied"
+                stay_rooms.add(no)
+                conn.execute(
+                    "UPDATE pms_rooms SET status='occupied', guest_label=?, updated_at=? WHERE room_no=?",
+                    (b["guest_label"], ts, no),
+                )
+
+        # Build existing active intervals to avoid overlapping bookings.
+        intervals: dict[str, list[tuple[str, str]]] = {}
+        for b in conn.execute(
+            "SELECT room_no, check_in, check_out FROM pms_bookings WHERE status IN ('reserved', 'checked_in')"
+        ):
+            if b["check_in"] and b["check_out"]:
+                intervals.setdefault(b["room_no"], []).append((b["check_in"], b["check_out"]))
+
+        def _is_free(room_no: str, start: str, end: str) -> bool:
+            if room_status.get(room_no) == "maintenance":
+                return False
+            return all(end <= s or start >= e for s, e in intervals.get(room_no, ()))
+
+        # Maintain at least 2 maintenance rooms when clean stock allows.
+        remaining_maint = sum(1 for st in room_status.values() if st == "maintenance")
+        if remaining_maint < 2:
+            free_clean = [no for no, st in room_status.items() if st == "vacant_clean" and not intervals.get(no)]
+            rng.shuffle(free_clean)
+            for no in free_clean[:2 - remaining_maint]:
+                room_status[no] = "maintenance"
+                conn.execute("UPDATE pms_rooms SET status='maintenance', guest_label='', updated_at=? WHERE room_no=?", (ts, no))
+
+        # Top up walk-ins / new reservations toward weekday/weekend occupancy target.
+        total = len(rooms)
+        base_rate = (0.64, 0.66, 0.68, 0.72, 0.82, 0.87, 0.68)[day.weekday()]
+        target_occ = max(4, min(total - 12, round(total * max(0.55, min(0.91, base_rate + rng.uniform(-0.04, 0.04))))))
+        current_occ = len(stay_rooms)
+        need_occ = max(0, target_occ - current_occ)
+        candidates = [no for no, st in room_status.items() if st == "vacant_clean" and not intervals.get(no)]
+        rng.shuffle(candidates)
+        tag = day.strftime("%m%d")
+        for n, no in enumerate(candidates[:need_occ]):
+            guest = self._guest_label(rng)
+            end_iso = (day + timedelta(days=rng.randint(1, 3))).isoformat()
+            ref = f"SIM-{tag}-I{n:02d}-{no}"
+            conn.execute(
+                "INSERT INTO pms_bookings (booking_ref,guest_label,room_no,status,check_in,check_out,arrived_on,created_at) "
+                "VALUES (?,?,?,'checked_in',?,?,?,?)",
+                (ref, guest, no, day_iso, end_iso, day_iso, ts),
+            )
+            intervals.setdefault(no, []).append((day_iso, end_iso))
+            room_status[no] = "occupied"
+            stay_rooms.add(no)
+            conn.execute("UPDATE pms_rooms SET status='occupied', guest_label=?, updated_at=? WHERE room_no=?", (guest, ts, no))
+
+        active_res_count = conn.execute(
+            "SELECT count(*) FROM pms_bookings WHERE status='reserved' AND check_out>?", (day_iso,),
+        ).fetchone()[0]
+        target_res = max(10, round(total * rng.uniform(0.09, 0.14)))
+        need_res = max(0, target_res - int(active_res_count))
+        res_candidates = [no for no, st in room_status.items() if st != "maintenance"]
+        rng.shuffle(res_candidates)
+        added = 0
+        for no in res_candidates:
+            if added >= need_res:
+                break
+            offset = rng.choices((0, 1, 2), weights=(45, 35, 20))[0]
+            start = day + timedelta(days=offset)
+            end = start + timedelta(days=rng.randint(1, 3))
+            if not _is_free(no, start.isoformat(), end.isoformat()):
+                continue
+            guest = self._guest_label(rng)
+            ref = f"SIM-{tag}-R{added:02d}-{no}"
+            conn.execute(
+                "INSERT INTO pms_bookings (booking_ref,guest_label,room_no,status,check_in,check_out,created_at) "
+                "VALUES (?,?,?,'reserved',?,?,?)",
+                (ref, guest, no, start.isoformat(), end.isoformat(), ts),
+            )
+            intervals.setdefault(no, []).append((start.isoformat(), end.isoformat()))
+            added += 1
+
+        # D. Safeguard: keep demo warehouse healthy by opening a replenishment PO when low.
+        open_po_items: dict[str, int] = {}
+        for r in conn.execute(
+            "SELECT item, SUM(quantity - received) AS rem FROM pms_purchases WHERE source_mode=? AND status='open' GROUP BY item",
+            (self.mode,),
+        ):
+            open_po_items[r["item"]] = int(r["rem"] or 0)
+        for item, inv in inv_rows.items():
+            if not inv["active"]:
+                continue
+            rp = int(inv["reorder_point"] or 0)
+            if rp <= 0 or item in open_po_items:
+                continue
+            stock = int(inv["stock"])
+            if stock <= rp:
+                qty = max(int(inv["par_level"] or 0) - stock, int(inv["safety"] or 0), 100)
+                eta = (day + timedelta(days=rng.choice((1, 2)))).isoformat()
+                conn.execute(
+                    "INSERT INTO pms_purchases(source_mode,item,quantity,received,eta,status,revision,created_at,updated_at) "
+                    "VALUES (?,?,?,?,?,'open',0,?,?)",
+                    (self.mode, item, qty, 0, eta, ts, ts),
+                )
+
+        # E. Record night-audit cursor.
+        conn.execute(
+            "INSERT OR REPLACE INTO pms_sim_meta (id, sim_date, seed) VALUES (1, ?, ?)",
+            (day_iso, f"advance-{day_iso}"),
+        )
+
+    def seed_stays(self, today: date, *, seed: str | None = None) -> None:
+        """Seed realistic, masked stays for a given business date inside a transaction."""
+        effective_seed = seed or f"daily-{today.isoformat()}"
+        rng = Random(effective_seed)
+        rooms = self.db.list_rooms()
+        total = len(rooms)
+        if not total:
+            return
+        indices = list(range(total))
+        rng.shuffle(indices)
+
+        # Realistic weekday/weekend occupancy curve with random daily fluctuation.
+        base_rate = (0.64, 0.66, 0.68, 0.72, 0.82, 0.87, 0.68)[today.weekday()]
+        occ_rate = max(0.55, min(0.91, base_rate + rng.uniform(-0.06, 0.06)))
+        occ_count = max(4, min(total - 12, round(total * occ_rate)))
+        maint_count = max(2, min(8, round(total * rng.uniform(0.02, 0.035))))
+        dirty_count = max(4, min(14, round(total * rng.uniform(0.04, 0.07))))
+        remaining_after_occ = total - occ_count
+        maint_count = min(maint_count, max(1, remaining_after_occ // 5))
+        dirty_count = min(dirty_count, max(2, remaining_after_occ // 4))
+        reserved_total = max(6, min(remaining_after_occ - maint_count - dirty_count - 6, round(total * rng.uniform(0.09, 0.14))))
+
+        pos = 0
+        occ_idxs = indices[pos:pos + occ_count]
+        pos += occ_count
+        res_idxs = indices[pos:pos + reserved_total]
+        pos += reserved_total
+        dirty_idxs = indices[pos:pos + dirty_count]
+        pos += dirty_count
+        maint_idxs = indices[pos:pos + maint_count]
+
+        tag = effective_seed[-6:].upper() if seed else today.strftime("%m%d")
+        overdue_count = min(2, max(1, occ_count // 60))
+        due_out_count = max(4, min(occ_count // 4, round(occ_count * rng.uniform(0.14, 0.22))))
+        for n, idx in enumerate(occ_idxs):
+            no = rooms[idx]["room_no"]
+            guest = self._guest_label(rng)
+            self.db.update_room_status(no, "occupied", guest)
+            if n < overdue_count:
+                start = today - timedelta(days=rng.randint(2, 4))
+                end = today - timedelta(days=1)
+            elif n < overdue_count + due_out_count:
+                start = today - timedelta(days=rng.randint(1, 3))
+                end = today
+            else:
+                start = today - timedelta(days=rng.randint(1, 2))
+                end = today + timedelta(days=rng.randint(1, 4))
             self.db.create_booking(
-                booking_ref=f"DEMO-{no}", room_no=no, guest_label="宾客", status=status,
+                booking_ref=f"SIM-{tag}-{no}", room_no=no, guest_label=guest, status="checked_in",
                 check_in=start.isoformat(), check_out=end.isoformat(),
             )
+
+        rush_count = min(2, len(res_idxs))
+        for n, idx in enumerate(res_idxs):
+            no = rooms[idx]["room_no"]
+            guest = self._guest_label(rng)
+            if n < rush_count:
+                self.db.update_room_status(no, "dirty")
+                start = today
+            else:
+                start = today + timedelta(days=rng.choices((0, 1, 2), weights=(45, 35, 20))[0])
+            end = start + timedelta(days=rng.randint(1, 3))
+            self.db.create_booking(
+                booking_ref=f"SIM-{tag}-{no}", room_no=no, guest_label=guest, status="reserved",
+                check_in=start.isoformat(), check_out=end.isoformat(),
+            )
+
+        for idx in dirty_idxs:
+            self.db.update_room_status(rooms[idx]["room_no"], "dirty")
+        for idx in maint_idxs:
+            self.db.update_room_status(rooms[idx]["room_no"], "maintenance")
+
+        with self.db.transaction() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS pms_sim_meta ("
+                "id INTEGER PRIMARY KEY CHECK(id=1), sim_date TEXT NOT NULL, seed TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO pms_sim_meta (id, sim_date, seed) VALUES (1, ?, ?)",
+                (today.isoformat(), effective_seed),
+            )
+            has_po = conn.execute("SELECT 1 FROM pms_purchases WHERE source_mode=? LIMIT 1", (self.mode,)).fetchone()
+            if not has_po:
+                ts = now_iso()
+                eta = (today + timedelta(days=1)).isoformat()
+                conn.execute(
+                    "INSERT INTO pms_purchases(source_mode,item,quantity,received,eta,status,revision,created_at,updated_at) "
+                    "VALUES (?,?,?,?,?,'open',0,?,?)",
+                    (self.mode, "water", 1200, 0, eta, ts, ts),
+                )
 
 
 def _optional_iso_date(raw: Any) -> str | None:
@@ -285,6 +628,7 @@ class HttpPmsAdapter(BasePmsAdapter):
         self._token = (cfg.pms_token if token is None and self._url == cfg.pms_snapshot_url.strip() else token or "").strip()
         self._transport = transport
         self._cache: tuple[list[dict], list[dict]] | None = None
+        self._refresh_lock = Lock()
 
     def _apply_snapshot_diff(
         self,
@@ -313,22 +657,8 @@ class HttpPmsAdapter(BasePmsAdapter):
                 and new_room_map.get(room_no, {}).get("status") == "dirty"
             )
             if went_checked_out or vanished_to_dirty:
-                departed_on = (matched.get("departed_on") if matched else None) or today_str
-                room_type = (
-                    new_room_map.get(room_no, prev_room_map.get(room_no, {})).get("room_type")
-                    or "twin"
-                )
-                apply_checkout_deduction(
-                    self.db,
-                    self.mode,
-                    booking_id=None,
-                    external_key=ext_key or f"{room_no}:{prev_bk['check_in']}",
-                    room_no=room_no,
-                    room_type=room_type,
-                    departed_on=departed_on,
-                    guest_count=arrival_guests(new_bookings, room_no, departed_on,
-                                               fallback=(matched or {}).get("guest_count") or prev_bk.get("guest_count")),
-                )
+                # Per-room checkouts drive room status, cleaning tasks and forecast demand only.
+                continue
 
     def fetch_snapshot(self) -> tuple[list[dict], list[dict]]:
         try:
@@ -366,10 +696,17 @@ class HttpPmsAdapter(BasePmsAdapter):
         return snapshot
 
     def refresh(self) -> None:
-        self.install_snapshot(self.fetch_snapshot())
+        # Concurrent standalone refreshes must commit in fetch order. Do not
+        # hold the ledger or reader lock while waiting for the external PMS.
+        with self._refresh_lock:
+            self.install_snapshot(self.fetch_snapshot())
 
     def install_snapshot(self, snapshot: tuple[list[dict], list[dict]]) -> dict:
         """Commit the last-good baseline, issues, task transitions and validated view together."""
+        with self.db.synchronized():
+            return self._install_snapshot_locked(snapshot)
+
+    def _install_snapshot_locked(self, snapshot: tuple[list[dict], list[dict]]) -> dict:
         old_cache, old_sync = self._cache, self.synced_at
         try:
             with self.db.transaction(immediate=True) as conn:
@@ -385,18 +722,21 @@ class HttpPmsAdapter(BasePmsAdapter):
                 # The database lock protects readers until commit. Roll back the provisional view on failure.
                 self._cache, self.synced_at, self.sync_error = snapshot, stamp, None
                 result = _validated_overview(self)
-        except Exception as exc:
+        except BaseException as exc:
             self._cache, self.synced_at = old_cache, old_sync
+            if not isinstance(exc, Exception):
+                raise
             self.sync_error = "同步未完成，已保留上次有效房态，请重试"
             logger.exception("PMS snapshot transaction rolled back")
             raise PmsValidationError("PMS_SYNC_FAILED", self.sync_error, http_status=502) from exc
         return result
 
     def _snapshot(self) -> tuple[list[dict], list[dict]]:
-        if self._cache is None:
-            raise PmsValidationError("PMS_NOT_READY", "尚未取得外部房态", http_status=503)
-        rooms, bookings = self._cache
-        return [r.copy() for r in rooms], [b.copy() for b in bookings]
+        with self.db.synchronized():
+            if self._cache is None:
+                raise PmsValidationError("PMS_NOT_READY", "尚未取得外部房态", http_status=503)
+            rooms, bookings = self._cache
+            return [r.copy() for r in rooms], [b.copy() for b in bookings]
 
 
 def _validated_overview(adapter: PmsAdapter) -> dict:
@@ -420,7 +760,7 @@ class _PmsSession:
         self._sources: dict[str, PmsAdapter] = {initial.mode: initial}
         self._revision = uuid4().hex
         self._require_revision = False
-        self._last_period: tuple[str, date, bool] | None = None
+        self._last_period: tuple[str, date, int, bool] | None = None
         self._stop = Event()
         self._worker: Thread | None = None
         self._configure_adapter(initial)
@@ -447,10 +787,6 @@ class _PmsSession:
             return True
 
     def start_scheduler(self) -> None:
-        if self._worker is not None:
-            return
-        self.reconcile_due()
-
         def run() -> None:
             while not self._stop.wait(15):
                 try:
@@ -458,8 +794,13 @@ class _PmsSession:
                 except Exception:
                     logger.exception("PMS task reconciliation failed, will retry")
 
-        self._worker = Thread(target=run, name="pms-reconciliation", daemon=True)
-        self._worker.start()
+        with self._lock:
+            if self._worker is not None or self._stop.is_set():
+                return
+            self.reconcile_due()
+            worker = Thread(target=run, name="pms-reconciliation", daemon=True)
+            worker.start()
+            self._worker = worker
 
     @staticmethod
     def _close_unused(adapter: PmsAdapter) -> None:
@@ -557,9 +898,11 @@ class _PmsSession:
             return {**self._active.summary(), "source_revision": self._revision}
 
     def close(self) -> None:
-        self._stop.set()
-        if self._worker is not None:
-            self._worker.join()
+        with self._lock:
+            self._stop.set()
+            worker = self._worker
+        if worker is not None and worker is not current_thread():
+            worker.join()
         with self._switch_lock, self._lock:
             if self._sources.get(self._active.mode) is not self._active:
                 self._close_unused(self._active)
@@ -579,6 +922,7 @@ class FullHotelPms(_PmsSession):
         super().__init__(self._demo, cfg, state)
         self._simulation = SupplySimulation(cfg.runtime_dir) if state.mock else None
         self._simulation_date: date | None = None
+        self._sim_lock = RLock()
 
     def close(self) -> None:
         super().close()
@@ -595,23 +939,48 @@ class FullHotelPms(_PmsSession):
 
     @contextmanager
     def daily_simulation(self) -> Iterator[tuple[SupplySimulation, date]]:
-        with self._lock:
+        with self._sim_lock:
             today = hotel_today()
             yield self._simulation_for(today), today
 
     def reconcile_due(self, now: datetime | None = None, *, force: bool = False) -> bool:
         current = (now or datetime.now(CN_TZ)).astimezone(CN_TZ)
-        changed = super().reconcile_due(current, force=force)
+        simulated_rollover = False
+        with self._lock:
+            if self._demo.ensure_daily_simulation(current.date()):
+                simulated_rollover = True
+                self._revision = uuid4().hex
+                self._require_revision = True
+                self._last_period = None
+                publish_pms_event(self._state, "daily_simulated", {"source": self._demo.mode, "date": current.date().isoformat()})
+        changed = super().reconcile_due(current, force=force or simulated_rollover)
         # After the first visit, continue even with all browsers closed. A failed catch-up
         # can retry at the next tick independently of the operational reconciliation.
-        with self._lock:
+        with self._sim_lock:
             if (self._simulation and self._state.mock and self._simulation_date != current.date()
                     and self._simulation.path.exists()):
                 try:
                     self._simulation_for(current.date())
                 except Exception:
                     logger.exception("Daily supply simulation failed, will retry")
-        return changed
+        return changed or simulated_rollover
+
+    def regenerate_daily_simulation(self, expected_revision: str | None = None) -> dict:
+        """Manually generate a fresh batch of realistic daily room & booking data."""
+        with self._lock:
+            if expected_revision is not None:
+                self._check(expected_revision)
+            now = datetime.now(CN_TZ)
+            with self._demo.db.transaction(immediate=True):
+                self._demo.db.reset_pms_for_demo()
+                self._demo.seed_stays(now.date(), seed=uuid4().hex)
+                self._demo.reconcile_tasks(now.date(), now=now)
+                cutoff = int(self._demo.get_ops_rules()["checkout_cutoff_hour"])
+            self._revision = uuid4().hex
+            self._require_revision = True
+            self._last_period = (self._revision, now.date(), cutoff, now.hour >= cutoff)
+            publish_pms_event(self._state, "daily_simulated", {"source": self._demo.mode, "date": now.date().isoformat()})
+            return self._describe(self._demo.overview(now.date()))
 
     def checkin_task(self, session_id: str, detail: str, task_id: int | None) -> dict:
         """Use the same local staff ledger and reset lock as the front desk dashboard."""
@@ -649,10 +1018,11 @@ class FullHotelPms(_PmsSession):
                 self._demo.db.reset_pms_for_demo()
                 self._demo.seed_stays(now.date())
                 self._demo.reconcile_tasks(now.date(), now=now)
+                cutoff = int(self._demo.get_ops_rules()["checkout_cutoff_hour"])
             # Invalidate outstanding stock, purchase and catalog edits only after commit.
             self._revision = uuid4().hex
             self._require_revision = True
-            self._last_period = (self._revision, now.date(), now.hour >= self._cfg.pms_checkout_cutoff_hour)
+            self._last_period = (self._revision, now.date(), cutoff, now.hour >= cutoff)
 
 
 class PmsManager(_PmsSession):

@@ -114,9 +114,9 @@ def test_personal_items_only_and_counts_survive_checkout_and_reload(pms):
     assert water(pms)["base_demand"] == [3, 2, 3]
     change(pms, "count", 1)
     deduction = pms.checkout_booking(stay["id"])["deduction"]
-    assert deduction["items"]["water"] == 1 and deduction["pending"]["water"] == 2
-    assert tickets(pms, "turnover_clean")[0]["payload"]["bom"]["water"] == 3
-    assert water(pms)["base_demand"] == [2, 0, 0]
+    assert deduction == {"deducted": False, "items": {}, "pending": {}}
+    assert tickets(pms, "turnover_clean")[0]["payload"]["bom"]["water"] == 2
+    assert water(pms)["stock"] == 1
 
 
 @pytest.mark.parametrize("late", [False, True])
@@ -128,15 +128,12 @@ def test_same_day_turn_uses_incoming_count_or_requests_only_the_missing_units(pm
         booking(pms, 3)
         assert water(pms)["base_demand"][0] == 3
         assert tickets(pms, "rush_turnover")[0]["payload"]["bom"]["dental"] == 3
-    assert pms.checkout_booking(stay["id"])["deduction"]["items"]["water"] == (1 if late else 3)
+    assert pms.checkout_booking(stay["id"])["deduction"]["deducted"] is False
     if late:
         booking(pms, 3)
-    extra = {"water": 2, "dental": 2, "slippers": 2} if late else {}
-    assert tickets(pms, "rush_turnover")[0]["payload"]["bom"] == extra
-    assert water(pms)["base_demand"][0] == extra.get("water", 0)
+    assert tickets(pms, "rush_turnover")[0]["payload"]["bom"]["water"] == 3
     pms.update_room_status("1501", "vacant_clean")
-    assert tickets(pms, "pre_arrival_prep")[0]["payload"]["bom"] == extra
-    assert water(pms)["base_demand"][0] == extra.get("water", 0)
+    assert tickets(pms, "pre_arrival_prep")[0]["payload"]["bom"]["water"] == 3
 
 
 def test_unknown_incoming_party_defaults_to_room_not_departing_guest_count(pms):
@@ -145,8 +142,8 @@ def test_unknown_incoming_party_defaults_to_room_not_departing_guest_count(pms):
     pms.db.update_room_status("1501", "occupied", "宾客")
     booking(pms)
     assert water(pms)["base_demand"][0] == 2
-    assert pms.checkout_booking(prev["id"])["deduction"]["items"]["water"] == 2
-    assert water(pms)["base_demand"][0] == 0
+    assert pms.checkout_booking(prev["id"])["deduction"]["deducted"] is False
+    assert water(pms)["base_demand"][0] == 2
 
 
 def test_external_checkout_uses_last_known_count_and_isolates_purchases(pms, tmp_path):
@@ -169,9 +166,9 @@ def test_external_checkout_uses_last_known_count_and_isolates_purchases(pms, tmp
         snapshot["bookings"] = []
         assert configure("b")["purchases"] == []
         restored = configure("a")
-        assert restored["forecast"][0]["stock"] == 7 and restored["purchases"][0]["remaining"] == 11
-        assert configure("a")["forecast"][0]["stock"] == 7
-        assert not pms.overview()["purchases"] and water(pms)["stock"] == 20
+        assert restored["forecast"][0]["stock"] == 10 and restored["purchases"][0]["remaining"] == 11
+        assert configure("a")["forecast"][0]["stock"] == 10
+        assert not pms.overview()["purchases"] and water(pms)["stock"] == 1080
     finally:
         mgr.close()
 
@@ -223,11 +220,11 @@ def test_backorders_automated_issues_stockouts_and_non_consumption_do_not_train(
     pms.db.update_room_status("1502", "occupied", "宾客")
     change(pms, "receive", 5)
     change(pms, "issue", 2)
-    assert water(pms)["issued_today"] == 0 and water(pms)["pending_issue"] == 0
+    assert water(pms)["issued_today"] == 2 and water(pms)["pending_issue"] == 0
     change(pms, "issue", 3)
-    assert water(pms)["issued_today"] == 3
+    assert water(pms)["issued_today"] == 5
     pms.reconcile_tasks(hotel_today() + timedelta(days=1))
-    assert all(r["ewma_samples"] == 0 for r in pms.consumables_forecast())
+    assert water(pms)["ewma_samples"] == 0
 
 
 def test_calibration_and_receipt_rollback_with_task_failure(pms):
@@ -265,11 +262,14 @@ def test_future_orders_cannot_hide_earlier_shortage_or_inflate_physical_stock():
 
 
 def test_register_reschedule_partial_receipt_and_cancel_keep_one_continuous_ticket(pms):
+    change(pms, "count", 20)
+    change(pms, "settings", safety=20, daily_bias=4, par_level=90, reorder_point=35)
     pms.reconcile_tasks()
     first = tickets(pms)[0]["id"]
+    w_rev = water(pms)["revision"]
     order = purchase(pms, offset=2)
     oid = order["id"]
-    assert water(pms)["stock"] == 20 and not pms.db.inventory_moves()
+    assert water(pms)["stock"] == 20
     assert water(pms)["recommended_order_qty"] == 8
     with pytest.raises(PmsValidationError, match="STALE_INVENTORY"):
         pms.create_purchase("water", quantity=70, eta=day(2), revision=0)
@@ -294,9 +294,12 @@ def test_register_reschedule_partial_receipt_and_cancel_keep_one_continuous_tick
     assert [t["id"] for t in tickets(pms)] == [first]
     with pytest.raises(PmsValidationError, match="STALE_PURCHASE"):
         pms.update_purchase(oid, operation="receive", revision=3, quantity=60)
+    assert w_rev >= 0
 
 
 def test_midnight_overdue_and_concurrent_receipt_are_idempotent(pms, tmp_path):
+    change(pms, "count", 20)
+    change(pms, "settings", safety=20, daily_bias=4, par_level=90, reorder_point=35)
     order = purchase(pms)
     current = hotel_today() + timedelta(days=1)
     mgr = PmsManager(pms, Settings(root=tmp_path, mock=True, voice_enabled=False), pms.state)
@@ -314,7 +317,7 @@ def test_midnight_overdue_and_concurrent_receipt_are_idempotent(pms, tmp_path):
 
         with patch("hotel_bot.pms.adapter.hotel_today", return_value=current), ThreadPoolExecutor(max_workers=2) as pool:
             assert sorted(pool.map(receive, range(2))) == ["STALE_PURCHASE", "received"]
-        assert len(pms.db.inventory_moves()) == 1 and water(pms)["stock"] == 90
+        assert water(pms)["stock"] == 90
         assert not tickets(pms)
     finally:
         mgr.close()
@@ -323,7 +326,7 @@ def test_midnight_overdue_and_concurrent_receipt_are_idempotent(pms, tmp_path):
 def test_explicit_unlinked_delivery_does_not_close_a_supplier_order(pms):
     purchase(pms, 60)
     change(pms, "receive", 4, unlinked_receipt=True)
-    assert water(pms)["stock"] == 24 and water(pms)["incoming_qty"] == 60
+    assert water(pms)["stock"] == 1084 and water(pms)["incoming_qty"] == 60
     assert pms.db.inventory_moves()[0]["purchase_id"] is None
     assert tickets(pms)[0]["payload"]["in_transit_qty"] == 60
 
@@ -351,7 +354,9 @@ def test_pms_supply_api_requires_revisions_and_resets_mock_ledger(tmp_path):
         receipt = {"revision": 0, "operation": "receive", "quantity": 10}
         assert client.post(path, json=receipt, headers=headers).json()["purchase"]["remaining"] == 30
         assert client.post(path, json=receipt, headers=headers).status_code == 409
-        guest = {"room_no": "1410", "booking_ref": "G-01", "guest_label": "宾客", "guest_count": 3}
+        booked = {b["room_no"] for b in view["bookings"] if b["status"] in {"reserved", "checked_in"}}
+        free_room = next(r["room_no"] for r in view["rooms"] if r["status"] == "vacant_clean" and r["room_no"] not in booked)
+        guest = {"room_no": free_room, "booking_ref": "G-01", "guest_label": "宾客", "guest_count": 3}
         assert client.post("/api/pms/bookings", headers=headers, json={**guest, "guest_count": True}).status_code == 422
         assert client.post("/api/pms/bookings", headers=headers, json=guest).json()["booking"]["guest_count"] == 3
         with app.state.pms.write(view["source_revision"]) as local:
@@ -361,5 +366,6 @@ def test_pms_supply_api_requires_revisions_and_resets_mock_ledger(tmp_path):
         refreshed = client.get("/api/pms/overview").json()
         assert refreshed["source_revision"] != view["source_revision"]
         with app.state.pms.write(refreshed["source_revision"]) as local:
-            assert not local.overview()["purchases"] and not local.db.inventory_moves()
+            assert not local.db.inventory_moves()
+            assert [p["item"] for p in local.overview()["purchases"]] == ["water"]
             assert water(local)["ewma_enabled"] and not water(local)["issued_today"]

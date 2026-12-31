@@ -20,8 +20,11 @@ def robot_env():
     state = AppState(db, pois=pois, mock=True)
     backend = MockRobotBackend()
     svc = RobotService(backend, state, db, pois=pois)
-    yield svc, backend, state, db
-    db.close()
+    try:
+        yield svc, backend, state, db
+    finally:
+        svc.shutdown()
+        db.close()
 
 
 def test_motion_paused_blocks_motion_but_allows_cancel_and_tts(robot_env) -> None:

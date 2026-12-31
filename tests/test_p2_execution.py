@@ -988,7 +988,7 @@ def test_migration_preserves_user_program_and_history(tmp_path: Path):
         db.open()
         assert db.get_program("prog_annual_gala_open")["name"] == "编辑过的致辞"
         assert db.list_program_runs()[0]["steps"] == []
-        assert len(db.list_programs()) == 4
+        assert len(db.list_programs()) == 5
         db.close()
 
 
@@ -1396,7 +1396,7 @@ def test_corrupt_old_rows_are_isolated_and_user_deletions_survive_reopen(tmp_pat
     try:
         assert db.get_program("prog_lobby_solo_dance") is None
         library = wf.list_programs()
-        assert len(library) == 3 and sum("invalid" in row for row in library) == 2
+        assert len(library) == 4 and sum("invalid" in row for row in library) == 2
         assert wf.start_program("prog_annual_gala_open")["error"] == "INVALID_PROGRAM"
         assert wf.list_runs()[0]["status"] == "interrupted" and not wf.list_runs()[0]["steps"]
         assert wf.list_schedules()[0]["last_status"] == "missed"

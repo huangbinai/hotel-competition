@@ -1,20 +1,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import {
-  CalendarRange,
   ChartLine,
   ChartNoAxesCombined,
   ChevronDown,
   Download,
   FlaskConical,
   History,
-  List,
   MoreHorizontal,
   PackagePlus,
   Plus,
   ScrollText,
   Search,
   SlidersHorizontal,
+  Trash2,
   Upload,
   X
 } from 'lucide-vue-next'
@@ -47,7 +46,7 @@ const emit = defineEmits<{
   changed: []; horizonChange: [days: number]; openTasks: [item: string, id: number]
   changeSource: [simulation: boolean, item: string, analysis: string]
 }>()
-const manualOperations: Record<Exclude<InventoryOperation, 'checkout_deduct'>, string> = {
+const manualOperations: Record<Exclude<InventoryOperation, 'checkout_deduct' | 'night_audit'>, string> = {
   receive: '到货入库',
   issue: '领用出库',
   count: '库存盘点',
@@ -56,6 +55,7 @@ const manualOperations: Record<Exclude<InventoryOperation, 'checkout_deduct'>, s
 const allOperationLabels: Record<InventoryMove['operation'], string> = {
   ...manualOperations,
   checkout_deduct: '退房扣减',
+  night_audit: '每日夜审核销',
   catalog_create: '新增耗材',
   catalog_update: '导入盘点',
   catalog_disable: '停用耗材',
@@ -70,7 +70,6 @@ const drawerOpen = ref(Boolean(
 ))
 const moreOpen = ref(false)
 const moreMenuRef = ref<HTMLElement | null>(null)
-const roomsDialogOpen = ref(false)
 const ledgerDialogOpen = ref(false)
 const catalogPanel = ref<InstanceType<typeof ConsumableCatalog> | null>(null)
 const listPanel = ref<HTMLElement | null>(null)
@@ -86,7 +85,7 @@ const purchases = ref<InstanceType<typeof PurchasePanel> | null>(null)
 const purchaseSupported = computed(() => !simulation.value && props.view.purchases_supported !== false && !!props.view.purchases)
 const error = ref('')
 const draft = reactive({
-  operation: 'receive' as Exclude<InventoryOperation, 'checkout_deduct'>,
+  operation: 'receive' as Exclude<InventoryOperation, 'checkout_deduct' | 'night_audit'>,
   quantity: 0,
   safety: 0,
   reorder_point: 0,
@@ -234,6 +233,43 @@ function totalDemand(f: ConsumableForecast): number {
   return f.demand_horizon ?? f.demand_3d
 }
 
+function daysOfSupply(f: ConsumableForecast): number | null {
+  const dailyAvg = totalDemand(f) / Math.max(1, activeHorizon.value)
+  if (!Number.isFinite(dailyAvg) || dailyAvg <= 0) return null
+  return Math.max(0, f.stock / dailyAvg)
+}
+
+async function removeFocusedItem() {
+  const f = focused.value
+  if (!f || locked.value || simulation.value) return
+  const meta = ledgerItems.value[f.item]
+  const isCustom = Boolean(meta && 'origin' in meta && meta.origin === '自定义')
+  const msg = isCustom
+    ? `确认永久删除自定义耗材「${f.label_zh}」？将同时清除其历史记录，不可恢复。`
+    : `确认停用内置耗材「${f.label_zh}」？停用后将移出清单与预测，可随时在「更多操作 → 管理 / 删除耗材」恢复。`
+  if (!window.confirm(msg)) return
+  saving.value = true
+  try {
+    if (isCustom && meta && 'origin' in meta) {
+      await api.deleteCatalogItem(meta, props.view.source_revision)
+      showToast(`已永久删除「${f.label_zh}」`)
+    } else {
+      await api.setCatalogActive(
+        (meta && 'origin' in meta ? meta : { ...f, active: true, origin: '内置', stayover: null, checkout_turnover: null, pre_arrival: null }) as any,
+        false,
+        props.view.source_revision
+      )
+      showToast(`已停用「${f.label_zh}」`)
+    }
+    drawerOpen.value = false
+    emit('changed')
+  } catch (err) {
+    showToast(formatApiError(err), 'warn')
+  } finally {
+    saving.value = false
+  }
+}
+
 function triggerLabel(reason?: string): string {
   switch (reason) {
     case 'below_safety':
@@ -308,7 +344,7 @@ function exportList() {
   moreOpen.value = false
   const needed = sorted.value.filter(isShortageOrReorder)
   const table = [
-    ['来源', '耗材', '单位', '现存', '补货触发点', '安全库存', '基准库存', '每日人工修正', 'EWMA 应用系数', '有效样本天数',
+    ['来源', '耗材', '单位', '现存', '补货触发点', '安全库存', '基准库存', '每日人工修正', '用量自动校准系数', '有效样本天数',
       '待收总量', '期内可抵', '逾期未收', '最近预计到货日', ...scenarioDays.value.flatMap(d => [`${d.date} 需求`, `${d.date} 预计到货`, `${d.date} 日末净库存`]),
       `${activeHorizon.value}日合计`, '首次低于安全库存', '首次无法满足需求', '最大缺口', '按原交期建议采购量',
       '建议提前量', '协调后另购量', '建议调整到货日及数量（试算）'],
@@ -353,11 +389,6 @@ function download(blob: Blob, name: string) {
 function openCatalog(mode: 'list' | 'add' | 'import') {
   moreOpen.value = false
   catalogPanel.value?.open(mode)
-}
-
-function openRoomsInfo() {
-  moreOpen.value = false
-  roomsDialogOpen.value = true
 }
 
 function openLedgerInfo() {
@@ -423,38 +454,33 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 4 Supply KPI Cards -->
+    <!-- 4 Supply KPI Cards (also act as scope filters) -->
     <section class="grid grid-cols-2 gap-2.5 lg:grid-cols-4" aria-label="耗材核心统计">
-      <button type="button" class="supply-kpi" :class="{ active: scope === 'all' }" @click="scope = 'all'">
+      <button type="button" data-testid="scope-all" :aria-pressed="scope === 'all'" class="supply-kpi" :class="{ active: scope === 'all' }" @click="scope = 'all'">
         <span>启用耗材</span>
         <strong>{{ view.forecast.length }} 项</strong>
-        <small>未来 {{ activeHorizon }} 天需求预测</small>
+        <small>未来 {{ activeHorizon }} 天预测</small>
       </button>
-      <button type="button" class="supply-kpi" :class="{ active: scope === 'short' }" @click="scope = 'short'">
-        <span>需补货项</span>
+      <button type="button" data-testid="scope-short" :aria-pressed="scope === 'short'" class="supply-kpi" :class="{ active: scope === 'short' }" @click="scope = 'short'">
+        <span>需补货</span>
         <strong :class="{ '!text-amber-700': triggeredCount > 0 }">{{ triggeredCount }} 项</strong>
-        <small>低于安全量或触及触发点</small>
+        <small>{{ triggeredCount ? '待采购或调拨' : '库存良好' }}</small>
       </button>
-      <button type="button" class="supply-kpi" :class="{ active: scope === 'stockout' }" @click="scope = 'stockout'">
-        <span>今日缺货风险</span>
+      <button type="button" data-testid="scope-stockout" :aria-pressed="scope === 'stockout'" class="supply-kpi" :class="{ active: scope === 'stockout' }" @click="scope = 'stockout'">
+        <span>今日缺货</span>
         <strong :class="{ '!text-nanhu-cinnabar': urgentCount > 0 }">{{ urgentCount }} 项</strong>
-        <small>{{ urgentCount ? '建议立即协调到货' : '今日库存可满足需求' }}</small>
+        <small>{{ urgentCount ? '需立即协调' : '今日充足' }}</small>
       </button>
-      <button type="button" class="supply-kpi" :class="{ active: scope === 'incoming' }" @click="scope = 'incoming'">
-        <span>在途 / 逾期采购</span>
+      <button type="button" data-testid="scope-incoming" :aria-pressed="scope === 'incoming'" class="supply-kpi" :class="{ active: scope === 'incoming' }" @click="scope = 'incoming'">
+        <span>在途与逾期</span>
         <strong :class="{ '!text-nanhu-cinnabar': overdueCount > 0 }">{{ incomingCount }} 项</strong>
-        <small><template v-if="overdueCount">逾期 {{ overdueCount }} 项待核对</template><template v-else>按预计到货日抵扣</template></small>
+        <small><template v-if="overdueCount">含逾期 {{ overdueCount }} 项</template><template v-else>按到货日抵扣</template></small>
       </button>
     </section>
 
     <!-- Single-row compact toolbar -->
     <div class="supply-toolbar">
       <div class="flex flex-wrap items-center gap-2">
-        <div class="supply-filters" role="group" aria-label="按耗材状态筛选">
-          <button v-for="f in totals" :key="f.id" :data-testid="`scope-${f.id}`" :aria-pressed="scope === f.id" @click="scope = f.id">
-            {{ f.label }} <b>{{ f.count }}</b>
-          </button>
-        </div>
         <div class="supply-switch" role="group" aria-label="预测周期" data-testid="horizon-selector">
           <button v-for="h in horizonOptions" :key="h" type="button" :data-testid="`horizon-${h}`" :aria-pressed="activeHorizon === h"
             :disabled="locked" @click="emit('horizonChange', h)">{{ h }} 天</button>
@@ -464,7 +490,7 @@ onBeforeUnmount(() => {
       <div class="flex flex-wrap items-center gap-2">
         <div class="relative max-w-full">
           <Search class="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-nanhu-ink-muted" />
-          <input v-model="search" type="search" aria-label="搜索补货清单" class="h-9 w-44 rounded-lg border border-nanhu-border bg-white !pl-8 !pr-7 text-xs" placeholder="搜索耗材名称或编码" />
+          <input v-model="search" type="search" aria-label="搜索补货清单" class="h-9 w-56 rounded-lg border border-nanhu-border bg-white !pl-8 text-xs sm:w-60" :class="search ? '!pr-7' : '!pr-3'" placeholder="搜索耗材名称或编码" />
           <button v-if="search" aria-label="清空耗材搜索" class="absolute right-1 top-1.5 p-1 text-nanhu-ink-muted hover:text-nanhu-ink" @click="search = ''"><X class="h-3.5 w-3.5" /></button>
         </div>
 
@@ -488,35 +514,23 @@ onBeforeUnmount(() => {
             class="supply-menu"
           >
             <template v-if="!simulation && view.catalog_supported && view.catalog && view.catalog_columns">
-              <button type="button" role="menuitem" data-testid="catalog-list" :disabled="saving" @click="openCatalog('list')">
-                <List class="h-3.5 w-3.5" />目录与来源
+              <button type="button" role="menuitem" data-testid="catalog-add" :disabled="locked" @click="openCatalog('add')">
+                <Plus class="h-3.5 w-3.5" />新增耗材
+              </button>
+              <button type="button" role="menuitem" data-testid="catalog-manage" :disabled="locked" @click="openCatalog('list')">
+                <Trash2 class="h-3.5 w-3.5" />管理 / 删除耗材
               </button>
               <button type="button" role="menuitem" data-testid="catalog-import" :disabled="locked" @click="openCatalog('import')">
                 <Upload class="h-3.5 w-3.5" />导入 CSV
-              </button>
-              <button type="button" role="menuitem" data-testid="catalog-add" :disabled="locked" @click="openCatalog('add')">
-                <Plus class="h-3.5 w-3.5" />新增耗材
               </button>
               <hr class="my-1 border-nanhu-border" />
             </template>
             <button type="button" role="menuitem" :disabled="!triggeredCount || locked || !!view.stats.sync_error" @click="exportList">
               <Download class="h-3.5 w-3.5" />导出补货清单
             </button>
-            <button type="button" role="menuitem" @click="openRoomsInfo">
-              <CalendarRange class="h-3.5 w-3.5" />房态需求依据
-            </button>
             <button type="button" role="menuitem" @click="openLedgerInfo">
               <ScrollText class="h-3.5 w-3.5" />最近库存流水（{{ view.inventory_moves?.length || 0 }}）
             </button>
-            <template v-if="view.simulation_supported || simulation">
-              <hr class="my-1 border-nanhu-border" />
-              <button v-if="!simulation" type="button" role="menuitem" data-testid="daily-simulation" :disabled="locked" @click="toggleSimulation(true)">
-                <FlaskConical class="h-3.5 w-3.5" />每日模拟回放
-              </button>
-              <button v-else type="button" role="menuitem" :disabled="locked" @click="toggleSimulation(false)">
-                <FlaskConical class="h-3.5 w-3.5" />返回当前账本
-              </button>
-            </template>
           </div>
         </div>
       </div>
@@ -571,10 +585,13 @@ onBeforeUnmount(() => {
                 </span>
               </td>
               <td data-label="现存 / 安全量">
-                <div class="inline-flex flex-col items-end gap-1 max-[820px]:items-start">
+                <div class="inline-flex flex-col items-end gap-0.5 max-[820px]:items-start">
                   <span><b>{{ f.stock }}</b> <span class="text-nanhu-ink-muted">/ {{ f.safety }}</span></span>
                   <span class="supply-bar" aria-hidden="true">
                     <i :class="stockBarInfo(f).tone" :style="{ width: `${stockBarInfo(f).pct}%` }"></i>
+                  </span>
+                  <span v-if="daysOfSupply(f) !== null" class="text-[10px]" :class="(daysOfSupply(f) ?? 99) < 3 ? 'font-semibold text-nanhu-cinnabar' : 'text-nanhu-ink-muted'">
+                    约撑 {{ daysOfSupply(f)!.toFixed(1) }} 天
                   </span>
                 </div>
               </td>
@@ -625,7 +642,7 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
-      <p v-else-if="!view.forecast.length" class="chart-empty">暂无启用的耗材，可在「更多操作 → 目录与来源」中恢复或新增。</p>
+      <p v-else-if="!view.forecast.length" class="chart-empty">暂无启用的耗材，可在「更多操作 → 新增耗材」中添加。</p>
       <p v-else class="chart-empty">没有符合条件的耗材 <button type="button" class="action" @click="search = ''; scope = 'all'">清除筛选</button></p>
     </section>
 
@@ -654,7 +671,7 @@ onBeforeUnmount(() => {
             :data-testid="`ewma-${focused.item}`"
             @click="edit(focused, 'settings')"
           >
-            EWMA {{ calibration(focused) }}
+            自动校准 · {{ calibration(focused) }}
           </button>
           <button
             v-if="!simulation && view.staff_tasks_supported !== false && linkedTaskByItem[focused.item]"
@@ -693,34 +710,47 @@ onBeforeUnmount(() => {
       </div>
 
       <template v-if="focused && !simulation" #footer>
-        <div class="flex flex-wrap items-center justify-end gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <button
-            v-if="purchaseSupported"
+            v-if="view.catalog_supported"
             type="button"
-            class="action"
-            :data-testid="`order-${focused.item}`"
+            class="action !border-rose-200 !text-nanhu-cinnabar hover:!bg-rose-50"
             :disabled="locked"
-            @click="purchases?.register(focused)"
+            :data-testid="`remove-${focused.item}`"
+            @click="removeFocusedItem"
           >
-            <PackagePlus />登记在途
+            <Trash2 />{{ (ledgerItems[focused.item] && 'origin' in ledgerItems[focused.item] && (ledgerItems[focused.item] as any).origin === '自定义') ? '删除耗材' : '停用耗材' }}
           </button>
-          <button
-            type="button"
-            class="action"
-            :disabled="locked"
-            @click="edit(focused, 'settings')"
-          >
-            <SlidersHorizontal />调整参数
-          </button>
-          <button
-            type="button"
-            class="action primary"
-            :disabled="locked"
-            :aria-label="`管理${focused.label_zh}库存`"
-            @click="edit(focused, orderQty(focused) && !focused.in_transit_qty ? 'receive' : 'issue')"
-          >
-            管理库存
-          </button>
+          <span v-else />
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              v-if="purchaseSupported"
+              type="button"
+              class="action"
+              :data-testid="`order-${focused.item}`"
+              :disabled="locked"
+              @click="purchases?.register(focused)"
+            >
+              <PackagePlus />登记在途
+            </button>
+            <button
+              type="button"
+              class="action"
+              :disabled="locked"
+              @click="edit(focused, 'settings')"
+            >
+              <SlidersHorizontal />调整参数
+            </button>
+            <button
+              type="button"
+              class="action primary"
+              :disabled="locked"
+              :aria-label="`管理${focused.label_zh}库存`"
+              @click="edit(focused, orderQty(focused) && !focused.in_transit_qty ? 'receive' : 'issue')"
+            >
+              管理库存
+            </button>
+          </div>
         </div>
       </template>
     </PmsSlideDrawer>
@@ -751,7 +781,7 @@ onBeforeUnmount(() => {
         </p>
         <div v-if="draft.operation === 'settings' && selected.ewma_enabled !== undefined" class="space-y-1.5 rounded-lg bg-white p-3 text-xs">
           <div class="flex flex-wrap items-center gap-3">
-            <label class="!flex-row items-center"><input v-model="draft.ewma_enabled" type="checkbox" class="!h-4 !w-4" data-testid="ewma-enabled" />应用 EWMA 自适应校准</label>
+            <label class="!flex-row items-center"><input v-model="draft.ewma_enabled" type="checkbox" class="!h-4 !w-4" data-testid="ewma-enabled" />启用用量自动校准</label>
             <span>{{ calibration(selected) }}<template v-if="selected.ewma_last_day"> · 最近样本 {{ selected.ewma_last_day }}</template></span>
             <label v-if="selected.ewma_samples" class="!flex-row items-center"><input v-model="draft.reset_ewma" type="checkbox" class="!h-4 !w-4" data-testid="ewma-reset" />保存时重置学习结果</label>
           </div>
@@ -773,21 +803,6 @@ onBeforeUnmount(() => {
           <button class="action primary" data-testid="stock-confirm" :disabled="saving || disabled || !!stale || preview.stock < 0 || settingsInvalid">{{ saving ? '登记中…' : draft.operation === 'receive' && selected.in_transit_qty ? '确认单外到货' : `确认${manualOperations[draft.operation]}` }}</button>
         </div>
       </form>
-    </SupplyDialog>
-
-    <!-- Room demand basis dialog -->
-    <SupplyDialog v-if="roomsDialogOpen" title="房态需求依据" @close="roomsDialogOpen = false">
-      <div class="space-y-3 text-xs">
-        <p class="leading-5 text-nanhu-ink-muted">同房同日优先按翻房配发，预抵只补差额。以下为未来 {{ activeHorizon }} 天各营业日的房态测算依据。</p>
-        <div class="supply-rooms">
-          <div v-for="d in scenarioDays" :key="d.date">
-            <b>{{ d.date.slice(5) }}</b>
-            <span>续住 {{ d.stayovers }}</span>
-            <span>翻房 {{ d.checkout_turnovers }}</span>
-            <span>预抵 {{ d.pre_arrivals }}</span>
-          </div>
-        </div>
-      </div>
     </SupplyDialog>
 
     <!-- Inventory ledger dialog -->

@@ -4,8 +4,8 @@ import type { ProgramItem, TrackTrigger } from '@/services/api'
 import { newStep } from './steps'
 
 export const tracks = [
-  { key: 'screen', name: '表情', icon: Smile, delay: 'screen_delay_sec' },
-  { key: 'speech', name: 'TTS', icon: AudioLines, delay: 'speech_delay_sec' },
+  { key: 'screen', name: '画面', icon: Smile, delay: 'screen_delay_sec' },
+  { key: 'speech', name: '语音', icon: AudioLines, delay: 'speech_delay_sec' },
   { key: 'motion', name: '动作', icon: Hand, delay: 'motion_delay_sec' }
 ] as const
 export type Track = typeof tracks[number]['key']
@@ -23,7 +23,7 @@ export function groupOf(parts: ProgramItem[], label?: string): ProgramItem {
 export const delayKey = (key: Track) => tracks.find(t => t.key === key)!.delay
 export const stepNumber = (i: number) => String(i + 1).padStart(2, '0')
 export const triggerLabels: Record<TrackTrigger, string> = {
-  time: '指定时间', speech_start: '跟随 TTS 开始', speech_end: '跟随 TTS 结束', motion_end: '跟随动作结束'
+  time: '指定时间', speech_start: '跟随语音开始', speech_end: '跟随语音结束', motion_end: '跟随动作结束'
 }
 export const triggerFor = (s: ProgramItem, key: Track) => s[`${key}_trigger`] ?? 'time'
 const sourceFor = (trigger: TrackTrigger) => trigger === 'time' ? null : trigger === 'motion_end' ? 'motion' : 'speech'
@@ -32,7 +32,7 @@ const clamp = (n: number, low = 0, high = 600) => Math.min(high, Math.max(low, M
 export function triggerChoices(s: ProgramItem, track: Track) {
   return (Object.keys(triggerLabels) as TrackTrigger[]).filter(k => sourceFor(k) !== track).map(value => {
     const source = sourceFor(value)
-    const reason = !source ? '' : !hasTrack(s, source) ? `需添加${source === 'speech' ? 'TTS' : '动作'}` :
+    const reason = !source ? '' : !hasTrack(s, source) ? `需添加${source === 'speech' ? '语音' : '动作'}` :
       sourceFor(triggerFor(s, source)) === track ? '互相等待' : ''
     return { value, label: triggerLabels[value], reason }
   })

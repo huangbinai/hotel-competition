@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+import logging
 from threading import Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
@@ -392,7 +393,12 @@ class _RosTransport:
             try:
                 remaining = max(0, deadline - monotonic())
                 wait = min(.5, remaining / 2) if left == 2 else remaining
-                self._executor.spin_until_future_complete(future, timeout_sec=wait)
+                slice_deadline = monotonic() + wait
+                while not self.closing.is_set() and not future.done():
+                    step = min(0.05, slice_deadline - monotonic())
+                    if step <= 0:
+                        break
+                    self._executor.spin_until_future_complete(future, timeout_sec=step)
                 if future.done():
                     return future.result()
             finally:
@@ -406,7 +412,8 @@ class _RosTransport:
 
 
 class RosRpcClient:
-    """Single-flight RPC client. Inject transport(service, request, timeout_sec)
+    """One native write at a time, with an independent motion status reader.
+    Inject transport(service, request, timeout_sec)
     returning a RosRpcWrapper.Response-shaped object for offline tests.
 
     call() returns a dict with ok/error, plus data (bytes) and both codes on
@@ -417,11 +424,16 @@ class RosRpcClient:
                  write_guard=None):
         self._owns_transport = transport is None
         self._transport = _RosTransport(write_guard) if transport is None else transport
+        # Native executors cannot be spun concurrently. Isolate the status
+        # reader so an emergency STOP never gets RPC_BUSY from a status poll.
+        # Injected single-flight transports keep their existing contract.
+        self._status_transport = _RosTransport() if self._owns_transport else None
         self._allow_write = allow_write is True
         self._timeout = timeout_sec
         self._lock = Lock()
         self._closed = False
         self._worker = None
+        self._status_worker = None
 
     def __enter__(self):
         return self
@@ -435,13 +447,26 @@ class RosRpcClient:
                 return
             self._closed = True
             worker = self._worker
+            status_worker = self._status_worker
         if self._owns_transport:
             # A caller can time out while native ROS code is still unwinding.
             # Finish that work before destroying the node or exiting Python.
             self._transport.closing.set()
+            self._status_transport.closing.set()
             if worker is not None:
-                worker.join()
-            self._transport.close()
+                worker.join(timeout=2.0)
+            if status_worker is not None:
+                status_worker.join(timeout=2.0)
+            try:
+                if worker is None or not worker.is_alive():
+                    self._transport.close()
+                else:
+                    logging.warning("ros_rpc_worker_still_alive_on_close")
+            finally:
+                if status_worker is None or not status_worker.is_alive():
+                    self._status_transport.close()
+                else:
+                    logging.warning("ros_rpc_status_worker_still_alive_on_close")
 
     def call(self, service: str, payload: bytes = b"", *, timeout_sec: float | None = None) -> dict:
         if type(service) is not str or service not in _SERVICES:
@@ -454,6 +479,8 @@ class RosRpcClient:
         if type(timeout) not in (float, int) or not 0 < timeout <= 30:
             return _failure("INVALID_TIMEOUT")
         deadline = monotonic() + timeout
+        reading_status = service == GET_MOTION_STATUS and self._status_transport is not None
+        transport = self._status_transport if reading_status else self._transport
         # Bound cold imports and blocked transports too. Never queue a write for
         # later dispatch or retry one whose result is unknown after timeout.
         result = _failure("RPC_ERROR")
@@ -465,7 +492,7 @@ class RosRpcClient:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise TimeoutError
-                result = _decode_response(self._transport(service, request, remaining))
+                result = _decode_response(transport(service, request, remaining))
             except _NotReady:
                 result = _failure("SERVICE_UNAVAILABLE")
             except _WriteBlocked:
@@ -475,20 +502,26 @@ class RosRpcClient:
             except ImportError:
                 result = _failure("ROS_UNAVAILABLE")
             except Exception:
+                logging.exception("native_ros_rpc_failed service=%s", service)
                 result = _failure("RPC_ERROR")
 
         with self._lock:
             if self._closed:
                 return _failure("CLIENT_CLOSED")
-            if self._worker is not None and self._worker.is_alive():
+            active = self._status_worker if reading_status else self._worker
+            if active is not None and active.is_alive():
                 return _failure("RPC_BUSY")
             worker = Thread(target=invoke, name="hotel-ros-rpc", daemon=not self._owns_transport)
             try:
                 worker.start()
             except RuntimeError:
+                logging.exception("native_ros_worker_start_failed service=%s", service)
                 return _failure("RPC_ERROR")
-            self._worker = worker
+            if reading_status:
+                self._status_worker = worker
+            else:
+                self._worker = worker
         worker.join(max(0, deadline - monotonic()))
-        if worker.is_alive() or monotonic() >= deadline:
+        if worker.is_alive():
             return _failure("RPC_TIMEOUT")
         return result

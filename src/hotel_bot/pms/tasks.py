@@ -523,6 +523,12 @@ def reconcile_tasks(db: Database, source_mode: str, rooms: list[dict], bookings:
     desired = _desired_tasks(rooms, bookings, forecast_rows, today, now_cn, cutoff_hour, rules=rules)
     kits, _ = db.checkout_allocations(source_mode, today.isoformat())
     active_items = {row["item"] for row in forecast_rows}
+    still_short = {row["item"] for row in forecast_rows if row["reorder_triggered"] or row["in_transit_qty"]}
+    still_overdue = {
+        f"{exc['room_no']}:{'ext:' + str(exc['external_key']) if exc.get('external_key') else 'bk:' + str(exc['booking_id'])}"
+        for exc in detect_pms_exceptions(rooms, bookings, today, now_cn=now_cn, cutoff_hour=cutoff_hour, rules=rules)
+        if exc["type"] == "overdue_checkout"
+    }
     for ticket in desired.values():
         no = ticket["room_no"]
         if no in kits and ticket["task_type"] in {"pre_arrival_prep", "rush_turnover"}:
@@ -572,8 +578,9 @@ def reconcile_tasks(db: Database, source_mode: str, rooms: list[dict], bookings:
                 conn.execute("UPDATE pms_tasks SET active_key=NULL WHERE id=?", (row["id"],))
                 continue
             kind, _, target = key.partition(":")
-            fulfilled = (kind == "overdue_followup"
-                         or (kind == "consumables_replenish" and row["item"] in active_items)
+            fulfilled = ((kind == "overdue_followup" and target not in still_overdue)
+                         or (kind == "consumables_replenish" and row["item"] in active_items
+                             and row["item"] not in still_short)
                          or (kind == "turnover_clean" and row["room_no"] in clean)
                          or (kind == "rush_turnover" and f"pre_arrival_prep:{target}" in expected_keys)
                          or target in arrived)

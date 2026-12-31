@@ -133,7 +133,7 @@ def test_scheduler_rolls_only_at_beijing_midnight_and_operational_ledger_is_unch
         with patch("hotel_bot.pms.sources.hotel_today", return_value=TODAY), mgr.daily_simulation() as (sim, day):
             original = sim.overview(day, 3)
         assert before == mgr.overview(TODAY)
-        assert not before["inventory_moves"] and before["forecast"][0]["stock"] == 20
+        assert not before["inventory_moves"] and before["forecast"][0]["stock"] == 1080
         with pytest.raises(PmsValidationError, match="PMS_SOURCE_CHANGED"):
             with mgr.write(original["source_revision"]):
                 pytest.fail("Simulation revision opened the operating ledger")

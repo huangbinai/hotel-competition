@@ -189,6 +189,7 @@ def build_remote_env_text(
         "HOTEL_MOCK": "false",
         "ROBOT_BRIDGE_URL": f"http://127.0.0.1:{bridge_port}",
         "ROBOT_SSH_HOST": "",
+        "HOTEL_HDU_SSH_HOST": "",
     }
     if has_bindings:
         overrides["ROBOT_BINDINGS_PATH"] = "runtime/bindings-hotel.json"
@@ -206,6 +207,9 @@ def build_remote_env_text(
             seen.add(k)
         elif k == "ROBOT_BINDINGS_PATH" and val.strip():
             lines.append("ROBOT_BINDINGS_PATH=runtime/bindings-hotel.json")
+            seen.add(k)
+        elif k == "HOTEL_A_BINDINGS_PATH":
+            lines.append("HOTEL_A_BINDINGS_PATH=")
             seen.add(k)
         else:
             lines.append(raw)
@@ -358,9 +362,10 @@ def _ssh(
     stdin_bytes: bytes | None = None,
     check: bool = True,
     secrets: tuple[str, ...] = (),
+    timeout: int = 300,
 ) -> subprocess.CompletedProcess[bytes]:
     cmd = ["ssh", "-T", "-o", "ConnectTimeout=8", host, script]
-    res = subprocess.run(cmd, input=stdin_bytes, capture_output=True, check=False)
+    res = subprocess.run(cmd, input=stdin_bytes, capture_output=True, check=False, timeout=timeout)
     if check and res.returncode != 0:
         err = _redact(res.stderr.decode("utf-8", errors="replace").strip(), secrets)
         raise RuntimeError(f"SSH command failed (rc={res.returncode}): {err}")
@@ -447,7 +452,9 @@ def deploy(
     _ssh(
         target,
         f"set -eu; mkdir -p ~/{REMOTE_DIR}/runtime ~/.config/systemd/user; "
-        f"rm -rf ~/{REMOTE_DIR}/frontend/dist; tar -xzf - -C ~/{REMOTE_DIR}",
+        f"rm -rf ~/{REMOTE_DIR}/src/hotel_bot ~/{REMOTE_DIR}/hdu_bridge "
+        f"~/{REMOTE_DIR}/vendor ~/{REMOTE_DIR}/frontend/dist; "
+        f"tar -xzf - -C ~/{REMOTE_DIR}",
         stdin_bytes=bundle,
     )
     pyz_install_cmd = (
@@ -552,9 +559,11 @@ def remote_action(host: str, action: str) -> int:
     if action not in ("status", "restart", "stop", "logs"):
         raise ValueError(f"Unknown action: {action}")
     cmd = build_systemd_command(action)
-    res = _ssh(target, cmd, check=False)
-    sys.stdout.write(res.stdout.decode("utf-8", errors="replace"))
-    sys.stderr.write(res.stderr.decode("utf-8", errors="replace"))
+    env_path = ROOT / ".env"
+    secrets = extract_env_secrets(env_path.read_text(encoding="utf-8", errors="replace")) if env_path.is_file() else ()
+    res = _ssh(target, cmd, check=False, secrets=secrets)
+    sys.stdout.write(_redact(res.stdout.decode("utf-8", errors="replace"), secrets))
+    sys.stderr.write(_redact(res.stderr.decode("utf-8", errors="replace"), secrets))
     return res.returncode
 
 

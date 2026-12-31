@@ -11,7 +11,7 @@ from ..db import CN_TZ, Database, now_iso
 from ..dialogue.privacy import private_text
 from ..guest_labels import sanitize_guest_label, sanitize_optional_guest_label
 from .bom import MAX_GUEST_COUNT, arrival_guests, describe_bom_catalog, valid_guest_count
-from .catalog import COLUMNS, apply_import, describe_items, preview_import, record_move
+from .catalog import COLUMNS, ORIGINS, apply_import, describe_items, preview_import, record_move
 from .errors import PmsValidationError, conflict
 from .forecast import forecast_with_scenarios
 from .supply import inventory_for_day, list_purchases, purchase_view, record_usage, seal_usage
@@ -20,7 +20,7 @@ from .tasks import (
     VALID_DEPARTMENTS,
     VALID_PRIORITIES,
     VALID_TASK_TYPES,
-    apply_checkout_deduction,
+    apply_checkout_deduction,  # kept for legacy imports
     enrich_rooms_operational_status,
     normalize_ops_rules,
     reconcile_tasks,
@@ -93,6 +93,7 @@ class PmsAdapter(Protocol):
 class CatalogAdapter(Protocol):
     def import_catalog(self, content: str, *, token: str | None = None, create_only: bool = False) -> dict: ...
     def set_item_active(self, item: str, *, active: bool, revision: int) -> dict: ...
+    def delete_item(self, item: str, *, revision: int) -> dict: ...
 
 
 @runtime_checkable
@@ -221,6 +222,30 @@ class BasePmsAdapter:
             self.reconcile_tasks(today)
         self._event("inventory_updated", operation=operation, item=item)
         return {"active": active}
+
+    def delete_item(self, item: str, *, revision: int) -> dict:
+        if item in ORIGINS:
+            raise conflict("BUILTIN_ITEM", "内置耗材不支持永久删除，请使用停用功能")
+        today = hotel_today()
+        with self.db.transaction(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM pms_inventory WHERE item=?", (item,)).fetchone()
+            if not row:
+                raise PmsValidationError("UNKNOWN_ITEM", "找不到该耗材", http_status=404)
+            if type(revision) is not int or row["revision"] != revision:
+                raise conflict("STALE_INVENTORY", "耗材已变化，请刷新后核对")
+            if conn.execute(
+                "SELECT 1 FROM pms_purchases WHERE item=? AND status='open'",
+                (item,),
+            ).fetchone():
+                raise conflict("OPEN_PURCHASE", "请先处理该耗材的在途采购")
+            conn.execute("DELETE FROM pms_daily_usage WHERE item=?", (item,))
+            conn.execute("DELETE FROM pms_forecast_history WHERE item=?", (item,))
+            conn.execute("DELETE FROM pms_purchases WHERE item=? AND status<>'open'", (item,))
+            conn.execute("DELETE FROM pms_inventory_moves WHERE item=?", (item,))
+            conn.execute("DELETE FROM pms_inventory WHERE item=?", (item,))
+            self.reconcile_tasks(today)
+        self._event("inventory_updated", operation="catalog_delete", item=item)
+        return {"deleted": item}
 
     def change_inventory(
         self,
@@ -549,15 +574,16 @@ class BasePmsAdapter:
                 raise conflict("TASK_CANCELLED", "该任务已取消，无法完成")
             if task["task_type"] == "checkin_help" and task["status"] != "in_progress":
                 raise conflict("CHECKIN_ACCEPT_REQUIRED", "请先接手入住求助，现场处理后再结单")
-            if task["task_type"] == "consumables_replenish":
+            if task["task_type"] == "consumables_replenish" and task.get("origin", "auto") == "auto":
                 raise conflict("INVENTORY_REQUIRED", "请先登记到货或盘点，补货需求解除后自动完成工单")
             if complete_cleaning:
                 if task["task_type"] not in ("turnover_clean", "rush_turnover"):
                     raise conflict("NOT_CLEANING_TASK", "该工单不能修改房态")
                 # Verify the ticket is still part of this stay/cleaning cycle before releasing the room.
                 self.reconcile_tasks()
+                auto_clause = "AND active_key IS NOT NULL " if task.get("origin", "auto") == "auto" else ""
                 if not conn.execute(
-                    "SELECT 1 FROM pms_tasks WHERE id=? AND source_mode=? AND active_key IS NOT NULL "
+                    f"SELECT 1 FROM pms_tasks WHERE id=? AND source_mode=? {auto_clause}"
                     "AND status IN ('pending','dispatched','in_progress')", (task_id, self.mode),
                 ).fetchone():
                     raise conflict("STALE_TASK", "当前清洁批次已变更，请刷新并核对工单")
@@ -614,6 +640,12 @@ class BasePmsAdapter:
             total = len(bookings) if self.read_only else self.db.count_bookings()
             tasks = self.db.list_pms_tasks(self.mode, limit=50)
             task_count, open_tasks_count, open_replenish = self.db.pms_task_summary(self.mode)
+            rules = self.get_ops_rules()
+            manual_exceptions = [
+                t for t in self.db.list_pms_tasks(self.mode, status="open", origin="manual", limit=100)
+                if t.get("is_exception")
+            ]
+            synced_at, sync_error = self.synced_at, self.sync_error
             for row in rows:
                 row["replenishment_task_id"] = open_replenish.get(row["item"], {}).get("id")
 
@@ -627,11 +659,6 @@ class BasePmsAdapter:
             r["active_booking_ids"] = ids
             r["needs_review"] = len(ids) != int(r["status"] == "occupied")
 
-        rules = self.get_ops_rules()
-        manual_exceptions = [
-            t for t in self.db.list_pms_tasks(self.mode, status="open", origin="manual", limit=100)
-            if t.get("is_exception")
-        ]
         rooms, exceptions, stats_extra = enrich_rooms_operational_status(
             rooms,
             bookings,
@@ -689,8 +716,8 @@ class BasePmsAdapter:
                 "mode": self.mode,
                 "label": self.label,
                 "read_only": self.read_only,
-                "synced_at": self.synced_at,
-                "sync_error": self.sync_error,
+                "synced_at": synced_at,
+                "sync_error": sync_error,
                 "total_rooms": len(rooms),
                 "occupied_rooms": occupied,
                 "occupancy_rate": round(occupied / len(rooms), 3) if rooms else 0.0,
@@ -831,15 +858,9 @@ class EmbeddedPmsAdapter(BasePmsAdapter):
             if not room:
                 raise conflict("ROOM_NOT_FOUND", "退房缺少对应客房，请先核对房态")
             day = date.fromisoformat(bk["departed_on"])
-            # A legacy duplicate stay must not consume a turnover kit until the room is released.
+            # Checkout updates room status, turnover cleaning tasks and forecast demand;
+            # warehouse ledger moves are recorded only by warehouse operations (receive/issue/count).
             deduction = {"deducted": False, "items": {}, "pending": {}}
-            if room["status"] == "dirty":
-                deduction = apply_checkout_deduction(
-                    self.db, self.mode, booking_id=booking_id, external_key=None, room_no=bk["room_no"],
-                    room_type=room["room_type"], departed_on=day.isoformat(),
-                    guest_count=arrival_guests(self._snapshot()[1], bk["room_no"], day.isoformat(),
-                                               fallback=bk.get("guest_count")),
-                )
             new_tasks = self.reconcile_tasks(day)
             result["deduction"] = deduction
         self._event("booking_checked_out", booking_id=booking_id, room_no=bk["room_no"], status=room["status"])

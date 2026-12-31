@@ -130,7 +130,7 @@ function severityBadge(level: string): string {
                   : 'border-nanhu-cinnabar/35 bg-nanhu-cinnabar-wash/70 shadow-sm'
             "
           >
-            <p v-if="alert.id === props.selectedId" class="mb-2 text-xs font-semibold text-nanhu-jade">来自带路与安全 · 已定位此告警</p>
+            <p v-if="alert.id === props.selectedId" class="mb-2 text-xs font-semibold text-nanhu-jade">来自大堂带路 · 已定位此告警</p>
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5">
                 <span
@@ -163,7 +163,7 @@ function severityBadge(level: string): string {
               <div v-else-if="alert.checkin_linked" class="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span v-if="alert.checkin_task_id === null" class="font-semibold text-nanhu-cinnabar">工单待同步，请直接联系一楼前台。</span>
                 <span v-else><template v-if="alert.checkin_task_id">工单 #{{ alert.checkin_task_id }} · </template>{{ alert.acknowledged ? '前台已接手，待现场处理' : '等待前台接手' }}</span>
-                <RouterLink v-if="alert.checkin_task_id === null" to="/dispatch?tab=checkin" class="font-semibold text-nanhu-jade underline"
+                <RouterLink v-if="alert.checkin_task_id === null" to="/pms?tab=checkin" class="font-semibold text-nanhu-jade underline"
                   @click="emit('close')">查看陪护与同步状态</RouterLink>
                 <RouterLink v-else to="/pms?tab=tasks&origin=checkin" class="rounded-lg bg-nanhu-jade px-3 py-2 font-semibold text-white"
                   @click="emit('close')">查看入住求助工单</RouterLink>

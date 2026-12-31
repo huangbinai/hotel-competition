@@ -124,7 +124,7 @@ def test_censored_or_reset_issues_are_not_scored(ledger, reason):
     ledger.db.update_room_status("1501", "occupied", "宾客")
     ledger.reconcile_tasks(START)
     with patch("hotel_bot.pms.adapter.hotel_today", return_value=START + timedelta(days=1)):
-        change(ledger, "issue", quantity=20 if reason == "stockout" else 1)
+        change(ledger, "issue", quantity=1080 if reason == "stockout" else 1)
         if reason == "reset":
             change(ledger, "settings", safety=2, daily_bias=0, reset_ewma=True)
     ledger.reconcile_tasks(START + timedelta(days=2))
@@ -204,7 +204,7 @@ def test_validation_endpoint_revision_window_unknown_item_and_reset(tmp_path):
 def test_history_preserves_unknown_days_and_distinguishes_movements_and_counts(ledger):
     with ledger.db.transaction() as conn:
         before = inventory_history(conn, "water", START, 7)
-        assert [r["stock"] for r in before["daily"]] == [None] * 6 + [20]
+        assert [r["stock"] for r in before["daily"]] == [None] * 6 + [1080]
         for i, operation, old, new, safety in (
             (-4, "count", 20, 18, 20), (-4, "receive", 18, 30, 20),
             (-3, "issue", 30, 25, 20), (-3, "checkout_deduct", 25, 23, 20),
@@ -217,7 +217,7 @@ def test_history_preserves_unknown_days_and_distinguishes_movements_and_counts(l
             )
         changes = conn.total_changes
         rows = inventory_history(conn, "water", START, 7)["daily"]
-        assert [r["stock"] for r in rows] == [None, None, 30, 23, 23, 23, 20]
+        assert [r["stock"] for r in rows] == [None, None, 30, 23, 23, 23, 1080]
         assert rows[2]["adjustment"] == -2 and rows[2]["received"] == 12
         assert rows[3]["issued"] == 5 and rows[3]["turnover"] == 2
         assert rows[5]["safety"] == 21 and rows[5]["moves"] == 0
@@ -234,7 +234,7 @@ def test_history_uses_prior_balance_and_all_moves_even_when_recent_list_is_trunc
         rows = inventory_history(conn, "water", START, 7)["daily"]
         assert rows[0]["stock"] == 60 and rows[0]["moves"] == 0
         assert rows[-2]["issued"] == rows[-2]["moves"] == 40
-        assert rows[-1]["stock"] == 20
+        assert rows[-1]["stock"] == 1080
 
 
 def supply(daily, arrivals, stock=20, safety=20, par=0, reorder=0):

@@ -34,6 +34,7 @@ from .prompts import (
     TOUR_SAFETY_APOLOGY_PROMPTS,
     STALL_WARN_PROMPTS,
     STALL_ABORT_PROMPTS,
+    GUIDE_TIMEOUT_PROMPTS,
     TOUR_TRANSITION_PROMPTS,
     GESTURE_CATALOG,
     DANCE_CATALOG,
@@ -78,7 +79,7 @@ class RobotNavExecMixin:
         if not self.state.can_run_under_owner(owner) or stop.is_set():
             raise changed
         with self._nav_lock:
-            if ((generation is not None and generation != self._stop_generation)
+            if (self._closing or (generation is not None and generation != self._stop_generation)
                     or (safety_epoch is not None and safety_epoch != self.state.safety_epoch)):
                 raise changed
             if (self._idle_braking or self._chat_braking is not None or self._nav_submitting is not None
@@ -163,7 +164,7 @@ class RobotNavExecMixin:
             raise
         runnable = self.state.can_run_under_owner(owner) and not self.state.motion_paused
         with self._nav_lock:
-            accepted = runnable and not stop.is_set() and self._nav_stop_event is stop and self._guest_wait is resume
+            accepted = runnable and not self._closing and not stop.is_set() and self._nav_stop_event is stop and self._guest_wait is resume
             if accepted:
                 self._forget_wait_locked()
                 if self._latest_stop is not None and not (
@@ -174,7 +175,7 @@ class RobotNavExecMixin:
                 self._nav_submitting = None
                 self._submission_tid = None
         if not accepted:
-            self._retire_submission(owner, stop, tid)
+            self._retire_submission(owner, stop, tid, resume=resume)
             raise changed
         phase = "RETURNING_ORIGIN" if leg.returning else "NAVIGATING"
         # Keep the original guidance through its return only. An early cancel,
@@ -221,16 +222,18 @@ class RobotNavExecMixin:
                     self._nav_map_id, self._nav_waypoint_id = resume.leg.map_id, resume.leg.waypoint_id
                     self._nav_target_poi = self._target_poi_for_id(resume.leg.poi_id)
                     self.state.update_active_task(owner, {"phase": resume.phase, **restore, **self._authority_locked(resume)})
-                elif (wait is None or wait is resume) and not rejected and self._nav_leg is not None:
+                elif (wait is None or wait is resume) and not rejected and (self._nav_leg is not None or resume is not None):
                     # Unknown delivery requires a stop, never another dispatch. A recovered
                     # resume gets a new dashboard-only hold even after confirmed cancellation.
+                    leg = self._nav_leg or resume.leg
                     self._forget_wait_locked()
                     stop.set()
                     parent = self._latest_stop
                     wait = self._guest_wait = self._latest_stop = _GuestWait(
-                        owner, self._nav_leg, None, "receipt_unknown", end_route=resume is None, takeover=True,
+                        owner, leg, None, "receipt_unknown",
+                        end_route=resume is None or self.state.motion_paused or self._closing, takeover=True,
                     )
-                    if (parent and parent.owner == owner and parent.return_origin and self._nav_leg.returning
+                    if (parent and parent.owner == owner and parent.return_origin and leg.returning
                             and not parent.completion.done()):
                         # Unknown receipt for a cancellation-triggered return: the
                         # original speaker must hear the result of the second brake.
@@ -256,7 +259,16 @@ class RobotNavExecMixin:
                             tid = active["active_pnc_task_id"]
                     except RobotBackendError:
                         logger.exception("nav_uncertain_health_failed")
-                self._finish_guest_stop(wait, tid)
+                if wait.settling and tid is not None and not rejected:
+                    # Never let a live task ID disappear into an already-settling wait.
+                    try:
+                        self._cancel_and_confirm(tid)
+                    except RobotBackendError:
+                        logger.exception("settling_wait_cancel_unconfirmed task_id=%s", tid)
+                        self.state.latch_emergency_pause("迟到的导航回执未能确认取消，请现场核实")
+                        self.db.record_alert("CRITICAL", "NAV_STOP_UNCONFIRMED", "迟到导航未确认停稳")
+                else:
+                    self._finish_guest_stop(wait, tid)
             elif tid is not None and not rejected:
                 try:
                     self._cancel_and_confirm(tid)
@@ -320,7 +332,7 @@ class RobotNavExecMixin:
             if kiosk_valid is not None and not kiosk_valid():
                 raise RobotBackendError("RETURN_EXPIRED", "陪护返航许可已失效，请现场核实")
             with self._nav_lock:
-                if (stop.is_set() or self.state.motion_paused or self.state.privacy_session_id or self.state.checkin_waiting
+                if (self._closing or stop.is_set() or self.state.motion_paused or self.state.privacy_session_id or self.state.checkin_waiting
                         or kiosk_epoch is not None and (self.state.safety_epoch != kiosk_epoch or self.state.proactive_muted)
                         or not self.state.can_run_under_owner(owner)
                         or self._nav_stop_event is not stop or self._guest_wait is not resume):
@@ -549,8 +561,7 @@ class RobotNavExecMixin:
         next_safety = now + self.nav_poll_interval_sec
         if self.nav_stall_enabled:
             try:
-                init_tel = self.backend.telemetry()
-                self.state.update_telemetry(init_tel)
+                init_tel = self.state.read_telemetry(self.backend.telemetry)
                 anchor_pose = _extract_pose_xy(init_tel)
                 progress_pose = anchor_pose
             except RobotBackendError:
@@ -589,8 +600,7 @@ class RobotNavExecMixin:
                 next_safety = now + self.nav_poll_interval_sec
             if safety_due and (self.nav_stall_enabled or self._nav_map_id):
                 try:
-                    tel = self.backend.telemetry()
-                    self.state.update_telemetry(tel)
+                    tel = self.state.read_telemetry(self.backend.telemetry)
                     pose_xy = _extract_pose_xy(tel)
                     if self._nav_map_id and str(tel.get("map_id") or "") != self._nav_map_id:
                         return "MAP_CHANGED"
@@ -757,7 +767,9 @@ class RobotNavExecMixin:
         self._request_stop(session_id=None, reason="leg_exit", owner_id=owner_id, end=True,
                            expected_leg=stop_event, terminal_reason=outcome)
 
-    def _report_abnormal_leg(self, task_id: int | None, poi_id: str, lang: str, outcome: str) -> None:
+    def _report_abnormal_leg(self, task_id: int | None, leg: _RouteLeg, outcome: str) -> None:
+        """Only called after the stop has been confirmed. Empty returns need no guest farewell."""
+        poi_id, lang = leg.poi_id, leg.lang
         if outcome == "MAP_CHANGED":
             self.db.record_alert("WARN", "NAV_MAP_CHANGED", "地图边界或停靠点已变化，原路线已停止，请重新确认目的地")
         if outcome == "STALLED":
@@ -771,7 +783,6 @@ class RobotNavExecMixin:
                 "stalled",
                 {"task_id": task_id, "poi_id": poi_id, "lang": lang, "status": outcome},
             )
-            self.play_tts(stall_abort_prompt_text(lang), lang=lang, is_interrupted=True)
         elif outcome == "TIMEOUT":
             self.db.record_alert(
                 "WARN",
@@ -789,6 +800,11 @@ class RobotNavExecMixin:
                 "ended",
                 {"task_id": task_id, "poi_id": poi_id, "status": outcome},
             )
+        if (not leg.returning and leg.custom_goal is None and outcome in ("STALLED", "TIMEOUT")
+                and not self.state.motion_paused and not self.state.privacy_session_id and not self.state.proactive_muted):
+            text = (stall_abort_prompt_text(lang) if outcome == "STALLED"
+                    else GUIDE_TIMEOUT_PROMPTS.get(lang, GUIDE_TIMEOUT_PROMPTS["zh"]))
+            self.play_tts(text, lang=lang, is_interrupted=outcome == "STALLED")
 
     def _wait_return_paused_chat(self, owner_id: str, stop_event: threading.Event) -> bool:
         """Hold in RETURN_PAUSED while guest chats; returns True when ready to resume returning."""
@@ -852,8 +868,12 @@ class RobotNavExecMixin:
                 try:
                     if not self._stop_arrival_gesture("nav_returning_origin", route=stop_event):
                         raise SafetyDenied("STOP_UNCONFIRMED", "到点动作停止未确认")
+                    if not self._stop_manual_motion():
+                        raise SafetyDenied("STOP_UNCONFIRMED", "手动动作停止未确认")
                     self._check_restart()
-                    current_task_id = self._send_leg(owner_id, _RouteLeg("welcome_origin", lang, False), stop_event)
+                    current_task_id = self._send_leg(
+                        owner_id, _RouteLeg("welcome_origin", lang, False, returning=True), stop_event,
+                    )
                 except (SafetyDenied, RobotBackendError) as exc:
                     if not stop_event.is_set():
                         logger.warning("auto_return_origin_skipped err=%s", exc)
@@ -861,11 +881,11 @@ class RobotNavExecMixin:
                         self.db.record_alert("WARN", "NAV_RETURN_DENIED", "返航复检或下发未通过，请现场核实")
                         if self._return_continue.is_set() and not stop_event.is_set():
                             self.play_tts({
-                                "zh": "这次未能返航，请联系现场工作人员核实。",
+                                "zh": "抱歉，我暂时回不了迎宾处，请联系现场工作人员。",
                                 "en": "I couldn’t return. Please ask staff to check.",
                                 "ja": "戻れませんでした。係員にご確認ください。",
                                 "ko": "복귀하지 못했습니다. 직원에게 확인을 요청해 주세요.",
-                            }.get(lang, "未能返航，请联系工作人员。"), lang=lang, is_interrupted=False)
+                            }.get(lang, "抱歉，我暂时回不了迎宾处，请联系现场工作人员。"), lang=lang, is_interrupted=False)
                         self._safe_clear_head_screen("nav", "nav_stall")
                         self.state.release_task(owner_id, unless_stopped=stop_event)
                     return
@@ -899,9 +919,6 @@ class RobotNavExecMixin:
                     # The pause may arrive after the poll returned success but before
                     # we commit arrival. The braking owner now decides the outcome.
                     ret_outcome = "CHAT_PAUSED"
-                if self._nav_stop_event is stop_event and not stop_event.is_set() and ret_outcome == "SUCCEEDED":
-                    self._nav_in_motion = False
-                    self._nav_leg = None
 
             if stop_event.is_set() or not self.state.can_run_under_owner(owner_id):
                 if not stop_event.is_set() and ret_outcome not in ("SUCCEEDED", "CANCELLED", "CHAT_PAUSED"):
@@ -915,6 +932,9 @@ class RobotNavExecMixin:
                         return
                 should_resume = self._wait_return_paused_chat(owner_id, stop_event)
                 if not should_resume or stop_event.is_set() or self.state.motion_paused:
+                    if self.state.motion_paused and not stop_event.is_set() and self.state.can_run_under_owner(owner_id):
+                        self._safe_clear_head_screen("nav", "nav_stall")
+                        self.state.release_task(owner_id, unless_stopped=stop_event)
                     return
                 if not self.state.can_run_under_owner(owner_id):
                     return
@@ -923,6 +943,8 @@ class RobotNavExecMixin:
 
             if ret_outcome == "SUCCEEDED":
                 if not self._confirm_arrival_stop(owner_id, current_task_id, "welcome_origin", lang, stop_event):
+                    return
+                if not self._commit_arrival_state(owner_id, stop_event, clear_leg=True):
                     return
                 self.state.publish_event(
                     "nav",
@@ -936,7 +958,7 @@ class RobotNavExecMixin:
             self._handle_abnormal_leg_exit(owner_id, current_task_id, "welcome_origin", lang, ret_outcome, stop_event)
             return
 
-    def _retire_arrival(self, stop_event: threading.Event) -> None:
+    def _retire_arrival(self, stop_event: threading.Event, *, task_id: int | None = None) -> None:
         with self._nav_lock:
             if self._arrival_inflight is not stop_event:
                 return
@@ -944,10 +966,17 @@ class RobotNavExecMixin:
             wait = self._guest_wait if self._nav_stop_event is stop_event else None
         if wait is not None:
             stopped = self._stop_arrival_gesture("guest_wait", route=stop_event)
-            self._finish_guest_stop(wait, None, None if stopped else
+            self._finish_guest_stop(wait, task_id, None if stopped else
                                     RobotBackendError("STOP_UNCONFIRMED", "到点动作停止未确认，请现场核实"))
 
-    def _confirm_arrival_stop(self, owner: str, tid: int, poi: str, lang: str, stop: threading.Event) -> bool:
+    def _confirm_arrival_stop(
+        self,
+        owner: str,
+        tid: int,
+        poi: str,
+        lang: str,
+        stop: threading.Event,
+    ) -> bool:
         """A successful PNC reply starts the wheel check. Only newer evidence authorizes arrival."""
         try:
             sample = self._cancel_and_confirm(None)
@@ -958,11 +987,35 @@ class RobotNavExecMixin:
             logger.exception("arrival_stop_unconfirmed task_id=%s", tid)
             self._handle_abnormal_leg_exit(owner, tid, poi, lang, getattr(exc, "code", "STOP_UNCONFIRMED"), stop)
             return False
-        if stop.is_set() or not self.state.can_run_under_owner(owner):
-            return False
         if self.state.motion_paused or self.state.privacy_session_id or self.state.checkin_waiting:
             self._handle_abnormal_leg_exit(owner, tid, poi, lang, "PAUSED", stop)
             return False
+        with self._nav_lock:
+            if stop.is_set() or self._nav_stop_event is not stop or not self.state.can_run_under_owner(owner):
+                return False
+        return True
+
+    def _commit_arrival_state(
+        self,
+        owner: str,
+        stop: threading.Event,
+        *,
+        next_leg: _RouteLeg | None = None,
+        clear_leg: bool = False,
+        mark_arrival_inflight: bool = False,
+    ) -> bool:
+        with self._nav_lock:
+            if (stop.is_set() or not self.state.can_run_under_owner(owner)
+                    or (self._nav_stop_event is not None and self._nav_stop_event is not stop)):
+                return False
+            if self._nav_stop_event is stop:
+                self._nav_in_motion = False
+                if clear_leg:
+                    self._nav_leg = None
+                elif next_leg is not None:
+                    self._nav_leg = next_leg
+                if mark_arrival_inflight:
+                    self._arrival_inflight = stop
         return True
 
     def _perform_stop_arrival(
@@ -977,10 +1030,21 @@ class RobotNavExecMixin:
         total_stops: int | None = None,
         dining: DiningVenue | None = None,
         leg: _RouteLeg | None = None,
+        next_leg: _RouteLeg | None = None,
+        clear_leg: bool = False,
+        mark_arrival_inflight: bool = False,
     ) -> bool:
         """Run independent arrival channels only after a fresh receipt and verified stop."""
         started = time.monotonic()
         if not self._confirm_arrival_stop(owner_id, task_id, poi_id, lang, stop_event):
+            return False
+        if not self._commit_arrival_state(
+            owner_id,
+            stop_event,
+            next_leg=next_leg,
+            clear_leg=clear_leg,
+            mark_arrival_inflight=mark_arrival_inflight,
+        ):
             return False
         active = self.state.get_active_task() or {}
         guidance = active.get("lift_guidance")
@@ -1064,13 +1128,19 @@ class RobotNavExecMixin:
             return "shown" if result.get("ok") is True else "failed"
 
         def speak() -> str:
+            def authorize() -> None:
+                if self._closing or not current():
+                    raise RobotBackendError("CANCELLED", "到点播报已取消")
+
             if self._is_voice_busy() and not self._is_nav_departure_cue_only():
                 self._wait_voice_idle(stop_event, self.aimdk_voice_yield_max_sec)
             if not current():
                 return "interrupted"
             submitted("speech")
-            reply = self.play_tts(prompt, lang=lang, is_interrupted=True, require_receipt=True)
+            reply = self.play_tts(prompt, lang=lang, is_interrupted=True, require_receipt=True, authorize=authorize)
             trace = reply.get("trace_id")
+            if trace and _playback_uncertain(reply):
+                self._best_effort_stop_tts(trace)
             valid = _consistent_tts_receipt(reply) and isinstance(trace, str) and bool(trace.strip())
             wait = (self.arrival_tts_wait_max_sec > 0 and valid
                     and _arrival_receipt(reply, waiting=True) in ("running", "awaiting"))
@@ -1320,16 +1390,20 @@ class RobotNavExecMixin:
                     lang=lang,
                     wake_event=wake_ev,
                 )
-                with self._nav_lock:
-                    if self._nav_stop_event is stop_event and not stop_event.is_set() and outcome == "SUCCEEDED":
-                        self._nav_in_motion = False
-                        self._nav_leg = None
-                        self._arrival_inflight = stop_event
-                        if idx + 1 < total_stops:
-                            # The station has been reached. A stop during its announcement or
-                            # pointing gesture retains the next unvisited station.
-                            self._nav_leg = _RouteLeg(stops[idx + 1], lang, auto_return, stops=stops, index=idx + 1)
-
+                next_leg = (
+                    _RouteLeg(stops[idx + 1], lang, auto_return, stops=stops, index=idx + 1)
+                    if idx + 1 < total_stops
+                    else None
+                )
+                arrival_tid: int | None = None
+                if outcome == "SUCCEEDED":
+                    with self._nav_lock:
+                        if self._nav_stop_event is stop_event and not stop_event.is_set():
+                            # Claim arrival handoff so concurrent stop requests wait here
+                            # instead of running a second _cancel_and_confirm in parallel,
+                            # while keeping _nav_in_motion=True until stop is confirmed.
+                            self._arrival_inflight = stop_event
+                            arrival_tid = current_task_id
                 try:
                     if stop_event.is_set() or not self.state.can_run_under_owner(owner_id):
                         if not stop_event.is_set() and outcome not in ("SUCCEEDED", "CANCELLED"):
@@ -1341,11 +1415,21 @@ class RobotNavExecMixin:
                         return
 
                     if not self._perform_stop_arrival(
-                        owner_id, current_task_id, stop_poi, lang, stop_event, tour_index=idx, total_stops=total_stops,
+                        owner_id,
+                        current_task_id,
+                        stop_poi,
+                        lang,
+                        stop_event,
+                        tour_index=idx,
+                        total_stops=total_stops,
+                        next_leg=next_leg,
+                        clear_leg=next_leg is None,
+                        mark_arrival_inflight=True,
                     ):
                         return
+                    arrival_tid = None
                 finally:
-                    self._retire_arrival(stop_event)
+                    self._retire_arrival(stop_event, task_id=arrival_tid)
 
                 if stop_event.is_set():
                     return
@@ -1431,15 +1515,13 @@ class RobotNavExecMixin:
         self,
         owner_id: str,
         task_id: int,
-        poi_id: str,
-        lang: str,
-        auto_return: bool,
+        leg: _RouteLeg,
         stop_event: threading.Event,
-        dining: DiningVenue | None = None,
     ) -> None:
-        """Non-blocking V1 M13.5 arrival lifecycle + Wave 6 pause-for-chat & seamless handoff."""
+        """Use the accepted trip's purpose, even when both trips end at the welcome area."""
+        poi_id, lang, auto_return = leg.poi_id, leg.lang, leg.auto_return
         try:
-            if poi_id == "welcome_origin":
+            if leg.returning:
                 self._run_return_to_origin_loop(owner_id, task_id, lang, stop_event)
                 return
 
@@ -1452,14 +1534,14 @@ class RobotNavExecMixin:
                 lang=lang,
                 wake_event=wake_ev,
             )
+            arrival_tid: int | None = None
             with self._nav_lock:
                 arrival = self._checkin_arrival if poi_id == "self_checkin" else None
                 arrived_leg = self._nav_leg
                 voice_session = arrived_leg.voice_session if arrived_leg else None
                 if self._nav_stop_event is stop_event and not stop_event.is_set() and outcome == "SUCCEEDED":
-                    self._nav_in_motion = False
-                    self._nav_leg = None
                     self._arrival_inflight = stop_event
+                    arrival_tid = task_id
 
             try:
                 if stop_event.is_set() or not self.state.can_run_under_owner(owner_id):
@@ -1472,6 +1554,11 @@ class RobotNavExecMixin:
                     # greeting or return timer while waiting for the guest's answer.
                     if not self._confirm_arrival_stop(owner_id, task_id, poi_id, lang, stop_event):
                         return
+                    if not self._commit_arrival_state(
+                        owner_id, stop_event, clear_leg=True, mark_arrival_inflight=True,
+                    ):
+                        return
+                    arrival_tid = None
                     if not self.state.update_active_task(owner_id, {"phase": "ARRIVED", "auto_return": auto_return},
                                                          unless_stopped=stop_event):
                         return
@@ -1480,13 +1567,18 @@ class RobotNavExecMixin:
                     if not arrival(owner_id, stop_event, lang, voice_session):
                         self.state.release_task(owner_id, unless_stopped=stop_event)
                     return
-                if not self._perform_stop_arrival(owner_id, task_id, poi_id, lang, stop_event,
-                                                  dining=dining, leg=arrived_leg):
+                if not self._perform_stop_arrival(
+                    owner_id, task_id, poi_id, lang, stop_event,
+                    dining=leg.dining, leg=arrived_leg, clear_leg=True, mark_arrival_inflight=True,
+                ):
                     return
+                arrival_tid = None
             finally:
-                self._retire_arrival(stop_event)
+                self._retire_arrival(stop_event, task_id=arrival_tid)
 
             if not auto_return or self.state.motion_paused:
+                if self.state.motion_paused and not stop_event.is_set() and self.state.can_run_under_owner(owner_id):
+                    self._safe_clear_head_screen("nav", "nav_stall")
                 self.state.release_task(owner_id, unless_stopped=stop_event)
                 return
 
@@ -1496,6 +1588,9 @@ class RobotNavExecMixin:
                 self.return_dwell_sec,
                 extend_with_chat=True,
             ):
+                if self.state.motion_paused and not stop_event.is_set() and self.state.can_run_under_owner(owner_id):
+                    self._safe_clear_head_screen("nav", "nav_stall")
+                    self.state.release_task(owner_id, unless_stopped=stop_event)
                 return
 
             self._run_return_to_origin_loop(

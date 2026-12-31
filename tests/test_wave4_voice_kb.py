@@ -219,18 +219,19 @@ def test_guide_2turn_location_offer_idle_origin_and_idle_cancel() -> None:
         # 3. Idle "回迎宾原点" asks confirmation -> "好的" departs
         origin_offer = engine.handle_text("s2", "回迎宾原点")
         assert origin_offer.channel == "fast" and origin_offer.intent == "guide_offer"
-        assert "迎宾原点" in origin_offer.reply
+        assert origin_offer.reply == "需要我回迎宾处吗？"
         assert not any(c["cmd"] == "navigate" for c in backend.commands)
 
         origin_go = engine.handle_text("s2", "好的")
         assert origin_go.channel == "fast" and origin_go.intent == "guide"
+        assert origin_go.reply == "好的，我这就回迎宾处。" and robot.navigation_mode() == "returning"
         assert any(c["cmd"] == "navigate" and c["poi_id"] == "welcome_origin" for c in backend.commands)
         robot.cancel_nav(return_origin=False)
         backend.commands.clear()
 
         # 4. Idle "取消带路" calls real RobotService.cancel_nav() -> was_idle=True, NO move, standby reply
         idle_zh = engine.handle_text("s3", "取消带路")
-        assert idle_zh.channel == "fast" and "原地待命" in idle_zh.reply
+        assert idle_zh.channel == "fast" and "我就在这里" in idle_zh.reply
         assert idle_zh.tool_results[0]["was_idle"] is True
         assert idle_zh.tool_results[0]["returning_origin"] is False
         assert not any(c["cmd"] == "navigate" for c in backend.commands)

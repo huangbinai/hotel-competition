@@ -91,13 +91,15 @@ describe('Commercial Upgrades UI', () => {
 
     expect(wrapper.find('[data-testid="tts-broadcast-card"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="head-screen-card"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('机器人头屏试播')
+    expect(wrapper.text()).toContain('即时语音播报')
+    expect(wrapper.text()).not.toContain('TTS')
+    expect(wrapper.text()).toContain('机器人头屏显示')
     expect(wrapper.text()).toContain('热情迎宾')
+    expect(wrapper.text()).not.toContain('大堂迎宾')
     expect(wrapper.text().toLowerCase()).not.toContain('vip')
 
-    // Click preset & send TTS
-    const presetBtn = wrapper.findAll('button').find(b => b.text().trim() === '大堂迎宾')!
-    await presetBtn.trigger('click')
+    // Input broadcast text & send
+    await wrapper.get('textarea[aria-label="播报内容"]').setValue('欢迎光临嘉兴南湖雷迪森酒店')
     await wrapper.get('[data-testid="tts-send-btn"]').trigger('click')
     await flushPromises()
     expect(ttsSpy).toHaveBeenCalledTimes(1)
@@ -140,7 +142,7 @@ describe('Commercial Upgrades UI', () => {
     const wrapper = mount(ProgramSchedules, { props: { programs: [] } })
     await flushPromises()
     expect(wrapper.get('[data-testid="scheduler-status-badge"]').text()).toContain('调度器运行中')
-    expect(wrapper.text()).toContain('静态降级')
+    expect(wrapper.text()).not.toContain('静态降级')
     await wrapper.findAll('button').find(b => b.text().includes('暂停'))!.trigger('click')
     await flushPromises()
     expect(patchSpy).toHaveBeenCalledTimes(1)

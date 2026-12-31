@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..checkin import PROMPTS as CHECKIN_PROMPTS
 from ..db import Database
+from ..robot.prompts import STOP_FAILED_PROMPTS
 from ..robot.service import RobotService
 from ..state import AppState
 from .asr_corrector import AsrCorrector
@@ -152,7 +153,7 @@ _BUSY_BY_KIND: dict[str, dict[str, str]] = {
         "ko": "현재 셀프 체크인을 안내 중입니다. 잠시 후 다시 말씀해 주세요.",
     },
     "nav": {
-        "zh": "当前正在执行导览带路，请稍后再试。",
+        "zh": "抱歉，我正在为客人带路，请稍后再试。",
         "en": "I am currently guiding another guest. Please try again in a moment.",
         "ja": "ただいま別のご案内を行っております。恐れ入りますが少しお待ちください。",
         "ko": "현재 다른 안내를 진행 중입니다. 잠시 후 다시 말씀해 주세요.",
@@ -166,20 +167,20 @@ _BUSY_BY_KIND: dict[str, dict[str, str]] = {
 }
 
 _IDLE_CANCEL_REPLIES = {
-    "zh": "好的，我目前在原地待命，有需要随时叫我。",
+    "zh": "好的，我就在这里，有需要随时叫我。",
     "en": "Okay, I am standing by right here. Let me know anytime if you need help.",
     "ja": "承知いたしました。現在こちらで待機しております。ご用がございましたらいつでもお声がけください。",
     "ko": "알겠습니다. 현재 이 자리에서 대기 중입니다. 도움이 필요하시면 언제든 불러 주세요.",
 }
 
 _GUIDE_ENDED = {
-    "zh": "好的，已停车，本次带路已结束。",
-    "en": "Guidance has ended. I’ll stay here.",
-    "ja": "ご案内を終了しました。ここで待機します。",
-    "ko": "안내를 종료했습니다. 여기서 대기하겠습니다.",
+    "zh": "好的，我就停在这里，有需要再叫我。",
+    "en": "Of course. I’ll stay here. Let me know if you need anything.",
+    "ja": "かしこまりました。こちらで止まります。ご用の際はお声がけください。",
+    "ko": "네, 여기서 멈출게요. 필요하시면 다시 불러 주세요.",
 }
 _NO_WAIT = {
-    "zh": "当前会话没有可继续的带路任务。如需带路，请告诉我目的地。",
+    "zh": "我这边没有可以继续的路线。您想去哪儿？",
     "en": "There’s no route to resume in this conversation. Please tell me where you’d like to go.",
     "ja": "この会話で再開できる案内はありません。ご希望の行き先をお知らせください。",
     "ko": "이 대화에서 이어갈 안내가 없습니다. 원하시는 목적지를 말씀해 주세요.",
@@ -191,13 +192,13 @@ _ROUTE_HELD = {
     "ko": "원래 경로를 저장했습니다. 기존 안내를 이어 가시거나 새로 안내받을 목적지를 말씀해 주세요.",
 }
 _RETURN_HELD = {
-    "zh": "现在暂停的是返航。您想让我回迎宾点，还是带您去别的地方？",
-    "en": "I paused my return. Should I go back to the welcome point or guide you somewhere else?",
-    "ja": "帰還を一時停止中です。お迎えの場所に戻りますか、それとも別の場所へご案内しますか？",
-    "ko": "복귀를 잠시 멈췄습니다. 환영 위치로 돌아갈까요, 다른 곳으로 안내해 드릴까요?",
+    "zh": "您是想让我自己回迎宾处，还是需要我为您带路？",
+    "en": "Shall I head back to the welcome area on my own, or would you like me to guide you somewhere?",
+    "ja": "私だけロビーに戻りましょうか。それとも、どちらかへご案内しましょうか。",
+    "ko": "저만 로비로 돌아갈까요, 아니면 어디로 안내해 드릴까요?",
 }
 _STAFF_HOLD = {
-    "zh": "这段路线由工作人员管理，我会留在原地。请联系现场工作人员从看板继续。",
+    "zh": "我会留在这里。需要继续的话，请联系现场工作人员。",
     "en": "I’ll wait here. Only staff can resume this route from the dashboard.",
     "ja": "ここでお待ちします。再開には係員による操作が必要です。",
     "ko": "여기서 기다리겠습니다. 직원이 관리 화면에서만 이 경로를 다시 시작할 수 있습니다.",
@@ -233,7 +234,7 @@ _ROUTE_GONE = {
     "ko": "기존 안내가 종료되었습니다. 새로 안내받으실 목적지를 말씀해 주세요.",
 }
 _ROUTE_CHANGED = {
-    "zh": "带路状态已经变化，我没有再次发车，请联系工作人员核实。",
+    "zh": "路线有变化，我还没有重新出发，请联系工作人员核实。",
     "en": "The route has changed. I haven’t started another trip. Please check with staff.",
     "ja": "案内の状況が変わりました。再出発はしていません。係員にご確認ください。",
     "ko": "안내 상태가 변경되어 다시 출발하지 않았습니다. 직원에게 확인해 주세요.",
@@ -242,21 +243,15 @@ _STOP_PENDING = {
     "zh": "正在确认停车，请先保持距离。", "en": "Checking that I’ve stopped. Please stand clear.",
     "ja": "停止を確認中です。離れてお待ちください。", "ko": "정지 상태를 확인 중입니다. 거리를 두세요.",
 }
-_STOP_FAILED = {
-    "zh": "尚未确认停稳，请立即联系现场人员，必要时使用硬件急停。",
-    "en": "I can’t confirm a safe stop. Alert staff now and use the emergency stop if needed.",
-    "ja": "停止を確認できません。係員を呼び、必要に応じて非常停止ボタンを押してください。",
-    "ko": "정지 여부를 확인할 수 없습니다. 직원을 부르고 필요시 비상 정지 버튼을 누르세요.",
-}
 _RETURN_RESUMED = {
-    "zh": "好的，我继续返回迎宾点。", "en": "I’ll continue back to the welcome point.",
-    "ja": "お迎えの場所に戻ります。", "ko": "다시 환영 위치로 돌아가겠습니다.",
+    "zh": "好的，那我先回去啦。", "en": "Of course. I’ll head back now.",
+    "ja": "それでは、ロビーに戻ります。", "ko": "네, 그럼 저는 돌아갈게요.",
 }
 _RETURN_CHECK = {
-    "zh": "好的，我会先检查通道和底盘状态，确认安全后再返回迎宾点。",
-    "en": "I’ll check the route and robot status before heading back to the welcome point.",
-    "ja": "通路と本体の安全を確認してから、お迎えの場所に戻ります。",
-    "ko": "통로와 로봇 상태를 확인한 후 안전하면 환영 위치로 돌아가겠습니다.",
+    "zh": "好的，确认安全后，我就回迎宾处。",
+    "en": "I’ll head back to the welcome area as soon as it’s safe.",
+    "ja": "安全を確認してから、ロビーに戻ります。",
+    "ko": "안전을 확인한 뒤 로비 안내 공간으로 돌아갈게요.",
 }
 
 _OTA_TOOL_REPLIES = {
@@ -436,10 +431,14 @@ class DialogueEngine:
 
     def _execute_tool(self, call: ToolCall, *, lang: str, session_id: str,
                       async_stop: bool = False, revision: str | None = None,
-                      confirmed_voice_return: bool = False) -> dict[str, Any]:
+                      confirmed_voice_return: bool = False, return_origin: bool = False) -> dict[str, Any]:
         args = call.arguments
         if call.name == "guide_to":
             poi_id = str(args.get("poi_id") or "")
+            if poi_id == "welcome_origin":
+                # Only a local command or its delivered confirmation may request an empty return.
+                return self.robot_service.goto_poi(poi_id, lang=lang, expected_revision=revision,
+                                                   escort_to_origin=not return_origin)
             if poi_id == "self_checkin" and self.checkin:
                 return self.robot_service.goto_poi(poi_id, lang=lang, voice_session=session_id,
                                                    expected_revision=revision)
@@ -576,7 +575,7 @@ class DialogueEngine:
         """One wording for synchronous and delayed stop outcomes."""
         if not result.get("ok"):
             if lang == "zh" and result.get("stopped") and result.get("return_error"):
-                return "已停稳，未能返航。" + self._failure_note(lang, result)
+                return "我已经停稳了，暂时回不了迎宾处。" + self._failure_note(lang, result)
             return self._failure_note(lang, result)
         if result.get("departure_vetoed"):
             return _DEPARTURE_VETOED[lang]
@@ -617,7 +616,7 @@ class DialogueEngine:
             return _STOP_PENDING[norm_lang]
         if res.get("stop_unconfirmed") or error_code == "STOP_UNCONFIRMED":
             prefix = "控制响应超时。" if error_code == "BRIDGE_TIMEOUT" and norm_lang == "zh" else ""
-            return prefix + _STOP_FAILED[norm_lang]
+            return prefix + STOP_FAILED_PROMPTS[norm_lang]
         if error_code == "VOICE_EXPIRED":
             return _EXPIRED_HOLD[norm_lang]
         if error_code == "WAIT_RESTRICTED" or res.get("resume_stage") == "taken_over":
@@ -887,6 +886,7 @@ class DialogueEngine:
         # brake cleanly into RETURN_PAUSED before answering (e.g. HTTP /api/dialogue/test).
         nav_mode_fn = getattr(self.robot_service, "navigation_mode", None)
         pause_return_fn = getattr(self.robot_service, "pause_return_for_chat", None)
+        paused_revision = None
         if (
             callable(nav_mode_fn)
             and callable(pause_return_fn)
@@ -902,6 +902,14 @@ class DialogueEngine:
                     braked = pause_return_fn("dialogue_intercept")
                     if braked and braked.get("stop_unconfirmed"):
                         return self.return_stop_warning(normalized, braked)
+                    if (braked and braked.get("paused") and captured_revision is None
+                            and braked.get("task_id") == active.get("task_id")):
+                        # The voice adapter already brakes before matching. Direct text
+                        # may only bind this offer to the chat stop it just initiated.
+                        after_revision = self.state.motion_revision
+                        after = self.state.get_active_task() or {}
+                        if after.get("owner_id") == active.get("owner_id") and after.get("phase") == "RETURN_PAUSED":
+                            paused_revision = after_revision
             except Exception:
                 logger.exception("dialogue_return_pause_failed")
 
@@ -926,7 +934,22 @@ class DialogueEngine:
             )
             if confirmed_change and not redirect:
                 return DialogueReply("noise", "superseded", lang, raw_text, normalized, "")
-            if (fast.intent == "resume_guide" and active.get("paused_returning")
+            if (waiting and fast.intent == "guide_offer" and lang == "zh"
+                    and self.fast_channel.is_escort_back_command(command)
+                    and active.get("resume_authority") == "voice" and held == (session_id, active.get("hold_id"))):
+                # A held route must use the same one-shot change authority as any other redirect.
+                self.fast_channel.pop_pending_guide(session_id, now=self._clock())
+                target = FastMatchResult("guide", self.fast_channel.guide_reply("welcome_origin", lang), lang,
+                                         poi_id="welcome_origin")
+                with self._lock:
+                    if self._dialogue_turn == turn:
+                        self._route_change = _RouteChange(
+                            session_id, active["owner_id"], active["hold_id"], revision,
+                            str(active.get("map_revision") or ""), target,
+                            self._clock() + self.fast_channel.confirmation_ttl, delivery,
+                        )
+                intent, reply = "redirect_offer", self.fast_channel.redirect_question(target)
+            elif (fast.intent == "resume_guide" and active.get("paused_returning")
                     and active.get("phase") == "WAITING_GUEST" and active.get("resume_authority") == "voice"
                     and held == (session_id, active.get("hold_id"))
                     and self.fast_channel.requests_escort_resume(normalized)):
@@ -981,7 +1004,8 @@ class DialogueEngine:
                         expected_map_revision=proposed.map_revision if confirmed_change else "",
                     )
                 else:
-                    res = self._execute_tool(call, lang=lang, session_id=session_id, revision=revision)
+                    res = self._execute_tool(call, lang=lang, session_id=session_id, revision=revision,
+                                             return_origin=fast.return_origin)
                 tool_calls_out.append({"name": call.name, "arguments": call.arguments})
                 tool_results_out.append(res)
                 if not res.get("ok"):
@@ -1047,6 +1071,8 @@ class DialogueEngine:
 
             def _wrapped_delta(chunk: str) -> None:
                 nonlocal emitted_any
+                if is_current and not is_current():
+                    return
                 if chunk and not review and not _DEPARTURE.search(chunk):
                     emitted_any = True
                     if on_delta is not None:
@@ -1068,10 +1094,12 @@ class DialogueEngine:
                 reply = guard_checkout_reply(reply, self.fast_channel.checkout_reply(lang))
             prepared_calls = self._prepare_slow_tool_calls(calls)
             plans = [call for call in prepared_calls if call.name == "guide_to"]
+            validation_rejected = False
             if len(plans) > 1 or any(call.name == "guide_tour" for call in calls):
                 prepared_calls = []
                 intent = "clarify"
                 reply = self.fast_channel.destination_question(lang)
+                validation_rejected = True
             elif ((not plans and _DEPARTURE.search(reply))
                     or any(not self.fast_channel.allows_navigation(normalized, c) for c in plans)
                     or (empty_return and any(not self.fast_channel.return_request_matches(
@@ -1084,6 +1112,7 @@ class DialogueEngine:
                 prepared_calls = []
                 intent = "clarify"
                 reply = GUIDE_BLOCKED[lang]
+                validation_rejected = True
             executed: list[tuple[ToolCall, dict[str, Any]]] = []
             nav_started_moving = False
             for call in prepared_calls:
@@ -1131,8 +1160,11 @@ class DialogueEngine:
 
             if executed:
                 intent = executed[0][0].name
-            if on_delta and not emitted_any and reply:
-                on_delta(reply)
+            if on_delta and reply:
+                if not emitted_any:
+                    on_delta(reply)
+                elif validation_rejected:
+                    on_delta(f" {reply}")
 
         # Deterministic post-reply OTA trigger for clear praise/thanks/farewell.
         any_tool_failed = any(not bool(res.get("ok")) for res in tool_results_out)
@@ -1202,8 +1234,8 @@ class DialogueEngine:
         else:
             persist_turn()
         if (intent == "guide_offer" and offer_delivery is None and (is_current is None or is_current())
-                and revision == self.state.motion_revision):
-            self.fast_channel.mark_offer_delivered(session_id, delivery, now=self._clock())
+                and (paused_revision or revision) == self.state.motion_revision):
+            self.fast_channel.mark_offer_delivered(session_id, delivery, now=self._clock(), paused_revision=paused_revision)
         if (offer_delivery is None and not async_stop and (is_current is None or is_current())
                 and (intent == "redirect_offer" or change and intent == "stop_hold")):
             self.mark_change_delivered(delivery, reply)

@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { ProgramPlan, ProgramItem } from '@/services/api'
 import { formatGestureName, LANG_LABELS } from '@/data/hotelCatalog'
-import { cueLine, screenLabel, stepChipLabel, timingDelta } from './steps'
+import { cueLine, screenLabel, stepChipLabel } from './steps'
 
 const props = defineProps<{ plan: ProgramPlan; target?: number; previous?: ProgramPlan; selectable?: boolean }>()
 defineEmits<{ select: [index: number] }>()
@@ -18,7 +18,6 @@ function describe(item: ProgramItem | undefined) {
   if (!item) return '无此环节'
   return [item.label || stepChipLabel(item), ...(item.layers || [item]).flatMap(s => [
     s.lang && LANG_LABELS[s.lang], cueLine(s), s.gesture_id && formatGestureName(s.gesture_id), screenLabel(s),
-    s.static_text && `备用词「${s.static_text}」`, s.handoff_role && '交还司仪',
     s.expression_delay_sec && `${s.expression_delay_sec} 秒后切换表情`,
     s.screen_end === 'timed' && `显示 ${s.duration_sec} 秒后收起`,
     s.type === 'wait' && `${stepChipLabel(s)} · ${s.wait_mode === 'optional' ? '可跳过' : '必需确认'}`,
@@ -34,7 +33,6 @@ function describe(item: ProgramItem | undefined) {
 
 <template>
   <div class="space-y-1.5 text-xs leading-5 text-nanhu-ink-muted" data-testid="program-diagnostics">
-    <p v-if="plan.static_items?.length" class="text-nanhu-jade">正常 {{ plan.duration_sec }} 秒 · 静态 {{ plan.static_duration_sec }} 秒 · 静态版结束{{ timingDelta((plan.static_duration_sec || 0) - plan.duration_sec) }}</p>
     <p v-if="target && Math.abs(plan.duration_sec - target) >= 1">目标 {{ target }} 秒，预计{{ plan.duration_sec > target ? '超出' : '还差' }} {{ +Math.abs(plan.duration_sec - target).toFixed(2) }} 秒，等待另计。</p>
     <details v-if="plan.diagnostics?.length" class="rounded-lg bg-nanhu-gold-wash/50 px-3 py-2">
       <summary class="cursor-pointer font-semibold text-nanhu-gold-dark">编排建议 · {{ plan.diagnostics.length }} 项</summary>

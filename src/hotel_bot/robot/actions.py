@@ -205,9 +205,9 @@ class RobotActionsMixin:
         except Exception:
             logger.exception("head_screen_best_effort_failed asset=%s source=%s", asset_id, source)
 
-    def _safe_clear_head_screen(self, *sources: str) -> None:
+    def _safe_clear_head_screen(self, *sources: str, through_seq: int | None = None) -> None:
         try:
-            self._head_screen.clear_sources(list(sources))
+            self._head_screen.clear_sources(list(sources), through_seq=through_seq)
         except Exception:
             logger.exception("head_screen_clear_best_effort_failed sources=%s", sources)
 
@@ -241,6 +241,7 @@ class RobotActionsMixin:
         owner_id: str | None = None,
         cancel_event: threading.Event | None = None,
         expected_revision: str | None = None,
+        dashboard_shortcut: bool = False,
     ) -> dict[str, Any]:
         if expected_revision is not None and self.motion_revision != expected_revision:
             return self._stale_request()
@@ -283,7 +284,9 @@ class RobotActionsMixin:
         # Allow gestures while parked in DWELLING / WAITING_CONVERSATION / RETURN_PAUSED
         # without clobbering active_task or breaking auto-return.
         effective_owner = owner_id
+        parked_revision = None
         if effective_owner is None:
+            observed_revision = self.motion_revision
             active_now = self.state.get_active_task()
             with self._nav_lock:
                 moving_now = self._nav_in_motion
@@ -294,9 +297,12 @@ class RobotActionsMixin:
                 and not moving_now
             ):
                 effective_owner = str(active_now.get("owner_id") or "")
+                parked_revision = observed_revision
                 self.note_chat_activity(is_farewell=False)
 
         reused_owner = bool(effective_owner and self.state.can_run_under_owner(effective_owner))
+        if parked_revision is not None and not reused_owner:
+            return self._stale_request()
         if program and owner_id and not reused_owner:
             return {"ok": False, "error": "OWNER_LOST", "detail": "演出已被中止"}
         temp_owner: str | None = None
@@ -309,6 +315,7 @@ class RobotActionsMixin:
                 on_preempt=lambda reason: self.abort_actions(reason, include_tts=False),
                 reason=f"preempted_by_gesture_{gesture_id}",
                 expected_revision=expected_revision,
+                expected_safety_epoch=safety_epoch,
             )
             if not acquired:
                 return self._busy_response(blocking)
@@ -319,18 +326,22 @@ class RobotActionsMixin:
             # request the reduced radius. A manual pointing cue needs 2 m.
             clearance_tier = "standard"
             duration_ms = ARRIVAL_GESTURE_META.get(resource_id, (gesture_id, 8000))[1] if is_mcap else None
-            if ((cancel_event and cancel_event.is_set()) or self.state.motion_paused
-                    or not self.state.can_run_under_owner(temp_owner or effective_owner)
-                    or generation != self._stop_generation or safety_epoch != self.state.safety_epoch
-                    or (reused_owner and expected_revision is not None and self.motion_revision != expected_revision)):
-                return {"ok": False, "error": "CANCELLED", "detail": "动作下发前已取消"}
-            with self._action_dispatch:
-                if (self.state.privacy_session_id or self.state.checkin_waiting or self.state.motion_paused or safety_epoch != self.state.safety_epoch
-                        or not self.state.can_run_under_owner(temp_owner or effective_owner)
-                        or generation != self._stop_generation or (cancel_event and cancel_event.is_set())):
-                    return {"ok": False, "error": "CANCELLED", "detail": "动作下发前已取消"}
+
+            def authorize() -> None:
                 if synced and self.library.resolve(gesture_id) != spec:
-                    return {"ok": False, "error": "RESOURCE_CHANGED", "detail": "动作核验已失效，请重新同步"}
+                    raise RobotBackendError("RESOURCE_CHANGED", "动作核验已失效，请重新同步")
+                with self._nav_lock:
+                    if (self._closing or self.state.motion_paused or self.state.privacy_session_id
+                            or self.state.checkin_waiting or safety_epoch != self.state.safety_epoch
+                            or not self.state.can_run_under_owner(temp_owner or effective_owner)
+                            or generation != self._stop_generation or (cancel_event and cancel_event.is_set())
+                            or (reused_owner and expected_revision is not None and self.motion_revision != expected_revision)
+                            or (parked_revision is not None and (parked_revision != self.motion_revision
+                                or self._nav_in_motion or self._nav_submitting is not None))):
+                        raise RobotBackendError("CANCELLED", "动作下发前已取消")
+
+            with self._action_dispatch:
+                authorize()
                 res = self.backend.play_action(
                     kind,
                     gesture_id,
@@ -338,29 +349,99 @@ class RobotActionsMixin:
                     resource_id=resource_id,
                     clearance_tier=clearance_tier,
                     duration_ms=duration_ms,
+                    **({"authorize": authorize} if isinstance(self.backend, HduHttpBackend) else {}),
                 )
+                if res.get("cached") or "ok" not in res:
+                    return {"ok": False, "error": "ACTION_UNCONFIRMED", "detail": "动作回执未确认"}
+                if (res.get("ok") is not True or res.get("error") or res.get("accepted") is False
+                        or res.get("status") in ("FAILED", "ABORTED")):
+                    return {"ok": False, "error": res.get("error") or "ACTION_REJECTED", "detail": "机器人未接受动作"}
+                if owner_id is None and not program:
+                    # The device can keep playing after the transient task slot
+                    # is released. Publish its identity in actual dispatch order.
+                    with self._nav_lock:
+                        if dashboard_shortcut:
+                            self._quick_action_id = res.get("cmd_id")
+                        self._manual_motion_id = res.get("cmd_id") if res.get("status") != "COMPLETED" else None
+                        cancelled = (self._closing or self.state.motion_paused or self.state.safety_epoch != safety_epoch
+                                     or generation != self._stop_generation or (cancel_event and cancel_event.is_set()))
+                    if cancelled:
+                        self._stop_manual_motion()
+                        return {"ok": False, "error": "CANCELLED", "detail": "下发期间动作已取消"}
         except RobotBackendError as exc:
             logger.error("gesture_failed id=%s code=%s detail=%s", gesture_id, exc.code, exc.detail)
+            if (owner_id is None and not program and exc.attempted_id
+                    and _playback_uncertain({"error": exc.code})):
+                if not self._stop_manual_motion(exc.attempted_id):
+                    return {"ok": False, "error": "STOP_UNCONFIRMED", "detail": "快捷动作停止未确认，请立即现场核实"}
             return {"ok": False, "error": exc.code, "detail": exc.detail}
         finally:
             if temp_owner is not None:
                 self.state.release_task(temp_owner)
 
-        if res.get("cached") or "ok" not in res:
-            return {"ok": False, "error": "ACTION_UNCONFIRMED", "detail": "动作回执未确认"}
-        if res.get("ok") is not True or res.get("error") or res.get("accepted") is False or res.get("status") in ("FAILED", "ABORTED"):
-            return {"ok": False, "error": res.get("error") or "ACTION_REJECTED", "detail": "机器人未接受动作"}
-        self.state.publish_event(
-            "robot",
-            "gesture_started",
-            {"gesture_id": gesture_id, "kind": kind, "lang": lang, "cmd_id": res.get("cmd_id")},
-        )
+        try:
+            self.state.publish_event(
+                "robot",
+                "gesture_started",
+                {"gesture_id": gesture_id, "kind": kind, "lang": lang, "cmd_id": res.get("cmd_id")},
+            )
+        except Exception:
+            logger.exception("gesture_start_notification_failed")
         return {"ok": True, "gesture_id": gesture_id, "kind": kind, "cmd_id": res.get("cmd_id"),
                 "status": res.get("status", "STARTED"), "duration_ms": duration_ms}
+
+    @property
+    def quick_action_id(self) -> str | None:
+        with self._nav_lock:
+            return self._quick_action_id
+
+    def _stop_manual_motion(self, attempted_id: str | None = None) -> bool:
+        with self._manual_stop_lock:
+            with self._nav_lock:
+                # A second request can time out without ever reaching the HDU.
+                # Its ID cannot replace the earlier, acknowledged motion.
+                targets = {attempted_id} if attempted_id else self._uncertain_motion_ids.copy()
+                if not attempted_id and self._manual_motion_id:
+                    targets.add(self._manual_motion_id)
+            failed = False
+            while targets:
+                cmd_id = targets.pop()
+                try:
+                    res = self.backend.stop_action(cmd_id)
+                    if (res.get("ok") is not True or res.get("cmd_id") != cmd_id or res.get("error") or res.get("cached")
+                            or not (res.get("stopped") is True or res.get("inactive") is True)):
+                        raise RobotBackendError("STOP_UNCONFIRMED", "快捷动作停止未确认")
+                except Exception:
+                    logger.exception("manual_motion_stop_unconfirmed")
+                    failed = True
+                    self.state.latch_emergency_pause("快捷动作停止未确认，请立即现场核实")
+                    with self._nav_lock:
+                        self._uncertain_motion_ids.add(cmd_id)
+                        if cmd_id == attempted_id and self._manual_motion_id and self._manual_motion_id != cmd_id:
+                            targets.add(self._manual_motion_id)
+                    continue
+                with self._nav_lock:
+                    self._uncertain_motion_ids.discard(cmd_id)
+                    if self._manual_motion_id == cmd_id:
+                        self._manual_motion_id = None
+            if failed:
+                try:
+                    self.db.record_alert("CRITICAL", "ACTION_STOP_UNCONFIRMED", "快捷动作停止未确认，请立即现场核实")
+                except Exception:
+                    logger.exception("manual_motion_stop_alert_failed")
+                return False
+            with self._nav_lock:
+                return not self._uncertain_motion_ids and (attempted_id is not None or self._manual_motion_id is None)
 
     def play_arrival_mcap(self, path: str, *, stop_event: threading.Event | None = None) -> dict[str, Any]:
         """Play arrival pointing gesture with 0.5m tiered clearance (cancellable settle retry on MOTION_UNSAFE/CHANNEL_BUSY)."""
         safety_epoch = self.state.safety_epoch
+
+        def authorize() -> None:
+            if (self._closing or self.state.privacy_session_id or self.state.checkin_waiting or self.state.motion_paused
+                    or safety_epoch != self.state.safety_epoch or (stop_event is not None and stop_event.is_set())):
+                raise RobotBackendError("CANCELLED", "到点动作已取消")
+
         deadline = time.monotonic() + self.arrival_mcap_settle_max_sec
         retry_step = 0.05 if self.state.mock else 0.15
         while True:
@@ -374,14 +455,13 @@ class RobotActionsMixin:
                 if stop_event is not None and stop_event.is_set():
                     return {"ok": False, "skipped": True, "error": "CANCELLED", "detail": "cancelled before arrival mcap"}
                 with self._action_dispatch:
-                    if (self.state.privacy_session_id or self.state.checkin_waiting or self.state.motion_paused or safety_epoch != self.state.safety_epoch
-                            or (stop_event is not None and stop_event.is_set())):
-                        return {"ok": False, "skipped": True, "error": "CANCELLED"}
+                    authorize()
                     res = self.backend.play_mcap(
                         path,
                         clearance_m=ARRIVAL_GESTURE_CLEARANCE_M,
                         action_id=action_id,
                         duration_ms=duration_ms,
+                        **({"authorize": authorize} if isinstance(self.backend, HduHttpBackend) else {}),
                     )
                 if res.get("cached") or "ok" not in res:
                     return {"ok": False, "error": "ACTION_UNCONFIRMED"}
@@ -424,8 +504,17 @@ class RobotActionsMixin:
             return {"ok": False, "error": exc.code, "detail": exc.detail}
 
     def play_tts(self, text: str, *, lang: str = "zh", is_interrupted: bool = False,
-                 require_receipt: bool = False) -> dict[str, Any]:
+                 require_receipt: bool = False, authorize: Callable[[], None] | None = None) -> dict[str, Any]:
         """TTS is never blocked by motion_paused. Fires registered echo-guard observer."""
+        if self._speech_closed.is_set():
+            return {"ok": False, "error": "SERVICE_CLOSED", "detail": "语音服务已关闭"}
+
+        def before_send() -> None:
+            if authorize is not None:
+                authorize()
+            if self._speech_closed.is_set():
+                raise RobotBackendError("SERVICE_CLOSED", "语音服务已关闭")
+
         with self._nav_lock:
             observer = self._tts_observer
         if observer is not None:
@@ -434,21 +523,37 @@ class RobotActionsMixin:
             except Exception:
                 logger.exception("tts_observer_failed lang=%s", lang)
         try:
-            res = self.backend.play_tts(text, lang=lang, is_interrupted=is_interrupted)
+            before_send()
+            if isinstance(self.backend, HduHttpBackend):
+                res = self.backend.play_tts(text, lang=lang, is_interrupted=is_interrupted, authorize=before_send)
+            else:
+                res = self.backend.play_tts(text, lang=lang, is_interrupted=is_interrupted)
             return {"ok": not require_receipt, **res}
         except RobotBackendError as exc:
             self._fire_tts_done_observer()
             logger.error("tts_failed code=%s detail=%s", exc.code, exc.detail)
-            return {"ok": False, "error": exc.code, "detail": exc.detail}
+            result = {"ok": False, "error": exc.code, "detail": exc.detail}
+            if authorize is not None and exc.attempted_id and _playback_uncertain(result):
+                result["trace_id"] = exc.attempted_id
+            return result
 
     def play_checkin_prompt(
         self, text: str, lang: str, *, stop: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Use the same trace-bound playback confirmation as other arrival prompts."""
+        revision = self.motion_revision
+
+        def authorize() -> None:
+            if (self._closing or self.state.proactive_muted or (stop is not None and stop.is_set())
+                    or (stop is None and revision != self.motion_revision)):
+                raise RobotBackendError("CANCELLED", "陪护提示已取消")
+
         if stop is not None and stop.is_set():
             return {"ok": False, "error": "CANCELLED"}
-        receipt = self.play_tts(text, lang=lang, is_interrupted=True, require_receipt=True)
+        receipt = self.play_tts(text, lang=lang, is_interrupted=True, require_receipt=True, authorize=authorize)
         trace = receipt.get("trace_id")
+        if trace and _playback_uncertain(receipt):
+            self._best_effort_stop_tts(trace)
         valid = _consistent_tts_receipt(receipt) and isinstance(trace, str) and bool(trace.strip())
         if valid and _arrival_receipt(receipt, waiting=True) in ("running", "awaiting"):
             result = self._wait_for_tts_done(receipt, stop or threading.Event())
@@ -469,6 +574,8 @@ class RobotActionsMixin:
             return {"ok": False, "error": "INVALID_TEXT", "detail": "请输入 1 到 300 字的播报内容"}
         if lang not in ("zh", "en", "ja", "ko"):
             return {"ok": False, "error": "INVALID_LANG", "detail": "仅支持中/英/日/韩四种语种"}
+        if any(ord(c) < 32 for c in raw):
+            return {"ok": False, "error": "INVALID_TEXT", "detail": "播报内容包含不支持的控制字符，请重新输入"}
         try:
             clean = public_text(raw, limit=300)
         except ValueError as exc:
@@ -478,51 +585,109 @@ class RobotActionsMixin:
             return {"ok": False, "error": "INVALID_TEXT", "detail": "播报内容包含不支持的控制字符，请重新输入"}
         if not clean or private_text(clean) != clean:
             return {"ok": False, "error": "PRIVACY_BLOCKED", "detail": "播报内容疑似包含手机号、证件号或个人隐私信息，请改用通用称谓"}
-        if self.state.privacy_session_id or self.state.get_active_task():
-            return {"ok": False, "error": "TASK_BUSY", "detail": "机器人正在执行演出、导览或陪护任务，请空闲后再播报"}
         clean_asset = str(asset_id or "").strip()
+        if clean_asset and clean_asset not in HEAD_SCREEN_MAP:
+            return {"ok": False, "error": "UNKNOWN_ASSET", "detail": f"未知头屏素材: {clean_asset}"}
+        cancelled = threading.Event()
+        with self._nav_lock:
+            epoch = self.state.safety_epoch
+            if self._uncertain_tts_ids:
+                return {"ok": False, "error": "STOP_UNCONFIRMED", "detail": "上一次播报停止未确认，请先重试停止"}
+            if (self._closing or self._manual_tts_pending is not None or self.state.privacy_session_id
+                    or self.state.get_active_task()):
+                return {"ok": False, "error": "TASK_BUSY", "detail": "当前有其他任务或播报，请空闲后再播报"}
+            self._manual_tts_pending = cancelled
+
+        def invalid() -> bool:
+            return bool(cancelled.is_set() or self._closing or epoch != self.state.safety_epoch
+                        or self.state.privacy_session_id or self.state.get_active_task())
+
+        def authorize() -> None:
+            if invalid():
+                raise RobotBackendError("CANCELLED", "播报已取消或任务状态已变化")
+
         screen_ok: bool | None = None
-        if clean_asset:
-            if clean_asset not in HEAD_SCREEN_MAP:
-                return {"ok": False, "error": "UNKNOWN_ASSET", "detail": f"未知头屏素材: {clean_asset}"}
-            scr = self.play_head_screen(clean_asset, source="manual", ttl_sec=12.0)
-            screen_ok = bool(scr.get("ok"))
-        res = self.play_tts(clean, lang=lang, is_interrupted=False)
-        if res.get("ok"):
-            trace_id = str(res.get("trace_id") or "")
+        try:
+            if clean_asset:
+                scr = self.play_head_screen(clean_asset, source="manual", ttl_sec=12.0)
+                screen_ok = bool(scr.get("ok"))
+            res = self.play_tts(clean, lang=lang, is_interrupted=False, require_receipt=True, authorize=authorize)
+            trace_id = res.get("trace_id")
+            if (not _consistent_tts_receipt(res) or not isinstance(trace_id, str) or not trace_id.strip()
+                    or _arrival_receipt(res, waiting=True) not in ("running", "awaiting", "completed")):
+                if isinstance(trace_id, str) and trace_id and _playback_uncertain(res):
+                    with self._nav_lock:
+                        self._uncertain_tts_ids.add(trace_id)
+                    stopped = self._stop_manual_trace(trace_id)
+                    if not stopped["ok"]:
+                        return stopped
+                return {**res, "ok": False, "error": res.get("error") or "TTS_UNCONFIRMED"}
             with self._nav_lock:
                 self._manual_tts_trace_id = trace_id
+                interrupted = invalid()
+                if not interrupted:
+                    self._manual_tts_pending = None
+            if interrupted:
+                stopped = self._stop_manual_trace(trace_id)
+                return {**stopped, "ok": False, "error": stopped.get("error") or "CANCELLED",
+                        "detail": stopped.get("detail") or "播报已取消"}
+        finally:
+            with self._nav_lock:
+                if self._manual_tts_pending is cancelled:
+                    self._manual_tts_pending = None
+        try:
             self.state.publish_event(
                 "robot",
                 "manual_tts",
                 {"lang": lang, "length": len(clean), "asset_id": clean_asset},
             )
+        except Exception:
+            logger.exception("manual_tts_notification_failed")
         return {**res, "lang": lang, "asset_id": clean_asset, "screen_ok": screen_ok}
 
     def stop_manual_tts(self) -> dict[str, Any]:
         """Stop the most recent manual TTS broadcast (never interrupts active navigation/program)."""
         with self._nav_lock:
-            trace_id = self._manual_tts_trace_id
-            self._manual_tts_trace_id = ""
-        if trace_id:
+            pending = self._manual_tts_pending
+            if pending is not None:
+                pending.set()
+            targets = self._uncertain_tts_ids.copy()
+            if self._manual_tts_trace_id:
+                targets.add(self._manual_tts_trace_id)
+        results = [self._stop_manual_trace(trace_id) for trace_id in sorted(targets)]
+        for result in results:
+            if not result["ok"]:
+                return result
+        if results and pending is None:
+            return results[-1]
+        return {"ok": True, "stopped": False, "trace_id": "",
+                "detail": "已请求取消，正在等待播报回执" if pending is not None else "当前无手动播报"}
+
+    def _stop_manual_trace(self, trace_id: str) -> dict[str, Any]:
+        with self._manual_tts_stop_lock:
+            with self._nav_lock:
+                if self._manual_tts_trace_id != trace_id and trace_id not in self._uncertain_tts_ids:
+                    return {"ok": True, "stopped": False, "trace_id": trace_id}
             try:
-                self.backend.stop_tts(trace_id)
+                result = self.backend.stop_tts(trace_id)
             except RobotBackendError as exc:
                 logger.warning("manual_tts_stop_failed code=%s detail=%s", exc.code, exc.detail)
-                self._fire_tts_done_observer()
+                with self._nav_lock:
+                    self._uncertain_tts_ids.add(trace_id)
                 return {"ok": False, "error": exc.code, "detail": exc.detail}
+            if (result.get("ok") is not True or result.get("stopped") is not True or result.get("error")
+                    or result.get("cached") or result.get("trace_id") != trace_id):
+                with self._nav_lock:
+                    self._uncertain_tts_ids.add(trace_id)
+                return {"ok": False, "error": "STOP_UNCONFIRMED", "detail": "播报停止未确认，请重试"}
+            with self._nav_lock:
+                self._uncertain_tts_ids.discard(trace_id)
+                current = self._manual_tts_trace_id == trace_id
+                if current:
+                    self._manual_tts_trace_id = ""
+        if current:
             self._fire_tts_done_observer()
-            return {"ok": True, "stopped": True, "trace_id": trace_id}
-        if not self.state.get_active_task():
-            try:
-                self.backend.stop_aimdk("manual_tts_stop", include_tts=True)
-            except RobotBackendError as exc:
-                logger.warning("manual_tts_stop_aimdk_failed code=%s detail=%s", exc.code, exc.detail)
-                self._fire_tts_done_observer()
-                return {"ok": False, "error": exc.code, "detail": exc.detail}
-            self._fire_tts_done_observer()
-            return {"ok": True, "stopped": True, "trace_id": ""}
-        return {"ok": True, "stopped": False, "trace_id": "", "detail": "当前无手动播报，任务执行中未打断"}
+        return {"ok": True, "stopped": True, "trace_id": trace_id}
 
     def play_head_screen(
         self,

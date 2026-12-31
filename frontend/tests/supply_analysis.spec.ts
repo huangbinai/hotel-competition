@@ -105,40 +105,33 @@ describe('每日模拟账本', () => {
     expect(ui.find('[data-testid="order-water"]').exists()).toBe(true)
   })
 
-  it('仅在支持的环境显示入口，页面刷新和旧请求都不能把模拟库存写回当前账本', async () => {
-    let resolve!: (value: PmsOverview) => void
-    const sim = vi.spyOn(api, 'getSupplySimulation').mockImplementationOnce(() => new Promise(done => { resolve = done }))
-    const edit = vi.spyOn(api, 'changeInventory')
-    const ui = mount(SupplyWorkspace, { props: { view: overview(), disabled: false, initialItem: 'water' } })
-    expect(ui.find('[data-testid="daily-simulation"]').exists()).toBe(false)
-    expect(sim).not.toHaveBeenCalled()
-    await ui.setProps({ view: { ...overview(), simulation_supported: true } })
+  it('隐藏更多操作里的每日模拟回放入口', async () => {
+    const ui = mount(SupplyWorkspace, { props: { view: { ...overview(), simulation_supported: true }, disabled: false, initialItem: 'water' } })
     await ui.get('[data-testid="supply-more-menu"]').trigger('click')
-    await ui.get('[data-testid="daily-simulation"]').trigger('click')
-    expect(ui.text()).toContain('正在准备每日模拟数据')
-    await ui.setProps({ view: overview() })
-    resolve(data())
-    await flushPromises()
-    expect(ui.text()).not.toContain('导出 90 天模拟数据')
-    expect(edit).not.toHaveBeenCalled()
-    expect(ui.find('[data-testid="order-water"]').exists()).toBe(true)
+    expect(ui.find('[data-testid="daily-simulation"]').exists()).toBe(false)
+    expect(ui.text()).not.toContain('每日模拟回放')
+    expect(ui.find('[data-testid="catalog-manage"]').exists()).toBe(false)
+    ui.unmount()
   })
 
-  it('模拟概览出错后可以重试，拒绝用业务账本数据画模拟图', async () => {
-    vi.spyOn(api, 'getSupplySimulation').mockResolvedValueOnce(overview()).mockResolvedValue(data())
-    const history = mockHistory()
+  it('在更多操作提供管理/删除耗材入口并去除 EWMA 术语', async () => {
     const ui = mount(SupplyWorkspace, {
-      props: { view: { ...overview(), simulation_supported: true }, disabled: false, initialItem: 'water' }
+      props: {
+        view: {
+          ...overview(),
+          catalog_supported: true,
+          catalog_columns: ['耗材编码', '名称', '单位', '实盘库存', '安全库存', '基准库存', '补货触发点', '续住用量', '翻房用量', '预抵用量'],
+          catalog: [{ item: 'water', label_zh: '饮用水', unit: '瓶', stock: 1080, safety: 750, par_level: 2500, reorder_point: 1200, stayover: null, checkout_turnover: null, pre_arrival: null, active: true, revision: 0, origin: '参考 FAQ 第 61 行' }]
+        },
+        disabled: false,
+        initialItem: 'water'
+      }
     })
+    expect(ui.text()).toContain('自动校准')
+    expect(ui.text()).not.toContain('EWMA')
     await ui.get('[data-testid="supply-more-menu"]').trigger('click')
-    await ui.get('[data-testid="daily-simulation"]').trigger('click')
-    await flushPromises()
-    expect(ui.get('[role="alert"]').text()).toContain('模拟日期或周期已变化')
-    expect(history).not.toHaveBeenCalled()
-    await ui.get('[role="alert"] button').trigger('click')
-    await flushPromises()
-    expect(history).toHaveBeenCalledWith('water', 30, 'sim-day1')
-    expect(ui.get('[data-testid="inventory-history"]').text()).toContain('昨日结存')
+    expect(ui.get('[data-testid="catalog-manage"]').text()).toContain('管理 / 删除耗材')
+    ui.unmount()
   })
 })
 

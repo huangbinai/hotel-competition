@@ -3,10 +3,11 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import AppShell from '@/components/AppShell.vue'
 import DashboardView from '@/views/DashboardView.vue'
-import DebugView from '@/views/DebugView.vue'
 import DispatchView from '@/views/DispatchView.vue'
+import FloorAccessView from '@/views/FloorAccessView.vue'
 import PmsView from '@/views/PmsView.vue'
 import ProgramsView from '@/views/ProgramsView.vue'
+import appRouter from '@/router'
 import { __resetBotStateForTests, parseBatteryPct, refreshNavigation } from '@/composables/useBotState'
 import { formatHumanEvent } from '@/data/hotelCatalog'
 
@@ -263,13 +264,7 @@ function makeFetchMock(overrides: Record<string, (url: string, init?: RequestIni
 function makeRouter() {
   return createRouter({
     history: createMemoryHistory(),
-    routes: [
-      { path: '/', component: DashboardView },
-      { path: '/pms', component: PmsView },
-      { path: '/dispatch', component: DispatchView },
-      { path: '/programs', component: ProgramsView },
-      { path: '/debug', component: DebugView }
-    ]
+    routes: appRouter.options.routes
   })
 }
 
@@ -293,8 +288,8 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await flushPromises()
 
     const desktopNav = wrapper.find('nav[aria-label="主导航"]')
-    expect(desktopNav.findAll('a').map((a) => a.text())).toEqual(['运营总览', '房态与业务', '带路与安全 1', '节目演出'])
-    expect(wrapper.find('nav[aria-label="移动导航"]').findAll('a')).toHaveLength(4)
+    expect(desktopNav.findAll('a').map((a) => a.text())).toEqual(['运营总览', '房态与业务', '大堂带路 1', '楼层限权', '节目演出'])
+    expect(wrapper.find('nav[aria-label="移动导航"]').findAll('a')).toHaveLength(5)
 
     const text = wrapper.text()
     expect(text).toContain('嘉兴南湖雷迪森酒店')
@@ -425,7 +420,8 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await room.setValue('1501')
     await wrapper.get('input[placeholder*="脱敏称呼"]').setValue('宾客')
     view.bookings.push({ ...view.bookings[0], id: 8, room_no: '1501', check_in: '2026-12-28', check_out: '2026-12-30' })
-    await wrapper.findAll('button').find(b => b.text() === '刷新')!.trigger('click')
+    const { useBotState } = await import('@/composables/useBotState')
+    useBotState().pmsEvent.value++
     await flushPromises()
     expect((room.element as HTMLSelectElement).value).toBe('')
     expect(wrapper.get('[role="alert"]').text()).toContain('1501 室在所选时段不可订')
@@ -470,30 +466,21 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     wrapper.unmount()
   })
 
-  it('switches DispatchView right-column 2 sub-tabs with zero VIP text', async () => {
-    const router = makeRouter()
-    router.push('/dispatch')
-    await router.isReady()
-
-    const wrapper = mount(AppShell, { global: { plugins: [router] } })
+  it('switches FloorAccessView and PmsView self check-in with zero VIP text', async () => {
+    const fa = mount(FloorAccessView)
     await flushPromises()
+    expect(fa.text().toLowerCase()).not.toContain('vip')
+    expect(fa.text()).not.toContain('贵宾')
+    expect(fa.text()).toContain('1F 安全锁定')
+    fa.unmount()
 
-    expect(wrapper.text().toLowerCase()).not.toContain('vip')
-    expect(wrapper.text()).not.toContain('贵宾')
-    expect(wrapper.find('[data-testid="dispatch-tab-whitelist"]').attributes('aria-selected')).toBe('false')
-
-    await wrapper.find('[data-testid="dispatch-tab-whitelist"]').trigger('click')
-    expect(wrapper.find('[data-testid="dispatch-tab-whitelist"]').attributes('aria-selected')).toBe('true')
-    expect(wrapper.find('[data-testid="dispatch-drawer-whitelist"]').exists()).toBe(true)
-
-    await wrapper.find('[data-testid="dispatch-tab-checkin"]').trigger('click')
-    expect(wrapper.find('[data-testid="dispatch-tab-checkin"]').attributes('aria-selected')).toBe('true')
-    expect(wrapper.text()).toContain('忆客自助入住伴随引导')
-
-    expect(wrapper.find('[data-testid="dispatch-tab-headscreen"]').exists()).toBe(false)
-    expect(wrapper.text()).not.toContain('曲面头屏')
-
-    wrapper.unmount()
+    const pms = mount(PmsView)
+    await flushPromises()
+    expect(pms.find('[data-testid="pms-tab-checkin"]').attributes('aria-selected')).toBe('false')
+    await pms.find('[data-testid="pms-tab-checkin"]').trigger('click')
+    expect(pms.find('[data-testid="pms-tab-checkin"]').attributes('aria-selected')).toBe('true')
+    expect(pms.text()).toContain('忆客自助入住伴随引导')
+    pms.unmount()
   })
 
   it('switches ProgramsView 2 sub-tabs, removes VIP badge, and saves timeline editor via PUT', async () => {
@@ -521,8 +508,11 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await wrapper.find('[data-testid="programs-tab-actions"]').trigger('click')
     expect(wrapper.find('[data-testid="programs-tab-actions"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.text()).toContain('活力独舞')
-    expect(wrapper.text()).toContain('机器人头屏试播')
+    expect(wrapper.text()).toContain('机器人头屏显示')
     expect(wrapper.text()).toContain('热情迎宾')
+    expect(wrapper.text()).not.toContain('TTS')
+    expect(wrapper.text()).not.toContain('司仪提词屏')
+    expect(wrapper.text()).not.toContain('摄影提示屏')
 
     await wrapper.find('[data-testid="programs-tab-list"]').trigger('click')
     await wrapper.find('[data-testid="edit-program-btn"]').trigger('click')
@@ -538,7 +528,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     wrapper.unmount()
   })
 
-  it('opens AlertBellDrawer, parses 2-slot battery_pct, and keeps /debug with single return pill', async () => {
+  it('opens AlertBellDrawer, parses 2-slot battery_pct, and removes /debug menu and route', async () => {
     const ackSpy = vi.fn(() => ({ ok: true, alert: { ...defaultAlerts.alerts[0], acknowledged: true } }))
     const resolveSpy = vi.fn(() => ({ ok: true, alert: { ...defaultAlerts.alerts[0], acknowledged: true, resolved: true, resolution_code: 'handled_onsite' } }))
     vi.stubGlobal(
@@ -576,8 +566,8 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
 
     await router.push('/debug')
     await flushPromises()
-    const returnMatches = wrapper.text().match(/返回运营总览/g) ?? []
-    expect(returnMatches).toHaveLength(1)
+    expect(router.currentRoute.value.path).toBe('/')
+    expect(wrapper.text()).not.toContain('开发者调试与日志')
 
     wrapper.unmount()
   })
@@ -591,11 +581,11 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await router.push('/dispatch')
     const wrapper = mount(AppShell, { global: { plugins: [router] } })
     await flushPromises()
-    expect(wrapper.text()).toContain('A3-Ultra 离线')
-    expect(wrapper.text()).not.toContain('最低 82%')
-    expect(wrapper.text()).toContain('安全急停锁定')
+    expect(wrapper.text()).toContain('急停锁定')
+    expect(wrapper.text()).not.toContain('82%')
+    expect(wrapper.text()).toContain('软件急停锁定')
     expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.get('[aria-label="解除急停"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[aria-label="解除软件急停"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-testid="global-motion-lock"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
@@ -613,7 +603,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('动作停止尚未确认')
     expect(wrapper.text()).not.toContain('硬件急停已触发')
-    expect(wrapper.get('[aria-label="解除急停"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[aria-label="解除软件急停"]').attributes('disabled')).toBeDefined()
     guard.is_dancing = false
     guard.motion_stop_unconfirmed = false
     await refreshNavigation()
@@ -624,7 +614,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await refreshNavigation()
     await flushPromises()
     expect(wrapper.text()).toContain('硬件急停已触发')
-    expect(wrapper.get('[aria-label="解除急停"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[aria-label="解除软件急停"]').attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
 
@@ -645,6 +635,8 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await wrapper.get('[data-testid="programs-tab-actions"]').trigger('click')
     const dance = wrapper.findAll('button').find(b => b.text().includes('活力独舞'))!
     await dance.trigger('click')
+    expect(wrapper.text()).toContain('2 米以上')
+    await wrapper.get('[data-testid="quick-action-confirm-btn"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('正在等待完成回执')
     expect(dance.attributes('disabled')).toBeDefined()
@@ -681,6 +673,7 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await wrapper.get('[data-testid="programs-tab-actions"]').trigger('click')
     const dance = wrapper.findAll('button').find(b => b.text().includes('活力独舞'))!
     await dance.trigger('click')
+    await wrapper.get('[data-testid="quick-action-confirm-btn"]').trigger('click')
     await flushPromises()
     await vi.advanceTimersByTimeAsync(1300)
     expect(wrapper.text()).toContain('动作停止尚未确认')
@@ -707,21 +700,21 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await router.push('/dispatch')
     const wrapper = mount(AppShell, { global: { plugins: [router] } })
     await flushPromises()
-    expect(wrapper.text()).toContain('A3-Ultra 在线')
-    expect(wrapper.text()).toContain('最低 82%')
-    expect(wrapper.text()).toContain('更新于')
+    await wrapper.get('[aria-label="运行状态"] button').trigger('click')
+    expect(wrapper.text()).toContain('82%')
+    expect(wrapper.text()).toContain('最近更新')
     unavailable = true
     await wrapper.get('[aria-label="刷新数据"]').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('A3-Ultra 状态待核实')
-    expect(wrapper.text()).not.toContain('最低 82%')
-    expect(wrapper.text()).not.toContain('更新于')
+    expect(wrapper.text()).toContain('状态待核实')
+    expect(wrapper.text()).not.toContain('82%')
     expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-testid="global-motion-lock"]').attributes('disabled')).toBeUndefined()
     unavailable = false
-    await wrapper.get('[data-testid="nav-refresh"]').trigger('click')
+    await wrapper.get('[aria-label="刷新数据"]').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('A3-Ultra 在线')
+    expect(wrapper.text()).not.toContain('状态待核实')
+    expect(wrapper.text()).toContain('82%')
     expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
@@ -824,7 +817,8 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     expect(button().text()).toBe('继续带路')
     expect(wrapper.text()).toContain('等待期间不会自动出发')
     expect(wrapper.text()).toContain('本次由看板暂停')
-    expect(wrapper.text()).toContain('楼层未确认')
+    await wrapper.get('[aria-label="运行状态"] button').trigger('click')
+    expect(wrapper.text()).toContain('楼层未知')
     expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeDefined()
     expect(button().attributes('disabled')).toBeDefined()
     await button().trigger('click')
@@ -837,6 +831,22 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     expect(resume).toHaveBeenCalledOnce()
     expect(button().text()).toBe('暂停带路')
     expect(fetch.mock.calls.some(([url]) => String(url).includes('motion-pause'))).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['NAVIGATING', false, '暂停带路'],
+    ['WAITING_GUEST', false, '继续带路'],
+    ['RETURNING_ORIGIN', false, '暂停返航'],
+    ['WAITING_GUEST', true, '继续返航']
+  ])('distinguishes guest and solo trips to the same welcome point in %s (%s)', async (phase, paused, label) => {
+    const task = { kind: 'nav', owner_id: 'welcome', poi_id: 'welcome_origin', phase, paused_returning: paused, hold_id: 'held' }
+    vi.stubGlobal('fetch', makeFetchMock({ '/api/state': () => navigationState(task) }))
+    const wrapper = mount(DispatchView)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="guide-wait-toggle"]').text()).toBe(label)
+    expect(wrapper.find('[data-testid="nav-return"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="nav-end"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -907,9 +917,9 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
         return { ok: true }
       }
     }))
-    const wrapper = mount(DispatchView)
+    const wrapper = mount(PmsView)
     await flushPromises()
-    await wrapper.get('[data-testid="dispatch-tab-checkin"]').trigger('click')
+    await wrapper.get('[data-testid="pms-tab-checkin"]').trigger('click')
     await flushPromises()
     const start = () => wrapper.get('[data-testid="checkin-start"]').trigger('click')
     await start()
@@ -954,10 +964,12 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
       '/api/checkin/sessions': () => { throw new Error('伴随服务离线') },
       '/api/robot/floor-check': () => new Promise(resolve => { finish = resolve })
     }))
-    const wrapper = mount(DispatchView)
+    const dispatch = mount(DispatchView)
     await flushPromises()
-    expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeUndefined()
-    await wrapper.get('[data-testid="dispatch-tab-whitelist"]').trigger('click')
+    expect(dispatch.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeUndefined()
+    dispatch.unmount()
+
+    const wrapper = mount(FloorAccessView)
     await flushPromises()
     expect(wrapper.find('[data-testid="save-whitelist"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('楼层服务离线')
@@ -982,11 +994,15 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     await flushPromises()
     expect(saved).toHaveBeenCalledWith({ guest_floors: ['1F', '2F', '3F'], staff_floors: ['1F', '13F'] })
     expect(save().attributes('disabled')).toBeDefined()
-    await wrapper.get('[data-testid="dispatch-tab-checkin"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.text()).toContain('伴随服务离线')
-    expect(wrapper.find('[data-testid="checkin-start"]').exists()).toBe(false)
     wrapper.unmount()
+
+    const pms = mount(PmsView)
+    await flushPromises()
+    await pms.get('[data-testid="pms-tab-checkin"]').trigger('click')
+    await flushPromises()
+    expect(pms.text()).toContain('伴随服务离线')
+    expect(pms.find('[data-testid="checkin-start"]').exists()).toBe(false)
+    pms.unmount()
   })
 
   it('searches the whole catalog, keeps room numbers exact and never dispatches on Enter', async () => {
@@ -1130,13 +1146,10 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     expect(status().text()).toContain('暂停派发')
     expect(status().text()).toContain('目的地目录载入失败')
     expect(wrapper.get('[data-testid="global-motion-lock"]').attributes('disabled')).toBeUndefined()
-    await wrapper.get('[data-testid="dispatch-tab-whitelist"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[data-testid="guest-floors"]').exists()).toBe(true)
     failed = false
     await wrapper.findAll('button').find(b => b.text() === '重新载入')!.trigger('click')
     await flushPromises()
-    expect(status().text()).toContain('可派发')
+    expect(wrapper.find('[data-testid="task-status"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="goto-front_desk"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
@@ -1441,6 +1454,14 @@ describe('V2 Compact Executive Cockpit Dashboard (Wave 3)', () => {
     }))
     const wrapper = mount(DispatchView)
     await flushPromises()
+    if ((patch as { privacy_session_id?: string }).privacy_session_id) {
+      const btn = wrapper.get('[data-testid="goto-front_desk"]')
+      expect(btn.attributes('disabled')).toBeDefined()
+      await btn.trigger('click')
+      expect(goto).not.toHaveBeenCalled()
+      wrapper.unmount()
+      return
+    }
     await wrapper.get('[aria-label="按名称或编号查找包厢"]').setValue('由拳')
     for (const id of ['front_desk', 'restaurant', 'lobby_bar', 'vip_12']) {
       const button = wrapper.get(`[data-testid="goto-${id}"]`)

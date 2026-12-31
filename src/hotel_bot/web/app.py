@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 import logging
 import time
 from typing import Annotated, Any, Callable, Literal
@@ -249,6 +249,10 @@ class CatalogStatusBody(BaseModel):
     revision: int = Field(ge=0, strict=True)
 
 
+class CatalogDeleteBody(BaseModel):
+    revision: int = Field(ge=0, strict=True)
+
+
 class InventoryBody(BaseModel):
     operation: str
     revision: int = Field(ge=0, strict=True)
@@ -296,6 +300,11 @@ class ProgramCreateBody(BaseModel):
 class ProgramStartBody(BaseModel):
     supervised: bool = Field(False, strict=True)
     static_mode: bool = Field(False, strict=True)
+    revision: int | None = Field(None, gt=0, strict=True)
+
+
+class ProgramArchiveBody(BaseModel):
+    archived: bool = Field(..., strict=True)
     revision: int | None = Field(None, gt=0, strict=True)
 
 
@@ -408,18 +417,17 @@ def create_app(
     use_voice = (cfg.voice_enabled and not use_mock) if enable_voice is None else bool(enable_voice)
     boot_monotonic = time.monotonic()
 
-    @asynccontextmanager
-    async def lifespan(app: FastAPI):
+    def initialize(app: FastAPI, cleanup: ExitStack) -> None:
         ring = setup_logging(cfg)
         db = Database(cfg.db_path, seed_pms=False)
         db.open()
+        cleanup.callback(db.close)
         pois_data = cfg.load_pois()
         pois = [p for p in pois_data.get("pois", []) if isinstance(p, dict)]
 
         state = AppState(db, pois=pois, mock=use_mock)
         state.bind_loop(asyncio.get_running_loop())
 
-        tunnel: SshTunnelManager | None = None
         backend: RobotBackend
         if use_mock:
             backend = MockRobotBackend(auto_complete_nav_sec=mock_auto_complete_nav_sec)
@@ -427,6 +435,7 @@ def create_app(
         else:
             if cfg.ssh_host:
                 tunnel = SshTunnelManager(cfg.ssh_host, cfg.bridge_url, secrets=cfg.secret_values())
+                cleanup.callback(tunnel.stop)
                 try:
                     tunnel.start()
                 except Exception:
@@ -460,11 +469,14 @@ def create_app(
             simulation=use_mock,
             **({"mapping_rpc_url": "", "live_root": cfg.root / "runtime" / "mock_maps"} if use_mock else {}),
         )
+        pms = FullHotelPms(cfg, state)
+        cleanup.callback(pms.close)
         robot = RobotService(backend, state, db, pois=pois, bindings_path=cfg.bindings_path,
                              map_workspace=map_workspace,
                              knowledge=fast.knowledge, voice_resume_ttl_sec=cfg.voice_resume_ttl_sec,
                              nav_stop_timeout_sec=None if use_mock else cfg.nav_stop_timeout_sec,
                              nav_stop_poll_sec=None if use_mock else cfg.nav_stop_poll_sec)
+        cleanup.callback(robot.shutdown)
         app.state.map_workspace = map_workspace
         slow = SlowChannel.from_settings(cfg, llm_caller=llm_caller)
         corrector = AsrCorrector.from_file(cfg.asr_corrections_path)
@@ -476,8 +488,8 @@ def create_app(
             state=state,
             db=db,
         )
-        pms = FullHotelPms(cfg, state)
         workflows = WorkflowManager(db, robot, state, checkin_task=pms.checkin_task)
+        cleanup.callback(workflows.shutdown)
         dialogue.checkin = workflows
 
         # HARD INVARIANT: Auto-seed realistic hotel showcase data ONLY in --mock mode on empty DB.
@@ -490,6 +502,7 @@ def create_app(
 
         voice_cfg = Settings(**{**cfg.__dict__, "voice_enabled": use_voice})
         voice = LinkSoulAdapter(voice_cfg, dialogue, mode=cfg.input_mode)
+        cleanup.callback(voice.stop)
         # Wire bidirectional voice <-> robot <-> OTA head-screen hooks.
         robot.set_tts_observer(voice.notify_external_tts)
         robot.set_tts_done_observer(voice.notify_external_tts_done)
@@ -507,7 +520,6 @@ def create_app(
         app.state.state = state
         app.state.backend = backend
         app.state.robot = robot
-        app.state.quick_action_id = None
         app.state.dialogue = dialogue
         app.state.pms = pms
         app.state.workflows = workflows
@@ -516,19 +528,17 @@ def create_app(
         app.state.voice_active = voice_active
         app.state.mock = use_mock
 
+        pms.start_scheduler()
         logger.info("hotel_bot_v2_started mock=%s voice_active=%s db=%s", use_mock, voice_active, cfg.db_path)
-        try:
-            pms.start_scheduler()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        # Unwind partially initialized services too. One failed cleanup must
+        # never skip the robot brake, tunnel teardown or database close.
+        with ExitStack() as cleanup:
+            initialize(app, cleanup)
             yield
-        finally:
-            voice.stop()
-            workflows.shutdown()
-            robot.shutdown()
-            pms.close()
-            if tunnel is not None:
-                tunnel.stop()
-            db.close()
-            logger.info("hotel_bot_v2_stopped")
+        logger.info("hotel_bot_v2_stopped")
 
     app = FastAPI(title="Hotel Bot V2", version="2.0.0", lifespan=lifespan)
 
@@ -586,8 +596,9 @@ def create_app(
             {**item, "help_label": HELP_REASONS.get(item["help_reason"], "请到自助机旁协助")}
             for item in app.state.db.checkin_attention()
         ]
-        snap["open_alerts"] = app.state.db.list_alerts(only_open=True, limit=20)
-        snap["unacked_alerts_count"] = app.state.db.count_unacked_alerts()
+        with app.state.db.transaction():
+            snap["open_alerts"] = app.state.db.list_alerts(only_open=True, limit=20)
+            snap["unacked_alerts_count"] = app.state.db.count_unacked_alerts()
         snap["motion_revision"] = app.state.state.issue_dashboard_view(
             snap["motion_revision"], x_dashboard_page, x_dashboard_read,
         )
@@ -609,12 +620,13 @@ def create_app(
         unacknowledged_only: bool = Query(False),
         limit: int = Query(50, ge=1, le=200),
     ) -> dict[str, Any]:
-        items = app.state.db.list_alerts(unacknowledged_only=unacknowledged_only, limit=limit)
-        return {
-            "count": len(items),
-            "unacked_count": app.state.db.count_unacked_alerts(),
-            "alerts": items,
-        }
+        with app.state.db.transaction():
+            items = app.state.db.list_alerts(unacknowledged_only=unacknowledged_only, limit=limit)
+            return {
+                "count": len(items),
+                "unacked_count": app.state.db.count_unacked_alerts(),
+                "alerts": items,
+            }
 
     @app.post("/api/alerts/{alert_id}/ack")
     def ack_alert(alert_id: int) -> dict[str, Any]:
@@ -652,12 +664,26 @@ def create_app(
     def reset_demo_data() -> dict[str, Any]:
         if not app.state.mock:
             raise HTTPException(status_code=403, detail="DEMO_RESET_FORBIDDEN_IN_REAL_MODE")
-        app.state.workflows.stop_program()
-        app.state.robot.cancel_nav(return_origin=False)
+        # Stop only the task observed at reset. Do not hold the transition
+        # lock while a program thread or navigation monitor is winding down.
+        state = app.state.state
+        revision = state.motion_revision
+        task = state.get_active_task() or {}
+        if task.get("kind") == "program":
+            stopped = app.state.workflows.stop_program(task.get("owner_id"))
+        elif not task or task.get("kind") == "nav":
+            stopped = app.state.robot.cancel_nav(
+                return_origin=False, owner_id=task.get("owner_id"), expected_revision=revision,
+            )
+        else:
+            stopped = {"ok": False}
         with app.state.state.task_transition():
-            if (app.state.state.privacy_session_id or app.state.db.pending_checkin_requests()
-                    or (app.state.state.get_active_task() or {}).get("kind") == "checkin"):
+            active = state.get_active_task()
+            if (state.privacy_session_id or app.state.db.pending_checkin_requests()
+                    or (active or {}).get("kind") == "checkin"):
                 raise HTTPException(status_code=409, detail="请先结束陪护、处理求助并现场确认核验已结束")
+            if active or stopped.get("ok") is not True or stopped.get("stop_unconfirmed"):
+                raise HTTPException(status_code=409, detail="任务仍在执行或停止未确认，请核实停稳后再重置")
             seed_mock_showcase(app.state.db, app.state.state, force_reset=True, fast=app.state.dialogue.fast_channel)
             app.state.pms.reset_demo()
             app.state.state.clear_recent_dispatches()
@@ -724,13 +750,21 @@ def create_app(
         return change_motion_pause(body)
 
     def change_motion_pause(body: MotionPauseBody, revision: str | None = None) -> dict[str, Any]:
+        if not body.paused:
+            try:
+                health = app.state.robot.backend.health()
+            except RobotBackendError as exc:
+                return {"ok": False, "error": exc.code, "detail": exc.detail}
+            if health.get("estop_latched") is True or health.get("estop") is True:
+                return {"ok": False, "error": "ESTOP_LATCHED", "detail": "安全急停仍处于锁定状态，请使用「解除安全锁定」"}
         event = app.state.state.set_motion_paused(body.paused, body.reason, expected_revision=revision)
         if event is None:
             return {"ok": False, "error": "NAV_CHANGED", "detail": "安全状态已变化，请重新核实"}
+        payload = event.get("payload") or {}
         return {
             "ok": True,
-            "motion_paused": app.state.state.motion_paused,
-            "reason": app.state.state.motion_pause_reason,
+            "motion_paused": payload.get("paused", body.paused),
+            "reason": payload.get("reason", ""),
             "event": event,
         }
 
@@ -822,16 +856,13 @@ def create_app(
     def robot_action(body: ActionBody) -> dict[str, Any]:
         if not app.state.mock and not body.supervised:
             return {"ok": False, "error": "SUPERVISION_REQUIRED", "detail": "请先确认现场监护、2 米净空和硬件急停"}
-        result = app.state.robot.perform_gesture(body.gesture_id, lang=body.lang)
-        if result.get("ok") is True:
-            app.state.quick_action_id = result.get("cmd_id")
-        return result
+        return app.state.robot.perform_gesture(body.gesture_id, lang=body.lang, dashboard_shortcut=True)
 
     @app.get("/api/robot/action/status")
     def quick_action_status(response: Response, cmd_id: str = Query(pattern=r"^[a-f0-9]{12,16}$")) -> dict[str, Any]:
         """Only read the last shortcut's own receipt, including on older bridges."""
         response.headers["Cache-Control"] = "no-store"
-        if cmd_id != app.state.quick_action_id:
+        if cmd_id != app.state.robot.quick_action_id:
             return {"ok": False, "error": "ACTION_NOT_FOUND"}
         try:
             receipt = app.state.robot.program_channel_status("motion", cmd_id)
@@ -843,7 +874,7 @@ def create_app(
             logger.exception("quick_action_receipt_unavailable")
             return {"ok": False, "error": "ACTION_STATUS_UNAVAILABLE"}
         status = receipt.get("status")
-        if (app.state.quick_action_id != cmd_id or receipt.get("cmd_id") != cmd_id
+        if (app.state.robot.quick_action_id != cmd_id or receipt.get("cmd_id") != cmd_id
                 or receipt.get("ok") is not True or receipt.get("error")
                 or status not in ("STARTED", "COMPLETED", "ABORTED", "FAILED")):
             return {"ok": False, "error": "ACTION_STATUS_UNAVAILABLE"}
@@ -1129,6 +1160,19 @@ def create_app(
             raise HTTPException(status_code=404, detail="program_not_found")
         return res
 
+    @app.post("/api/programs/{program_id}/archive")
+    def archive_program(program_id: str, body: ProgramArchiveBody) -> dict[str, Any]:
+        res = app.state.workflows.archive_program(program_id, archived=body.archived, revision=body.revision)
+        if not res.get("ok"):
+            if res.get("error") in ("PROGRAM_RUNNING", "PROGRAM_SCHEDULED", "STALE_PROGRAM"):
+                raise HTTPException(status_code=409, detail=str(res.get("detail") or res.get("error")))
+            raise HTTPException(status_code=404, detail="program_not_found")
+        return res
+
+    @app.post("/api/programs/restore-defaults")
+    def restore_default_programs() -> dict[str, Any]:
+        return app.state.workflows.restore_default_programs()
+
     @app.post("/api/programs/{program_id}/start")
     def start_program(program_id: str, body: ProgramStartBody | None = None) -> dict[str, Any]:
         return app.state.workflows.start_program(program_id, only_if_idle=True, **(body or ProgramStartBody()).model_dump())
@@ -1349,6 +1393,13 @@ def create_app(
                 raise PmsValidationError("CATALOG_UNSUPPORTED", "当前数据源不支持耗材目录", http_status=409)
             return pms.set_item_active(item, **body.model_dump())
 
+    @app.post("/api/pms/catalog/{item}/delete")
+    def delete_catalog_item(item: str, body: CatalogDeleteBody, x_pms_revision: str = Header(...)) -> dict[str, Any]:
+        with app.state.pms.write(x_pms_revision) as pms:
+            if not isinstance(pms, CatalogAdapter):
+                raise PmsValidationError("CATALOG_UNSUPPORTED", "当前数据源不支持耗材目录", http_status=409)
+            return pms.delete_item(item, revision=body.revision)
+
     @app.post("/api/pms/inventory/{item}")
     def pms_inventory(item: str, body: InventoryBody, x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
         with app.state.pms.write(x_pms_revision) as pms:
@@ -1373,6 +1424,11 @@ def create_app(
     @app.get("/api/pms/overview")
     def pms_overview(horizon_days: int | None = Query(None, ge=1, le=14)) -> dict[str, Any]:
         return app.state.pms.overview(horizon_days=horizon_days)
+
+    @app.post("/api/pms/simulate-today")
+    def pms_simulate_today(x_pms_revision: str | None = Header(None)) -> dict[str, Any]:
+        overview = app.state.pms.regenerate_daily_simulation(x_pms_revision)
+        return {"ok": True, "overview": overview}
 
     @app.get("/api/pms/simulation")
     def pms_simulation(horizon_days: int = 3) -> dict[str, Any]:

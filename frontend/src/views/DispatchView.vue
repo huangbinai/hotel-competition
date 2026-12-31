@@ -2,27 +2,22 @@
 import {
   AlertTriangle,
   ArrowUp,
-  Compass,
-  CreditCard,
   History,
   LayoutGrid,
+  PlayCircle,
   RefreshCw,
   PauseCircle,
   Search,
-  ShieldCheck,
   Star,
   X
 } from 'lucide-vue-next'
 import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { routeLocationKey } from 'vue-router'
+import { routeLocationKey, routerKey } from 'vue-router'
 import DestinationCard from '@/components/dispatch/DestinationCard.vue'
-import FloorAccess from '@/components/dispatch/FloorAccess.vue'
-import CheckinCompanion from '@/components/dispatch/CheckinCompanion.vue'
 import DispatchTaskPanel from '@/components/dispatch/DispatchTaskPanel.vue'
 import LobbyMapCanvas, { type MapMode } from '@/components/dispatch/LobbyMapCanvas.vue'
 import MapEditorPanel from '@/components/dispatch/MapEditorPanel.vue'
 import SupplyDialog from '@/components/SupplyDialog.vue'
-import PmsSlideDrawer from '@/components/PmsSlideDrawer.vue'
 import { matchesDestination, normalizeQuery, useDestinationList, type DestinationGroup } from '@/composables/useDestinationList'
 import { useBotState } from '@/composables/useBotState'
 import { useDispatchControl, type Destination } from '@/composables/useDispatchControl'
@@ -42,26 +37,15 @@ import {
   type PoiItem
 } from '@/services/api'
 
-const { activeTask, motionBlock, motionKnown, robotTelemetry, health, snapshot, stopUnconfirmed, estopActive, showToast } = useBotState()
-const activeDrawer = ref<'whitelist' | 'checkin' | null>(null)
-const checkinAttention = computed(() => Boolean(activeTask.value?.kind === 'checkin' || snapshot.privacy_session_id))
+const { activeTask, motionBlock, motionKnown, motionPaused, canReleaseLock, robotTelemetry, health, snapshot, stopUnconfirmed, estopActive, showToast } = useBotState()
 const page = inject(routeLocationKey, null)
+const router = inject(routerKey, null)
 
+// Keep legacy deep links working after moving Self Check-in to PMS and Floor Access to its own page.
 watch(() => page?.query.tab, tab => {
-  if (tab === 'checkin' || tab === 'whitelist') activeDrawer.value = tab
-}, { immediate: true })
-
-// Releasing the companion and acquiring the route can produce an idle snapshot
-// in between. Keep the drawer through that gap, then expose the route controls.
-let followingCompanion = false
-watch([() => activeTask.value?.kind, () => snapshot.privacy_session_id], ([kind, privacy]) => {
-  if (kind === 'checkin' || privacy) {
-    followingCompanion = true
-    activeDrawer.value = 'checkin'
-  } else if (kind && followingCompanion) {
-    followingCompanion = false
-    if (kind === 'nav' && activeDrawer.value === 'checkin') activeDrawer.value = null
-  }
+  if (!router) return
+  if (tab === 'checkin') void router.replace({ path: '/pms', query: { tab: 'checkin' } })
+  else if (tab === 'whitelist') void router.replace({ path: '/floor-access' })
 }, { immediate: true })
 
 const pois = ref<PoiItem[]>([])
@@ -503,131 +487,118 @@ onUnmounted(() => {
   <div class="space-y-3.5" data-testid="dispatch-view" :style="{
     '--dispatch-notices-height': `${noticeHeight}px`, '--dispatch-bars-height': `${noticeHeight + shortcutHeight}px`
   }">
-    <!-- Minimal top bar with secondary drawers -->
-    <header class="nanhu-card flex flex-wrap items-center justify-between gap-2 px-3 py-3 sm:gap-3 sm:px-5">
+    <!-- Map selector bar -->
+    <header class="nanhu-card flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 sm:px-5 sm:py-3">
+      <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-nanhu-ink-muted">
+        <span class="font-semibold text-nanhu-jade">1F 大堂带路</span>
+        <span class="hidden sm:inline">点击地图或右侧列表即可派发</span>
+      </div>
+
       <div class="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto sm:gap-2.5">
-        <span class="hidden h-8 w-8 items-center justify-center rounded-xl bg-nanhu-mist text-nanhu-jade sm:flex">
-          <Compass class="h-4 w-4" />
-        </span>
-        <h1 class="panel-heading max-sm:sr-only">地图带路调度</h1>
         <label class="inline-flex min-w-0 flex-1 items-center gap-2 text-xs font-semibold text-nanhu-ink-muted sm:flex-none">
-          <span class="shrink-0"><span class="max-[359px]:sr-only">机器人</span>地图</span>
+          <span class="shrink-0">地图</span>
           <select :value="selectedMap" data-testid="robot-map-select" aria-label="选择机器人地图" :disabled="mapBusy || !mapChoices.length"
             :title="workspace && workspace.map_name !== workspace.map_id ? `${workspace.map_name} · ${workspace.map_id}` : workspace?.map_id"
-            class="h-10 w-full min-w-0 truncate rounded-xl border border-nanhu-border bg-white px-2 text-[13px] font-semibold text-nanhu-jade sm:w-[min(40vw,280px)]" @change="selectMap">
+            class="h-9 w-full min-w-0 truncate rounded-xl border border-nanhu-border bg-white px-2 text-[13px] font-semibold text-nanhu-jade sm:w-[min(36vw,260px)]" @change="selectMap">
             <option v-if="!mapChoices.length" value="">{{ mapLoading ? '正在读取…' : '暂无地图列表' }}</option>
             <option v-for="entry in mapChoices" :key="entry.map_id" :value="entry.map_id" :disabled="!entry.available && !entry.active">
               {{ entry.map_name }}{{ entry.map_name === entry.map_id ? '' : ` · ${entry.map_id}` }}{{ !entry.available ? '（缺少底图）' : entry.active && entry.map_id !== selectedMap ? '（当前定位）' : '' }}
             </option>
           </select>
         </label>
-        <button type="button" data-testid="refresh-robot-maps" class="grid h-10 w-10 place-items-center rounded-xl border border-nanhu-border text-nanhu-jade hover:bg-nanhu-mist"
+        <button type="button" data-testid="refresh-robot-maps" class="grid h-9 w-9 place-items-center rounded-xl border border-nanhu-border text-nanhu-jade hover:bg-nanhu-mist"
           :disabled="mapLoading || mapBusy" aria-label="刷新机器人地图" title="刷新机器人地图" @click="loadMapWorkspace()">
           <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': mapLoading }" />
         </button>
-        <span v-if="workspace" data-testid="selected-map-status" class="hidden rounded-md px-2 py-1 text-xs font-semibold sm:inline"
+        <span v-if="workspace" data-testid="selected-map-status" class="rounded-md px-2 py-1 text-xs font-semibold"
           :class="currentMap && !mapBlock ? 'bg-nanhu-mist text-nanhu-jade' : 'bg-amber-50 text-amber-900'">
           {{ mapStatus }}
         </span>
       </div>
-
-      <div class="flex flex-wrap items-center gap-2 max-sm:w-full" role="tablist" aria-label="安全与伴随抽屉">
-        <span v-if="workspace" class="mr-auto rounded-md px-2 py-1 text-xs font-semibold sm:hidden"
-          :class="currentMap && !mapBlock ? 'bg-nanhu-mist text-nanhu-jade' : 'bg-amber-50 text-amber-900'">{{ mapStatus }}</span>
-        <button
-          type="button"
-          role="tab"
-          data-testid="dispatch-tab-whitelist"
-          :aria-selected="activeDrawer === 'whitelist'"
-          class="inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition max-[379px]:gap-1 max-[379px]:px-2"
-          :class="activeDrawer === 'whitelist' ? 'border-nanhu-jade bg-nanhu-jade text-white' : 'border-nanhu-border bg-white text-nanhu-jade hover:border-nanhu-jade hover:bg-nanhu-mist/60'"
-          @click="activeDrawer = activeDrawer === 'whitelist' ? null : 'whitelist'"
-        >
-          <ShieldCheck class="h-3.5 w-3.5" />
-          <span>楼层限权</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          data-testid="dispatch-tab-checkin"
-          :aria-selected="activeDrawer === 'checkin'"
-          class="relative inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition max-[379px]:gap-1 max-[379px]:px-2"
-          :class="activeDrawer === 'checkin' ? 'border-nanhu-jade bg-nanhu-jade text-white' : 'border-nanhu-border bg-white text-nanhu-jade hover:border-nanhu-jade hover:bg-nanhu-mist/60'"
-          @click="activeDrawer = activeDrawer === 'checkin' ? null : 'checkin'"
-        >
-          <CreditCard class="h-3.5 w-3.5" />
-          <span>自助入住</span>
-          <span v-if="checkinAttention" class="h-2 w-2 rounded-full bg-nanhu-cinnabar" aria-label="有活跃入住伴随或隐私锁"></span>
-        </button>
-      </div>
     </header>
 
+    <!-- Active task / exception strip (renders nothing when idle & healthy) -->
+    <DispatchTaskPanel :control="control" :dining="dining" :pois="pois" :workspace="workspace" :catalog-notice="catalogNotice" />
+
     <p v-if="mapListError && !mapLoading" role="status" class="text-xs text-nanhu-gold-dark">{{ mapListError }}</p>
-    <p v-if="workspace && (!currentMap || workspace.controller_unconfirmed || workspace.hotel_catalog_available === false)" data-testid="map-scope-note" class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs leading-5 text-amber-900">
-      <template v-if="!currentMap && workspace.active_map_id !== workspace.map_id">仅编辑「{{ workspace.map_name }}」的点位和围挡，不切换机器人定位。此图不可派发。</template>
-      <template v-else-if="!currentMap">机器人当前定位地图待核实，请刷新地图列表。核实前仅可编辑。</template>
-      <template v-else-if="workspace.hotel_catalog_available === false">当前地图未绑定酒店目的地，仅显示本图点位。迎宾点返航不可用。</template>
-      <template v-if="workspace.controller_unconfirmed"> 网页围挡未同步到底盘。{{ snapshot.mock ? '仅供模拟预检。' : '已拦截此图上的实际派发。' }}</template>
-    </p>
-    <div class="grid grid-cols-1 items-start gap-3.5 lg:grid-cols-[minmax(0,3fr)_minmax(340px,2fr)] lg:grid-rows-[auto_1fr]">
-      <DispatchTaskPanel class="lg:col-start-2 lg:row-start-1" :control="control" :dining="dining" :pois="pois" :workspace="workspace" :catalog-notice="catalogNotice" />
-      <LobbyMapCanvas
-        ref="mapCanvasRef"
-        class="dispatch-map min-w-0 lg:sticky lg:col-start-1 lg:row-span-2 lg:row-start-1"
-        :busy="mapBusy"
-        :current-map="currentMap"
-        :position="robotPosition.marker"
-        :picked-coord="pickedCoord"
-        :workspace="workspace"
-        :loading="mapLoading"
-        :error="mapError"
-        v-model:mode="mapMode"
-        :control="control"
-        :highlighted-poi="mapHighlight"
-        :selected-waypoint-id="editingWaypoint?.id"
-        :zone-draw-type="zoneDrawType"
-        :draft-zone-points="draftZonePoints"
-        @retry="loadMapWorkspace()"
-        @raster-state="state => { raster = state }"
-        @pick-waypoint-coord="pt => { pickedCoord = pt }"
-        @select-waypoint="wp => { editingWaypoint = wp; pickedCoord = null }"
-        @add-zone-point="pt => { draftZonePoints = [...draftZonePoints, pt] }"
-        @undo-zone-point="draftZonePoints = draftZonePoints.slice(0, -1)"
-        @finish-zone="mapEditorRef?.submitZone()"
-        @cancel-zone="draftZonePoints = []"
-      />
+      <p v-if="workspace && (!currentMap || workspace.controller_unconfirmed || workspace.hotel_catalog_available === false)" data-testid="map-scope-note" class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs leading-5 text-amber-900">
+        <template v-if="!currentMap && workspace.active_map_id !== workspace.map_id">仅编辑「{{ workspace.map_name }}」的点位和围挡，不切换机器人定位。此图不可派发。</template>
+        <template v-else-if="!currentMap">机器人当前定位地图待核实，请刷新地图列表。核实前仅可编辑。</template>
+        <template v-else-if="workspace.hotel_catalog_available === false">当前地图未绑定酒店目的地，仅显示本图点位。迎宾点返航不可用。</template>
+        <template v-if="workspace.controller_unconfirmed"> 网页围挡未同步到底盘。{{ snapshot.mock ? '仅供模拟预检。' : '已拦截此图上的实际派发。' }}</template>
+      </p>
 
-      <!-- Edit mode sidebar -->
-      <MapEditorPanel
-        v-if="mapMode !== 'navigate' && workspace"
-        ref="mapEditorRef"
-        :key="workspace.map_id"
-        class="min-w-0 lg:col-start-2"
-        :expressions="expressions"
-        :gestures="gestures"
-        @clear-selection="editingWaypoint = null; pickedCoord = null"
-        :workspace="workspace"
-        :mode="mapMode"
-        :busy="mapBusy || raster !== 'ready'"
-        :picked-coord="pickedCoord"
-        :editing-waypoint="editingWaypoint"
-        v-model:zone-draw-type="zoneDrawType"
-        :draft-zone-points="draftZonePoints"
-        @save-waypoint="handleSaveWaypoint"
-        @toggle-waypoint="handleToggleWaypoint"
-        @delete-waypoint="handleDeleteWaypoint"
-        @select-waypoint="wp => { editingWaypoint = wp; pickedCoord = null }"
-        @locate-point="pt => mapCanvasRef?.focusWorldPoint(pt.x, pt.y)"
-        @save-zone="handleSaveZone"
-        @toggle-zone="handleToggleZone"
-        @delete-zone="handleDeleteZone"
-        @cancel-zone="draftZonePoints = []"
-        @reset-defaults="handleResetMap"
-        @export-topology="handleExportTopology"
-      />
+      <div class="grid grid-cols-1 gap-3.5 lg:grid-cols-[minmax(0,3fr)_minmax(340px,2fr)] lg:items-stretch">
+        <LobbyMapCanvas
+          ref="mapCanvasRef"
+          class="dispatch-pane min-w-0"
+          :busy="mapBusy"
+          :current-map="currentMap"
+          :position="robotPosition.marker"
+          :picked-coord="pickedCoord"
+          :workspace="workspace"
+          :loading="mapLoading"
+          :error="mapError"
+          v-model:mode="mapMode"
+          :control="control"
+          :highlighted-poi="mapHighlight"
+          :selected-waypoint-id="editingWaypoint?.id"
+          :zone-draw-type="zoneDrawType"
+          :draft-zone-points="draftZonePoints"
+          @retry="loadMapWorkspace()"
+          @raster-state="state => { raster = state }"
+          @pick-waypoint-coord="pt => { pickedCoord = pt }"
+          @select-waypoint="wp => { editingWaypoint = wp; pickedCoord = null }"
+          @add-zone-point="pt => { draftZonePoints = [...draftZonePoints, pt] }"
+          @undo-zone-point="draftZonePoints = draftZonePoints.slice(0, -1)"
+          @finish-zone="mapEditorRef?.submitZone()"
+          @cancel-zone="draftZonePoints = []"
+        >
+          <template #toolbar-right>
+            <button
+              type="button"
+              data-testid="global-motion-lock"
+              class="inline-flex h-10 items-center gap-1.5 rounded-xl border border-nanhu-gold/50 bg-nanhu-gold-wash/90 px-3 text-xs font-semibold text-nanhu-gold-dark transition hover:bg-nanhu-gold-wash disabled:cursor-not-allowed disabled:opacity-50"
+              :disabled="control.togglingPause || (motionPaused && (!canReleaseLock || estopActive))"
+              @click="control.toggleMotionPauseLocal"
+            >
+              <component :is="motionPaused ? PlayCircle : PauseCircle" class="h-3.5 w-3.5" />
+              <span>{{ control.togglingPause ? '处理中…' : motionPaused ? '解除全局暂停' : '全局暂停移动' }}</span>
+            </button>
+          </template>
+        </LobbyMapCanvas>
 
-      <!-- Navigate mode sidebar: Destinations & quick dispatch -->
-      <aside v-else id="destinations" tabindex="-1" class="nanhu-card flex max-h-[740px] min-w-0 flex-col overflow-hidden lg:col-start-2" aria-labelledby="dispatch-heading">
+        <!-- Edit mode sidebar -->
+        <MapEditorPanel
+          v-if="mapMode !== 'navigate' && workspace"
+          ref="mapEditorRef"
+          :key="workspace.map_id"
+          class="dispatch-pane min-w-0 overflow-y-auto"
+          :expressions="expressions"
+          :gestures="gestures"
+          @clear-selection="editingWaypoint = null; pickedCoord = null"
+          :workspace="workspace"
+          :mode="mapMode"
+          :busy="mapBusy || raster !== 'ready'"
+          :picked-coord="pickedCoord"
+          :editing-waypoint="editingWaypoint"
+          v-model:zone-draw-type="zoneDrawType"
+          :draft-zone-points="draftZonePoints"
+          @save-waypoint="handleSaveWaypoint"
+          @toggle-waypoint="handleToggleWaypoint"
+          @delete-waypoint="handleDeleteWaypoint"
+          @select-waypoint="wp => { editingWaypoint = wp; pickedCoord = null }"
+          @locate-point="pt => mapCanvasRef?.focusWorldPoint(pt.x, pt.y)"
+          @save-zone="handleSaveZone"
+          @toggle-zone="handleToggleZone"
+          @delete-zone="handleDeleteZone"
+          @cancel-zone="draftZonePoints = []"
+          @reset-defaults="handleResetMap"
+          @export-topology="handleExportTopology"
+        />
+
+        <!-- Navigate mode sidebar: Destinations & quick dispatch -->
+        <aside v-else id="destinations" tabindex="-1" class="dispatch-pane nanhu-card flex min-w-0 flex-col overflow-hidden" aria-labelledby="dispatch-heading">
         <div class="border-b border-nanhu-border bg-[#fbfcfc] p-3.5 space-y-2.5">
           <div class="flex items-center justify-between gap-2">
             <h2 id="dispatch-heading" class="text-sm font-semibold text-nanhu-jade">{{ control.choosingRoute ? '选择新路线' : '目的地快派' }}</h2>
@@ -766,7 +737,7 @@ onUnmounted(() => {
           <p v-else class="py-6 text-center text-xs text-nanhu-ink-muted">暂无可派发的宾客目的地</p>
         </div>
       </aside>
-    </div>
+      </div>
 
     <SupplyDialog v-if="control.reroute" title="确认改带新路线" @close="control.reroute = null">
       <div class="space-y-4 leading-6">
@@ -790,39 +761,6 @@ onUnmounted(() => {
         </div>
       </div>
     </SupplyDialog>
-
-    <!-- Right slide drawer: Floor Access -->
-    <PmsSlideDrawer
-      :open="activeDrawer === 'whitelist'"
-      keep-safety-controls
-      title="楼层通行管理"
-      testid="dispatch-drawer-whitelist"
-      @close="activeDrawer = null"
-    >
-      <template #header-extra>
-        <div class="flex flex-wrap items-center gap-2 pt-1 text-xs font-medium">
-          <span class="inline-flex items-center gap-1.5 rounded-full bg-nanhu-mist px-2.5 py-1 text-nanhu-jade">
-            <span class="h-1.5 w-1.5 rounded-full bg-emerald-600"></span>1F 安全锁定
-          </span>
-          <span class="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-1 text-nanhu-gold-dark">
-            <span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>梯控未接入 · 门禁离线模拟
-          </span>
-        </div>
-      </template>
-      <FloorAccess />
-    </PmsSlideDrawer>
-
-    <!-- Right slide drawer: Self Check-in Companion -->
-    <PmsSlideDrawer
-      :open="activeDrawer === 'checkin'"
-      keep-safety-controls
-      title="自助入住伴随"
-      subtitle="一楼自助机引导与隐私运动锁"
-      testid="dispatch-drawer-checkin"
-      @close="activeDrawer = null"
-    >
-      <CheckinCompanion :visible="activeDrawer === 'checkin'" :destination="control.waitDestination" />
-    </PmsSlideDrawer>
 
     <!-- Sticky stop/status shortcut when scrolled past the top task bar -->
     <Teleport v-if="toolbar" to="#dispatch-toolbar">
@@ -856,9 +794,8 @@ onUnmounted(() => {
 
 <style scoped>
 @media (min-width: 1024px) {
-  .dispatch-map {
-    top: calc(5rem + var(--dispatch-bars-height));
-    height: clamp(440px, min(100dvh - 210px, 100dvh - 6rem - var(--dispatch-bars-height)), 860px);
+  .dispatch-pane {
+    height: clamp(520px, calc(100dvh - 230px), 760px);
   }
 }
 .destination-search::-webkit-search-cancel-button {

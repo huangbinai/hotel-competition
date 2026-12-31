@@ -974,10 +974,27 @@ class MapWorkspaceService:
                 raise FileNotFoundError("未找到所选地图的有效底图")
             loaded = self._build_fallback_map(target)
         stamp = self._source_stamp(loaded.map_id, self._find_backup(loaded.map_id))
+        cached_degraded = cached is not None and degraded_live
         with self._lock:
             if epoch == self._source_epoch and (before is None or before == stamp):
-                loaded = self._cache.setdefault(loaded.map_id, loaded)
-                self._source_stamps.setdefault(loaded.map_id, stamp)
+                existing = self._cache.get(loaded.map_id)
+                upgrades = (
+                    existing is None
+                    or (
+                        cached_degraded
+                        and (
+                            (loaded.raw_topo_meta.get("topology") and not existing.raw_topo_meta.get("topology"))
+                            or (loaded.source == "live_hdu" and existing.source != "live_hdu")
+                        )
+                    )
+                )
+                if upgrades:
+                    self._cache[loaded.map_id] = loaded
+                    self._source_stamps[loaded.map_id] = stamp
+                    if existing is not None:
+                        self._revisions[loaded.map_id] = uuid4().hex
+                else:
+                    loaded = existing
                 self._cache[cache_key] = loaded
                 return loaded
         # A directory refresh may have finished during the first grid build.
@@ -1080,20 +1097,16 @@ class MapWorkspaceService:
                 self._revisions[map_id] = uuid4().hex
             return self._revisions[map_id]
 
-    def snapshot(self, map_id: str) -> dict[str, Any]:
-        """One coherent read of this map only. No robot I/O under the edit lock."""
-        loaded = self._ensure_map(map_id)
-        with self._lock:
-            self._check_source(loaded)
-            revision = self.revision(loaded.map_id)
-            waypoints = self._merged_waypoints(loaded)
-            zones = self._merged_zones(loaded)
-            overrides = self.db.list_map_waypoints(loaded.map_id)
-            enabled = {w["id"] for w in waypoints if w["enabled"] and w["category"] != "ops"}
-            disabled = {w["poi_id"] for w in loaded.builtin_waypoints if w["poi_id"] and w["id"] not in enabled}
-            disabled.update(row["poi_id"] for row in overrides if row["source"] == "builtin" and row["poi_id"]
-                            and (row["deleted"] or not row["enabled"]))
-            has_overrides = bool(overrides or self.db.list_map_zones(loaded.map_id))
+    def _snapshot_locked(self, loaded: _LoadedMap) -> dict[str, Any]:
+        revision = self.revision(loaded.map_id)
+        waypoints = self._merged_waypoints(loaded)
+        zones = self._merged_zones(loaded)
+        overrides = self.db.list_map_waypoints(loaded.map_id)
+        enabled = {w["id"] for w in waypoints if w["enabled"] and w["category"] != "ops"}
+        disabled = {w["poi_id"] for w in loaded.builtin_waypoints if w["poi_id"] and w["id"] not in enabled}
+        disabled.update(row["poi_id"] for row in overrides if row["source"] == "builtin" and row["poi_id"]
+                        and (row["deleted"] or not row["enabled"]))
+        has_overrides = bool(overrides or self.db.list_map_zones(loaded.map_id))
         return {
             "ok": True, "map_id": loaded.map_id, "map_revision": revision,
             "map_name": loaded.map_name, "source": loaded.source,
@@ -1106,6 +1119,13 @@ class MapWorkspaceService:
                                   and (self.simulation or loaded.source == "live_hdu"),
             "controller_unconfirmed": any(z["enabled"] and z["source"] == "custom" for z in zones),
         }
+
+    def snapshot(self, map_id: str) -> dict[str, Any]:
+        """One coherent read of this map only. No robot I/O under the edit lock."""
+        loaded = self._ensure_map(map_id)
+        with self._lock:
+            self._check_source(loaded)
+            return self._snapshot_locked(loaded)
 
     def get_workspace(self, map_id: str | None = None) -> dict[str, Any]:
         active = self.active_map_id if self.simulation else self._resolve_live_map_id()
@@ -1128,8 +1148,11 @@ class MapWorkspaceService:
         })
         return data
 
+    def _original_waypoint_locked(self, loaded: _LoadedMap, waypoint_id: str) -> dict[str, Any]:
+        return next(dict(w) for w in loaded.builtin_waypoints if w["id"] == waypoint_id)
+
     def original_waypoint(self, map_id: str, waypoint_id: str) -> dict[str, Any]:
-        return next(dict(w) for w in self._ensure_map(map_id).builtin_waypoints if w["id"] == waypoint_id)
+        return self._original_waypoint_locked(self._ensure_map(map_id), waypoint_id)
 
     def get_poi_override(self, poi_id: str, map_id: str | None = None) -> dict[str, Any] | None:
         loaded = self._ensure_map(map_id)
@@ -1267,7 +1290,19 @@ class MapWorkspaceService:
         robot_pose: dict[str, Any] | None = None,
         map_id: str | None = None,
     ) -> dict[str, Any]:
-        loaded = self._ensure_map(map_id)
+        return self._validate_point_locked(
+            self._ensure_map(map_id), x, y, yaw=yaw, robot_pose=robot_pose,
+        )
+
+    def _validate_point_locked(
+        self,
+        loaded: _LoadedMap,
+        x: float,
+        y: float,
+        *,
+        yaw: float | None = None,
+        robot_pose: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if not (math.isfinite(x) and math.isfinite(y) and (yaw is None or math.isfinite(yaw))):
             return {"allowed": False, "code": "INVALID_COORD", "reason": "目标坐标或朝向无效"}
         if loaded.source == "fallback" and not self.simulation:
@@ -1394,13 +1429,13 @@ class MapWorkspaceService:
             if values.get("arrival") is not None:
                 raise ValueError("原图点位沿用酒店业务到点流程")
             if base["poi_id"] in _FIXED_STOPS:
-                original = self.original_waypoint(loaded.map_id, base["id"])
+                original = self._original_waypoint_locked(loaded, base["id"])
                 if not original["enabled"] and values["enabled"]:
                     raise ValueError("原图与现场标定站位不符，禁止启用")
                 if (x, y, yaw) != (original["x"], original["y"], original["yaw"]):
                     raise ValueError("该指引站位已经现场标定，不能更改坐标或朝向")
         if values["enabled"]:
-            check = self.validate_point(x, y, yaw=yaw, map_id=loaded.map_id)
+            check = self._validate_point_locked(loaded, x, y, yaw=yaw)
             if not check["allowed"]:
                 raise ValueError(check["reason"])
         return self.db.upsert_map_waypoint(loaded.map_id, {
@@ -1411,11 +1446,11 @@ class MapWorkspaceService:
 
     @_edit
     def create_waypoint(self, payload: dict[str, Any], map_id: str | None = None) -> dict[str, Any]:
-        return self._save_waypoint(self._ensure_map(map_id), payload)
+        return self._save_waypoint(self._cache[str(map_id)], payload)
 
     @_edit
     def update_waypoint(self, waypoint_id: str, payload: dict[str, Any], map_id: str | None = None) -> dict[str, Any]:
-        loaded = self._ensure_map(map_id)
+        loaded = self._cache[str(map_id)]
         existing = next((w for w in self._merged_waypoints(loaded) if w["id"] == waypoint_id), None)
         if existing is None:
             raise KeyError("导航点不存在或已删除")
@@ -1423,7 +1458,7 @@ class MapWorkspaceService:
 
     @_edit
     def delete_waypoint(self, waypoint_id: str, map_id: str | None = None) -> dict[str, Any]:
-        loaded = self._ensure_map(map_id)
+        loaded = self._cache[str(map_id)]
         merged = {w["id"]: w for w in self._merged_waypoints(loaded)}
         existing = merged.get(waypoint_id)
         if existing is None:
@@ -1438,7 +1473,7 @@ class MapWorkspaceService:
 
     @_edit
     def create_zone(self, payload: dict[str, Any], map_id: str | None = None) -> dict[str, Any]:
-        loaded = self._ensure_map(map_id)
+        loaded = self._cache[str(map_id)]
         name = public_text(str(payload.get("name") or ""), limit=48)
         if not name:
             raise ValueError("区域名称不能为空")
@@ -1460,7 +1495,7 @@ class MapWorkspaceService:
 
     @_edit
     def update_zone(self, zone_id: str, payload: dict[str, Any], map_id: str | None = None) -> dict[str, Any]:
-        loaded = self._ensure_map(map_id)
+        loaded = self._cache[str(map_id)]
         merged = {z["id"]: z for z in self._merged_zones(loaded)}
         existing = merged.get(zone_id)
         if existing is None:
@@ -1488,7 +1523,7 @@ class MapWorkspaceService:
 
     @_edit
     def delete_zone(self, zone_id: str, map_id: str | None = None) -> dict[str, Any]:
-        loaded = self._ensure_map(map_id)
+        loaded = self._cache[str(map_id)]
         merged = {z["id"]: z for z in self._merged_zones(loaded)}
         existing = merged.get(zone_id)
         if existing is None:
@@ -1503,7 +1538,7 @@ class MapWorkspaceService:
 
     @_edit
     def reset_defaults(self, map_id: str | None = None) -> dict[str, Any]:
-        loaded = self._ensure_map(map_id)
+        loaded = self._cache[str(map_id)]
         self.db.reset_map_overrides(loaded.map_id)
         return {}
 
@@ -1512,7 +1547,7 @@ class MapWorkspaceService:
         loaded = self._ensure_map(map_id)
         with self._lock:
             self._check_source(loaded, expected_revision)
-            data = self.snapshot(loaded.map_id)
+            data = self._snapshot_locked(loaded)
         topo = loaded.raw_topo_meta.get("topology") or [{"topo_msg": {}}]
         header = topo[0]
         msg = dict(header["topo_msg"])

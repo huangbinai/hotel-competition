@@ -133,10 +133,10 @@ ARRIVAL_PROMPTS: dict[str, dict[str, str]] = {
         "ko": "포시즌스 연회장에 도착했습니다. 앞쪽 회의 및 연회 구역으로 입장해 주세요. 즐거운 행사 되세요.",
     },
     "welcome_origin": {
-        "zh": "已到达大堂迎宾原点，随时欢迎为您提供迎宾引导与酒店咨询。",
-        "en": "We have arrived at the Welcome Origin in the lobby. Let me know anytime if I can assist you.",
-        "ja": "ロビーのウェルカム原点に到着いたしました。ご案内やご質問がございましたらお気軽にお声がけください。",
-        "ko": "로비 웰컴 원점에 도착했습니다. 안내나 문의가 있으시면 언제든 말씀해 주세요.",
+        "zh": "我们到了，这里就是大堂迎宾处。有需要随时叫我。",
+        "en": "Here we are at the welcome area in the lobby. Let me know if you need anything.",
+        "ja": "ロビーのお迎えの場所に着きました。ご用の際はいつでもお声がけください。",
+        "ko": "로비 안내 공간에 도착했습니다. 도움이 필요하시면 언제든 불러 주세요.",
     },
 }
 
@@ -156,10 +156,24 @@ STALL_WARN_PROMPTS: dict[str, str] = {
 }
 
 STALL_ABORT_PROMPTS: dict[str, str] = {
-    "zh": "抱歉，前方通道持续受阻，本次带路暂已停止，如需帮助请随时叫我或联系前台。",
+    "zh": "抱歉，前面的路暂时走不通，我已经停下了。需要帮助的话，请联系前台。",
     "en": "Sorry, the path ahead remains blocked, so I have stopped guiding for now. Please call me anytime or ask the Front Desk for help.",
     "ja": "申し訳ございません。前方の通路が引き続きふさがっているため、ご案内をいったん中止いたしました。ご用の際はいつでもお声がけいただくかフロントまでお知らせください。",
     "ko": "죄송합니다. 앞쪽 통로가 계속 막혀 있어 안내를 잠시 중단했습니다. 도움이 필요하시면 언제든 불러 주시거나 프런트에 문의해 주세요.",
+}
+
+STOP_FAILED_PROMPTS = {
+    "zh": "尚未确认停稳，请立即联系现场人员，必要时使用硬件急停。",
+    "en": "I can’t confirm a safe stop. Alert staff now and use the emergency stop if needed.",
+    "ja": "停止を確認できません。係員を呼び、必要に応じて非常停止ボタンを押してください。",
+    "ko": "정지 여부를 확인할 수 없습니다. 직원을 부르고 필요시 비상 정지 버튼을 누르세요.",
+}
+
+GUIDE_TIMEOUT_PROMPTS = {
+    "zh": "抱歉，这次没能带您到目的地，我已经停下了。需要帮助的话，请联系前台。",
+    "en": "I’m sorry I couldn’t get you there. I’ve stopped here. Please ask the front desk for help.",
+    "ja": "目的地までご案内できず、申し訳ございません。こちらで停止しました。お困りの際はフロントにお声がけください。",
+    "ko": "목적지까지 안내해 드리지 못해 죄송합니다. 여기서 멈췄습니다. 도움이 필요하시면 프런트에 문의해 주세요.",
 }
 
 TOUR_TRANSITION_PROMPTS: dict[str, str] = {
@@ -398,9 +412,8 @@ class _RouteLeg:
     confirmed_target: tuple[float, float, float] | None = None
     kiosk_return: Callable[[], bool] | None = field(default=None, repr=False)
 
-    @property
-    def returning(self) -> bool:
-        return self.poi_id == "welcome_origin" and not self.stops
+    # A guest escort and an unattended return can share the same physical stop.
+    returning: bool = False
 
 
 @dataclass(frozen=True)

@@ -88,7 +88,7 @@ class RobotService(
         tour_stop_dwell_sec: float | None = None,
         arrival_gesture_enabled: bool = True,
         nav_poll_interval_sec: float | None = None,
-        nav_leg_timeout_sec: float = 120.0,
+        nav_leg_timeout_sec: float = 300.0,
         nav_poll_max_consecutive_errors: int = 3,
         nav_stall_enabled: bool | None = None,
         nav_stall_warn_sec: float = 12.0,
@@ -167,6 +167,10 @@ class RobotService(
         self._voice_clock = voice_clock
 
         self._nav_lock = threading.RLock()
+        self._closing = False
+        self._speech_closed = threading.Event()
+        self._estop_lock = threading.Lock()
+        self._estop_pending = 0
         self._checkin_arrival: Callable[[str, threading.Event, str, str | None], bool] | None = None
         self._action_dispatch = threading.RLock()
         self._nav_stop_event: threading.Event | None = None
@@ -205,6 +209,14 @@ class RobotService(
         self._tts_observer: Callable[[str, str], None] | None = None
         self._tts_done_observer: Callable[[], None] | None = None
         self._manual_tts_trace_id: str = ""
+        self._manual_tts_pending: threading.Event | None = None
+        self._uncertain_tts_ids: set[str] = set()
+        self._manual_tts_stop_lock = threading.Lock()
+        self._manual_motion_id: str | None = None
+        self._uncertain_motion_ids: set[str] = set()
+        self._manual_stop_lock = threading.Lock()
+        self._quick_action_id: str | None = None
+        self.state.set_pause_observer(self._stop_manual_motion)
         self._voice_busy_checker: Callable[[], bool] | None = None
         self._nav_cue_checker: Callable[[], bool] | None = None
         self._tts_wake_event = threading.Event()
@@ -235,31 +247,46 @@ class RobotService(
 
     def shutdown(self) -> None:
         with self._nav_lock:
-            stop_ev = self._nav_stop_event
-            wake_ev = self._leg_wake_event
-            chat_ev = self._chat_activity_event
+            if self._closing:
+                return
+            self._closing = True
+            self._stop_generation += 1
+            owner = self._nav_owner_id
             thread = self._nav_monitor_thread
+        # Retain the route and its cancellation token until the sender (or
+        # arrival worker) has reconciled even a delayed device receipt.
+        if owner:
+            try:
+                result = self._request_stop(session_id=None, reason="shutdown", owner_id=owner,
+                                            end=True, emergency=True)
+                if result.get("error") == "GUEST_STOPPING":
+                    pending = self.stop_feedback(result["stop_id"])
+                    if pending is not None:
+                        pending.result(timeout=self.nav_stop_timeout_sec)
+            except TimeoutError:
+                logger.warning("shutdown_nav_stop_pending")
+                self.state.latch_emergency_pause("服务关闭时停车尚未确认，请现场核实")
+            except Exception:
+                logger.exception("shutdown_nav_stop_failed")
+                self.state.latch_emergency_pause("服务关闭时停车异常，请现场核实")
+        with self._nav_lock:
             workers = list(self._stop_workers | self._wait_timers)
-            self._latest_stop = None
-            self._forget_wait_locked()
-            self._nav_leg = None
-            self._nav_stop_event = None
-            self._return_pause_event = None
-            self._leg_wake_event = None
-            self._chat_activity_event = None
-            self._nav_monitor_thread = None
-        if stop_ev is not None:
-            stop_ev.set()
-        self._tts_wake_event.set()
-        if wake_ev is not None:
-            wake_ev.set()
-        if chat_ev is not None:
-            chat_ev.set()
-        if thread is not None and thread.is_alive():
+            for event in (self._nav_stop_event, self._leg_wake_event, self._chat_activity_event, self._tts_wake_event):
+                if event is not None:
+                    event.set()
+        self._stop_manual_motion()
+        try:
+            self.stop_manual_tts()
+        except Exception:
+            logger.exception("shutdown_manual_tts_stop_failed")
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=1.0)
         for worker in workers:
             if worker is not threading.current_thread() and worker.is_alive():
                 worker.join(timeout=self.nav_stop_timeout_sec + 0.1)
+        # A brake worker may still need to announce an unconfirmed stop
+        # during shutdown. Close the output gates before the transport.
+        self._speech_closed.set()
         self._head_screen.shutdown()
         close_fn = getattr(self.backend, "close", None)
         if callable(close_fn):
@@ -269,16 +296,20 @@ class RobotService(
                 logger.exception("robot_backend_close_failed")
 
     def get_status(self) -> dict[str, Any]:
+        observation = self.library.begin_observation()
         try:
             health = self.backend.health()
-            self.library.observe_connection(health.get("inventory_instance") or "")
-            self.library.observe_skill_status(health.get("skill_status_connected") is True)
-            tel = self.backend.telemetry()
-            self.state.update_telemetry(tel)
+            self.library.observe_connection(
+                (health.get("inventory_instance") or "") if health.get("online", True) is True else "",
+                observation=observation, skill_connected=health.get("skill_status_connected") is True,
+            )
+            tel = self.state.read_telemetry(self.backend.telemetry)
             online = health.get("online", True) is True and tel.get("online", True) is True
+            if not online:
+                self.library.observe_connection("", observation=observation)
             return {"online": online, "health": health, "telemetry": tel, "last_head_screen": self.last_head_screen}
         except RobotBackendError as exc:
-            self.library.observe_connection("")
+            self.library.observe_connection("", observation=observation)
             return {"online": False, "error": exc.code, "detail": exc.detail, "last_head_screen": self.last_head_screen}
 
 

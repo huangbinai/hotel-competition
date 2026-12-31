@@ -161,7 +161,7 @@ class RobotNavRoutingMixin:
         return goal
 
     def _guest_leg(self, poi_id: str, lang: str, dining_id: str | None,
-                   auto_return: bool | None) -> _RouteLeg | dict[str, Any]:
+                   auto_return: bool | None, *, escort_to_origin: bool = False) -> _RouteLeg | dict[str, Any]:
         """Share the logical destination and dining checks for dispatch and redirection."""
         if poi_id not in self._pois:
             return {"ok": False, "error": "UNKNOWN_POI", "detail": f"未知点位: {poi_id}"}
@@ -176,6 +176,9 @@ class RobotNavRoutingMixin:
             if (poi_id != "elevator" or (poi.get("colocated_with") or poi_id) != "elevator" or poi.get("floor") != "1F"
                     or not dining or dining_route_poi(dining) != poi_id):
                 return {"ok": False, "error": "INVALID_DINING_ROUTE", "detail": "无法确认餐饮指引目的地"}
+        if poi_id == "welcome_origin":
+            # A dashboard home command and a kiosk return remain silent by default.
+            return _RouteLeg(poi_id, lang, False, returning=not escort_to_origin)
         return _RouteLeg(poi_id, lang, self.auto_return_origin if auto_return is None else bool(auto_return), dining)
 
     def _target_poi_for_id(self, poi_id: str) -> str:
@@ -448,6 +451,7 @@ class RobotNavRoutingMixin:
             reason="preempted_by_goto_pose",
             allow_same_priority_if=self._is_yieldable_nav_task,
             expected_revision=expected_revision,
+            expected_safety_epoch=safety_epoch,
         )
         if not acquired:
             return self._busy_response(blocking)
@@ -472,6 +476,7 @@ class RobotNavRoutingMixin:
         dining_id: str | None = None,
         expected_revision: str | None = None,
         voice_session: str | None = None,
+        escort_to_origin: bool = False,
         map_id: str = "", map_revision: str = "", waypoint_id: str = "", hold_id: str = "",
         kiosk_return: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
@@ -482,7 +487,7 @@ class RobotNavRoutingMixin:
                 return self._stale_request()
             if self._guest_wait is not None and not hold_id:
                 return self._wait_denied_locked(self._guest_wait)
-        leg = self._guest_leg(poi_id, lang, dining_id, auto_return)
+        leg = self._guest_leg(poi_id, lang, dining_id, auto_return, escort_to_origin=escort_to_origin)
         if isinstance(leg, dict):
             return leg
         if poi_id == "self_checkin":
@@ -517,6 +522,22 @@ class RobotNavRoutingMixin:
         if isinstance(active_now, dict) and active_now.get("kind") == "nav":
             active_phase = str(active_now.get("phase") or "").upper()
             active_target = str(active_now.get("target_poi") or active_now.get("poi_id") or "")
+            is_short_circuit = (
+                (active_phase in ("DWELLING", "WAITING_CONVERSATION") and active_target == target_poi)
+                or (leg.returning and (active_phase == "RETURNING_ORIGIN" or self.navigation_mode() == "returning"))
+            )
+            if is_short_circuit:
+                if self.state.motion_paused:
+                    return {"ok": False, "error": "MOTION_PAUSED", "detail": self.state.motion_pause_reason or "移动已暂停"}
+                if self.state.privacy_session_id:
+                    return {"ok": False, "error": "CHECKIN_PRIVACY", "detail": "核验静候中，暂不响应移动指令"}
+                if self.state.checkin_waiting and not kiosk_return:
+                    return {"ok": False, "error": "TASK_BUSY", "detail": "自助入住静候中，请先结束陪护"}
+                if self._map_workspace is None:
+                    try:
+                        self._check_telemetry(self.backend.telemetry())
+                    except (SafetyDenied, RobotBackendError) as exc:
+                        return {"ok": False, "error": exc.code, "detail": exc.detail}
             if active_phase in ("DWELLING", "WAITING_CONVERSATION") and active_target == target_poi:
                 self.note_chat_activity(is_farewell=False)
                 mcap_path = ARRIVAL_GESTURE_BY_POI.get(poi_id) if self.arrival_gesture_enabled else None
@@ -531,18 +552,27 @@ class RobotNavRoutingMixin:
                     def _replay_pointing(path: str = mcap_path) -> None:
                         try:
                             res_g = self.play_arrival_mcap(path, stop_event=route)
-                            if res_g.get("ok"):
+                            if res_g.get("ok") or _playback_uncertain(res_g):
                                 with self._nav_lock:
                                     if self._nav_stop_event is route:
                                         self._arrival_gesture_active = True
+                        except Exception:
+                            logger.exception("arrival_replay_failed poi=%s", poi_id)
+                            with self._nav_lock:
+                                if self._nav_stop_event is route:
+                                    self._arrival_gesture_active = True
                         finally:
                             self._retire_arrival(route)
 
-                    threading.Thread(
-                        target=_replay_pointing,
-                        name=f"hotel-already-here-mcap-{poi_id}",
-                        daemon=True,
-                    ).start()
+                    try:
+                        threading.Thread(
+                            target=_replay_pointing,
+                            name=f"hotel-already-here-mcap-{poi_id}",
+                            daemon=True,
+                        ).start()
+                    except RuntimeError:
+                        logger.exception("arrival_replay_start_failed")
+                        self._retire_arrival(route)
                 return {
                     "ok": True,
                     "already_here": True,
@@ -552,7 +582,7 @@ class RobotNavRoutingMixin:
                     "lang": lang,
                     "phase": active_phase,
                 }
-            if poi_id == "welcome_origin" and (
+            if leg.returning and (
                 active_phase == "RETURNING_ORIGIN" or self.navigation_mode() == "returning"
             ):
                 return {
@@ -604,6 +634,7 @@ class RobotNavRoutingMixin:
             allow_same_priority_if=self._is_yieldable_nav_task,
             only_if_idle=kiosk_return is not None,
             expected_revision=expected_revision,
+            expected_safety_epoch=safety_epoch,
         )
         if not acquired:
             return self._busy_response(blocking)
@@ -711,6 +742,7 @@ class RobotNavRoutingMixin:
             reason=f"preempted_by_tour_{first_poi}",
             allow_same_priority_if=self._is_yieldable_nav_task,
             expected_revision=expected_revision,
+            expected_safety_epoch=safety_epoch,
         )
         if not acquired:
             return self._busy_response(blocking)
@@ -756,16 +788,29 @@ class RobotNavRoutingMixin:
                 args = (owner, tid, leg.stops, leg.lang, leg.auto_return, stop, leg.index)
             else:
                 target = self._monitor_nav_worker
-                args = (owner, tid, leg.poi_id, leg.lang, leg.auto_return, stop, leg.dining)
-            monitor = threading.Thread(target=target, args=args, name=f"hotel-nav-{tid}", daemon=True)
-            with self._nav_lock:
-                if self._nav_stop_event is stop:
+                args = (owner, tid, leg, stop)
+            try:
+                monitor = threading.Thread(target=target, args=args, name=f"hotel-nav-{tid}", daemon=True)
+                with self._nav_lock:
+                    if self._closing or self._nav_stop_event is not stop or stop.is_set():
+                        return self._stale_request()
+                    monitor.start()
                     self._nav_monitor_thread = monitor
-            monitor.start()
+            except Exception:
+                logger.exception("nav_monitor_start_failed task_id=%s", tid)
+                brake = self._request_stop(session_id=None, reason="monitor_failed", owner_id=owner,
+                                           end=True, emergency=True, expected_leg=stop)
+                if not brake.get("ok"):
+                    return brake
+                return {"ok": False, "error": "MONITOR_FAILED", "stopped": True,
+                        "detail": "导航监控未能启动，已确认停车"}
         if resume:
             event = "guest_redirected" if leg is not resume.leg else "guest_resumed"
-            self.state.publish_event("nav", event, {"task_id": tid, "poi_id": leg.poi_id,
-                                                    "dining_name": leg.dining.name if leg.dining else None})
+            try:
+                self.state.publish_event("nav", event, {"task_id": tid, "poi_id": leg.poi_id,
+                                                        "dining_name": leg.dining.name if leg.dining else None})
+            except Exception:
+                logger.exception("nav_resume_notification_failed task_id=%s", tid)
         # The active task uses nulls to clear the previous venue on redirects.
         # A plain POI receipt must omit them so callers can fall back to poi_id.
         fields = ("owner_id", "kind", "priority", "mode", "poi_id", "target_poi", "lang", "phase")

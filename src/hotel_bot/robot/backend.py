@@ -35,10 +35,13 @@ MCAP_ACTION_META: dict[str, tuple[str, int]] = {
 class RobotBackendError(RuntimeError):
     """Structured backend error preserving redacted diagnostic details."""
 
-    def __init__(self, code: str, detail: str = "", status: int | None = None) -> None:
+    def __init__(self, code: str, detail: str = "", status: int | None = None, *,
+                 attempted_id: str | None = None) -> None:
         self.code = code
         self.detail = detail
         self.status = status
+        # Only a locally generated wire ID can be used to cancel a lost reply.
+        self.attempted_id = attempted_id
         msg = f"{code}: {detail}" if detail else code
         super().__init__(msg)
 
@@ -66,6 +69,7 @@ class RobotBackend(Protocol):
         duration_ms: int | None = None,
     ) -> dict[str, Any]: ...
     def action_status(self, cmd_id: str) -> dict[str, Any]: ...
+    def stop_action(self, cmd_id: str) -> dict[str, Any]: ...
     def play_mcap(
         self,
         path: str,
@@ -103,6 +107,23 @@ def _resolve_mcap_meta(path: str, action_id: str | None, duration_ms: int | None
     return resolved_id, max(1000, min(30_000, resolved_dur))
 
 
+def _valid_dispatch_permits(permits: Any, session: str) -> bool:
+    if not isinstance(permits, dict):
+        return False
+    revisions = set()
+    for channel in ("pnc", "action", "tts"):
+        grant = permits.get(channel)
+        if not isinstance(grant, list) or len(grant) != 4:
+            return False
+        instance, holder, stop_epoch, estop_revision = grant
+        if (not isinstance(instance, str) or not instance or holder != session
+                or type(stop_epoch) is not int or stop_epoch < 0
+                or type(estop_revision) is not int or estop_revision < 0):
+            return False
+        revisions.add((instance, estop_revision))
+    return len(revisions) == 1
+
+
 class HduHttpBackend:
     """HTTP client matching hdu_bridge /api/v1/* wire contract verbatim."""
 
@@ -127,6 +148,15 @@ class HduHttpBackend:
         self._session_id = uuid4().hex[:16]
         self._last_lease_at = 0.0
         self._lease_lock = threading.Lock()
+        # Serialize HTTP renewals separately. Emergency invalidation must never
+        # wait for a network read, including the lease-expiry recovery request.
+        self._renew_lock = threading.Lock()
+        self._lease_generation = 0
+        self._action_generation = 0
+        self._speech_generation = 0
+        self._stops_pending = {"aimdk/action": 0, "aimdk/tts": 0}
+        self._dispatch_permits: dict[str, list[Any]] = {}
+        self._permits_supported = False
         self._lease_keepalive_sec: float | None = (
             max(0.02, float(lease_keepalive_sec)) if lease_keepalive_sec is not None else None
         )
@@ -208,6 +238,8 @@ class HduHttpBackend:
         if self._lease_keepalive_sec is None or self._keepalive_stop.is_set():
             return
         with self._keepalive_lock:
+            if self._keepalive_stop.is_set():
+                return
             if self._keepalive_thread is not None and self._keepalive_thread.is_alive():
                 return
             t = threading.Thread(
@@ -226,15 +258,17 @@ class HduHttpBackend:
         while not self._keepalive_stop.wait(interval):
             with self._lease_lock:
                 active = self._lease_active
+                generation = self._lease_generation
             if not active:
                 continue
             try:
-                self.ensure_lease(force=True)
+                self._renew_lease(generation, ttl_ms=5000, force=True, allow_reset_expired=False)
             except RobotBackendError as exc:
                 if exc.code in stop_codes:
                     with self._lease_lock:
-                        self._lease_active = False
-                        self._last_lease_at = 0.0
+                        if generation == self._lease_generation:
+                            self._lease_active = False
+                            self._last_lease_at = 0.0
                     logger.warning("hdu_lease_keepalive_stopped code=%s", exc.code)
                 else:
                     logger.debug("hdu_lease_keepalive_transient_err code=%s detail=%s", exc.code, exc.detail)
@@ -243,48 +277,73 @@ class HduHttpBackend:
 
     def invalidate_lease(self, *, rotate_session: bool = False) -> None:
         with self._lease_lock:
+            self._lease_generation += 1
             self._lease_active = False
             self._last_lease_at = 0.0
+            self._dispatch_permits = {}
             if rotate_session:
                 self._session_id = uuid4().hex[:16]
 
     def ensure_lease(self, *, ttl_ms: int = 5000, force: bool = False) -> None:
-        ttl = max(1000, min(5000, int(ttl_ms)))
-        renewed = False
         with self._lease_lock:
-            now = time.monotonic()
-            if not force and (now - self._last_lease_at) < LEASE_RENEW_INTERVAL_SEC:
-                return
+            generation = self._lease_generation
+        self._renew_lease(generation, ttl_ms=ttl_ms, force=force)
+
+    def _check_generation_locked(self, generation: int) -> None:
+        if self._keepalive_stop.is_set():
+            raise RobotBackendError("BRIDGE_CLOSED", "设备连接已关闭")
+        if generation != self._lease_generation:
+            raise RobotBackendError("INTERRUPTED", "安全状态已变化，原指令已作废")
+
+    def _renew_lease(self, generation: int, *, ttl_ms: int, force: bool,
+                     allow_reset_expired: bool = True) -> None:
+        ttl = max(1000, min(5000, int(ttl_ms)))
+        with self._renew_lock:
+            with self._lease_lock:
+                self._check_generation_locked(generation)
+                if (self._lease_active and not force
+                        and time.monotonic() - self._last_lease_at < LEASE_RENEW_INTERVAL_SEC):
+                    return
+                session = self._session_id
+                action_generation = self._action_generation
+                stopping = self._stops_pending["aimdk/action"]
             try:
-                self._request("lease", {"session_id": self._session_id, "ttl_ms": ttl})
-                self._last_lease_at = time.monotonic()
-                self._lease_active = True
-                renewed = True
+                receipt = self._request("lease", {"session_id": session, "ttl_ms": ttl})
             except RobotBackendError as exc:
-                if exc.code != "LEASE_EXPIRED":
+                if exc.code != "LEASE_EXPIRED" or not allow_reset_expired:
                     raise
                 # Bridge latched expired session after >5s idle: rotate session_id and reset_expired once.
-                self._session_id = uuid4().hex[:16]
-                self._last_lease_at = 0.0
-                self._request(
-                    "lease",
-                    {"session_id": self._session_id, "ttl_ms": ttl, "reset_expired": True},
-                )
-                self._last_lease_at = time.monotonic()
+                with self._lease_lock:
+                    self._check_generation_locked(generation)
+                    session = self._session_id = uuid4().hex[:16]
+                    self._lease_active = False
+                    self._last_lease_at = 0.0
+                receipt = self._request("lease", {"session_id": session, "ttl_ms": ttl, "reset_expired": True})
+            with self._lease_lock:
+                self._check_generation_locked(generation)
+                permits = receipt.get("dispatch_permits")
+                if "dispatch_permits" in receipt or self._permits_supported:
+                    # Older bridges omit the extension. Once negotiated, a
+                    # partial or stale lease reply must never disable fencing.
+                    if not _valid_dispatch_permits(permits, session):
+                        self._lease_active = False
+                        self._last_lease_at = 0.0
+                        raise RobotBackendError("BRIDGE_INVALID_BODY", "续租回执不完整或与当前会话不符")
+                    self._permits_supported = True
+                # A renewal that overlapped a stop may carry an obsolete grant.
+                fresh = not stopping and action_generation == self._action_generation
+                self._last_lease_at = time.monotonic() if fresh else 0.0
+                self._dispatch_permits = permits or {}
                 self._lease_active = True
-                renewed = True
-        if renewed:
-            self._start_keepalive_if_configured()
+        self._start_keepalive_if_configured()
 
     def close(self) -> None:
-        with self._lease_lock:
-            self._lease_active = False
-            self._last_lease_at = 0.0
         self._keepalive_stop.set()
+        self.invalidate_lease()
         with self._keepalive_lock:
             thread = self._keepalive_thread
             self._keepalive_thread = None
-        if thread is not None and thread.is_alive():
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=1.0)
 
     def _leased_request(
@@ -297,23 +356,46 @@ class HduHttpBackend:
         authorize: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Run a leased write request, transparently recovering once if bridge lease expired."""
-        self.ensure_lease()
-        if stop is not None and stop.is_set():
-            raise RobotBackendError("NAV_CHANGED", "导航已中断")
-        if authorize:
-            authorize()
-        try:
-            return self._request(endpoint, payload, timeout=timeout)
-        except RobotBackendError as exc:
-            if exc.code not in ("LEASE_EXPIRED", "LEASE_REQUIRED"):
-                raise
-            # Bridge rejected at _gate() before any hardware side-effect; re-acquire lease and retry once.
-            self.ensure_lease(force=True)
+        with self._lease_lock:
+            generation = self._lease_generation
+            action, speech = self._action_generation, self._speech_generation
+            if self._stops_pending.get(endpoint):
+                raise RobotBackendError("INTERRUPTED", "正在停止上一条指令")
+        previous_permit = None
+        for retry in (False, True):
+            self._renew_lease(generation, ttl_ms=5000, force=retry)
             if stop is not None and stop.is_set():
                 raise RobotBackendError("NAV_CHANGED", "导航已中断")
             if authorize:
                 authorize()
-            return self._request(endpoint, payload, timeout=timeout)
+            with self._lease_lock:
+                self._check_generation_locked(generation)
+                if ((endpoint == "aimdk/action" and action != self._action_generation)
+                        or (endpoint == "aimdk/tts" and speech != self._speech_generation)):
+                    raise RobotBackendError("INTERRUPTED", "等待续租期间已收到停止指令")
+                channel = "pnc" if endpoint.startswith("pnc/") else endpoint.rsplit("/", 1)[-1]
+                permit = self._dispatch_permits.get(channel)
+                # An idle renewal may rotate the lease ID only. An intervening
+                # stop, restart or unlock must also veto a pre-dispatch retry.
+                if retry and previous_permit is not None and (
+                    not permit or permit[:1] + permit[2:] != previous_permit[:1] + previous_permit[2:]
+                ):
+                    raise RobotBackendError("INTERRUPTED", "续租期间设备或安全状态已变化")
+                previous_permit = permit
+                body = {**payload, "_dispatch_permit": permit} if permit is not None else payload
+            try:
+                return self._request(endpoint, body, timeout=timeout)
+            except RobotBackendError as exc:
+                if endpoint in ("aimdk/action", "aimdk/tts"):
+                    exc.attempted_id = payload.get("cmd_id") or payload.get("trace_id")
+                if exc.code == "INTERRUPTED":
+                    # Refresh the grant on a future explicit command only.
+                    with self._lease_lock:
+                        if self._dispatch_permits.get(channel) is permit:
+                            self._last_lease_at = 0.0
+                # Only a pre-dispatch lease refusal permits a single retry.
+                if retry or exc.code not in ("LEASE_EXPIRED", "LEASE_REQUIRED"):
+                    raise
 
     def health(self, *, timeout: float | None = None) -> dict[str, Any]:
         return self._request("health", timeout=timeout)
@@ -401,6 +483,7 @@ class HduHttpBackend:
         resource_id: Any | None = None,
         clearance_tier: str | None = None,
         duration_ms: int | None = None,
+        authorize: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         id_field = (
             "dance_id"
@@ -422,13 +505,16 @@ class HduHttpBackend:
             payload["clearance_tier"] = eff_tier
         if duration_ms is not None:
             payload["duration_ms"] = max(1000, min(30_000, int(duration_ms)))
-        result = self._leased_request("aimdk/action", payload, timeout=max(self.timeout, 5.0))
-        if result.get("cmd_id") != payload["cmd_id"]:
-            raise RobotBackendError("ACTION_UNCONFIRMED", "动作回执与本次指令不符")
+        result = self._leased_request("aimdk/action", payload, timeout=max(self.timeout, 5.0), authorize=authorize)
+        if result.get("cmd_id") != payload["cmd_id"] or result.get("cached") or "ok" not in result:
+            raise RobotBackendError("ACTION_UNCONFIRMED", "动作回执与本次指令不符", attempted_id=payload["cmd_id"])
         return result
 
     def action_status(self, cmd_id: str) -> dict[str, Any]:
         return self._request("aimdk/action/status", cmd_id=cmd_id)
+
+    def stop_action(self, cmd_id: str) -> dict[str, Any]:
+        return self._request("aimdk/action/stop", {"cmd_id": cmd_id})
 
     def play_mcap(
         self,
@@ -437,6 +523,7 @@ class HduHttpBackend:
         *,
         action_id: str | None = None,
         duration_ms: int | None = None,
+        authorize: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         logical_id, dur_ms = _resolve_mcap_meta(path, action_id, duration_ms)
         return self.play_action(
@@ -446,9 +533,11 @@ class HduHttpBackend:
             resource_id=path,
             clearance_tier="arrival_gesture",
             duration_ms=dur_ms,
+            authorize=authorize,
         )
 
-    def play_tts(self, text: str, lang: str = "zh", *, is_interrupted: bool = False) -> dict[str, Any]:
+    def play_tts(self, text: str, lang: str = "zh", *, is_interrupted: bool = False,
+                 authorize: Callable[[], None] | None = None) -> dict[str, Any]:
         payload = {
             "trace_id": uuid4().hex[:16],
             "text": text,
@@ -456,9 +545,9 @@ class HduHttpBackend:
             "priority_level": "INTERACTION_L6",
             "is_interrupted": bool(is_interrupted),
         }
-        result = self._leased_request("aimdk/tts", payload)
-        if result.get("trace_id") != payload["trace_id"]:
-            raise RobotBackendError("TTS_UNCONFIRMED", "语音回执与本次指令不符")
+        result = self._leased_request("aimdk/tts", payload, authorize=authorize)
+        if result.get("trace_id") != payload["trace_id"] or result.get("cached") or "ok" not in result:
+            raise RobotBackendError("TTS_UNCONFIRMED", "语音回执与本次指令不符", attempted_id=payload["trace_id"])
         return result
 
     def tts_status(self, trace_id: str) -> dict[str, Any]:
@@ -472,7 +561,20 @@ class HduHttpBackend:
         return self._request("aimdk/tts/stop", {"trace_id": trace_id})
 
     def stop_aimdk(self, reason: str = "STOP", *, include_tts: bool = True) -> dict[str, Any]:
-        return self._request("aimdk/stop", {"reason": reason, "include_tts": bool(include_tts)})
+        with self._lease_lock:
+            self._action_generation += 1
+            self._stops_pending["aimdk/action"] += 1
+            if include_tts:
+                self._speech_generation += 1
+                self._stops_pending["aimdk/tts"] += 1
+        try:
+            return self._request("aimdk/stop", {"reason": reason, "include_tts": bool(include_tts)})
+        finally:
+            with self._lease_lock:
+                self._last_lease_at = 0.0
+                self._stops_pending["aimdk/action"] -= 1
+                if include_tts:
+                    self._stops_pending["aimdk/tts"] -= 1
 
     def play_head_screen(self, asset_id: str, repeat: int = -1, priority: int = 100) -> dict[str, Any]:
         if isinstance(repeat, bool) or int(repeat) not in (-1, 1):
@@ -494,14 +596,31 @@ class HduHttpBackend:
         self.invalidate_lease(rotate_session=True)
         return self._request("estop", {"cmd_id": uuid4().hex[:16], "reason": reason})
 
-    def clear_estop(self, reason: str = "operator_unlock") -> dict[str, Any]:
-        res = self._request("estop/clear", {"cmd_id": uuid4().hex[:16], "reason": reason})
+    def clear_estop(self, reason: str = "operator_unlock", *,
+                    authorize: Callable[[], None] | None = None) -> dict[str, Any]:
+        with self._lease_lock:
+            generation = self._lease_generation
+        health = self.health()
+        if authorize is not None:
+            authorize()
+        with self._lease_lock:
+            self._check_generation_locked(generation)
+        body = {"cmd_id": uuid4().hex[:16], "reason": reason}
+        if "estop_revision" in health:
+            body["estop_revision"] = health["estop_revision"]
+        res = self._request("estop/clear", body)
         self.invalidate_lease(rotate_session=True)
         return res
 
 
 class MockRobotBackend:
     """Minimal deterministic in-memory robot backend enabled via --mock."""
+
+    @staticmethod
+    def _velocity_clock_ms() -> float:
+        # A fresh wheel sample must be newer than the cancellation receipt.
+        # On Windows monotonic_ns() can advance in 15.6 ms increments.
+        return time.perf_counter_ns() / 1_000_000
 
     def __init__(self, *, auto_complete_nav_sec: float | None = None) -> None:
         self._lock = threading.Lock()
@@ -595,7 +714,7 @@ class MockRobotBackend:
             "active_pnc_task_id": active,
             "active_action_cmd_id": None,
             "pnc_pending": False,
-            "velocity_clock_ms": time.monotonic_ns() / 1_000_000,
+            "velocity_clock_ms": self._velocity_clock_ms(),
             "allow_motion": True,
             "estop_latched": bool(self.mock_telemetry.get("estop")),
             "ros_available": False,
@@ -612,7 +731,7 @@ class MockRobotBackend:
 
     def fresh_telemetry(self) -> dict[str, Any]:
         frame = self.telemetry()
-        frame.setdefault("velocity_sample_ms", time.monotonic_ns() / 1_000_000)
+        frame.setdefault("velocity_sample_ms", self._velocity_clock_ms())
         return frame
 
     def clearance(self, radius_m: float = 2.0) -> dict[str, Any]:
@@ -665,7 +784,7 @@ class MockRobotBackend:
         return {"ok": True, "accepted": True, "task_id": tid, "action": action, "status": "CANCELLED" if action == "cancel" else "OK"}
 
     def cancel_nav(self, task_id: Any) -> dict[str, Any]:
-        return {**self.pnc_control(int(task_id), "cancel"), "velocity_clock_ms": time.monotonic_ns() / 1_000_000,
+        return {**self.pnc_control(int(task_id), "cancel"), "velocity_clock_ms": self._velocity_clock_ms(),
                 "pnc_pending": False}
 
     def play_action(
@@ -701,6 +820,10 @@ class MockRobotBackend:
 
     def action_status(self, cmd_id: str) -> dict[str, Any]:
         return {"ok": True, "cmd_id": cmd_id, "status": "COMPLETED", "error": None}
+
+    def stop_action(self, cmd_id: str) -> dict[str, Any]:
+        self._record("stop_action", cmd_id=cmd_id)
+        return {"ok": True, "cmd_id": cmd_id, "stopped": True}
 
     def play_mcap(
         self,

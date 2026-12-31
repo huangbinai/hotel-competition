@@ -26,6 +26,7 @@ from .privacy import private_text
 
 
 logger = logging.getLogger(__name__)
+_SDK_CREATION_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -39,12 +40,12 @@ class _RouteContext:
 
 _ECHO_PUNCT_RE = re.compile(r"[\s.,!?;:'\"`~\-\(\)\[\]{}。，！？；：、…—·《》「」『』]+")
 _DEPARTURE_CUE_PHRASING_RE = re.compile(
-    r"(?:带您(?:前往|到|依次前往|开展)|先返回迎宾原点|请随我来|"
+    r"(?:带您(?:前往|到|去|走一段)|先返回迎宾原点|我(?:先|这就)回迎宾处|请(?:随|跟)我来|"
     r"\b(?:i\s+will\s+guide\s+you\s+to|let\s+me\s+guide\s+you\s+to|"
-    r"returning\s+to\s+the\s+welcome\s+origin|please\s+follow\s+me|"
+    r"(?:returning|i['’]ll\s+head\s+back)\s+to\s+the\s+welcome\s+(?:origin|area)|please\s+follow\s+me|"
     r"guide\s+you\s+on\s+a\s+lobby\s+tour|guide\s+you\s+sequentially)\b|"
-    r"(?:まで|前まで|順に)ご案内いたします|承ります。ご案内いたします|ウェルカム原点へ戻ります|"
-    r"안내해\s*드리겠습니다|환영\s*위치로\s*돌아가겠습니다)",
+    r"(?:まで|前まで|順に)ご案内(?:いた)?します|承ります。ご案内いたします|ウェルカム原点へ戻ります|ロビーに戻ります|"
+    r"안내해\s*드리겠습니다|모셔다드릴게요|환영\s*위치로\s*돌아가겠습니다|로비 안내 공간으로 돌아갈게요)",
     re.IGNORECASE,
 )
 
@@ -94,6 +95,7 @@ class LinkSoulAdapter:
         raw_mode = (mode or getattr(settings, "input_mode", "audio2llm") or "audio2llm").strip().lower()
         self.mode = raw_mode if raw_mode in ("audio2llm", "asr2llm") else "audio2llm"
         self._clock = clock
+        self._lifecycle_lock = threading.Lock()
         self._sdk: Any | None = None
         self.active = False
 
@@ -127,6 +129,8 @@ class LinkSoulAdapter:
         self._chat_activity_observer: Callable[[bool], None] | None = None
         self._active_asr_sessions: dict[tuple[str, str], list[Any]] = {}
         self._asr_lock = threading.RLock()
+        self._asr_generation = 0
+        self._finishing_asr: dict[tuple[str, str], Any] = {}
         self._finishing_checkin_audio: dict[object, str] = {}
         self._checkin_audio_reply: tuple[str, str, object] | None = None
         self._greet_signal_seen = False
@@ -928,7 +932,8 @@ class LinkSoulAdapter:
                 return True
             if fast.poi_id == "welcome_origin" and any(
                 kw in last_reply_raw.lower()
-                for kw in ("迎宾原点", "welcome origin", "ウェルカム原点", "환영 위치")
+                for kw in ("迎宾原点", "迎宾处", "welcome origin", "welcome area", "ウェルカム原点",
+                           "ロビーのお迎えの場所", "환영 위치", "로비 안내 공간")
             ):
                 return True
             if was_nav_cue and not reply_pois:
@@ -1032,17 +1037,6 @@ class LinkSoulAdapter:
                     ) in ("stop_hold", "wake_hold", "cancel_return", "end_here"))
         if captured_route is None:
             captured_route = self._route_context()
-        if final_confirmed and not priority and hasattr(response, "on_asr_final"):
-            with self._output_lock:
-                if not self._current_capture(captured_route):
-                    return "ignored_superseded"
-                private = captured_route.checkin or (
-                    self.engine.checkin and not captured_route.owner
-                    and self.engine.checkin.is_kiosk_follow_up(agent_id, normalized, captured_route.revision)
-                )
-                transcript = "自助入住陪护" if private else normalized
-                if response.on_asr_final(event_id, transcript) is False:
-                    return "ignored_asr_final"
         logger.info("voice_audio_commit asr_ms=%.1f", asr_ms)
         return self.process_text_event(
             agent_id,
@@ -1051,7 +1045,7 @@ class LinkSoulAdapter:
             response,
             captured_during_tts=captured_during_tts,
             item_id_factory=item_id_factory,
-            report_asr=priority and final_confirmed,
+            report_asr=final_confirmed,
             captured_route=captured_route,
             brake_only=not final_confirmed,
         )
@@ -1077,6 +1071,7 @@ class LinkSoulAdapter:
         from .volc_asr import extract_sample_rate
 
         adapter = self
+        generation = self._asr_generation
         id_factory = item_id_factory or (lambda: uuid4().hex)
 
         class _AudioCallback(base_cls):  # type: ignore[misc, valid-type]
@@ -1096,17 +1091,22 @@ class LinkSoulAdapter:
                 return stale
 
             def on_request(self, agent_id, event_id, flag, buf, param, response):
+                if generation != adapter._asr_generation:
+                    return
                 key = (agent_id, event_id)
                 finishing = None
+                sess = None
+                stale = []
                 try:
                     sr = extract_sample_rate(param, default=16000)
                     if flag == 0:
                         init_bytes = len(buf) if buf else 0
                         route = adapter._route_context()
                         captured = adapter._capture_overlaps_speech(route)
-                        prev = None
                         reused = False
                         with self._lock:
+                            if generation != adapter._asr_generation:
+                                return
                             stale = self._gc_locked()
                             existing = adapter._active_asr_sessions.get(key)
                             if existing is not None and init_bytes == 0 and existing[1].total_bytes > 0:
@@ -1115,19 +1115,24 @@ class LinkSoulAdapter:
                                 sess = existing[1]
                                 reused = True
                             else:
-                                prev = adapter._active_asr_sessions.pop(key, None)
                                 sess = asr.create_session(sample_rate=sr)
+                                if existing is not None:
+                                    stale.append(existing[1])
+                                previous_final = adapter._finishing_asr.pop(key, None)
+                                if previous_final is not None:
+                                    stale.append(previous_final)
                                 adapter._active_asr_sessions[key] = [
                                     adapter._clock(), sess, captured, route,
                                 ]
-                        for old in stale:
-                            old.abort()
-                        if not reused:
-                            if prev is not None:
-                                prev[1].abort()
-                            sess.start()
-                            if buf:
-                                sess.append(buf)
+                                sess.start()
+                                if buf:
+                                    sess.append(buf)
+                        adapter._abort_sessions(stale, blocking=False)
+                        stale.clear()
+                        with self._lock:
+                            active = adapter._active_asr_sessions.get(key)
+                            if generation != adapter._asr_generation or not active or active[1] is not sess:
+                                return
                         logger.info(
                             "voice_audio_start sr=%d init_bytes=%d captured=%s reused=%s",
                             sr,
@@ -1148,13 +1153,15 @@ class LinkSoulAdapter:
                                     ttl_sec=8.0,
                                 )
                             except Exception:
-                                logger.debug("voice_listening_head_screen_failed")
+                                logger.exception("voice_listening_head_screen_failed")
                         return
 
                     if flag == 1:
                         if not buf:
                             return
                         with self._lock:
+                            if generation != adapter._asr_generation or key in adapter._finishing_asr:
+                                return
                             entry = adapter._active_asr_sessions.get(key)
                             if entry is None:
                                 sess = asr.create_session(sample_rate=sr)
@@ -1168,29 +1175,30 @@ class LinkSoulAdapter:
                                 if adapter._capture_overlaps_speech(entry[3]):
                                     entry[2] = True
                                 sess = entry[1]
-                        sess.append(buf)
+                            sess.append(buf)
                         return
 
                     if flag == 2:
                         with self._lock:
+                            if generation != adapter._asr_generation or key in adapter._finishing_asr:
+                                return
                             entry = adapter._active_asr_sessions.pop(key, None)
                             captured_route = entry[3] if entry is not None else adapter._route_context()
+                            sess = entry[1] if entry is not None else asr.create_session(sample_rate=sr)
+                            adapter._finishing_asr[key] = sess
                             if captured_route.checkin:
                                 finishing = object()
                                 adapter._finishing_checkin_audio[finishing] = captured_route.revision
                         if entry is not None:
-                            sess = entry[1]
                             started_captured = bool(entry[2])
                         else:
-                            sess = asr.create_session(sample_rate=sr)
                             started_captured = adapter._capture_overlaps_speech(captured_route)
                         if captured_route.checkin and buf:
                             started_captured |= adapter._capture_overlaps_speech(captured_route)
-                        try:
-                            raw_text, asr_ms, total_bytes = sess.finish(final_chunk=buf)
-                        except Exception:
-                            sess.abort()
-                            raise
+                        raw_text, asr_ms, total_bytes = sess.finish(final_chunk=buf)
+                        with self._lock:
+                            if generation != adapter._asr_generation or adapter._finishing_asr.get(key) is not sess:
+                                return
                         captured = (started_captured if captured_route.checkin
                                     else adapter._resolve_commit_captured(started_captured, raw_text))
                         confirmed = getattr(sess, "final_confirmed", False) is True
@@ -1200,6 +1208,11 @@ class LinkSoulAdapter:
                             signal = {k: round(v, 5) for k, v in stats().items()} if callable(stats) else {}
                             logger.info("voice_nav_audio mode=%s bytes=%s captured=%s has_text=%s final=%s signal=%s",
                                         adapter._get_nav_mode(), total_bytes, captured, bool(raw_text.strip()), confirmed, signal)
+                        # Echo checks and signal diagnostics may yield to a
+                        # replacement session or a full SDK shutdown.
+                        with self._lock:
+                            if generation != adapter._asr_generation or adapter._finishing_asr.get(key) is not sess:
+                                return
                         adapter.handle_audio_commit(
                             agent_id,
                             event_id,
@@ -1214,15 +1227,21 @@ class LinkSoulAdapter:
                 except Exception:
                     logger.exception("voice_audio_callback_failed event_id=%s flag=%s", event_id, flag)
                     with self._lock:
-                        broken = adapter._active_asr_sessions.pop(key, None)
-                    if broken is not None:
+                        active = adapter._active_asr_sessions.get(key)
+                        if active is not None and active[1] is sess:
+                            adapter._active_asr_sessions.pop(key)
+                    if sess is not None:
                         try:
-                            broken[1].abort()
+                            sess.abort()
                         except Exception:
                             logger.exception("voice_broken_session_abort_failed event_id=%s", event_id)
                 finally:
-                    if finishing is not None:
+                    if stale:
+                        adapter._abort_sessions(stale)
+                    if flag == 2:
                         with self._lock:
+                            if sess is not None and adapter._finishing_asr.get(key) is sess:
+                                adapter._finishing_asr.pop(key)
                             adapter._finishing_checkin_audio.pop(finishing, None)
 
             def on_face_info(self, agent_id, event_id, param):
@@ -1232,10 +1251,12 @@ class LinkSoulAdapter:
                 return None
 
             def on_greet_signal(self, agent_id, event_id, param, response):
-                adapter._note_greet_signal()
+                if generation == adapter._asr_generation:
+                    adapter._note_greet_signal()
 
             def on_state(self, agent_id, event_id, state_name, state_value):
-                adapter.handle_state(agent_id, event_id, state_name, state_value)
+                if generation == adapter._asr_generation:
+                    adapter.handle_state(agent_id, event_id, state_name, state_value)
 
             def on_robot_online(self, agent_id, *args):
                 logger.info("voice_robot_online")
@@ -1255,6 +1276,8 @@ class LinkSoulAdapter:
         adapter = self
         id_factory = item_id_factory or (lambda: uuid4().hex)
 
+        generation = self._asr_generation
+
         class _AsrCallback(base_cls):  # type: ignore[misc, valid-type]
             def __init__(self, sdk_ref: Any) -> None:
                 if base_cls is not object:
@@ -1262,7 +1285,7 @@ class LinkSoulAdapter:
 
             def on_request(self, agent_id, event_id, text, param, response):
                 try:
-                    if not text or not str(text).strip():
+                    if generation != adapter._asr_generation or not text or not str(text).strip():
                         return
                     adapter.process_text_event(
                         agent_id,
@@ -1282,10 +1305,12 @@ class LinkSoulAdapter:
                 return None
 
             def on_greet_signal(self, agent_id, event_id, param, response):
-                adapter._note_greet_signal()
+                if generation == adapter._asr_generation:
+                    adapter._note_greet_signal()
 
             def on_state(self, agent_id, event_id, state_name, state_value):
-                adapter.handle_state(agent_id, event_id, state_name, state_value)
+                if generation == adapter._asr_generation:
+                    adapter.handle_state(agent_id, event_id, state_name, state_value)
 
             def on_robot_online(self, agent_id, *args):
                 logger.info("voice_robot_online")
@@ -1296,6 +1321,12 @@ class LinkSoulAdapter:
         return _AsrCallback(sdk_inst)
 
     def start(self) -> bool:
+        with self._lifecycle_lock:
+            if self._sdk is not None:
+                return self.active
+            return self._start_locked()
+
+    def _start_locked(self) -> bool:
         if not self.settings.voice_enabled:
             logger.info("voice_adapter_disabled reason=config_or_flag")
             return False
@@ -1314,12 +1345,18 @@ class LinkSoulAdapter:
             return False
 
         try:
-            sdk = AgentSdk.create(
-                url="wss://open.agibot.com/api/V1/open-portal/app/wss/agent-sdk",
-                app_id=self.settings.agibot_app_id,
-                app_key=self.settings.agibot_app_key,
-                app_secret=self.settings.agibot_app_secret,
-            )
+            # AgentSdk.create reuses an existing instance by app ID. Never
+            # replace another adapter's callbacks or release its connection.
+            with _SDK_CREATION_LOCK:
+                if AgentSdk.get(self.settings.agibot_app_id) is not None:
+                    logger.error("voice_adapter_skipped reason=app_id_already_in_use")
+                    return False
+                sdk = self._sdk = AgentSdk.create(
+                    url="wss://open.agibot.com/api/V1/open-portal/app/wss/agent-sdk",
+                    app_id=self.settings.agibot_app_id,
+                    app_key=self.settings.agibot_app_key,
+                    app_secret=self.settings.agibot_app_secret,
+                )
 
             class _AuthCallback(AgentAuthCallback):  # type: ignore[misc]
                 def on_auth_state(self, app_id: str, code: int, msg: str) -> None:
@@ -1357,32 +1394,53 @@ class LinkSoulAdapter:
                 )
 
             sdk.initialize()
-            self._sdk = sdk
             self.active = True
             logger.info("voice_adapter_started mode=%s agent_code=%s", self.mode, self.settings.agibot_agent_code)
             return True
         except Exception:
             logger.exception("voice_adapter_start_failed")
+            self._stop_locked()
             return False
 
     def stop(self) -> None:
-        with self._asr_lock:
-            sessions = list(self._active_asr_sessions.values())
-            self._active_asr_sessions.clear()
-            self._finishing_checkin_audio.clear()
-        for entry in sessions:
+        with self._lifecycle_lock:
+            self._stop_locked()
+
+    @staticmethod
+    def _abort_sessions(sessions: list[Any], *, blocking: bool = True) -> None:
+        for session in sessions:
             try:
-                entry[1].abort()
+                if not blocking:
+                    try:
+                        session.abort(wait_timeout=0.05)
+                    except TypeError:
+                        session.abort()
+                else:
+                    session.abort()
             except Exception:
-                logger.exception("voice_shutdown_session_abort_failed")
+                logger.exception("voice_session_abort_failed")
+
+    def _stop_locked(self) -> None:
+        with self._asr_lock:
+            self._asr_generation += 1
+            sessions = [entry[1] for entry in self._active_asr_sessions.values()]
+            sessions.extend(self._finishing_asr.values())
+            self._active_asr_sessions.clear()
+            self._finishing_asr.clear()
+            self._finishing_checkin_audio.clear()
+        with self._state_lock:
+            self._turn_generation += 1
+            self._checkin_audio_reply = None
+        self._abort_sessions(sessions)
 
         sdk = self._sdk
-        self._sdk = None
         self.active = False
         if sdk is not None:
-            close_fn = getattr(sdk, "release", None) or getattr(sdk, "close", None) or getattr(sdk, "uninitialize", None)
-            if callable(close_fn):
-                try:
+            try:
+                close_fn = getattr(sdk, "release", None) or getattr(sdk, "close", None) or getattr(sdk, "uninitialize", None)
+                if callable(close_fn):
                     close_fn()
-                except Exception:
-                    logger.exception("voice_adapter_stop_failed")
+            except Exception:
+                logger.exception("voice_adapter_stop_failed")
+            finally:
+                self._sdk = None

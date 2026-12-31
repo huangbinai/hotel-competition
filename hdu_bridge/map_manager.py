@@ -143,8 +143,10 @@ def load_protected_baseline(manifest_path: Path | None = None) -> tuple[frozense
     if path.is_file():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
+        except (OSError, ValueError) as exc:
+            raise MapManagerError(f"无法读取或解析基准地图清单 {path}：{exc}") from exc
+        if not isinstance(data, dict):
+            raise MapManagerError(f"基准地图清单格式无效：{path}")
         official_id = str(data.get("official_map_id") or "").strip()
         if official_id:
             ids.add(official_id)
@@ -266,12 +268,15 @@ class RemoteClient:
             return
         stage_dir = f"{REMOTE_TMP_DIR}/{stage_name}"
         tar_path = f"{stage_dir}.tar.gz"
-        self._runner(
+        res = self._runner(
             ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", self.ssh_host, f"rm -rf -- {stage_dir} {tar_path}"],
             capture_output=True,
             timeout=30,
             check=False,
         )
+        if res.returncode != 0:
+            err = (res.stderr or b"").decode("utf-8", "replace").strip()
+            print(f"[warn] 清理临时地图目录失败 {stage_dir} (rc={res.returncode}): {err}", file=sys.stderr)
 
 
 def _require_rpc_ok(label: str, resp: dict[str, Any]) -> dict[str, Any]:
@@ -337,7 +342,14 @@ def query_status(
     for item in mm_payload.get("maps") or []:
         muuid = str(item.get("map_uuid") or "")
         mid = str(item.get("map_id") or "")
-        key = muuid or mid
+        matched_key = next(
+            (
+                k for k, v in merged.items()
+                if (muuid and v.get("map_uuid") == muuid) or (mid and v.get("map_id") == mid)
+            ),
+            None,
+        )
+        key = matched_key or muuid or mid
         entry = merged.setdefault(
             key,
             {
@@ -876,8 +888,8 @@ def run_import(
         finally:
             try:
                 client.remove_tmp_dir(stage_name)
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[warn] 清理临时地图目录异常 {stage_name}: {exc}", file=sys.stderr)
 
         after = query_status(client, protected_ids=protected_ids, protected_uuids=protected_uuids)
         present_after = [
